@@ -8,7 +8,7 @@ pub use moose_core::heap_init::{HeapInit, heap_box_array_init};
 pub use moose_core::rt;
 pub use moose_derive::{HeapInit, ParamEnum, Params, State};
 // `moose` is renderer-agnostic. Plugins that want a GUI enable `moose`'s
-// `mui` feature (`moose::mui`) or implement `moose_core::Editor` directly.
+// `morf` feature (`moose::morf`) or implement `moose_core::Editor` directly.
 pub use moose_params as params;
 pub use moose_plugin::{Lifecycle, Plugin, ProcessorSlot};
 
@@ -21,10 +21,10 @@ pub use moose_vst3 as vst3_wrapper;
 #[cfg(feature = "aax")]
 pub use moose_aax as aax_wrapper;
 
-/// MUI editors: `moose::mui::MuiEditor`, the parameter `Bridge`, and the
-/// toolkit itself as `moose::mui::mui`.
-#[cfg(feature = "mui")]
-pub use moose_mui as mui;
+/// MORF editors: `moose::morf::MorfEditor`, the parameter `Bridge`, and the
+/// toolkit itself as `moose::morf::morf`.
+#[cfg(feature = "morf")]
+pub use moose_morf as morf;
 
 mod plugin_macro;
 

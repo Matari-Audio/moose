@@ -1,5 +1,5 @@
-use moose::mui::MuiEditor;
-use moose::mui::mui::prelude::*;
+use moose::morf::MorfEditor;
+use moose::morf::morf::prelude::*;
 use moose::prelude::*;
 
 {params_struct | unescaped}
@@ -22,7 +22,7 @@ impl Plugin for {struct_name} \{
         if let Ok(font) = Font::new(moose_font::JETBRAINS_MONO) \{
             ui = ui.font(font);
         }
-        MuiEditor::new(params, ui, (260, 180), |ui, bridge| \{
+        MorfEditor::new(params, ui, (260, 180), |ui, bridge| \{
             let control = {layout_knob | unescaped};
             col![control].gap(M).pad(L).center().fill(Role::Surface)
         })

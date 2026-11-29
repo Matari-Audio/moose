@@ -62,4 +62,4 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/Matari-Audio/MUI", "https://github.com/Matari-Audio/matari-audio-drag-and-drop"]
+allow-git = ["https://github.com/Matari-Audio/MORF", "https://github.com/Matari-Audio/matari-audio-drag-and-drop"]

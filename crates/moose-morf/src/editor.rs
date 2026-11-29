@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use moose_core::editor::{Editor, PluginContext, RawWindowHandle};
 use moose_params::Params;
-use mui::Ui;
-use mui::input::Input;
-use mui::scene::{El, Size};
+use morf::Ui;
+use morf::input::Input;
+use morf::scene::{El, Size};
 
 use crate::Bridge;
 use crate::platform::{HostScale, ParentWindow};
@@ -18,7 +18,7 @@ mod embedded;
 type Build<P> = Box<dyn FnMut(&mut Ui, &mut Bridge<P>) -> El + Send>;
 type Changed = Box<dyn FnMut() -> bool + Send>;
 type FileDrop =
-    Box<dyn FnMut(&Ui, mui::prelude::Point, &[std::path::PathBuf], bool) -> bool + Send>;
+    Box<dyn FnMut(&Ui, morf::prelude::Point, &[std::path::PathBuf], bool) -> bool + Send>;
 type Cancel = Box<dyn FnMut(&Ui) + Send>;
 type Log = Box<dyn FnMut(&str) + Send>;
 
@@ -26,7 +26,7 @@ type Log = Box<dyn FnMut(&str) + Send>;
 pub(crate) struct Session<P: Params> {
     pub(crate) bridge: Bridge<P>,
     build: Build<P>,
-    /// [`MuiEditor::changed`]: model state outside the bridge.
+    /// [`MorfEditor::changed`]: model state outside the bridge.
     changed: Option<Changed>,
     file_drop: Option<FileDrop>,
     cancel: Option<Cancel>,
@@ -34,7 +34,7 @@ pub(crate) struct Session<P: Params> {
     closed: Option<Box<dyn FnMut() + Send>>,
     user_zoom: Option<Box<dyn Fn(Size) -> f64 + Send>>,
     /// The size `build` was designed at, fitted to the window; `None` is
-    /// [`MuiEditor::fixed_zoom`].
+    /// [`MorfEditor::fixed_zoom`].
     design: Option<Size>,
     /// Coalescing flag shared with the host editor waker so rapid bursts of
     /// automation/modulation/indication updates poke `Requests::redraw` once
@@ -56,7 +56,7 @@ impl<P: Params> View for Session<P> {
     fn drop_files(
         &mut self,
         ui: &Ui,
-        at: mui::prelude::Point,
+        at: morf::prelude::Point,
         paths: &[std::path::PathBuf],
         dropped: bool,
     ) -> bool {
@@ -112,25 +112,25 @@ impl<P: Params> View for Session<P> {
     }
 }
 
-/// A MUI editor for any moose plugin: `build` makes the tree every frame
+/// A MORF editor for any moose plugin: `build` makes the tree every frame
 /// from the retained `Ui` and a [`Bridge`] to the plugin's parameters.
 /// State the editor keeps between frames lives in the closure's captures;
 /// it and the `Ui` survive a close and reopen.
 ///
 /// The editor redraws when the bridge sees a moose parameter or meter move.
 /// Model state outside those -- meters, status, anything in the plugin's own
-/// atomics -- must report through [`MuiEditor::changed`], or it only repaints
+/// atomics -- must report through [`MorfEditor::changed`], or it only repaints
 /// when the mouse moves; `.changed(|| true)` rebuilds every tick.
 ///
 /// A resized window scales the whole tree to fit the `size` it was designed
 /// at (`min` of the two axes' ratios, so 1.0 at that size); the spare axis
-/// gets the extra room. [`MuiEditor::fixed_zoom`] keeps it at 1.0 instead,
+/// gets the extra room. [`MorfEditor::fixed_zoom`] keeps it at 1.0 instead,
 /// so the tree lays out into the new size unscaled.
 ///
 /// ```ignore
 /// fn editor(params: Arc<GainParams>) -> Box<dyn Editor> {
 ///     let ui = Ui::default().font(font);
-///     MuiEditor::new(params, ui, (320, 200), |ui, bridge| {
+///     MorfEditor::new(params, ui, (320, 200), |ui, bridge| {
 ///         bridge.bind(ui, P::Gain, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0))
 ///     })
 ///     .resizable((240, 160))
@@ -146,7 +146,7 @@ impl<P: Params> View for Session<P> {
 /// That only works when the plugin cdylib unwinds: build it with the
 /// workspace's `plugin` profile (`cargo build --profile plugin`), never plain
 /// `--release`, whose `panic = "abort"` makes every UI panic abort the DAW.
-/// Thread-safe, coalesced wakeup handle for a [`MuiEditor`] window.
+/// Thread-safe, coalesced wakeup handle for a [`MorfEditor`] window.
 ///
 /// Calling [`EditorWaker::wake`] nudges the currently open window to redraw via
 /// [`Requests::redraw`] at most once per frame (coalesced via an atomic flag),
@@ -176,7 +176,7 @@ impl EditorWaker {
     }
 }
 
-pub struct MuiEditor<P: Params> {
+pub struct MorfEditor<P: Params> {
     shared: Arc<Mutex<Shared<Session<P>>>>,
     requests: Arc<Requests>,
     active_requests: Arc<Mutex<std::sync::Weak<Requests>>>,
@@ -228,7 +228,7 @@ struct Handle(window::baseview::Window);
 #[expect(unsafe_code, reason = "vouches Send for the baseview window alone")]
 unsafe impl Send for Handle {}
 
-impl<P: Params> MuiEditor<P> {
+impl<P: Params> MorfEditor<P> {
     /// A fixed-size editor, `size` logical points.
     pub fn new(
         params: Arc<P>,
@@ -305,7 +305,7 @@ impl<P: Params> MuiEditor<P> {
     #[must_use]
     pub fn on_files(
         self,
-        f: impl FnMut(&Ui, mui::prelude::Point, &[std::path::PathBuf], bool) -> bool + Send + 'static,
+        f: impl FnMut(&Ui, morf::prelude::Point, &[std::path::PathBuf], bool) -> bool + Send + 'static,
     ) -> Self {
         lock(&self.shared).view.file_drop = Some(Box::new(f));
         self
@@ -318,7 +318,7 @@ impl<P: Params> MuiEditor<P> {
         self
     }
 
-    /// Inspect key events before MUI routes them; return true to consume one.
+    /// Inspect key events before MORF routes them; return true to consume one.
     #[must_use]
     pub fn on_key(
         mut self,
@@ -353,7 +353,7 @@ impl<P: Params> MuiEditor<P> {
         self
     }
 
-    /// Poll [`MuiEditor::changed`] at least this often while the window is
+    /// Poll [`MorfEditor::changed`] at least this often while the window is
     /// open, for model state that moves without waking the editor. A poll
     /// that finds nothing changed builds and draws nothing, unlike a
     /// repaint deadline (`Ui::repaint_in`), which rebuilds the tree each time.
@@ -595,7 +595,7 @@ impl<P: Params> MuiEditor<P> {
     }
 }
 
-impl<P: Params> Editor for MuiEditor<P> {
+impl<P: Params> Editor for MorfEditor<P> {
     fn size(&self) -> (u32, u32) {
         #[cfg(target_os = "linux")]
         if let Some(((w, h), scale)) = self.native_wayland_size() {
@@ -659,7 +659,7 @@ impl<P: Params> Editor for MuiEditor<P> {
         #[cfg(target_os = "linux")]
         let opened = if matches!(parent, RawWindowHandle::X11(0)) {
             window::open_floating_threaded(
-                "MUI",
+                "MORF",
                 self.size,
                 self.scale.policy(),
                 Arc::clone(&self.shared),
@@ -668,7 +668,7 @@ impl<P: Params> Editor for MuiEditor<P> {
         } else {
             window::open_threaded(
                 &ParentWindow(parent),
-                "MUI",
+                "MORF",
                 self.size,
                 self.scale.policy(),
                 Arc::clone(&self.shared),
@@ -678,7 +678,7 @@ impl<P: Params> Editor for MuiEditor<P> {
         #[cfg(not(target_os = "linux"))]
         let opened = window::open(
             &ParentWindow(parent),
-            "MUI",
+            "MORF",
             self.size,
             self.scale.policy(),
             Arc::clone(&self.shared),
@@ -870,7 +870,7 @@ impl<P: Params> Editor for MuiEditor<P> {
         } else {
             1.0
         };
-        let point = mui::prelude::Point::new(f64::from(x) / zoom, f64::from(y) / zoom);
+        let point = morf::prelude::Point::new(f64::from(x) / zoom, f64::from(y) / zoom);
         let scene = s.ui.scene()?;
         // Walk topmost z-order first so overlapping controls resolve to the
         // visible widget; ascend `parent` for composite sub-surfaces.
@@ -932,14 +932,14 @@ impl<P: Params> Editor for MuiEditor<P> {
         let frame =
             s.ui.frame(root, Some(logical), Input::default(), 0.0)
                 .ok()?;
-        let mut renderer = mui::vello::software::Renderer::new((pw, ph)).ok()?;
-        let transform = mui::vello::kurbo::Affine::scale(scale * zoom);
+        let mut renderer = morf::vello::software::Renderer::new((pw, ph)).ok()?;
+        let transform = morf::vello::kurbo::Affine::scale(scale * zoom);
         renderer.render(frame.scene, transform).ok()?;
         Some((renderer.rgba8(), pw, ph))
     }
 }
 
-impl<P: Params> Drop for MuiEditor<P> {
+impl<P: Params> Drop for MorfEditor<P> {
     fn drop(&mut self) {
         self.publish_win32_parent(None);
         // The host may have torn its side down already: no callbacks here.

@@ -7,8 +7,8 @@ use crate::window::baseview::{self, Event, MouseEvent};
 use keyboard_types::{Key as HostKey, KeyState, KeyboardEvent, Modifiers, NamedKey};
 use moose::prelude::*;
 use moose_core::editor::ClosureBridge;
-use mui::prelude::{Point, knob, toggle};
-use mui::scene::prelude::row;
+use morf::prelude::{Point, knob, toggle};
+use morf::scene::prelude::row;
 use std::sync::Mutex;
 
 #[derive(Params)]
@@ -58,8 +58,8 @@ fn context(params: &Arc<Synth>) -> (PluginContext, Log) {
 }
 
 /// A gain knob, a voices knob and a bypass toggle, each bound.
-fn editor(params: &Arc<Synth>) -> MuiEditor<Synth> {
-    MuiEditor::new(params.clone(), Ui::default(), (400, 300), |ui, bridge| {
+fn editor(params: &Arc<Synth>) -> MorfEditor<Synth> {
+    MorfEditor::new(params.clone(), Ui::default(), (400, 300), |ui, bridge| {
         let gain = bridge.bind(ui, 10u32, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0));
         let voices = bridge.bind(ui, 20u32, |ui, id, v| knob(ui, id, "Voices", v, 0.0..=1.0));
         let bypass = bridge.bind_bool(ui, 30u32, |ui, id, on| toggle(ui, id, "Bypass", on));
@@ -68,14 +68,14 @@ fn editor(params: &Arc<Synth>) -> MuiEditor<Synth> {
 }
 
 /// The editor opened on a recording host, and the window handler over it.
-fn open(params: &Arc<Synth>) -> (MuiEditor<Synth>, Handler<Session<Synth>>, Log) {
+fn open(params: &Arc<Synth>) -> (MorfEditor<Synth>, Handler<Session<Synth>>, Log) {
     open_with(params, editor(params))
 }
 
 fn open_with(
     params: &Arc<Synth>,
-    editor: MuiEditor<Synth>,
-) -> (MuiEditor<Synth>, Handler<Session<Synth>>, Log) {
+    editor: MorfEditor<Synth>,
+) -> (MorfEditor<Synth>, Handler<Session<Synth>>, Log) {
     let (context, log) = context(params);
     lock(&editor.shared)
         .view
@@ -91,7 +91,7 @@ fn open_with(
     (editor, h, log)
 }
 
-fn centre(editor: &MuiEditor<Synth>, param: u32) -> Point {
+fn centre(editor: &MorfEditor<Synth>, param: u32) -> Point {
     let s = lock(&editor.shared);
     let f =
         s.ui.scene()
@@ -298,7 +298,7 @@ fn a_control_that_leaves_the_tree_mid_drag_ends_its_gesture() {
     let params = Arc::new(Synth::default());
     let hidden = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hide = hidden.clone();
-    let editor = MuiEditor::new(
+    let editor = MorfEditor::new(
         params.clone(),
         Ui::default(),
         (400, 300),
@@ -337,7 +337,7 @@ fn a_control_that_leaves_the_tree_mid_drag_ends_its_gesture() {
 #[test]
 fn one_parameter_bound_twice_still_paints_and_brackets_by_parameter() {
     let params = Arc::new(Synth::default());
-    let editor = MuiEditor::new(params.clone(), Ui::default(), (400, 300), |ui, bridge| {
+    let editor = MorfEditor::new(params.clone(), Ui::default(), (400, 300), |ui, bridge| {
         let a = bridge.bind(ui, 10u32, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0));
         let field = crate::widget_id(10u32).field("fine");
         let b = bridge.bind_as(ui, 10u32, field, |ui, id, v| {
@@ -422,7 +422,7 @@ fn a_read_only_parameter_never_reaches_the_host() {
         *v = 0.7;
         knob(ui, id, "Level", v, 0.0..=1.0)
     });
-    ui.frame(el, None, mui::prelude::Input::default(), 0.0)
+    ui.frame(el, None, morf::prelude::Input::default(), 0.0)
         .unwrap();
     assert!(log.lock().unwrap().is_empty());
 }
@@ -483,7 +483,7 @@ fn a_changed_callback_wakes_an_idle_editor() {
 }
 
 /// The zoom a handler over `editor` settles at, `physical` pixels at `scale`.
-fn zoom_at(editor: &MuiEditor<Synth>, physical: (u32, u32), scale: f64) -> f64 {
+fn zoom_at(editor: &MorfEditor<Synth>, physical: (u32, u32), scale: f64) -> f64 {
     let mut h = Handler::new(
         editor.shared.clone(),
         editor.requests.clone(),
@@ -630,7 +630,7 @@ fn hooks_receive_input_and_diagnostics_after_requests_are_replaced() {
     assert!(handler.driver.drop_files(
         &mut lock(&editor.shared),
         Point::new(1.0, 2.0),
-        mui::input::Mods::default(),
+        morf::input::Mods::default(),
         &paths,
         true
     ));
@@ -665,7 +665,7 @@ fn floating_editor_reopens_with_native_hooks_and_send_controller() {
     use std::sync::mpsc::channel;
     use std::time::Duration;
     fn assert_send<T: Send>() {}
-    assert_send::<MuiEditor<Synth>>();
+    assert_send::<MorfEditor<Synth>>();
     assert_send::<Handle>();
     let params = Arc::new(Synth::default());
     let (send, receive) = channel();
@@ -763,7 +763,7 @@ fn param_at_resolves_bound_widgets_and_rejects_empty_space() {
 
     // Unknown parameter IDs must still draw via `bind_as` without being
     // published to `param_at`.
-    let unknown_view = MuiEditor::new(params.clone(), Ui::default(), (400, 300), |ui, bridge| {
+    let unknown_view = MorfEditor::new(params.clone(), Ui::default(), (400, 300), |ui, bridge| {
         let known = bridge.bind(ui, 10u32, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0));
         let unknown = bridge.bind(ui, 999_999u32, |ui, id, v| {
             knob(ui, id, "Unknown", v, 0.0..=1.0)

@@ -1,11 +1,11 @@
-//! The smallest plugin with a MUI editor: a gain knob and a bypass switch
+//! The smallest plugin with a MORF editor: a gain knob and a bypass switch
 //! bound to moose parameters, and an output meter.
 //!
 //! A plugin must unwind on panic so a UI panic stays in the editor instead
 //! of killing the host: `CARGO_PROFILE_RELEASE_PANIC=unwind cargo moose
-//! build --clap --vst3 -p moose-example-gain-mui`.
-use moose::mui::MuiEditor;
-use moose::mui::mui::prelude::*;
+//! build --clap --vst3 -p moose-example-gain-morf`.
+use moose::morf::MorfEditor;
+use moose::morf::morf::prelude::*;
 use moose::prelude::*;
 
 #[derive(Params)]
@@ -26,7 +26,7 @@ pub struct GainParams {
 
 use GainParamsParamId as P;
 
-pub struct GainMui;
+pub struct GainMorf;
 
 /// The processor's ramp for each smoothed parameter. Plain state owned by
 /// the audio side: only each parameter's target crosses threads.
@@ -44,7 +44,7 @@ impl Smoothing {
     }
 }
 
-impl Plugin for GainMui {
+impl Plugin for GainMorf {
     type Shared = GainParams;
     type MainThread = ();
     type Processor = Smoothing;
@@ -99,7 +99,7 @@ impl Plugin for GainMui {
         if let Ok(font) = Font::new(moose_font::JETBRAINS_MONO) {
             ui = ui.font(font);
         }
-        MuiEditor::new(params, ui, (300, 200), |ui, bridge| {
+        MorfEditor::new(params, ui, (300, 200), |ui, bridge| {
             let gain = bridge.bind(ui, P::Gain, |ui, id, v| {
                 knob(ui, id, "Gain", v, 0.0..=1.0).size(L)
             });
@@ -128,7 +128,7 @@ impl Plugin for GainMui {
 }
 
 moose::plugin! {
-    plugin: GainMui,
+    plugin: GainMorf,
     params: GainParams,
 }
 

@@ -41,9 +41,9 @@ windows_icon = "static/moose-minimal.ico"
 macos_icon = "static/moose-minimal.icns"
 
 [[plugin]]
-name = "Moose Gain MUI"
-bundle_id = "gain-mui"
-crate = "moose-example-gain-mui"
+name = "Moose Gain MORF"
+bundle_id = "gain-morf"
+crate = "moose-example-gain-morf"
 category = "effect"
 fourcc = "TGmu"
 vst3_subcategory = "Tools"
@@ -99,4 +99,4 @@ bundle_id = "moose-examples"
 [[suite]]
 name = "Moose Examples Subset"
 bundle_id = "moose-examples-subset"
-plugins = ["synth", "gain-mui"]
+plugins = ["synth", "gain-morf"]

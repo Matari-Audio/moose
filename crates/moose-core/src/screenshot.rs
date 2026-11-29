@@ -147,7 +147,7 @@ pub fn render_pixels_for_at_scale<P: PluginExport>(
         panic!(
             "plugin {} returned no editor: PluginExport::editor_builder() returned None. \
              Implement `fn editor(params)` on your plugin (for example with \
-             `moose::mui::MuiEditor`) so screenshot rendering has something to draw.",
+             `moose::morf::MorfEditor`) so screenshot rendering has something to draw.",
             std::any::type_name::<P>()
         )
     });
@@ -160,7 +160,7 @@ pub fn render_pixels_for_at_scale<P: PluginExport>(
         panic!(
             "editor for {} returned None from Editor::screenshot(). \
              If this is a custom editor implementation, override \
-             Editor::screenshot() to return RGBA pixels (`moose::mui::MuiEditor` \
+             Editor::screenshot() to return RGBA pixels (`moose::morf::MorfEditor` \
              implements it automatically).",
             std::any::type_name::<P>()
         )

@@ -22,14 +22,14 @@ members = [
     "crates/moose-loader-tests/fixtures/reload-fixture-reset",
     "crates/moose-derive",
     "crates/cargo-moose",
-    "crates/moose-mui",
+    "crates/moose-morf",
     "crates/moose-shim-types",
     "crates/moose-simd",
     "crates/moose-font",
     "crates/moose-utils",
     "crates/moose-dsp",
     "examples/moose-example-gain",
-    "examples/moose-example-gain-mui",
+    "examples/moose-example-gain-morf",
     "examples/moose-example-sidechain",
     "examples/moose-example-synth",
     "examples/moose-example-multiport",
@@ -90,7 +90,7 @@ moose-test = { version = "7.0.0", path = "crates/moose-test" }
 moose-test-fixtures = { path = "test-support" }
 moose-loader = { version = "7.0.0", path = "crates/moose-loader" }
 moose-derive = { version = "7.0.0", path = "crates/moose-derive" }
-moose-mui = { version = "7.0.0", path = "crates/moose-mui" }
+moose-morf = { version = "7.0.0", path = "crates/moose-morf" }
 moose-font = { version = "7.0.0", path = "crates/moose-font" }
 moose-build = { version = "7.0.0", path = "crates/moose-build" }
 moose-dsp = { version = "7.0.0", path = "crates/moose-dsp" }
@@ -109,10 +109,10 @@ base64 = "0.22"
 # members add the `Win32_*` features they call.
 windows-sys = "0.61"
 
-# Native windowing and MUI UI stack.
-baseview = { package = "moose-baseview", git = "https://github.com/Matari-Audio/MUI" }
-mui = { git = "https://github.com/Matari-Audio/MUI", features = ["gpu-quad", "cpu"] }
-mui-baseview = { git = "https://github.com/Matari-Audio/MUI" }
+# Native windowing and MORF UI stack.
+baseview = { package = "moose-baseview", git = "https://github.com/Matari-Audio/MORF" }
+morf = { git = "https://github.com/Matari-Audio/MORF", features = ["gpu-quad", "cpu"] }
+morf-baseview = { git = "https://github.com/Matari-Audio/MORF" }
 
 # Custom profile for shell-mode (hot-reload) builds. `cargo moose
 # install --shell` invokes `cargo build --profile shell --features

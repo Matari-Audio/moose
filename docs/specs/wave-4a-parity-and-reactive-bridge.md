@@ -8,17 +8,17 @@ proof_scope: external-api
 evidence_freshness_days: 180
 ---
 
-# Moose Wave 4A: CLAP/VST3 Parity, Reactive `moose-mui` Bridge & Linux Symbol Hiding
+# Moose Wave 4A: CLAP/VST3 Parity, Reactive `moose-morf` Bridge & Linux Symbol Hiding
 
 ## Problem & Goal
 
 - **Problem:** Four concrete gaps remain after Moose Wave 3B before plugins achieve full CLAP/VST3 host parity and zero-leak Linux plugin binaries:
   1. `moose-vst3`'s `IMidiMapping2Trait` currently stubs `getNumMidi2ControllerAssignments` (`0`) and `getMidi2ControllerAssignments` (`kResultFalse`), so plugins cannot advertise MIDI 2.0 Registered/Assignable Controller assignments to VST3 SDK 3.8 hosts.
   2. `moose-clap`'s `clap.state-context/2` ignores the host's `context_type` (`CLAP_STATE_CONTEXT_FOR_PRESET` / `DUPLICATE` / `PROJECT`) and `moose-vst3`'s `IComponent::{getState,setState}` does not query `IStreamAttributes` (`PresetAttributes::kStateType` / `StateType::{kProject,kDefault,kTrackPreset}`), preventing plugins from discriminating project save/load vs. preset vs. duplicate/default state operations.
-  3. `moose-mui::Bridge` does not expose host `ParamIndication` (automation state/color and controller mapping label/description/color) or live parameter modulation offsets (`CLAP_EVENT_PARAM_MOD` mono and poly summary), does not push coalesced host wakeups into MUI's 0 Hz wake loop, and does not automatically forward widget right-clicks (`HostContext::context_menu`) or hover transitions (`HostContext::param_hovered`).
+  3. `moose-morf::Bridge` does not expose host `ParamIndication` (automation state/color and controller mapping label/description/color) or live parameter modulation offsets (`CLAP_EVENT_PARAM_MOD` mono and poly summary), does not push coalesced host wakeups into MORF's 0 Hz wake loop, and does not automatically forward widget right-clicks (`HostContext::context_menu`) or hover transitions (`HostContext::param_hovered`).
   4. `cargo-moose` lacked an automated Linux `.clap` and `.vst3` dynamic export allowlist check (`nm -D --defined-only`) to guard against accidental `#[no_mangle]` / `#[export_name]` leaks in `.dynsym`.
 - **Goal:** Deliver all four capabilities cleanly within the `moose` workspace, with zero new external crate dependencies, zero audio-thread RT-safety regressions (`rt-paranoid` clean, zero audio-thread `rt::allow_alloc` additions), full backwards compatibility for existing plugins, and empirical verification including `nm -D --defined-only` and `clap-validator`.
-- **Plan Reference:** Moose Wave 4A — CLAP/VST3 feature parity, reactive `moose-mui` bridge, and Linux symbol hiding.
+- **Plan Reference:** Moose Wave 4A — CLAP/VST3 feature parity, reactive `moose-morf` bridge, and Linux symbol hiding.
 
 ## Primary-Source & Version Proof
 
@@ -38,8 +38,8 @@ evidence_freshness_days: 180
 |---|---|---|---|
 | `vst3` | `0.3.0` | `frameworks/moose/Cargo.lock` | `IMidiMapping2Trait::{getNumMidi2ControllerAssignments,getMidi2ControllerAssignments}`, `Midi2Controller`, `Midi2ControllerParamIDAssignment`, `Midi2ControllerParamIDAssignmentList`, `IStreamAttributes`, `IStreamAttributesTrait::getAttributes`, `IAttributeList`, `IAttributeListTrait::getString`, `PresetAttributes::kStateType`, `StateType::{kDefault,kProject,kTrackPreset}`. Verified ABI quirk: `vst3 0.3.0` expands `Midi2Controller` bitfields into 4 `u8` fields (`sizeof(Midi2ControllerParamIDAssignment) == 16`), whereas C++ SDK 3.8.0/3.8.1 layout is 12 bytes (`pId`, `busIndex`, `channel`, `byte1`, `byte2` + 1 pad byte); `moose-vst3` writes exact 12-byte C++ ABI entries. |
 | `clap-sys` | `0.5.0` | `frameworks/moose/Cargo.lock` | `CLAP_EXT_STATE_CONTEXT` (`"clap.state-context/2"`), `CLAP_STATE_CONTEXT_FOR_PRESET` (`1`), `CLAP_STATE_CONTEXT_FOR_DUPLICATE` (`2`), `CLAP_STATE_CONTEXT_FOR_PROJECT` (`3`), `clap_plugin_state_context`, `CLAP_EXT_PARAM_INDICATION`, `CLAP_PARAM_INDICATION_AUTOMATION_*`, `CLAP_EXT_CONTEXT_MENU`, `CLAP_EVENT_PARAM_MOD`. |
-| `mui` | `0.4.2` | `frameworks/moose/Cargo.lock` | `Ui::get(&widget)` -> `Response { hovered, clicked_with(Button::Secondary), .. }`, `Ui::pointer().pos`, `Ui::edits_for`, `Id::of`, `El`, `IntoEl`. |
-| `mui-baseview` | `0.4.2` | `frameworks/moose/Cargo.lock` | `Requests::redraw(&self)` (sets atomic flag + wakes 0 Hz idle loop), `EmbeddedWindow::dispatch` (already handles Wayland synchronized resize internally — no `set_sync` method exists or is added). |
+| `morf` | `0.4.2` | `frameworks/moose/Cargo.lock` | `Ui::get(&widget)` -> `Response { hovered, clicked_with(Button::Secondary), .. }`, `Ui::pointer().pos`, `Ui::edits_for`, `Id::of`, `El`, `IntoEl`. |
+| `morf-baseview` | `0.4.2` | `frameworks/moose/Cargo.lock` | `Requests::redraw(&self)` (sets atomic flag + wakes 0 Hz idle loop), `EmbeddedWindow::dispatch` (already handles Wayland synchronized resize internally — no `set_sync` method exists or is added). |
 
 ## Invariants & Non-Goals
 
@@ -53,7 +53,7 @@ evidence_freshness_days: 180
 ### Non-Goals
 - No changes outside the `moose` workspace.
 - No new external crate dependencies or lockfile churn outside the `moose` workspace.
-- No invented Wayland `EmbeddedWindow::set_sync` API (already handled internally in `mui-baseview`).
+- No invented Wayland `EmbeddedWindow::set_sync` API (already handled internally in `morf-baseview`).
 - No Wave 4B validator CI workflow changes (deferred to Wave 4B).
 - No duplication of already-implemented features (`CLAP_EVENT_PARAM_MOD` ingestion, `clap.thread-pool`, `HostContext::context_menu`, `HostContext::param_hovered`, `clap.param-indication` -> `MainThreadHooks::param_indication`).
 
@@ -79,13 +79,13 @@ evidence_freshness_days: 180
   - `moose-clap`: `state_context_save` / `state_context_load` map `CLAP_STATE_CONTEXT_FOR_{PRESET,DUPLICATE,PROJECT}` -> `StateContext::{Preset,Duplicate,Project}`; `preset_load_from_location` uses `StateContext::Preset`; plain `state_save` / `state_load` use `StateContext::Unknown`.
   - `moose-vst3`: `IComponent::{getState,setState}` queries `IBStream` for `IStreamAttributes`, reads `PresetAttributes::kStateType`, maps `kProject` -> `Project`, `kDefault` -> `Default`, `kTrackPreset` / `"Preset"` -> `Preset`, absent/other -> `Unknown`, and passes it to `Vst3Backend::state_{save,load}_stream_with_context`.
 
-- **Reactive `moose-mui` Bridge (`moose-params`, `moose-derive`, `moose-core`, `moose-clap`, `moose-vst3`, `moose-mui`):**
+- **Reactive `moose-morf` Bridge (`moose-params`, `moose-derive`, `moose-core`, `moose-clap`, `moose-vst3`, `moose-morf`):**
   - `Params::get_modulation(&self, _id: u32) -> f64` (default `0.0`; implemented by `#[derive(Params)]` and `DynamicParams`).
   - `moose_core::main_thread::ParamIndicationState { pub automation: AutomationState, pub automation_color: Option<HostColor>, pub mapping: Option<HostMapping> }`.
   - `moose_core::editor::{ParamModulation, EditorFeedback}`: lock-free single-`AtomicU64` poly-mod summary per parameter (pre-allocated at instance creation, packing `(min: f32, max: f32)` with `u64::MAX` NaN-pair inactive sentinel for zero spin loops and zero torn reads; reset per active poly-mod block so live ranges shrink instead of latching session extremes, and cleared on reset/deactivate/stop/voice-silence), main-thread `ParamIndicationState` map with monotonic atomic revision, and coalesced editor wakeup hook.
-  - `HostSignal::EDITOR_WAKE` in `moose_core::host_queue`: raised RT-safely once per audio block on `ParamChange` / `ParamMod`, drained on host main thread to trigger the registered editor waker (`MuiEditor` wires `Requests::redraw()` behind a `SeqCst` coalescing `AtomicBool` installed only after window creation succeeds and cleared on `close()` / `detach()`).
+  - `HostSignal::EDITOR_WAKE` in `moose_core::host_queue`: raised RT-safely once per audio block on `ParamChange` / `ParamMod`, drained on host main thread to trigger the registered editor waker (`MorfEditor` wires `Requests::redraw()` behind a `SeqCst` coalescing `AtomicBool` installed only after window creation succeeds and cleared on `close()` / `detach()`).
   - `HostContext` default methods: `param_indication(&self, id: u32) -> ParamIndicationState`, `param_indication_revision(&self) -> u64`, `param_modulation(&self, id: u32) -> ParamModulation`, `set_editor_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>)` (forwarded via `PluginContext`).
-  - `moose_mui::Bridge`:
+  - `moose_morf::Bridge`:
     - `indication(&self, id: impl Into<u32>) -> ParamIndicationState`
     - `modulation(&self, id: impl Into<u32>) -> f64`
     - `modulation_state(&self, id: impl Into<u32>) -> ParamModulation`
@@ -108,9 +108,9 @@ evidence_freshness_days: 180
 | Workspace clippy | Compile/ABI | linux-x86_64 | `cargo clippy --workspace --all-targets -- -D warnings` | Exit 0, zero warnings | PASS (2026-11-24, linux-x86_64, PR #148; exit 0) |
 | Workspace tests | Validator/Runtime | linux-x86_64 | `cargo nextest run --workspace` | Exit 0, all tests pass including new IMidiMapping2, StateContext, reactive Bridge, and Linux export allowlist tests | PASS (2026-11-24, linux-x86_64, PR #148; 1074 passed / 0 failed / 5 skipped) |
 | RT-safety audit | Validator/Runtime | linux-x86_64 | `bash scripts/ci/rt-paranoid.sh` | Exit 0, zero RT allocation/lock violations | PASS (2026-11-24, linux-x86_64, PR #148; 55/55 tests passed across 4 example crates including active-audio contextual save RT check) |
-| Cross-target compile (macOS & Windows) | Compile/ABI | aarch64-apple-darwin, x86_64-pc-windows-msvc | `cargo check --target aarch64-apple-darwin -p moose-vst3 -p moose-clap -p moose-mui -p moose-standalone --features moose-standalone/gui && cargo check --target x86_64-pc-windows-msvc -p moose-vst3 -p moose-clap -p moose-mui -p moose-standalone --features moose-standalone/gui` | Exit 0 on both cross targets | PASS (2026-11-24, linux-x86_64, PR #148; exit 0 on both cross targets) |
-| Linux symbol hygiene & host load proof | Validator/Runtime | linux-x86_64 | `cargo-moose build --debug --clap --vst3 -p moose-example-gain-mui` + `nm -D --defined-only` + `clap-validator validate` | CLAP exports only `clap_entry`; VST3 exports only `GetPluginFactory`, `ModuleEntry`, `ModuleExit`; `cargo-moose` post-link `nm -D` guard passes; `clap-validator` passes | PASS (2026-11-24, linux-x86_64, PR #148; CLAP exports clap_entry only and VST3 exports GetPluginFactory + ModuleEntry + ModuleExit only; clap-validator 39 passed / 0 failed / 0 warnings / 5 skipped) |
-| Live host proof (macOS & Windows) | Validator/Runtime | macOS AU/VST3/CLAP, Windows VST3/CLAP | Load `moose-example-gain-mui` in a native DAW; exercise IMidiMapping2, IStreamAttributes context menus and native windowing | Loads, round-trips state, menus and windowing behave | PENDING_OS_CI (needs native macOS/Windows runners or hardware) |
+| Cross-target compile (macOS & Windows) | Compile/ABI | aarch64-apple-darwin, x86_64-pc-windows-msvc | `cargo check --target aarch64-apple-darwin -p moose-vst3 -p moose-clap -p moose-morf -p moose-standalone --features moose-standalone/gui && cargo check --target x86_64-pc-windows-msvc -p moose-vst3 -p moose-clap -p moose-morf -p moose-standalone --features moose-standalone/gui` | Exit 0 on both cross targets | PASS (2026-11-24, linux-x86_64, PR #148; exit 0 on both cross targets) |
+| Linux symbol hygiene & host load proof | Validator/Runtime | linux-x86_64 | `cargo-moose build --debug --clap --vst3 -p moose-example-gain-morf` + `nm -D --defined-only` + `clap-validator validate` | CLAP exports only `clap_entry`; VST3 exports only `GetPluginFactory`, `ModuleEntry`, `ModuleExit`; `cargo-moose` post-link `nm -D` guard passes; `clap-validator` passes | PASS (2026-11-24, linux-x86_64, PR #148; CLAP exports clap_entry only and VST3 exports GetPluginFactory + ModuleEntry + ModuleExit only; clap-validator 39 passed / 0 failed / 0 warnings / 5 skipped) |
+| Live host proof (macOS & Windows) | Validator/Runtime | macOS AU/VST3/CLAP, Windows VST3/CLAP | Load `moose-example-gain-morf` in a native DAW; exercise IMidiMapping2, IStreamAttributes context menus and native windowing | Loads, round-trips state, menus and windowing behave | PENDING_OS_CI (needs native macOS/Windows runners or hardware) |
 
 ## Unverified Boundaries & Promotion Gate
 
@@ -128,7 +128,7 @@ evidence_freshness_days: 180
 | 2 | Core types & reactive feedback (`StateContext`, `Midi2ControllerAssignment`, `ParamIndicationState`, `ParamModulation`, `EditorFeedback`, `HostSignal::EDITOR_WAKE`, `Params::get_modulation`) | `crates/moose-params/**`, `crates/moose-derive/**`, `crates/moose-core/**`, `crates/moose-plugin/**`, `crates/moose-loader/**`, `crates/moose/**` | 1 | `cargo nextest run -p moose-params -p moose-core -p moose-plugin` |
 | 3 | CLAP `state-context` + `param-indication` feedback + modulation/editor wake | `crates/moose-clap/**` | 2 | `cargo nextest run -p moose-clap` |
 | 4 | VST3 `IMidiMapping2` (12-byte C++ ABI) + `IStreamAttributes` `StateContext` + editor wake | `crates/moose-vst3/**` | 2 | `cargo nextest run -p moose-vst3` |
-| 5 | Reactive `moose-mui::Bridge` (indications, modulation, coalesced 0 Hz wakeups, right-click context menu, hover transitions) | `crates/moose-mui/**` | 2 | `cargo nextest run -p moose-mui` |
+| 5 | Reactive `moose-morf::Bridge` (indications, modulation, coalesced 0 Hz wakeups, right-click context menu, hover transitions) | `crates/moose-morf/**` | 2 | `cargo nextest run -p moose-morf` |
 | 6 | `cargo-moose` Linux `nm -D --defined-only` export allowlist verification + empirical `nm -D` & `clap-validator` proof | `crates/cargo-moose/**` | 1 | `cargo nextest run -p cargo-moose` + `nm -D --defined-only` + `clap-validator` |
 
 ## Rollout & Affected Dependents

@@ -1,7 +1,7 @@
 //! Bundled fonts for the moose audio plugin framework.
 //!
 //! Currently exposes a single font - `JetBrains` Mono Regular - as a
-//! `&'static [u8]` of the TTF bytes, suitable for hand-off to `mui::prelude::Font`
+//! `&'static [u8]` of the TTF bytes, suitable for hand-off to `morf::prelude::Font`
 //! or any other font consumer that takes raw bytes.
 //!
 //! ## License

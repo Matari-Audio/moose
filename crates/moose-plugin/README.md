@@ -12,7 +12,7 @@ It splits a plugin into three ownership-clean types:
 - `Processor`: audio-thread DSP state created in `activate` and dropped in `deactivate`
 
 The crate is intentionally light: it depends on `moose-core` and `moose-params`.
-No windowing, no renderer, no fonts. Custom editors (`moose-mui` or raw window
+No windowing, no renderer, no fonts. Custom editors (`moose-morf` or raw window
 handles) stay opt-in per plugin.
 
 ## Wrapper Bridge

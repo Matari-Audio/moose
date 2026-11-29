@@ -1,12 +1,12 @@
 [package]
-name = "moose-example-gain-mui"
+name = "moose-example-gain-morf"
 # Internal-only - workspace demonstrations not for crates.io.
 publish = false
 version.workspace = true
 repository.workspace = true
 edition.workspace = true
 license.workspace = true
-# MUI needs 1.98.
+# MORF needs 1.98.
 rust-version = "1.98"
 
 [lib]
@@ -19,7 +19,7 @@ vst3 = ["dep:moose-vst3"]
 au = ["dep:moose-au"]
 
 [dependencies]
-moose = { workspace = true, features = ["mui"] }
+moose = { workspace = true, features = ["morf"] }
 moose-clap = { workspace = true, optional = true }
 moose-vst3 = { workspace = true, optional = true }
 moose-au = { workspace = true, optional = true }

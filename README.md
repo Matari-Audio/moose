@@ -48,8 +48,8 @@ cargo moose new my-suite --workspace gain synth arp \
 ## Minimal Example
 
 ```rust
-use moose::mui::MuiEditor;
-use moose::mui::mui::prelude::*;
+use moose::morf::MorfEditor;
+use moose::morf::morf::prelude::*;
 use moose::prelude::*;
 
 #[derive(Params)]
@@ -124,7 +124,7 @@ impl Plugin for Gain {
         if let Ok(font) = Font::new(moose_font::JETBRAINS_MONO) {
             ui = ui.font(font);
         }
-        MuiEditor::new(params, ui, (260, 180), |ui, bridge| {
+        MorfEditor::new(params, ui, (260, 180), |ui, bridge| {
             let gain = bridge.bind(ui, P::Gain, |ui, id, v| {
                 knob(ui, id, "Gain", v, 0.0..=1.0).size(L)
             });
@@ -157,7 +157,7 @@ moose::plugin! { plugin: Gain, params: GainParams }
 *\*Requires a licensed Avid AAX SDK (`AAX_SDK_PATH`) and `cmake`.*
 
 **GUI backends:**
-- [MUI](https://github.com/Matari-Audio/MUI) (`moose-mui`, enabled via `moose`'s `mui` feature) — retained native UI with SDF-quad GPU rendering and CPU software fallback
+- [MORF](https://github.com/Matari-Audio/MORF) (`moose-morf`, enabled via `moose`'s `morf` feature) — retained native UI with SDF-quad GPU rendering and CPU software fallback
 - Headless (`NoEditor`, the default `Plugin::editor` implementation)
 - Any custom renderer via a raw window handle (`Editor` trait, supporting Cocoa, Win32, X11, and Wayland)
 
@@ -186,12 +186,12 @@ DAW host threads often have tight stack limits (1 MiB on Windows, 512 KiB on mac
 
 - **Core & DSP:** `moose`, `moose-core`, `moose-params`, `moose-derive`, `moose-dsp`, `moose-simd`, `moose-utils`
 - **Formats & Runtime:** `moose-clap`, `moose-vst3`, `moose-au`, `moose-aax`, `moose-standalone`, `moose-plugin`, `moose-loader`, `moose-shim-types`
-- **GUI & Assets:** `moose-mui`, `moose-font`
+- **GUI & Assets:** `moose-morf`, `moose-font`
 - **Tooling & Testing:** `cargo-moose`, `moose-build`, `moose-driver`, `moose-test`
 
 ## Requirements
 
-- **Rust:** 1.92+ (1.98+ for `moose-mui`)
+- **Rust:** 1.92+ (1.98+ for `moose-morf`)
 - **macOS:** Xcode command-line tools (full Xcode for AU v3 `.appex` builds)
 - **Windows:** MSVC build tools (`x86_64-pc-windows-msvc`); run `cargo moose install --system` from an Administrator prompt for system-wide directories
 - **Linux:** Wayland / X11 and Vulkan development headers, ALSA / JACK (or PipeWire's JACK shim)

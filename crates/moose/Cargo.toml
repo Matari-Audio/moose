@@ -12,7 +12,7 @@ categories = ["multimedia::audio"]
 [dependencies]
 moose-core = { workspace = true }
 # `moose-plugin` carries the `Plugin` trait. Neither pulls a renderer —
-# enable `moose`'s `mui` feature for `moose::mui::MuiEditor`.
+# enable `moose`'s `morf` feature for `moose::morf::MorfEditor`.
 moose-plugin = { workspace = true }
 moose-params = { workspace = true }
 moose-loader = { workspace = true }
@@ -24,8 +24,8 @@ clap = ["dep:moose-clap"]
 # CLAP 1.2.10 draft-extension bindings (`moose_clap::draft`).
 clap-draft = ["clap", "moose-clap/clap-draft"]
 vst3 = ["dep:moose-vst3"]
-# MUI editors (`moose::mui`): `MuiEditor` and the parameter `Bridge`.
-mui = ["dep:moose-mui"]
+# MORF editors (`moose::morf`): `MorfEditor` and the parameter `Bridge`.
+morf = ["dep:moose-morf"]
 au = ["dep:moose-au"]
 aax = ["dep:moose-aax"]
 shell = ["moose-loader/shell"]
@@ -43,7 +43,7 @@ optional = true
 workspace = true
 optional = true
 
-[dependencies.moose-mui]
+[dependencies.moose-morf]
 workspace = true
 optional = true
 

@@ -1,22 +1,22 @@
 [package]
-name = "moose-mui"
+name = "moose-morf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# MUI needs 1.98.
+# MORF needs 1.98.
 rust-version = "1.98"
 repository.workspace = true
-description = "MUI editors for moose plugins: MuiEditor and the parameter Bridge"
-keywords = ["audio", "plugin", "gui", "mui"]
+description = "MORF editors for moose plugins: MorfEditor and the parameter Bridge"
+keywords = ["audio", "plugin", "gui", "morf"]
 categories = ["multimedia::audio", "gui"]
-# Git dependencies (MUI is not on crates.io) keep this off the registry.
+# Git dependencies (MORF is not on crates.io) keep this off the registry.
 publish = false
 
 [dependencies]
 moose-core = { workspace = true }
 moose-params = { workspace = true }
-mui = { workspace = true }
-mui-baseview = { workspace = true }
+morf = { workspace = true }
+morf-baseview = { workspace = true }
 # baseview's parent handle is raw-window-handle 0.6.
 raw-window-handle = "0.6"
 
