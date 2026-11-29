@@ -13,7 +13,6 @@
 
 use core::fmt;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
-use core::slice::SliceIndex;
 
 /// A fixed-size array `[T; N]` stored on the heap (`Box<[T; N]>`), constructed
 /// element-by-element directly on the heap so `[T; N]` never touches the stack.
@@ -156,19 +155,28 @@ impl<T, const N: usize> AsMut<[T; N]> for HeapArray<T, N> {
     }
 }
 
-impl<T, I: SliceIndex<[T]>, const N: usize> Index<I> for HeapArray<T, N> {
-    type Output = I::Output;
+// Bounded on the slice's own `Index`, not `SliceIndex`: the projection
+// `I::Output` trips E0311 on nightly-2026-10-27 when a downstream crate
+// instantiates it.
+impl<T, I, const N: usize> Index<I> for HeapArray<T, N>
+where
+    [T]: Index<I>,
+{
+    type Output = <[T] as Index<I>>::Output;
 
     #[inline]
     fn index(&self, index: I) -> &Self::Output {
-        Index::index(self.0.as_slice(), index)
+        &self.0.as_slice()[index]
     }
 }
 
-impl<T, I: SliceIndex<[T]>, const N: usize> IndexMut<I> for HeapArray<T, N> {
+impl<T, I, const N: usize> IndexMut<I> for HeapArray<T, N>
+where
+    [T]: IndexMut<I>,
+{
     #[inline]
     fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        IndexMut::index_mut(self.0.as_mut_slice(), index)
+        &mut self.0.as_mut_slice()[index]
     }
 }
 
