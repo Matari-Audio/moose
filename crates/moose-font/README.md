@@ -3,7 +3,7 @@
 Bundled fonts for the moose audio plugin framework.
 
 Exposes `JETBRAINS_MONO` — JetBrains Mono Regular as `&'static [u8]`
-of TTF bytes — as a zero-dependency crate for `moose-mui` (`mui::prelude::Font`)
+of TTF bytes — as a zero-dependency crate for `moose-morf` (`morf::prelude::Font`)
 and any other consumer that takes raw font bytes.
 
 ## Why a separate crate

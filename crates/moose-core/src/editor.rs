@@ -481,7 +481,7 @@ impl Editor for TaskBoundEditor {
 ///
 /// ```ignore
 /// fn editor(params: Arc<MyParams>) -> Box<dyn Editor> {
-///     MuiEditor::new(params, ui, (W, H), build).into_editor()
+///     MorfEditor::new(params, ui, (W, H), build).into_editor()
 /// }
 /// ```
 ///

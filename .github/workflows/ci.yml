@@ -55,7 +55,7 @@ jobs:
               case "$p" in
                 crates/moose-gui/* | \
                 crates/moose-gpu/* | \
-                crates/moose-mui/* | \
+                crates/moose-morf/* | \
                 crates/moose-egui/* | \
                 crates/moose-baseview/* | \
                 crates/moose-standalone/* | \

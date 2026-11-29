@@ -18,7 +18,7 @@ Main entry point for the moose audio plugin framework.
   precision-pinned type alias)
 - `FloatParam`, `IntParam`, `BoolParam`, `EnumParam`, `ParamSmoother` from `moose-params`
 - `#[derive(Params)]`, `#[derive(ParamEnum)]`, `#[derive(State)]` from `moose-derive`
-- `moose::mui` (`MuiEditor`, `Bridge`, and the `mui` crate) when the `mui` feature is enabled
+- `moose::morf` (`MorfEditor`, `Bridge`, and the `morf` crate) when the `morf` feature is enabled
 - `moose::plugin!` generates all format-export glue from one declaration
 
 ## Preludes
@@ -37,7 +37,7 @@ Main entry point for the moose audio plugin framework.
 | `vst3` | Enable VST3 format export |
 | `au` | Enable Audio Unit (v2 `.component` / v3 `.appex`) export; macOS only |
 | `aax` | Enable Pro Tools AAX format export |
-| `mui` | Re-export `moose-mui` as `moose::mui` |
+| `morf` | Re-export `moose-morf` as `moose::morf` |
 | `shell` | Build a dynamic shell that dlopens a hot-reloadable logic dylib |
 | `rt-paranoid` | Enable real-time allocation checking via `moose::enable_rt_paranoid!()` |
 | `hot-debug` | Verbose hot-reload diagnostics |
@@ -45,8 +45,8 @@ Main entry point for the moose audio plugin framework.
 ## Usage
 
 ```rust
-use moose::mui::MuiEditor;
-use moose::mui::mui::prelude::*;
+use moose::morf::MorfEditor;
+use moose::morf::morf::prelude::*;
 use moose::prelude::*;
 
 #[derive(Params)]
@@ -93,7 +93,7 @@ impl Plugin for MyPlugin {
 
     fn editor(params: Arc<MyParams>) -> Box<dyn Editor> {
         let ui = Ui::default();
-        MuiEditor::new(params, ui, (260, 180), |ui, bridge| {
+        MorfEditor::new(params, ui, (260, 180), |ui, bridge| {
             let gain = bridge.bind(ui, P::Gain, |ui, id, v| {
                 knob(ui, id, "Gain", v, 0.0..=1.0).size(L)
             });

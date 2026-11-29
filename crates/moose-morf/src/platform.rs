@@ -1,4 +1,4 @@
-//! Platform parent-window and host-scale helpers for `MuiEditor`.
+//! Platform parent-window and host-scale helpers for `MorfEditor`.
 //!
 //! Ported from truce-gui 6.3.0 `src/platform.rs`
 //! (<https://github.com/truce-audio/truce>), licensed
@@ -7,7 +7,7 @@ use moose_core::editor::RawWindowHandle;
 use raw_window_handle as rwh;
 
 /// Moose's parent handle as raw-window-handle 0.6: what
-/// [`mui_baseview::open`] takes.
+/// [`morf_baseview::open`] takes.
 pub struct ParentWindow(pub RawWindowHandle);
 
 impl rwh::HasWindowHandle for ParentWindow {
@@ -44,10 +44,10 @@ impl rwh::HasWindowHandle for ParentWindow {
 }
 
 impl ParentWindow {
-    /// The host's Win32 parent window `hwnd`, as [`MuiEditor::on_win32_parent`]
+    /// The host's Win32 parent window `hwnd`, as [`MorfEditor::on_win32_parent`]
     /// handed it out: a native dialog owned by it is modal to the host.
     ///
-    /// [`MuiEditor::on_win32_parent`]: crate::MuiEditor::on_win32_parent
+    /// [`MorfEditor::on_win32_parent`]: crate::MorfEditor::on_win32_parent
     #[must_use]
     pub fn win32(hwnd: isize) -> Self {
         Self(RawWindowHandle::Win32(

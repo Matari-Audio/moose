@@ -228,21 +228,21 @@ impl Scaffold {
                 std::fs::write(&f, rewritten).map_err(|e| format!("write {}: {e}", f.display()))?;
             }
         }
-        // In a monorepo checkout where `../mui` sits beside `moose`, patch
-        // MUI git dependencies to the in-tree copy so scaffold tests stay
-        // offline and test against the local MUI crates.
-        if let Some(mui_root) = moose_root().parent().map(|p| p.join("mui"))
-            && mui_root.is_dir()
+        // In a monorepo checkout where `../morf` sits beside `moose`, patch
+        // MORF git dependencies to the in-tree copy so scaffold tests stay
+        // offline and test against the local MORF crates.
+        if let Some(morf_root) = moose_root().parent().map(|p| p.join("morf"))
+            && morf_root.is_dir()
         {
             let root_toml = self.generated.join("Cargo.toml");
             let mut content = std::fs::read_to_string(&root_toml)
                 .map_err(|e| format!("read {}: {e}", root_toml.display()))?;
-            let mui = mui_root.to_string_lossy().replace('\\', "/");
+            let morf = morf_root.to_string_lossy().replace('\\', "/");
             let patch = format!(
-                "\n[patch.\"https://github.com/Matari-Audio/MUI\"]\n\
-                 moose-baseview = {{ path = \"{mui}/vendor/moose-baseview\" }}\n\
-                 mui = {{ path = \"{mui}/crates/mui\" }}\n\
-                 mui-baseview = {{ path = \"{mui}/crates/mui-baseview\" }}\n"
+                "\n[patch.\"https://github.com/Matari-Audio/MORF\"]\n\
+                 moose-baseview = {{ path = \"{morf}/vendor/moose-baseview\" }}\n\
+                 morf = {{ path = \"{morf}/crates/morf\" }}\n\
+                 morf-baseview = {{ path = \"{morf}/crates/morf-baseview\" }}\n"
             );
             content.push_str(&patch);
             std::fs::write(&root_toml, content)

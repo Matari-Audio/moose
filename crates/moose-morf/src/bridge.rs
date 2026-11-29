@@ -6,11 +6,11 @@ use std::sync::Arc;
 use moose_core::editor::{ParamModulation, PluginContext};
 use moose_core::main_thread::{MenuTarget, ParamIndicationState};
 use moose_params::{ParamFlags, ParamInfo, ParamRange, Params};
-use mui::input::{Button, Input, PointerInput};
-use mui::layout::Id;
-use mui::prelude::Point;
-use mui::scene::{El, IntoEl};
-use mui::{Edit, Ui};
+use morf::input::{Button, Input, PointerInput};
+use morf::layout::Id;
+use morf::prelude::Point;
+use morf::scene::{El, IntoEl};
+use morf::{Edit, Ui};
 
 /// The widget id [`Bridge::bind`] gives parameter `param`: `param/<id>`.
 /// Derived, never typed, so the gesture a widget reports is always the one
@@ -39,7 +39,7 @@ pub struct Bridge<P: ?Sized = dyn Params> {
     /// Widget-id to parameter-id pairs collected during the current build.
     building_widgets: Vec<(Id, u32)>,
     /// Widget-id to parameter-id pairs from the last finished build, used by
-    /// `MuiEditor::param_at` (`IParameterFinder`) to map hit surfaces to params.
+    /// `MorfEditor::param_at` (`IParameterFinder`) to map hit surfaces to params.
     bound_widgets: Vec<(Id, u32)>,
     /// Explicit widget-id to context-menu-target overrides registered during
     /// the current build via [`Self::context_menu_target`].
@@ -645,7 +645,7 @@ impl<P: Params + ?Sized> Bridge<P> {
 
     /// After a build: end the gestures no `bind` in it named, and flush any
     /// parameter hover transitions or right-click context menu requests.
-    /// `MuiEditor` calls [`Self::finish_frame`]; a host that drives the bridge
+    /// `MorfEditor` calls [`Self::finish_frame`]; a host that drives the bridge
     /// itself calls this (or `finish_frame`) after every build.
     pub fn end_unbound(&mut self) {
         while let Some(&(id, ..)) = self.open.iter().find(|(id, ..)| !self.bound.contains(id)) {
@@ -744,8 +744,8 @@ mod tests {
         AutomationState, HostColor, HostMapping, MenuTarget, ParamIndication,
     };
     use moose_params::{DynamicParams, Params, SlotDef, SlotRange};
-    use mui::input::{Button, Buttons, Input, PointerInput};
-    use mui::prelude::*;
+    use morf::input::{Button, Buttons, Input, PointerInput};
+    use morf::prelude::*;
 
     use super::*;
 

@@ -38,7 +38,6 @@ dependencies = [
 [[package]]
 name = "accesskit_macos"
 version = "0.26.3"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -51,7 +50,6 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.22.1"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
@@ -1181,7 +1179,6 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 [[package]]
 name = "glifo"
 version = "0.4.0"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -1579,7 +1576,6 @@ dependencies = [
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
-source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop?rev=cdf658f67ba5a17b7370dd0577a347ab41a88978#cdf658f67ba5a17b7370dd0577a347ab41a88978"
 dependencies = [
  "libc",
  "objc2 0.6.4",
@@ -1677,7 +1673,7 @@ dependencies = [
  "moose-derive",
  "moose-dsp",
  "moose-loader",
- "moose-mui",
+ "moose-morf",
  "moose-params",
  "moose-plugin",
  "moose-test",
@@ -1711,7 +1707,6 @@ dependencies = [
 [[package]]
 name = "moose-baseview"
 version = "0.4.1-moose.1"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -1832,7 +1827,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "moose-example-gain-mui"
+name = "moose-example-gain-morf"
 version = "7.0.0"
 dependencies = [
  "clap-sys",
@@ -1933,15 +1928,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "moose-mui"
+name = "moose-morf"
 version = "7.0.0"
 dependencies = [
  "keyboard-types",
  "moose",
  "moose-core",
  "moose-params",
- "mui",
- "mui-baseview",
+ "morf",
+ "morf-baseview",
  "raw-window-handle",
 ]
 
@@ -2037,36 +2032,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui"
+name = "morf"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "color",
- "mui-geometry",
- "mui-input",
- "mui-layout",
- "mui-scene",
- "mui-text",
- "mui-vello",
+ "morf-geometry",
+ "morf-input",
+ "morf-layout",
+ "morf-scene",
+ "morf-text",
+ "morf-vello",
  "rustc-hash 2.1.3",
  "unicode-segmentation",
 ]
 
 [[package]]
-name = "mui-access"
+name = "morf-access"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "accesskit",
- "mui-geometry",
- "mui-scene",
+ "morf-geometry",
+ "morf-scene",
  "unicode-bidi",
 ]
 
 [[package]]
-name = "mui-baseview"
+name = "morf-baseview"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "accesskit_macos",
  "accesskit_unix",
@@ -2075,10 +2067,10 @@ dependencies = [
  "keyboard-types",
  "matari-audio-drag-and-drop",
  "moose-baseview",
- "mui",
- "mui-access",
- "mui-hal",
- "mui-present",
+ "morf",
+ "morf-access",
+ "morf-hal",
+ "morf-present",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2092,9 +2084,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-geometry"
+name = "morf-geometry"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "i_overlay",
  "kurbo",
@@ -2102,14 +2093,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-hal"
+name = "morf-hal"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "ash",
  "bitflags 2.13.0",
- "mui-present",
- "mui-shaders",
+ "morf-present",
+ "morf-shaders",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -2122,19 +2112,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-input"
+name = "morf-input"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
- "mui-geometry",
- "mui-layout",
+ "morf-geometry",
+ "morf-layout",
  "rustc-hash 2.1.3",
 ]
 
 [[package]]
-name = "mui-layout"
+name = "morf-layout"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "arrayvec",
  "rustc-hash 2.1.3",
@@ -2142,9 +2130,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-present"
+name = "morf-present"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "ash",
  "libc",
@@ -2164,53 +2151,48 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-scene"
+name = "morf-scene"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
- "mui-geometry",
- "mui-layout",
- "mui-style",
- "mui-symbols",
- "mui-text",
- "mui-weld",
+ "morf-geometry",
+ "morf-layout",
+ "morf-style",
+ "morf-symbols",
+ "morf-text",
+ "morf-weld",
  "rustc-hash 2.1.3",
  "smallvec",
 ]
 
 [[package]]
-name = "mui-shaders"
+name = "morf-shaders"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "naga",
 ]
 
 [[package]]
-name = "mui-style"
+name = "morf-style"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "color",
  "kurbo",
- "mui-geometry",
- "mui-layout",
- "mui-text",
+ "morf-geometry",
+ "morf-layout",
+ "morf-text",
  "peniko",
 ]
 
 [[package]]
-name = "mui-symbols"
+name = "morf-symbols"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 
 [[package]]
-name = "mui-text"
+name = "morf-text"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "harfrust",
- "mui-geometry",
+ "morf-geometry",
  "skrifa",
  "smallvec",
  "unicode-bidi",
@@ -2219,18 +2201,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-vello"
+name = "morf-vello"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "glifo",
  "mach-dxcompiler-rs",
- "mui-geometry",
- "mui-hal",
- "mui-present",
- "mui-scene",
- "mui-shaders",
- "mui-weld",
+ "morf-geometry",
+ "morf-hal",
+ "morf-present",
+ "morf-scene",
+ "morf-shaders",
+ "morf-weld",
  "pollster",
  "raw-window-handle",
  "rustc-hash 2.1.3",
@@ -2240,9 +2221,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-weld"
+name = "morf-weld"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "color",
  "kurbo",
@@ -3739,7 +3719,6 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.3.0"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "bytemuck",
  "glifo",
@@ -4529,7 +4508,6 @@ checksum = "bec9e4a500ca8864c5b47b8b482a73d62e4237670e5b5f1d6b9e3cae50f28f2b"
 [[package]]
 name = "xim-ctext"
 version = "0.3.0"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "encoding_rs",
 ]
@@ -4537,7 +4515,6 @@ dependencies = [
 [[package]]
 name = "xim-parser"
 version = "0.2.1"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "bitflags 2.13.0",
 ]
@@ -4684,7 +4661,6 @@ dependencies = [
 [[package]]
 name = "zed-xim"
 version = "0.4.0-zed"
-source = "git+https://github.com/Matari-Audio/MUI#11b5b1b4f81febeb208f91654fd6f51566063211"
 dependencies = [
  "ahash",
  "hashbrown 0.14.5",

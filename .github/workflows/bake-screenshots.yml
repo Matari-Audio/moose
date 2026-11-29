@@ -40,7 +40,7 @@ env:
   # matches the convention enforced by each example's
   # `gui_screenshot_<os>` test.
   EXAMPLE_CRATES: >-
-    moose-example-gain-mui
+    moose-example-gain-morf
 
 jobs:
   linux:

@@ -35,7 +35,7 @@ were triaged as inherited/reference work rather than blanket cherry-picks.
 | [#224](https://github.com/truce-audio/truce/pull/224) | Ported same-name archive member preservation, with BSD/GNU-name and exact-duplicate regression coverage. VST3 IID half already present. |
 | [#223](https://github.com/truce-audio/truce/issues/223) | Fixed audio input policy in driver and standalone; use buses instead of the Effect category. |
 | [#235](https://github.com/truce-audio/truce/pull/235), [#236](https://github.com/truce-audio/truce/pull/236) | Already present: CLAP recall rescan and VST3 interface IDs. |
-| [#178](https://github.com/truce-audio/truce/pull/178), [#126](https://github.com/truce-audio/truce/pull/126), [#234](https://github.com/truce-audio/truce/issues/234) | Already handled: remote controls, MUI hidden-window rendering, macOS content-view attachment order. |
+| [#178](https://github.com/truce-audio/truce/pull/178), [#126](https://github.com/truce-audio/truce/pull/126), [#234](https://github.com/truce-audio/truce/issues/234) | Already handled: remote controls, MORF hidden-window rendering, macOS content-view attachment order. |
 | [#122](https://github.com/truce-audio/truce/pull/122) | Do not port: upstream reverted after REAPER regressions. |
 | [#177](https://github.com/truce-audio/truce/pull/177) | Do not port: incompatible percent-unit convention. |
 
@@ -51,7 +51,7 @@ were triaged as inherited/reference work rather than blanket cherry-picks.
   and host undo grouping are separate requirements. Do not import the optional
   sample loader merely to gain its design rationale.
 - [#233](https://github.com/truce-audio/truce/issues/233): implement or clarify
-  Editor::idle scheduling. MUI has its own frame loop; avoid duplicate polling.
+  Editor::idle scheduling. MORF has its own frame loop; avoid duplicate polling.
 - CLAP latency: move changed notifications into activation; request restart
   while active. Previously reproduced by a plugin's param-set-events validation;
   deferred separately, not silently included in this upstream batch.
