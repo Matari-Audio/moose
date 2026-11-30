@@ -1,0 +1,18 @@
+[package]
+name = "moose-grain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Realtime-safe granular core: grain pool, exact-frame spawn scheduler, envelopes, scatter and level correction"
+
+[features]
+# Runs the no-allocation test under moose-core's allocation checker.
+rt-paranoid = ["dep:moose-core", "moose-core/rt-paranoid"]
+
+[dependencies]
+moose-core = { workspace = true, optional = true }
+
+[lints]
+workspace = true

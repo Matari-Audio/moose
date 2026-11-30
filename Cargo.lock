@@ -1900,6 +1900,13 @@ name = "moose-font"
 version = "7.0.0"
 
 [[package]]
+name = "moose-grain"
+version = "7.0.0"
+dependencies = [
+ "moose-core",
+]
+
+[[package]]
 name = "moose-loader"
 version = "7.0.0"
 dependencies = [
