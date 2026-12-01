@@ -1,0 +1,66 @@
+[package]
+name = "moose"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Audio plugin framework - write once, build CLAP, VST3, AU v2, AU v3, and a standalone host binary"
+keywords = ["audio", "plugin", "vst", "clap", "midi"]
+categories = ["multimedia::audio"]
+
+[dependencies]
+moose-core = { workspace = true }
+# `moose-plugin` carries the `Plugin` trait. Neither pulls a renderer —
+# enable `moose`'s `morf` feature for `moose::morf::MorfEditor`.
+moose-plugin = { workspace = true }
+moose-params = { workspace = true }
+moose-loader = { workspace = true }
+moose-derive = { workspace = true }
+moose-simd = { workspace = true }
+
+[features]
+default = ["clap"]
+clap = ["dep:moose-clap"]
+# CLAP 1.2.10 draft-extension bindings (`moose_clap::draft`).
+clap-draft = ["clap", "moose-clap/clap-draft"]
+vst3 = ["dep:moose-vst3"]
+# MORF editors (`moose::morf`): `MorfEditor` and the parameter `Bridge`.
+morf = ["dep:moose-morf"]
+au = ["dep:moose-au"]
+aax = ["dep:moose-aax"]
+shell = ["moose-loader/shell"]
+hot-debug = ["moose-loader/hot-debug"]
+# Paranoid real-time allocation checking (dev/test). Enables the check in
+# `process`; install the allocator at your crate root with
+# `moose::enable_rt_paranoid!()`.
+rt-paranoid = ["moose-core/rt-paranoid"]
+# Headless PNG encoding for `cargo moose screenshot` (`__moose_screenshot`).
+screenshot = ["moose-core/screenshot"]
+
+[dependencies.moose-clap]
+workspace = true
+optional = true
+
+[dependencies.moose-vst3]
+workspace = true
+optional = true
+
+[dependencies.moose-morf]
+workspace = true
+optional = true
+
+[dependencies.moose-au]
+workspace = true
+optional = true
+
+[dependencies.moose-aax]
+workspace = true
+optional = true
+
+[dev-dependencies]
+moose-dsp = { workspace = true }
+moose-test = { workspace = true }
+
+[lints]
+workspace = true

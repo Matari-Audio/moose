@@ -1,0 +1,19 @@
+[package]
+name = "moose-test"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Test utilities for moose plugins (render, state, params, GUI snapshots)"
+
+[dependencies]
+moose-core = { workspace = true, features = ["screenshot"] }
+moose-params = { workspace = true }
+moose-plugin = { workspace = true }
+moose-driver = { workspace = true }
+moose-build = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

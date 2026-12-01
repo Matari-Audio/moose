@@ -1,0 +1,32 @@
+[package]
+name = "moose-simd"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Runtime-dispatched SIMD block ops and transcendentals (SSE2/AVX2/AVX-512/NEON) for moose plugins."
+
+[features]
+default = []
+# Nightly only: `portable` module (`core::simd` lane types, `dispatch!`,
+# `MulAdd`) over the same runtime `Tier`.
+portable-simd = []
+# `with_tier`, to run code at a chosen tier in downstream tests.
+test-support = []
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+moose-params = { workspace = true }
+moose-core = { workspace = true }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "audio_ops"
+harness = false
+
+[[test]]
+name = "tier_perf"
+required-features = ["test-support"]

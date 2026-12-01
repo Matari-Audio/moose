@@ -1,0 +1,1176 @@
+//! Editor callbacks, `HostContext`, and main-thread `HostQueue` drain.
+
+use crate::callbacks::latched;
+use crate::instance::{AuCtx, AuGui, AuInstance, EditorGesture, StateLoadQueue};
+
+use moose_core::Float;
+use moose_core::TransportSlot;
+use moose_core::editor::RawWindowHandle;
+use moose_core::editor::{EditorBridge, HostContext, PluginContext, fit_logical_size};
+use moose_core::events::TransportInfo;
+use moose_core::export::PluginExport;
+use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
+use moose_core::main_thread::HostNotice;
+use moose_core::meters::MeterStore;
+use moose_core::snapshot::SnapshotSlot;
+use moose_core::state;
+use moose_core::thread::MainThread;
+use moose_core::wrapper::{custom_state_view, run_extern_callback_with};
+use moose_params::Params;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
+
+thread_local! {
+    /// Target `(ctx, param_id, value bits)` strictly while `drain_host_queue` invokes
+    /// `HostSink::set_param` so only the synchronous re-entrant echo for that
+    /// exact instance + parameter skips bumping `param_edit_seqs`.
+    static IN_AU_FEEDBACK_DRAIN: Cell<Option<(*mut std::ffi::c_void, u32, u64)>> = const { Cell::new(None) };
+    /// Active host registrations and their deferred destruction flags, so
+    /// a synchronous re-entrant `cb_destroy` defers `HostQueue::close` + free
+    /// until `with_open` returns instead of deadlocking on its own registration.
+    static ACTIVE_DRAIN_CTX: RefCell<Vec<(*mut std::ffi::c_void, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(crate) fn take_feedback_echo(ctx: *mut std::ffi::c_void, param_id: u32, value: f64) -> bool {
+    IN_AU_FEEDBACK_DRAIN.with(|cell| {
+        if cell.get() == Some((ctx, param_id, value.to_bits())) {
+            cell.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn defer_host_destroy(ctx: *mut std::ffi::c_void) -> bool {
+    ACTIVE_DRAIN_CTX.with_borrow_mut(|stack| {
+        if let Some((_, deferred)) = stack.iter_mut().find(|(active, _)| *active == ctx) {
+            *deferred = true;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+struct DrainCtxGuard;
+
+impl Drop for DrainCtxGuard {
+    fn drop(&mut self) {
+        ACTIVE_DRAIN_CTX.with_borrow_mut(Vec::pop);
+    }
+}
+
+/// Run a host callback under the queue lifetime gate. Only the outermost
+/// registration for this instance can take ownership of deferred teardown.
+///
+/// # Safety
+/// `ctx` is the `AuInstance<P>` that owns `queue`, live until `queue` closes.
+pub(crate) unsafe fn with_host_open<P: PluginExport, R>(
+    queue: &HostQueue,
+    ctx: *mut std::ffi::c_void,
+    f: impl FnOnce() -> R,
+) -> Option<R> {
+    let mut finalize = false;
+    let result = queue.with_open(|| {
+        ACTIVE_DRAIN_CTX.with_borrow_mut(|stack| stack.push((ctx, false)));
+        let _guard = DrainCtxGuard;
+        let result = f();
+        finalize = ACTIVE_DRAIN_CTX.with_borrow(|stack| stack.last().unwrap().1);
+        result
+    });
+    if finalize {
+        // SAFETY: `finalize` is set only when a re-entrant `cb_destroy` marked this registration
+        // for deferral, so this is that destroy's single deferred teardown. `with_open` has
+        // returned, so `close()` inside `finalize_destroy` cannot wait on this thread's own
+        // registration.
+        unsafe { crate::callbacks::finalize_destroy::<P>(ctx.cast()) };
+    }
+    result
+}
+
+struct FeedbackDrainGuard(Option<(*mut std::ffi::c_void, u32, u64)>);
+
+impl FeedbackDrainGuard {
+    fn enter(ctx: *mut std::ffi::c_void, param_id: u32, value: f32) -> Self {
+        let prev = IN_AU_FEEDBACK_DRAIN
+            .with(|c| c.replace(Some((ctx, param_id, f64::from(value).to_bits()))));
+        Self(prev)
+    }
+}
+
+impl Drop for FeedbackDrainGuard {
+    fn drop(&mut self) {
+        IN_AU_FEEDBACK_DRAIN.with(|c| c.set(self.0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HostContext
+// ---------------------------------------------------------------------------
+
+/// One AU instance seen from its editor.
+pub(crate) struct AuHost<P: PluginExport> {
+    ctx: AuCtx,
+    params: Arc<P::Params>,
+    meter_store: Arc<MeterStore>,
+    snapshot: Arc<SnapshotSlot>,
+    pending_state: Arc<StateLoadQueue>,
+    transport: Arc<TransportSlot>,
+    queue: Arc<HostQueue>,
+    _plugin: PhantomData<fn() -> P>,
+}
+
+impl<P: PluginExport> AuHost<P> {
+    fn send_gesture(&self, gesture: EditorGesture) {
+        self.with_open(|| {
+            // SAFETY: Runs inside `with_open`: the queue is open, so `finalize_destroy` (which
+            // closes it first) has not freed the instance; only a shared reference is formed.
+            let inst = unsafe { &*self.ctx.as_ptr().cast::<AuInstance<P>>() };
+            Self::queue_gesture(inst, gesture);
+        });
+    }
+
+    fn queue_gesture(inst: &AuInstance<P>, gesture: EditorGesture) {
+        if let EditorGesture::SetParam(id, _) = gesture
+            && inst.params_arc.parameter_affects_presentation(id)
+        {
+            inst.host_queue.signal(HostSignal::PRESENTATION);
+        }
+        if inst.is_ui_thread() {
+            drain_editor_gestures(inst);
+        }
+        if inst.host_queue.is_closed() {
+            return;
+        }
+        inst.editor_gestures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(gesture);
+        if inst.is_ui_thread() {
+            drain_editor_gestures(inst);
+        } else if let Some(dispatch) = &inst.host_dispatch {
+            dispatch.trigger_now();
+        }
+    }
+
+    fn with_open<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        // SAFETY: `self.ctx` is the instance that owns `self.queue` (both captured in `new`), which
+        // is `with_host_open`'s contract.
+        unsafe { with_host_open::<P, R>(&self.queue, self.ctx.as_ptr(), f) }
+    }
+
+    /// # Safety
+    /// `ctx` is a live `AuInstance<P>` pointer.
+    unsafe fn new(ctx: *mut std::ffi::c_void) -> Self {
+        // SAFETY: The caller guarantees `ctx` is a live `AuInstance<P>`; the fields are cloned out
+        // and the reference is not kept.
+        let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+        Self {
+            ctx: AuCtx(ctx),
+            params: Arc::clone(&inst.params_arc),
+            meter_store: Arc::clone(&inst.meter_store),
+            snapshot: Arc::clone(&inst.snapshot),
+            pending_state: Arc::clone(&inst.pending_state),
+            transport: Arc::clone(&inst.transport_slot),
+            queue: Arc::clone(&inst.host_queue),
+            _plugin: PhantomData,
+        }
+    }
+}
+
+fn drain_editor_gestures<P: PluginExport>(inst: &AuInstance<P>) {
+    loop {
+        let Some(gesture) = inst
+            .editor_gestures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .pop_front()
+        else {
+            return;
+        };
+        if inst.host_queue.is_closed() {
+            return;
+        }
+        match gesture {
+            // SAFETY: Called on the host main thread (UI-thread check or the main-queue drain)
+            // while the queue is open, so the sink's `user_data` has not been released.
+            EditorGesture::BeginEdit(id) => unsafe { inst.host_sink.begin_edit(id) },
+            // SAFETY: Main thread with the queue open; the sink's `user_data` has not been
+            // released.
+            EditorGesture::SetParam(id, plain) => unsafe { inst.host_sink.set_param(id, plain) },
+            // SAFETY: Main thread with the queue open; the sink's `user_data` has not been
+            // released.
+            EditorGesture::EndEdit(id) => unsafe { inst.host_sink.end_edit(id) },
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(target_vendor = "apple", test)),
+    allow(
+        dead_code,
+        reason = "used by drain_host_queue on Apple targets and in tests"
+    )
+)]
+fn apply_pending_resize<P: PluginExport>(inst: &AuInstance<P>) {
+    let packed = inst.pending_resize.swap(0, Ordering::AcqRel);
+    if packed == 0 || inst.host_queue.is_closed() {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    if w == 0 || h == 0 {
+        return;
+    }
+    if let Some(mut gui) = inst.gui.try_enter() {
+        let resized = gui.editor.as_mut().is_some_and(|e| e.set_size(w, h));
+        if resized && let Some((aw, ah)) = gui.editor.as_ref().map(|e| e.size()) {
+            // SAFETY: Main-thread drain with the queue open (checked above), so the sink's
+            // `user_data` has not been released.
+            let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
+            if !handled {
+                // SAFETY: Main-thread drain, as `fit_view` requires.
+                unsafe { gui.fit_view(aw, ah) };
+            }
+        }
+    } else {
+        // Still re-entrantly inside a GUI callback; restore for the next drain.
+        let _ =
+            inst.pending_resize
+                .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+impl<P: PluginExport> EditorBridge for AuHost<P> {
+    fn begin_edit(&self, id: u32) {
+        self.send_gesture(EditorGesture::BeginEdit(id));
+    }
+
+    fn set_param(&self, id: u32, normalized: f64) {
+        self.with_open(|| {
+            // SAFETY: Runs inside `with_open`, so the instance has not been finalized; only a
+            // shared reference is formed.
+            let inst = unsafe { &*self.ctx.as_ptr().cast::<AuInstance<P>>() };
+            let plain = inst.edit_param(id, || {
+                self.params.set_normalized_returning_plain(id, normalized)
+            });
+            Self::queue_gesture(inst, EditorGesture::SetParam(id, f32::from_f64(plain)));
+        });
+    }
+
+    fn end_edit(&self, id: u32) {
+        self.send_gesture(EditorGesture::EndEdit(id));
+    }
+
+    fn request_resize(&self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        self.with_open(|| {
+            // SAFETY: `with_open` keeps the `AuInstance<P>` alive against `cb_destroy`.
+            let inst = unsafe { &*self.ctx.as_ptr().cast::<AuInstance<P>>() };
+            if !inst.is_ui_thread() {
+                inst.pending_resize
+                    .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+                if let Some(dispatch) = &inst.host_dispatch {
+                    dispatch.trigger_now();
+                }
+                return true;
+            }
+            if let Some(mut gui) = inst.gui.try_enter() {
+                let resized = gui.editor.as_mut().is_some_and(|e| e.set_size(w, h));
+                if resized && let Some((aw, ah)) = gui.editor.as_ref().map(|e| e.size()) {
+                    // SAFETY: UI thread (checked above) inside `with_open`, so the sink's
+                    // `user_data` has not been released.
+                    let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
+                    if !handled {
+                        // SAFETY: UI thread (checked above), as `fit_view` requires.
+                        unsafe { gui.fit_view(aw, ah) };
+                    }
+                }
+                resized
+            } else {
+                inst.pending_resize
+                    .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+                true
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    fn get_param(&self, id: u32) -> f64 {
+        self.params.get_normalized(id).unwrap_or(0.0)
+    }
+
+    fn get_param_plain(&self, id: u32) -> f64 {
+        self.params.get_plain(id).unwrap_or(0.0)
+    }
+
+    fn format_param(&self, id: u32) -> String {
+        let plain = self.params.get_plain(id).unwrap_or(0.0);
+        self.params
+            .format_value(id, plain)
+            .unwrap_or_else(|| format!("{plain:.1}"))
+    }
+
+    fn get_meter(&self, id: u32) -> f32 {
+        self.meter_store.read(id)
+    }
+
+    fn get_state(&self) -> Vec<u8> {
+        custom_state_view(&self.snapshot, &self.pending_state)
+    }
+
+    fn set_state(&self, data: Vec<u8>) {
+        self.pending_state.force_push(state::DeserializedState {
+            extra: Some(data),
+            ..Default::default()
+        });
+    }
+
+    fn transport(&self) -> Option<TransportInfo> {
+        self.transport.read()
+    }
+}
+
+impl<P: PluginExport> HostContext for AuHost<P> {
+    fn mark_dirty(&self) {
+        self.queue.signal(HostSignal::MARK_DIRTY);
+    }
+
+    fn request_restart(&self) {
+        self.queue.signal(HostSignal::RESTART);
+    }
+
+    fn notify(&self, notice: HostNotice) {
+        self.queue.signal(notice);
+    }
+}
+
+/// Build the [`PluginContext`] handed to the instance's editor.
+///
+/// # Safety
+/// `ctx` is a live `AuInstance<P>` pointer.
+pub(crate) unsafe fn editor_context<P: PluginExport>(ctx: *mut std::ffi::c_void) -> PluginContext {
+    // SAFETY: The caller guarantees `ctx` is a live `AuInstance<P>`.
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+    // SAFETY: Same live `ctx`. `AuHost` only dereferences it later inside `with_open`, which fails
+    // once the instance is closed.
+    let host: Arc<dyn HostContext> = Arc::new(unsafe { AuHost::<P>::new(ctx) });
+    PluginContext::from_host(host, Arc::clone(&inst.params_arc) as Arc<dyn Params>)
+        .with_tasks(inst.task_spawner.clone())
+}
+
+#[cfg_attr(
+    not(any(target_vendor = "apple", test)),
+    allow(
+        dead_code,
+        reason = "used by drain_host_queue on Apple targets and in unit tests"
+    )
+)]
+struct AuSink<'a, P: PluginExport> {
+    ctx: *mut std::ffi::c_void,
+    inst: &'a AuInstance<P>,
+    sync_catalog: bool,
+    param_rescan: bool,
+}
+
+impl<P: PluginExport> HostSink for AuSink<'_, P> {
+    fn persist_changed(&mut self) {
+        if self.inst.host_queue.is_closed() {
+            return;
+        }
+        if let Some((id, value)) = self.inst.params_arc.take_persist_change()
+            && value.is_finite()
+            && (0.0..=1.0).contains(&value)
+            && self.inst.params_arc.get_normalized(id).is_some()
+        {
+            // SAFETY: `self.ctx` is a live `AuInstance<P>`.
+            let context = unsafe { editor_context::<P>(self.ctx) };
+            context.automate(id, value);
+        }
+    }
+
+    fn latency_changed(&mut self) {
+        if self.inst.host_queue.is_closed() {
+            return;
+        }
+        // Promote observed latency BEFORE firing AU property / KVO
+        // notifications so synchronous host re-reads immediately see the new
+        // value. Commit only the latency lane so a latency-only drain can
+        // never silently publish a racing tail observation.
+        // Preparation can publish both slots before this queued obligation runs.
+        let _ = self.inst.delay.commit_latency();
+        // SAFETY: main thread, live instance.
+        unsafe { self.inst.host_sink.latency_changed() };
+    }
+
+    fn mark_dirty(&mut self) {
+        if self.inst.host_queue.is_closed() {
+            return;
+        }
+        // SAFETY: main thread, live instance.
+        unsafe { self.inst.host_sink.state_changed() };
+    }
+
+    fn audio_ports_changed(&mut self) {
+        if self.inst.host_queue.is_closed() {
+            return;
+        }
+        // SAFETY: main thread, live instance.
+        unsafe { self.inst.host_sink.audio_ports_changed() };
+    }
+
+    fn request_restart(&mut self) {
+        // AU hosts re-read latency, tail, and stream formats live; there is no
+        // host-restart API to ask the host to deactivate/reactivate the unit.
+    }
+
+    fn tail_changed(&mut self) {
+        if self.inst.host_queue.is_closed() {
+            return;
+        }
+        let _ = self.inst.delay.commit_tail();
+        // SAFETY: main thread, live instance.
+        unsafe { self.inst.host_sink.tail_changed() };
+    }
+
+    fn param_values_changed(&mut self) {
+        self.sync_catalog = true;
+        self.param_rescan = true;
+    }
+
+    fn presentation_changed(&mut self) {
+        self.sync_catalog = true;
+    }
+
+    fn flush_signals(&mut self) {
+        if self.inst.host_queue.is_closed() {
+            return;
+        }
+        if self.sync_catalog {
+            let exposed = crate::catalog::current_snapshot(&self.inst.exposed);
+            let (catalog_values, fresh, retry) = exposed.sync(self.inst.params_arc.as_ref());
+            let presentation_changed = fresh.is_some();
+            if retry && !self.inst.host_queue.is_closed() {
+                // Keep the last verified snapshot and retry once presentation
+                // updates settle instead of publishing an incoherent snapshot.
+                self.inst
+                    .host_queue
+                    .signal(moose_core::host_queue::HostSignal::PRESENTATION);
+            }
+            if let Some(fresh) = fresh {
+                let catalog = fresh.render_catalog();
+                self.inst.param_edit_seqs.extend_catalog(&catalog);
+                let _guard = self
+                    .inst
+                    .lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *self
+                    .inst
+                    .exposed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = fresh;
+                self.inst.render_catalog.publish(catalog);
+                if self.inst.is_known_inactive() {
+                    let mut audio = self.inst.audio.enter();
+                    self.inst.render_catalog.reclaim();
+                    self.inst.render_catalog.install(&mut audio.catalog);
+                    self.inst.render_catalog.reclaim();
+                }
+            }
+            if presentation_changed && !self.inst.host_queue.is_closed() {
+                // SAFETY: Main-thread drain with the queue still open (checked just above), so the
+                // sink's `user_data` has not been released.
+                unsafe { self.inst.host_sink.param_presentation_changed() };
+            }
+            if (self.param_rescan || catalog_values) && !self.inst.host_queue.is_closed() {
+                // SAFETY: Main-thread drain with the queue still open (checked just above), so the
+                // sink's `user_data` has not been released.
+                unsafe { self.inst.host_sink.param_values_changed() };
+            }
+        }
+    }
+}
+
+/// Drain the instance's [`HostQueue`] and process-emitted parameter feedback
+/// queue on the host main thread.
+///
+/// # Safety
+/// `ctx` is a live `AuInstance<P>` pointer.
+pub(crate) unsafe fn drain_host_queue<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+    main: &MainThread,
+) {
+    // SAFETY: The caller guarantees `ctx` is a live `AuInstance<P>`; only a shared reference is
+    // formed.
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+
+    // A queued load the render thread rejected is rolled back here.
+    inst.pending_state.rollback_failed(&*inst.params_arc);
+    inst.render_catalog.reclaim();
+    if let Some(mut hooks) = inst.main_thread.try_borrow_mut(main) {
+        let info = inst
+            .pending_context_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(info) = info {
+            // Keep draining the armed host queue even if the plugin hook panics.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hooks.track_info_changed(main, &info);
+            }));
+        }
+    } else if inst
+        .pending_context_name
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+        && let Some(dispatch) = &inst.host_dispatch
+    {
+        dispatch.trigger_now();
+    }
+    if inst.host_queue.is_closed() {
+        return;
+    }
+
+    // 1. Deliver any off-UI-thread editor gestures and deferred resizes on
+    //    the main/UI thread before host feedback.
+    drain_editor_gestures(inst);
+    apply_pending_resize(inst);
+
+    // 2. Drain process-emitted ParamChange feedback through the host sink,
+    //    skipping any stale entry superseded by a newer host/editor edit.
+    while let Some((id, value, epoch)) = inst.param_out_queue.pop() {
+        if inst.host_queue.is_closed() {
+            return;
+        }
+        if !inst.feedback_is_current(id, epoch) {
+            continue;
+        }
+        let _guard = FeedbackDrainGuard::enter(ctx, id, value);
+        // SAFETY: Main-thread drain with the queue open (checked at the top of this iteration), so
+        // the sink's `user_data` has not been released. A re-entrant destroy from the callback is
+        // deferred by `with_host_open`.
+        unsafe { inst.host_sink.set_param(id, value) };
+    }
+
+    if inst.host_queue.is_closed() {
+        return;
+    }
+
+    // 3. Drain coalesced HostQueue signals via the shared `HostSink` dispatch.
+    let drain = inst.host_queue.drain(main);
+    let mut sink = AuSink {
+        ctx,
+        inst,
+        sync_catalog: false,
+        param_rescan: false,
+    };
+    dispatch(drain, &mut sink);
+}
+
+// ---------------------------------------------------------------------------
+// GUI callbacks
+// ---------------------------------------------------------------------------
+
+pub(crate) unsafe extern "C" fn cb_gui_has_editor<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: `ctx` is null-checked and otherwise the shim's live instance; the editor slot goes
+    // through the `gui` cell.
+    run_extern_callback_with::<P, i32>("au", "gui_has_editor", 0, || unsafe {
+        if ctx.is_null() {
+            return 0;
+        }
+        let inst = &*ctx.cast::<AuInstance<P>>();
+        let mut gui = inst.gui.enter();
+        if gui.editor.is_none() {
+            gui.editor = (inst.editor_builder)(inst.params_arc.clone());
+        }
+        i32::from(gui.editor.is_some())
+    })
+}
+
+pub(crate) unsafe extern "C" fn cb_gui_can_resize<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: `ctx` is null-checked and otherwise the shim's live instance.
+    run_extern_callback_with::<P, i32>("au", "gui_can_resize", 0, || unsafe {
+        if ctx.is_null() {
+            return 0;
+        }
+        let inst = &*ctx.cast::<AuInstance<P>>();
+        i32::from(
+            inst.gui
+                .enter()
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.can_resize()),
+        )
+    })
+}
+
+pub(crate) unsafe extern "C" fn cb_gui_set_size<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+    w: u32,
+    h: u32,
+) {
+    // SAFETY: `ctx` is null-checked and otherwise the shim's live instance.
+    run_extern_callback_with::<P, ()>("au", "gui_set_size", (), || unsafe {
+        if ctx.is_null() || w == 0 || h == 0 {
+            return;
+        }
+        let inst = &*ctx.cast::<AuInstance<P>>();
+        let Some(mut gui) = inst.gui.try_enter() else {
+            return;
+        };
+        if let Some(editor) = gui.editor.as_mut()
+            && editor.can_resize()
+        {
+            let (cw, ch) = fit_logical_size(w, h, editor.as_ref());
+            editor.set_size(cw, ch);
+        }
+    });
+}
+
+pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+    w: *mut u32,
+    h: *mut u32,
+) {
+    // SAFETY: `ctx`, `w` and `h` are null-checked; otherwise `ctx` is the shim's live instance and
+    // `w`/`h` are the caller's writable out-pointers.
+    run_extern_callback_with::<P, ()>("au", "gui_get_size", (), || unsafe {
+        if ctx.is_null() || w.is_null() || h.is_null() {
+            return;
+        }
+        let inst = &*ctx.cast::<AuInstance<P>>();
+        let Some(mut gui) = inst.gui.try_enter() else {
+            let packed = inst.pending_resize.load(Ordering::Relaxed);
+            if packed != 0 {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *w = (packed >> 32) as u32;
+                    *h = packed as u32;
+                }
+            }
+            return;
+        };
+        if gui.editor.is_none() {
+            gui.editor = (inst.editor_builder)(inst.params_arc.clone());
+        }
+        let packed = inst.pending_resize.swap(0, Ordering::Relaxed);
+        if packed != 0
+            && let Some(editor) = gui.editor.as_mut()
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let (rw, rh) = ((packed >> 32) as u32, packed as u32);
+            editor.set_size(rw, rh);
+        }
+        if let Some(ref editor) = gui.editor {
+            let (ew, eh) = editor.size();
+            *w = ew;
+            *h = eh;
+        }
+    });
+}
+
+pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+    parent: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: `latched` null-checks `ctx`. The view container calls `gui_open` on the main thread
+    // with its live instance and the `NSView`/`UIView` that will hold the editor;
+    // `attach_view` retains that view until `finalize_destroy`.
+    unsafe {
+        latched::<P, i32>(ctx, "AU gui_open", 0, |inst| {
+            if parent.is_null() {
+                return 0;
+            }
+            let mut gui = inst.gui.enter();
+            let Some(editor) = gui.editor.as_mut() else {
+                return 0;
+            };
+            #[cfg(target_os = "macos")]
+            let handle = RawWindowHandle::AppKit(parent);
+            #[cfg(target_os = "ios")]
+            let handle = RawWindowHandle::UiKit(parent);
+            // No AU host exists elsewhere; unit tests drive this lifecycle with an opaque handle.
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let handle = RawWindowHandle::X11(parent as u64);
+            editor.open(handle, editor_context::<P>(ctx));
+            if editor.is_open() {
+                // SAFETY: `parent` is the live container view (non-null, checked above), and
+                // `gui_open` runs on the main thread.
+                gui.attach_view(NonNull::new_unchecked(parent));
+                1
+            } else {
+                gui.set_view_open(false);
+                0
+            }
+        })
+    }
+}
+
+/// The host closed or hid the editor. The container view stays retained:
+/// a host may re-show it (Logic caches plugin views), and only
+/// `finalize_destroy` may detach and release it.
+pub(crate) unsafe extern "C" fn cb_gui_close<P: PluginExport>(ctx: *mut std::ffi::c_void) {
+    // SAFETY: `latched` null-checks `ctx`; the view container calls `gui_close` with its live
+    // instance. The `gui` guard is the only access to the editor.
+    unsafe {
+        latched::<P, ()>(ctx, "AU gui_close", (), |inst| {
+            let mut gui = inst.gui.enter();
+            gui.set_view_open(false);
+            if let Some(editor) = gui.editor.as_mut() {
+                editor.close();
+            }
+        });
+    }
+}
+
+/// A host container view (`NSView` / `UIView`) holding exactly one retain of
+/// ours. Dropping it detaches the container, so it never calls back into a
+/// freed instance, and drops the retain on the main thread: `AppKit` / `UIKit`
+/// views must not be touched or deallocated anywhere else, and an `AUv3`
+/// instance can be destroyed on a background thread.
+pub(crate) struct RetainedView {
+    view: NonNull<c_void>,
+    /// The editor is open in this view. `gui_close` clears it and keeps the
+    /// retain; resize requests do nothing while it is clear.
+    pub(crate) open: bool,
+}
+
+// SAFETY: The handle is only passed to `view_ops`, whose detach / release
+// either run on the main thread or hand the release to the main queue.
+unsafe impl Send for RetainedView {}
+
+impl RetainedView {
+    /// Take a retain on `view`.
+    ///
+    /// # Safety
+    /// `view` is a live `NSView`/`UIView` (any non-null value on other OSes);
+    /// main thread.
+    unsafe fn retain(view: NonNull<c_void>) -> Self {
+        // SAFETY: `view` is live (caller contract).
+        unsafe { view_ops::retain(view.as_ptr() as usize) };
+        Self { view, open: true }
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        self.view.as_ptr() as usize
+    }
+
+    /// Stop the container from calling back in, keeping the retain. Any thread.
+    pub(crate) fn detach(&self) {
+        // SAFETY: We hold a retain, so the view is live; `detach` is thread-safe.
+        unsafe { view_ops::detach(self.addr()) };
+    }
+}
+
+impl Drop for RetainedView {
+    fn drop(&mut self) {
+        // SAFETY: Balances the retain from `RetainedView::retain`; the callee
+        // releases on the main thread.
+        unsafe { view_ops::detach_and_release(self.addr()) };
+    }
+}
+
+impl AuGui {
+    /// The editor opened in `view` (main thread). Retain it: a host can take
+    /// the view out of its window without freeing it and re-show it later,
+    /// and the container must not reach a freed instance in between. A
+    /// different view replaces the old one, which is detached and released.
+    ///
+    /// # Safety
+    /// `view` is a live `NSView`/`UIView` (any non-null value on other OSes).
+    pub(crate) unsafe fn attach_view(&mut self, view: NonNull<c_void>) {
+        match &mut self.view {
+            Some(held) if held.view == view => held.open = true,
+            // SAFETY: `view` is live (caller contract). The old view (if any)
+            // drops after the new one is retained.
+            slot => *slot = Some(unsafe { RetainedView::retain(view) }),
+        }
+    }
+
+    pub(crate) fn set_view_open(&mut self, open: bool) {
+        if let Some(view) = &mut self.view {
+            view.open = open;
+        }
+    }
+
+    /// Follow an editor resize with the host view, only while the editor is
+    /// open in it.
+    ///
+    /// # Safety
+    /// Main thread.
+    pub(crate) unsafe fn fit_view(&self, w: u32, h: u32) {
+        if let Some(view) = self.view.as_ref().filter(|v| v.open) {
+            // SAFETY: `view` is retained, so live; main thread per the contract.
+            unsafe { view_ops::fit(view.addr(), w, h) };
+        }
+    }
+
+    /// Instance teardown: detach the view so it never calls back in, and hand
+    /// it back to drop (release) once the instance is gone.
+    pub(crate) fn take_view(&mut self) -> Option<RetainedView> {
+        let view = self.view.take()?;
+        view.detach();
+        Some(view)
+    }
+}
+
+/// Host view handle operations: CoreFoundation retain counting and the
+/// `au_v2_view.m` hooks. Unit tests record the calls instead (no `NSView`).
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+mod view_ops {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        /// macOS releases through `moose_au_view_detach_and_release`.
+        #[cfg(target_os = "ios")]
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        /// `au_v2_view.m`: forget the instance so the container stops calling
+        /// `gui_open` / `gui_close` on it. Any thread. Ignores non-container
+        /// views.
+        fn moose_au_view_detach(view: *mut c_void);
+        /// `au_v2_view.m`: detach, then drop one retain on the main thread
+        /// (now, or queued when called off it).
+        fn moose_au_view_detach_and_release(view: *mut c_void);
+        /// `au_v2_view.m`: the editor resized itself to `w`x`h` points; the
+        /// view the host holds follows. Main thread.
+        fn moose_au_view_fit(view: *mut c_void, w: u32, h: u32);
+    }
+
+    #[cfg(target_os = "ios")]
+    unsafe extern "C" {
+        fn pthread_main_np() -> i32;
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    #[cfg(target_os = "ios")]
+    unsafe extern "C" fn release_on_main(view: *mut c_void) {
+        // SAFETY: Queued by `detach_and_release` with the retain it hands over.
+        unsafe { CFRelease(view) };
+    }
+
+    pub(super) unsafe fn retain(view: usize) {
+        // SAFETY: `view` is a live CF/ObjC object (caller contract).
+        unsafe { CFRetain(view as *const c_void) };
+    }
+
+    pub(super) unsafe fn detach(view: usize) {
+        #[cfg(target_os = "macos")]
+        // SAFETY: `view` is live (caller contract); the callee is thread-safe.
+        unsafe {
+            moose_au_view_detach(view as *mut c_void);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = view;
+    }
+
+    pub(super) unsafe fn detach_and_release(view: usize) {
+        #[cfg(target_os = "macos")]
+        // SAFETY: `view` holds one retain of ours, which the callee consumes.
+        unsafe {
+            moose_au_view_detach_and_release(view as *mut c_void);
+        }
+        #[cfg(target_os = "ios")]
+        // SAFETY: `view` holds one retain of ours; the final `UIView` release
+        // runs on the main thread, now or through the main queue.
+        unsafe {
+            if pthread_main_np() != 0 {
+                CFRelease(view as *const c_void);
+            } else {
+                dispatch_async_f(
+                    std::ptr::addr_of!(_dispatch_main_q),
+                    view as *mut c_void,
+                    release_on_main,
+                );
+            }
+        }
+    }
+
+    pub(super) unsafe fn fit(view: usize, w: u32, h: u32) {
+        #[cfg(target_os = "macos")]
+        // SAFETY: `view` is live and this is the main thread (caller contract).
+        unsafe {
+            moose_au_view_fit(view as *mut c_void, w, h);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (view, w, h);
+    }
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test))))]
+mod view_ops {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) enum Op {
+        Retain(usize),
+        Detach(usize),
+        DetachRelease(usize),
+        Fit(usize),
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static LOG: std::cell::RefCell<Vec<Op>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(op: Op) {
+        #[cfg(test)]
+        LOG.with_borrow_mut(|log| log.push(op));
+        #[cfg(not(test))]
+        let _ = op;
+    }
+
+    pub(super) unsafe fn retain(view: usize) {
+        record(Op::Retain(view));
+    }
+
+    pub(super) unsafe fn detach(view: usize) {
+        record(Op::Detach(view));
+    }
+
+    pub(super) unsafe fn detach_and_release(view: usize) {
+        record(Op::DetachRelease(view));
+    }
+
+    pub(super) unsafe fn fit(view: usize, _w: u32, _h: u32) {
+        record(Op::Fit(view));
+    }
+}
+
+unsafe extern "C" {
+    pub(crate) fn malloc(size: usize) -> *mut std::ffi::c_void;
+    pub(crate) fn free(ptr: *mut std::ffi::c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callbacks::{cb_create_with_sink, cb_destroy};
+    use crate::large_state_fixture::LargePlugin;
+    use moose_core::editor::{Editor, PluginContextReadF64};
+
+    type TestPlugin = LargePlugin<16>;
+
+    #[test]
+    fn au_host_context_routes_state_and_signals_through_host_queue() {
+        // SAFETY: `ctx` is a fresh instance used only on this thread; `context` is a cloned handle
+        // and `inst` is not used after `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            let context = editor_context::<TestPlugin>(ctx);
+
+            context.automate(0_u32, 0.75);
+            assert!((PluginContextReadF64::get_param(&context, 0_u32) - 0.75).abs() < 1e-6);
+
+            context.set_state(vec![1, 2, 3]);
+            assert_eq!(context.get_state(), vec![1, 2, 3]);
+            assert!(inst.host_queue.pending().contains(HostSignal::MARK_DIRTY));
+
+            context.request_restart();
+            context.notify_host(HostNotice::NOTE_NAMES);
+            assert!(
+                inst.host_queue.pending().contains(
+                    HostSignal::MARK_DIRTY | HostSignal::RESTART | HostSignal::NOTE_NAMES
+                )
+            );
+            cb_destroy::<TestPlugin>(ctx);
+        }
+    }
+
+    #[derive(Default)]
+    struct TestEditor {
+        open: bool,
+        panic_on_close: bool,
+    }
+
+    impl Editor for TestEditor {
+        fn size(&self) -> (u32, u32) {
+            (100, 80)
+        }
+        fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+            self.open = true;
+        }
+        fn is_open(&self) -> bool {
+            self.open
+        }
+        fn close(&mut self) {
+            assert!(!self.panic_on_close, "editor close panicked");
+            self.open = false;
+        }
+        fn set_size(&mut self, _width: u32, _height: u32) -> bool {
+            true
+        }
+    }
+
+    fn take_view_log() -> Vec<view_ops::Op> {
+        view_ops::LOG.with_borrow_mut(std::mem::take)
+    }
+
+    /// Logic caches a closed plugin view and re-shows it later without
+    /// freeing it. The container must stay retained (and attached) across
+    /// close, resizes must skip it while closed, and only destroy may detach
+    /// and release it - once. Dropping `gui.view` on close, skipping the
+    /// retain, or fitting a closed view each break this sequence.
+    #[test]
+    fn closed_view_stays_retained_until_destroy_detaches_and_releases_once() {
+        use view_ops::Op::{Detach, DetachRelease, Fit, Retain};
+        const A: usize = 0x1000;
+        const B: usize = 0x2000;
+        let _ = take_view_log();
+        // SAFETY: `ctx` is a fresh instance used only on this thread and not after `cb_destroy`;
+        // the view handles are opaque test values the recording `view_ops` never dereference.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(TestEditor::default()));
+            let resize = || {
+                inst.pending_resize
+                    .store((0xC8_u64 << 32) | 0x96, Ordering::Release);
+                apply_pending_resize::<TestPlugin>(inst);
+            };
+
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, A as *mut _), 1);
+            cb_gui_close::<TestPlugin>(ctx);
+            assert_eq!(
+                inst.gui.enter().view.as_ref().map(RetainedView::addr),
+                Some(A),
+                "close must keep the retained view"
+            );
+            resize();
+            assert_eq!(take_view_log(), [Retain(A)], "no fit while closed");
+
+            // The host re-shows its cached container: no second retain.
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, A as *mut _), 1);
+            resize();
+            assert_eq!(take_view_log(), [Fit(A)]);
+
+            // A new container replaces the old one, which can never call back in.
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, B as *mut _), 1);
+            assert_eq!(take_view_log(), [Retain(B), DetachRelease(A)]);
+
+            cb_gui_close::<TestPlugin>(ctx);
+            cb_destroy::<TestPlugin>(ctx);
+            assert_eq!(take_view_log(), [Detach(B), DetachRelease(B)]);
+        }
+    }
+
+    /// A panic in editor code across the C boundary is contained and trips
+    /// the instance's `PanicLatch`, so render stays silent until the next
+    /// successful reset instead of running on half-mutated state.
+    #[test]
+    fn editor_panic_at_the_c_boundary_trips_the_panic_latch() {
+        let _ = take_view_log();
+        // SAFETY: `ctx` is a fresh instance used only on this thread and not after `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(TestEditor {
+                open: false,
+                panic_on_close: true,
+            }));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, 0x3000 as *mut _), 1);
+            assert!(!inst.panic_latch.is_failed());
+            cb_gui_close::<TestPlugin>(ctx);
+            assert!(inst.panic_latch.is_failed());
+            cb_destroy::<TestPlugin>(ctx);
+        }
+        let _ = take_view_log();
+    }
+
+    /// Every C entry point tolerates a null instance or null out-pointer
+    /// instead of dereferencing it.
+    #[test]
+    fn extern_callbacks_reject_null_instance_and_out_pointers() {
+        use crate::callbacks::*;
+        use crate::ffi::{AU_OUTPUT_INVALID, AU_PROCESS_INVALID, AuNativeEvent};
+        use crate::output_events::*;
+        let null = std::ptr::null_mut::<std::ffi::c_void>();
+        // SAFETY: Every call passes null for the instance or out-pointer under test, which each
+        // callback must reject before dereferencing; `ctx` is a live instance used only here.
+        unsafe {
+            assert_eq!(cb_gui_open::<TestPlugin>(null, 0x10 as *mut _), 0);
+            cb_gui_close::<TestPlugin>(null);
+            cb_set_render_mode::<TestPlugin>(null, 2);
+            cb_set_active::<TestPlugin>(null, 1);
+            cb_reset::<TestPlugin>(null, 48_000.0, 512);
+            assert_eq!(cb_param_count::<TestPlugin>(null), 0);
+            assert!(cb_param_get_value::<TestPlugin>(null, 0).abs() < f64::EPSILON);
+            cb_param_set_value::<TestPlugin>(null, 0, 1.0);
+            assert_eq!(cb_legacy_state_key_count::<TestPlugin>(null), 0);
+            assert!(cb_legacy_state_key_at::<TestPlugin>(null, 0).is_null());
+            assert_eq!(cb_state_load::<TestPlugin>(null, [1_u8].as_ptr(), 1), 0);
+            let (mut data, mut len) = (std::ptr::dangling_mut::<u8>(), 7_u32);
+            cb_state_save::<TestPlugin>(null, &raw mut data, &raw mut len);
+            assert!(data.is_null() && len == 0);
+            assert_eq!(cb_output_event_count::<TestPlugin>(null), 0);
+            let mut ev = AuNativeEvent::default();
+            assert_eq!(
+                cb_next_output_event::<TestPlugin>(null, &raw mut ev),
+                AU_OUTPUT_INVALID
+            );
+            assert_eq!(
+                cb_commit_output_params::<TestPlugin>(null),
+                AU_OUTPUT_INVALID
+            );
+            cb_finish_output_events::<TestPlugin>(null, 0);
+            let status = cb_process_native_v13::<TestPlugin>(
+                null,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                2,
+                0,
+                1,
+                64,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_eq!(status, AU_PROCESS_INVALID);
+
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            cb_state_save::<TestPlugin>(ctx, std::ptr::null_mut(), std::ptr::null_mut());
+            cb_output_event_at::<TestPlugin>(ctx, 0, std::ptr::null_mut());
+            cb_output_sysex_at::<TestPlugin>(
+                ctx,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            cb_destroy::<TestPlugin>(ctx);
+        }
+    }
+}

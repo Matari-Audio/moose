@@ -1,0 +1,2830 @@
+//! Audio Unit v3 format wrapper for moose.
+//!
+//! Uses an Objective-C shim compiled via `cc` that implements the
+//! `AUAudioUnit` subclass. The shim calls back into Rust for all
+//! plugin logic via C FFI.
+
+use crate::callbacks::cb_create_with_sink;
+use crate::callbacks::cb_destroy;
+use crate::callbacks::cb_legacy_state_key_at;
+use crate::callbacks::cb_legacy_state_key_count;
+use crate::callbacks::cb_param_clump_name;
+use crate::callbacks::cb_param_count;
+use crate::callbacks::cb_param_format_value;
+use crate::callbacks::cb_param_get_value;
+use crate::callbacks::cb_param_ids;
+use crate::callbacks::cb_param_info_by_id;
+use crate::callbacks::cb_param_parse_value;
+use crate::callbacks::cb_param_set_value;
+use crate::callbacks::cb_process;
+use crate::callbacks::cb_process_native;
+use crate::callbacks::cb_process_native_v11;
+use crate::callbacks::cb_process_native_v13;
+use crate::callbacks::cb_reset;
+use crate::callbacks::cb_set_active;
+use crate::callbacks::cb_set_context_name;
+use crate::callbacks::cb_set_render_mode;
+use crate::callbacks::cb_state_free;
+use crate::callbacks::cb_state_load;
+use crate::callbacks::cb_state_load_foreign;
+use crate::callbacks::cb_state_save;
+use crate::gui::cb_gui_can_resize;
+use crate::gui::cb_gui_close;
+use crate::gui::cb_gui_get_size;
+use crate::gui::cb_gui_has_editor;
+use crate::gui::cb_gui_open;
+use crate::gui::cb_gui_set_size;
+use crate::output_events::cb_au_push_sysex_input;
+use crate::output_events::cb_au_push_sysex_input_native;
+use crate::output_events::cb_begin_output_events;
+use crate::output_events::cb_begin_output_events_v9;
+use crate::output_events::cb_begin_output_events_v14;
+use crate::output_events::cb_commit_output_params;
+use crate::output_events::cb_finish_output_events;
+use crate::output_events::cb_latency_samples;
+use crate::output_events::cb_next_output_event;
+use crate::output_events::cb_output_event_at;
+use crate::output_events::cb_output_event_count;
+use crate::output_events::cb_output_sysex_at;
+use crate::output_events::cb_output_sysex_count;
+use crate::output_events::cb_output_ump_at;
+use crate::output_events::cb_output_ump_count;
+use crate::output_events::cb_tail_samples;
+use crate::presets::cb_factory_preset_count;
+use crate::presets::cb_factory_preset_load;
+use crate::presets::cb_factory_preset_name;
+#[cfg(test)]
+use moose_core::events::Event;
+#[cfg(test)]
+use moose_core::events::EventBody;
+#[cfg(test)]
+use moose_core::events::EventList;
+
+mod callbacks;
+mod catalog;
+pub mod ffi;
+mod gui;
+mod host_drain;
+mod instance;
+mod output_events;
+mod presets;
+
+pub use callbacks::rt_paranoid_smoke;
+
+/// Test-only helper to pump one main-thread `HostQueue` drain on non-Apple
+/// platforms (e.g. the Linux AU C-shim harness) where libdispatch's main
+/// queue is absent.
+///
+/// # Safety
+/// `ctx` must be a live pointer returned by `callbacks::<P>().create_with_sink`
+/// and this must be called from the host's main thread.
+#[doc(hidden)]
+pub unsafe fn drain_host_queue_for_test<P: PluginExport>(ctx: *mut std::ffi::c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let queue = {
+        // SAFETY: The caller guarantees `ctx` is a live `AuInstance<P>` from `create_with_sink`
+        // (null was rejected above); only a shared reference is formed.
+        let inst = unsafe { &*ctx.cast::<instance::AuInstance<P>>() };
+        std::sync::Arc::clone(&inst.host_queue)
+    };
+    // SAFETY: `ctx` is live (see above) and the caller is on the host main thread, which is
+    // `run_host_drain`'s contract; `queue` is that instance's own `HostQueue`.
+    unsafe { host_drain::run_host_drain::<P>(&queue, ctx) };
+}
+
+// The inline test modules below `use super::*` and reach every split module.
+#[cfg(test)]
+use crate::{instance::*, output_events::*};
+
+use std::ffi::CString;
+
+use moose_core::cast::len_u32;
+// Used by `cb_gui_set_size`, which the platform-agnostic `AuCallbacks` FFI
+// struct references on every target, so this import can't be apple-gated.
+use moose_core::bus::{BusConfig, BusKind, BusLayout};
+use moose_core::bus_routing::bus_layouts_fit_routing;
+use moose_core::export::PluginExport;
+use moose_core::info::{MidiDialect, PluginInfo, resolve_name_override};
+// The AU editor (and its meter reads) exist on macOS / iOS only,
+// matching the `meter_store` field's gate.
+use moose_core::state;
+// Only the Apple-only editor path reads the spawner (see `AuInstance`).
+use moose_core::wrapper::{default_io_channels, log_missing_bus_layout, run_register};
+use moose_params::{MidiSource, ParamFlags};
+
+use ffi::{AuCallbacks, AuPluginDescriptor};
+
+// ---------------------------------------------------------------------------
+// Registration: called once from the export_au! macro
+// ---------------------------------------------------------------------------
+
+/// Register the plugin with the AU system. Must be called once at load time
+/// (typically from a constructor function generated by `export_au!`).
+/// Host-facing AU display name. Reads `moose.toml`'s `au_name`
+/// (baked into `PluginInfo` by `moose::plugin_info!`), falling back
+/// to `PluginInfo::name`. The v3 host gets its display name out of
+/// the appex's `Info.plist` (`AUNAME`, populated by
+/// `cargo moose install --au3` from `au3_name`), not from this
+/// function - `g_descriptor->name` only feeds the v2 bridge's
+/// internal scanning responses, so the same value works for both
+/// build flavours.
+fn resolved_plugin_name(info: &PluginInfo) -> &'static str {
+    resolve_name_override(info.au_name, info.name)
+}
+
+/// Construct the same callback table used by `AUv2` and `AUv3` registration.
+/// Allows qualification of the Rust AU bridge without Apple frameworks;
+/// native property-list marshalling still requires a macOS/iOS host.
+#[must_use]
+pub fn callbacks<P: PluginExport>() -> ffi::AuCallbacks {
+    AuCallbacks {
+        abi_version: ffi::MOOSE_AU_ABI_VERSION,
+        destroy: cb_destroy::<P>,
+        reset: cb_reset::<P>,
+        process: cb_process::<P>,
+        param_count: cb_param_count::<P>,
+        param_get_value: cb_param_get_value::<P>,
+        param_set_value: cb_param_set_value::<P>,
+        param_format_value: cb_param_format_value::<P>,
+        state_save: cb_state_save::<P>,
+        state_load: cb_state_load::<P>,
+        state_free: cb_state_free,
+        output_event_count: cb_output_event_count::<P>,
+        output_event_at: cb_output_event_at::<P>,
+        output_sysex_count: cb_output_sysex_count::<P>,
+        output_sysex_at: cb_output_sysex_at::<P>,
+        output_ump_count: cb_output_ump_count::<P>,
+        output_ump_at: cb_output_ump_at::<P>,
+        gui_has_editor: cb_gui_has_editor::<P>,
+        gui_get_size: cb_gui_get_size::<P>,
+        gui_open: cb_gui_open::<P>,
+        gui_close: cb_gui_close::<P>,
+        gui_can_resize: cb_gui_can_resize::<P>,
+        gui_set_size: cb_gui_set_size::<P>,
+        factory_preset_count: cb_factory_preset_count::<P>,
+        factory_preset_name: cb_factory_preset_name::<P>,
+        factory_preset_load: cb_factory_preset_load::<P>,
+        push_sysex_input: cb_au_push_sysex_input::<P>,
+        legacy_state_key_count: cb_legacy_state_key_count::<P>,
+        legacy_state_key_at: cb_legacy_state_key_at::<P>,
+        state_load_foreign: cb_state_load_foreign::<P>,
+        latency_samples: cb_latency_samples::<P>,
+        tail_samples: cb_tail_samples::<P>,
+        set_render_mode: cb_set_render_mode::<P>,
+        param_parse_value: cb_param_parse_value::<P>,
+        process_native: cb_process_native::<P>,
+        begin_output_events: cb_begin_output_events::<P>,
+        next_output_event: cb_next_output_event::<P>,
+        push_sysex_input_native: cb_au_push_sysex_input_native::<P>,
+        finish_output_events: cb_finish_output_events::<P>,
+        begin_output_events_v9: cb_begin_output_events_v9::<P>,
+        commit_output_params: cb_commit_output_params::<P>,
+        begin_output_events_v14: cb_begin_output_events_v14::<P>,
+        process_native_v11: cb_process_native_v11::<P>,
+        create_with_sink: cb_create_with_sink::<P>,
+        set_active: cb_set_active::<P>,
+        set_context_name: cb_set_context_name::<P>,
+        param_ids: cb_param_ids::<P>,
+        param_info_by_id: cb_param_info_by_id::<P>,
+        param_clump_name: cb_param_clump_name::<P>,
+        process_native_v13: cb_process_native_v13::<P>,
+    }
+}
+
+pub fn register_au<P: PluginExport>() {
+    // Called from the export macro's `extern "C" fn init()` static
+    // initializer. Catch any panic so it doesn't cross the FFI
+    // boundary and abort the host process.
+    run_register::<P>("AU", || {
+        let Some((num_inputs, num_outputs)) = default_io_channels::<P>() else {
+            log_missing_bus_layout::<P>("AU");
+            return;
+        };
+        let layouts = P::bus_layouts();
+        if !bus_layouts_fit_routing(&layouts) {
+            eprintln!(
+                "[moose AU] {} declares an audio-bus topology beyond BusRouting's limit of 32 \
+                 buses per direction and 65,535 channels per bus - plugin will not register.",
+                std::any::type_name::<P>(),
+            );
+            return;
+        }
+        if au_max_aux_input_buses(&layouts) > 1 {
+            eprintln!(
+                "[moose AU] {}: declares more than one auxiliary input bus; AU exposes only the \
+                 first auxiliary and preserves later declared bus indices as unavailable",
+                std::any::type_name::<P>(),
+            );
+        }
+        let aux_outputs = au_max_aux_output_buses(&layouts);
+        if aux_outputs > 0 {
+            eprintln!(
+                "[moose AU] {}: declares {aux_outputs} auxiliary output bus(es); AU exposes only \
+                 the main output bus and preserves later declared output bus indices as unavailable",
+                std::any::type_name::<P>(),
+            );
+        }
+        if layouts.iter().any(|layout| !au_layout_supported(layout)) {
+            eprintln!(
+                "[moose AU] {} declares a layout beyond AU's exact process topology: 32 \
+                 structurally declared channels per direction, and 32 channels of v2 main/output \
+                 plus first-sidechain staging - plugin will not register.",
+                std::any::type_name::<P>(),
+            );
+            return;
+        }
+        register_au_inner::<P>(num_inputs, num_outputs);
+    });
+}
+
+/// MIDI status high-nibble for an `AudioUnitParameterMIDIMapping`'s
+/// `mStatus`. The AU host ORs in the channel (or ignores it under the
+/// any-channel flag).
+fn midi_status_byte(source: MidiSource) -> u8 {
+    match source {
+        MidiSource::Cc(_) => 0xB0,
+        MidiSource::PitchBend => 0xE0,
+        MidiSource::ChannelPressure => 0xD0,
+        MidiSource::ProgramChange => 0xC0,
+    }
+}
+
+/// Per-layout `(main-in, main-out)` channel widths AU may negotiate, plus
+/// the single sidechain width and how many layouts were dropped.
+///
+/// AU wires ONE sidechain width: element 1's stream format is fixed at
+/// descriptor time and isn't renegotiated when the host picks a different
+/// main layout. Only layouts with the default layout's bus structure,
+/// enabled auxiliary set, and auxiliary widths are advertised. The main
+/// input/output widths may vary. AU routes the first sidechain; later bus
+/// indices stay visible to the plugin as zero-width unavailable routes.
+fn au_negotiable_layouts(layouts: &[BusLayout]) -> (Vec<i16>, Vec<i16>, u32, usize) {
+    fn main_in(l: &BusLayout) -> u32 {
+        l.inputs.first().map_or(0, |b| b.channels.channel_count())
+    }
+    fn main_out(l: &BusLayout) -> u32 {
+        l.outputs.first().map_or(0, |b| b.channels.channel_count())
+    }
+    fn sidechain(l: &BusLayout) -> u32 {
+        l.inputs
+            .get(1)
+            .map_or(0, |bus| bus.channels.channel_count())
+    }
+    // AU channel counts are small (mono..7.1.4); saturating cast is safe.
+    let ch = |c: u32| i16::try_from(c).unwrap_or(0);
+    let sc0 = layouts.first().map_or(0, sidechain);
+    let kept: Vec<&BusLayout> = layouts
+        .iter()
+        .filter(|layout| {
+            layouts
+                .first()
+                .is_none_or(|default| au_layout_matches_topology(default, layout))
+        })
+        .collect();
+    let dropped = layouts.len() - kept.len();
+    let ins = kept.iter().map(|l| ch(main_in(l))).collect();
+    let outs = kept.iter().map(|l| ch(main_out(l))).collect();
+    (ins, outs, sc0, dropped)
+}
+
+fn au_layout_matches_topology(default: &BusLayout, layout: &BusLayout) -> bool {
+    layout.inputs.len() == default.inputs.len()
+        && layout.outputs.len() == default.outputs.len()
+        && layout
+            .inputs
+            .iter()
+            .zip(&default.inputs)
+            .all(|(bus, default_bus)| {
+                bus.kind == default_bus.kind
+                    && bus.enabled == default_bus.enabled
+                    && (bus.kind == BusKind::Main
+                        || bus.channels.channel_count() == default_bus.channels.channel_count())
+            })
+        && layout.outputs.iter().zip(&default.outputs).enumerate().all(
+            |(index, (bus, default_bus))| {
+                bus.kind == default_bus.kind
+                    && bus.enabled == default_bus.enabled
+                    && (index == 0
+                        || bus.channels.channel_count() == default_bus.channels.channel_count())
+            },
+        )
+}
+
+fn au_process_capacity(layouts: &[BusLayout]) -> (u32, u32) {
+    let Some(default) = layouts.first() else {
+        return (0, 0);
+    };
+    let sidechain = default
+        .inputs
+        .get(1)
+        .map_or(0, |bus| bus.channels.channel_count());
+    let (main_input, output) = layouts
+        .iter()
+        .filter(|layout| au_layout_matches_topology(default, layout))
+        .fold((0_u32, 0_u32), |(max_in, max_out), layout| {
+            (
+                max_in.max(
+                    layout
+                        .inputs
+                        .first()
+                        .map_or(0, |bus| bus.channels.channel_count()),
+                ),
+                max_out.max(
+                    layout
+                        .outputs
+                        .first()
+                        .map_or(0, |bus| bus.channels.channel_count()),
+                ),
+            )
+        });
+    (main_input.saturating_add(sidechain), output)
+}
+
+const AU_MAX_FLAT_CHANNELS: u32 = 32;
+
+fn au_layout_supported(layout: &BusLayout) -> bool {
+    let structural_width = |buses: &[BusConfig]| {
+        buses.iter().fold(0_u32, |channels, bus| {
+            channels.saturating_add(bus.channels.channel_count())
+        })
+    };
+    let main_input = layout
+        .inputs
+        .first()
+        .map_or(0, |bus| bus.channels.channel_count());
+    let first_sidechain = layout
+        .inputs
+        .get(1)
+        .map_or(0, |bus| bus.channels.channel_count());
+    let output = layout
+        .outputs
+        .first()
+        .map_or(0, |bus| bus.channels.channel_count());
+
+    layout
+        .inputs
+        .first()
+        .is_none_or(|bus| bus.kind == BusKind::Main && bus.enabled)
+        && layout
+            .inputs
+            .iter()
+            .skip(1)
+            .all(|bus| bus.kind == BusKind::Sidechain)
+        && layout
+            .outputs
+            .first()
+            .is_none_or(|bus| bus.kind == BusKind::Main && bus.enabled)
+        && structural_width(&layout.inputs) <= AU_MAX_FLAT_CHANNELS
+        && structural_width(&layout.outputs) <= AU_MAX_FLAT_CHANNELS
+        && main_input.max(output).saturating_add(first_sidechain) <= AU_MAX_FLAT_CHANNELS
+}
+
+/// Largest number of auxiliary (non-main) input buses across all declared
+/// layouts. AU exposes only the first sidechain input element; additional
+/// declared indices remain present in `BusRouting` as unavailable buses.
+fn au_max_aux_input_buses(layouts: &[BusLayout]) -> usize {
+    layouts
+        .iter()
+        .map(|l| l.inputs.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Largest number of auxiliary (non-main) output buses across all declared
+/// layouts. AU exposes only the main output element (index 0); additional
+/// declared output bus indices remain present in `BusRouting` as zero-width
+/// unavailable buses so multi-output instruments (like KONTRA) still register
+/// and render their main stereo bus in AU hosts.
+fn au_max_aux_output_buses(layouts: &[BusLayout]) -> usize {
+    layouts
+        .iter()
+        .map(|l| l.outputs.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Pack a `"major.minor.patch"` version string into the AU component
+/// version `u32`: `(major << 16) | (minor << 8) | patch`. Hosts (Logic,
+/// `GarageBand`) key their AU validation cache and component registry on
+/// this value, so a shipped update must change it or the host keeps stale
+/// cached validation and metadata. Falls back to `0x0001_0000` (1.0.0)
+/// when a component isn't a plain number (empty string, pre-release
+/// suffix on that component).
+fn au_version_u32(version: &str) -> u32 {
+    let mut parts = version.split('.').map(|p| p.trim().parse::<u32>().ok());
+    let major = parts.next().flatten().unwrap_or(1);
+    let minor = parts.next().flatten().unwrap_or(0);
+    let patch = parts.next().flatten().unwrap_or(0);
+    ((major & 0xFFFF) << 16) | ((minor & 0xFF) << 8) | (patch & 0xFF)
+}
+
+fn register_au_inner<P: PluginExport>(num_inputs: u32, num_outputs: u32) {
+    let info = P::info();
+
+    // Static metadata path: derive emits a `LazyLock`-cached
+    // `Vec<ParamInfo>` so registration doesn't construct a plugin
+    // instance just to read `bypass_param_id`. Per-instance parameter
+    // metadata is served live via `param_ids` / `param_info_by_id`.
+    let param_infos = P::param_infos_static();
+
+    let name = CString::new(resolved_plugin_name(&info)).unwrap_or_default();
+    let vendor = CString::new(info.vendor).unwrap_or_default();
+
+    let bypass_param_id = param_infos
+        .iter()
+        .find(|pi| pi.flags.contains(ParamFlags::IS_BYPASS))
+        .map_or(u32::MAX, |pi| pi.id);
+
+    // MIDI output is decided once on `PluginInfo` (note-effect default,
+    // overridable via `midi_output` in moose.toml) so an instrument or
+    // effect can opt into a host "MIDI Out" port instead of only note
+    // effects advertising one.
+    let has_midi_output = i32::from(info.emits_midi);
+    // AU v3 exposes both declared directions as cable-indexed native lanes.
+    // AU v2 remains one cable by format design while preserving native UMP.
+
+    // Supported (in, out) channel configs from `bus_layouts()`, exposed to
+    // the host through AU v2 `SupportedNumChannels` / AU v3
+    // `channelCapabilities`. Only when there's more than one layout; a
+    // single-layout plugin keeps `num_layouts == 0`, which the shims read
+    // as "the one `(num_inputs, num_outputs)` config" (also preserving the
+    // audio-less `(2, 2)` synthesis in `default_io_channels`). The leaked
+    // arrays live for the process, like the descriptor itself.
+    let layouts = P::bus_layouts();
+    // The channel capability describes the *main* bus; a sidechain is a
+    // separate input element, not summed into the main width. The main
+    // input/output bus is index 0 of a layout.
+    let main_in_of = |l: &BusLayout| l.inputs.first().map_or(0, |b| b.channels.channel_count());
+    let main_out_of = |l: &BusLayout| l.outputs.first().map_or(0, |b| b.channels.channel_count());
+    // Only layouts sharing the first layout's sidechain width are
+    // negotiable on AU (element 1's width is fixed for the instance).
+    let (ins, outs, sidechain_in, dropped) = au_negotiable_layouts(&layouts);
+    if dropped > 0 {
+        eprintln!(
+            "[moose AU] {}: {dropped} layout(s) dropped - their sidechain width differs from the \
+             default layout's ({sidechain_in}); AU wires a single fixed sidechain width",
+            std::any::type_name::<P>(),
+        );
+    }
+    let (layout_in_channels, layout_out_channels, num_layouts) = if ins.len() > 1 {
+        let n = len_u32(ins.len());
+        (
+            Box::leak(ins.into_boxed_slice()).as_ptr(),
+            Box::leak(outs.into_boxed_slice()).as_ptr(),
+            n,
+        )
+    } else {
+        (std::ptr::null(), std::ptr::null(), 0)
+    };
+
+    // Main input/output bus widths (element 0). Multi-output instruments
+    // expose their main output bus (e.g. stereo) on AU while auxiliary output
+    // buses remain inactive in `BusRouting`.
+    let num_inputs = layouts.first().map_or(num_inputs, main_in_of);
+    let num_outputs = layouts.first().map_or(num_outputs, main_out_of);
+
+    let descriptor = Box::leak(Box::new(AuPluginDescriptor {
+        component_type: info.au_type,
+        component_subtype: info.fourcc,
+        component_manufacturer: info.au_manufacturer,
+        name: name.into_raw(),
+        vendor: vendor.into_raw(),
+        version: au_version_u32(info.version),
+        num_inputs,
+        num_outputs,
+        bypass_param_id,
+        has_midi_output,
+        accepts_midi_in: i32::from(info.accepts_midi_in),
+        midi_input_ports: u32::from(info.midi_input_ports),
+        midi_output_ports: u32::from(info.midi_output_ports),
+        midi2_input: i32::from(info.midi_input_dialect == MidiDialect::Midi2),
+        midi2_output: i32::from(info.midi_output_dialect == MidiDialect::Midi2),
+        layout_in_channels,
+        layout_out_channels,
+        num_layouts,
+        sidechain_in_channels: sidechain_in,
+    }));
+
+    let callbacks = Box::leak(Box::new(callbacks::<P>()));
+
+    // SAFETY: Both pointers come from `Box::leak` and stay valid for the process lifetime, which is
+    // what `moose_au_register_v3` requires (it stores them).
+    unsafe {
+        ffi::moose_au_register_v3(
+            std::ptr::from_ref::<AuPluginDescriptor>(descriptor),
+            std::ptr::from_ref::<AuCallbacks>(callbacks),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// export_au! macro
+// ---------------------------------------------------------------------------
+
+/// Export an Audio Unit v3 plugin entry point.
+///
+/// Usage:
+/// ```ignore
+/// export_au!(MyPlugin);
+/// ```
+///
+/// Where `MyPlugin` implements `PluginExport`.
+#[macro_export]
+macro_rules! export_au {
+    ($plugin_type:ty) => {
+        // macOS: register both AU v2 (`.component`) and AU v3 (`.appex`)
+        // entry points. AU v2's factory delegates to the C shim.
+        #[cfg(target_os = "macos")]
+        mod _au_entry {
+            use super::*;
+
+            /// Called by the constructor to init the plugin.
+            #[unsafe(no_mangle)]
+            pub extern "C" fn moose_au_init() {
+                ::moose_au::register_au::<$plugin_type>();
+            }
+
+            // AU v2 factory: delegates to au_v2_shim.c. The whole
+            // `_au_entry` module is gated on `target_os = "macos"`
+            // because v2 only exists on macOS, matching `build.rs`'s
+            // `is_macos` gate on compiling au_v2_shim.c.
+            unsafe extern "C" {
+                fn moose_au_v2_factory_bridge(
+                    desc: *const ::std::ffi::c_void,
+                ) -> *mut ::std::ffi::c_void;
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn MooseAUFactory(
+                desc: *const ::std::ffi::c_void,
+            ) -> *mut ::std::ffi::c_void {
+                moose_au_v2_factory_bridge(desc)
+            }
+        }
+        // iOS: AU v3 only. The Swift `AudioUnitFactory` /
+        // `MooseAUAudioUnit` in the .appex bundle reads our exported
+        // globals (g_callbacks / g_descriptor / ...) at runtime via
+        // the dynamic symbol table; we just need `moose_au_init` to
+        // run from the dylib constructor.
+        #[cfg(target_os = "ios")]
+        mod _au_entry {
+            use super::*;
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn moose_au_init() {
+                ::moose_au::register_au::<$plugin_type>();
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use moose_core::SYSEX_POOL_PREALLOC;
+    use moose_core::events::{EVENT_LIST_PREALLOC, Event, EventBody, EventList};
+    use moose_shim_types::AU_SHIM_TYPES_H;
+
+    use super::{
+        SYSEX_INPUT_SLOTS, SysExInput, SysExQueue, UmpDrainCursor, UmpProtocol,
+        au_layout_supported, au_max_aux_input_buses, au_max_aux_output_buses,
+        au_negotiable_layouts, au_process_capacity, au_ump_packet_at, au_ump_packet_count,
+        au_version_u32, drain_sysex_input, queue_sysex_input,
+    };
+    use moose_core::bus::{BusLayout, ChannelConfig};
+
+    /// AU exposes one sidechain element, so registration counts aux buses
+    /// to reject a plugin declaring more than one (rather than merging).
+    #[test]
+    fn au_counts_auxiliary_input_buses() {
+        // No aux bus.
+        assert_eq!(au_max_aux_input_buses(&[BusLayout::stereo()]), 0);
+        // One aux bus - supported.
+        assert_eq!(
+            au_max_aux_input_buses(&[
+                BusLayout::stereo().with_sidechain_input("SC", ChannelConfig::Stereo)
+            ]),
+            1
+        );
+        // Two aux buses - rejected at registration.
+        assert_eq!(
+            au_max_aux_input_buses(&[BusLayout::stereo()
+                .with_sidechain_input("A", ChannelConfig::Stereo)
+                .with_sidechain_input("B", ChannelConfig::Mono)]),
+            2
+        );
+        // The max is taken across layouts.
+        assert_eq!(
+            au_max_aux_input_buses(&[
+                BusLayout::mono(),
+                BusLayout::stereo()
+                    .with_sidechain_input("A", ChannelConfig::Stereo)
+                    .with_sidechain_input("B", ChannelConfig::Mono),
+            ]),
+            2
+        );
+    }
+
+    /// AU wires one fixed sidechain width, so only layouts sharing the
+    /// first layout's sidechain width may be negotiated. A layout whose
+    /// sidechain differs is dropped rather than advertised (which would let
+    /// the host pick its main width but keep the wrong sidechain width).
+    #[test]
+    fn au_drops_layouts_with_a_differing_sidechain_width() {
+        let layouts = [
+            BusLayout::stereo().with_sidechain_input("Sidechain", ChannelConfig::Stereo),
+            BusLayout::mono().with_sidechain_input("Sidechain", ChannelConfig::Mono),
+        ];
+        let (ins, outs, sidechain, dropped) = au_negotiable_layouts(&layouts);
+        // Only the first layout survives (stereo main, stereo sidechain);
+        // the mono/mono-sidechain layout is dropped.
+        assert_eq!(sidechain, 2);
+        assert_eq!(dropped, 1);
+        assert_eq!(ins, vec![2]);
+        assert_eq!(outs, vec![2]);
+    }
+
+    /// Layouts that share the sidechain width (a mono sidechain across a
+    /// mono and a stereo main) are all kept.
+    #[test]
+    fn au_keeps_layouts_with_a_consistent_sidechain_width() {
+        let layouts = [
+            BusLayout::stereo().with_sidechain_input("Sidechain", ChannelConfig::Mono),
+            BusLayout::mono().with_sidechain_input("Sidechain", ChannelConfig::Mono),
+        ];
+        let (ins, outs, sidechain, dropped) = au_negotiable_layouts(&layouts);
+        assert_eq!(sidechain, 1);
+        assert_eq!(dropped, 0);
+        assert_eq!(ins, vec![2, 1]);
+        assert_eq!(outs, vec![2, 1]);
+    }
+
+    /// No sidechain: every layout is kept, sidechain width 0.
+    #[test]
+    fn au_no_sidechain_keeps_all_layouts() {
+        let layouts = [BusLayout::stereo(), BusLayout::mono()];
+        let (ins, _outs, sidechain, dropped) = au_negotiable_layouts(&layouts);
+        assert_eq!(sidechain, 0);
+        assert_eq!(dropped, 0);
+        assert_eq!(ins, vec![2, 1]);
+    }
+
+    /// Multi-output instruments (like KONTRA's 16 stereo output buses, 32
+    /// channels total) must register on AU and advertise their main stereo
+    /// output bus (2 channels) while auxiliary output buses degrade to
+    /// zero-width inactive routes in `BusRouting`.
+    #[test]
+    fn au_supports_multi_output_instrument_up_to_32_channels() {
+        const NAMES: [&str; 16] = [
+            "st.1", "st.2", "st.3", "st.4", "st.5", "st.6", "st.7", "st.8", "st.9", "st.10",
+            "st.11", "st.12", "st.13", "st.14", "st.15", "st.16",
+        ];
+        let sixteen_stereo = NAMES.into_iter().fold(BusLayout::new(), |layout, name| {
+            layout.with_output(name, ChannelConfig::Stereo)
+        });
+        assert!(au_layout_supported(&sixteen_stereo));
+        assert_eq!(
+            au_max_aux_output_buses(std::slice::from_ref(&sixteen_stereo)),
+            15
+        );
+        let (ins, outs, sidechain, dropped) =
+            au_negotiable_layouts(std::slice::from_ref(&sixteen_stereo));
+        assert_eq!(ins, vec![0]);
+        assert_eq!(outs, vec![2]);
+        assert_eq!(sidechain, 0);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            au_process_capacity(std::slice::from_ref(&sixteen_stereo)),
+            (0, 2)
+        );
+
+        // 17 stereo outputs = 34 structural channels > AU_MAX_FLAT_CHANNELS (32).
+        let seventeen_stereo = sixteen_stereo.with_output("st.17", ChannelConfig::Stereo);
+        assert!(!au_layout_supported(&seventeen_stereo));
+    }
+
+    #[test]
+    fn ump_output_flattens_sysex_into_packet_chain() {
+        // A note, a 7-byte SysEx (Start + End), and a trailing CC:
+        // 1 + 2 + 1 packets, indexed in event order.
+        let mut list = EventList::with_capacity(8);
+        list.push(Event::on_port(
+            10,
+            1,
+            EventBody::NoteOn {
+                group: 0,
+                channel: 0,
+                note: 60,
+                velocity: 100,
+            },
+        ));
+        list.push_sysex_on_port(20, 1, &[1, 2, 3, 4, 5, 6, 7])
+            .unwrap();
+        list.push(Event::new(
+            30,
+            EventBody::ControlChange {
+                group: 0,
+                channel: 0,
+                cc: 1,
+                value: 64,
+            },
+        ));
+
+        let proto = UmpProtocol::Midi1;
+        let total: usize = list
+            .iter()
+            .map(|e| au_ump_packet_count(&list, e, proto))
+            .sum();
+        assert_eq!(total, 4);
+
+        // One cursor across the drain, like the appex's ascending walk.
+        let mut cur = UmpDrainCursor::HEAD;
+
+        // Packet 0: the note (MT 0x2, one word, in a 1.0 stream).
+        let note = au_ump_packet_at(&list, 0, proto, &mut cur).unwrap();
+        assert_eq!(note.word_count, 1);
+        assert_eq!(note.sample_offset, 10);
+        assert_eq!(note.cable, 1);
+
+        // Packets 1-2: the SysEx chain - MT 0x3, Start then End, both
+        // stamped with the event's offset and port.
+        let start = au_ump_packet_at(&list, 1, proto, &mut cur).unwrap();
+        let end = au_ump_packet_at(&list, 2, proto, &mut cur).unwrap();
+        for p in [&start, &end] {
+            assert_eq!((p.words[0] >> 28) & 0xF, 0x3);
+            assert_eq!(p.word_count, 2);
+            assert_eq!(p.sample_offset, 20);
+            assert_eq!(p.cable, 1);
+        }
+        assert_eq!((start.words[0] >> 20) & 0xF, 0x1, "Start status");
+        assert_eq!((end.words[0] >> 20) & 0xF, 0x3, "End status");
+
+        // Packet 3: the CC; then the stream ends.
+        let cc = au_ump_packet_at(&list, 3, proto, &mut cur).unwrap();
+        assert_eq!(cc.sample_offset, 30);
+        assert!(au_ump_packet_at(&list, 4, proto, &mut cur).is_none());
+
+        // A backwards query restarts at the head and still resolves;
+        // a stale forward cursor must never skip real packets.
+        let back = au_ump_packet_at(&list, 1, proto, &mut cur).unwrap();
+        assert_eq!(back.sample_offset, 20);
+        assert_eq!((back.words[0] >> 20) & 0xF, 0x1, "Start status");
+    }
+
+    #[test]
+    fn ump_output_streams_are_protocol_pure() {
+        // One 1.0 event and one 2.0 event in the same output list. The
+        // UMP spec forbids mixing MT 0x2 and MT 0x4 channel voice in a
+        // protocol stream, so each protocol converts the foreign
+        // dialect instead of passing it through.
+        let mut list = EventList::with_capacity(4);
+        list.push(Event::new(
+            0,
+            EventBody::NoteOn {
+                group: 0,
+                channel: 0,
+                note: 60,
+                velocity: 100,
+            },
+        ));
+        list.push(Event::new(
+            1,
+            EventBody::NoteOn2 {
+                group: 0,
+                channel: 1,
+                note: 61,
+                velocity: 0x8000,
+                attribute_type: 0,
+                attribute: 0,
+            },
+        ));
+
+        // One cursor across both protocols: the switch must restart
+        // the walk, not resume 1.0 positions into the 2.0 stream.
+        let mut cur = UmpDrainCursor::HEAD;
+        for (proto, mt, words) in [
+            (UmpProtocol::Midi1, 0x2u32, 1u8),
+            (UmpProtocol::Midi2, 0x4, 2),
+        ] {
+            for i in 0..2 {
+                let p = au_ump_packet_at(&list, i, proto, &mut cur).unwrap();
+                assert_eq!((p.words[0] >> 28) & 0xF, mt);
+                assert_eq!(p.word_count, words);
+            }
+            assert!(au_ump_packet_at(&list, 2, proto, &mut cur).is_none());
+        }
+
+        // A 2.0-only body with no 1.0 form drops from a 1.0 stream but
+        // rides the 2.0 stream.
+        let mut pnm = EventList::with_capacity(2);
+        pnm.push(Event::new(
+            0,
+            EventBody::PerNoteManagement {
+                group: 0,
+                channel: 0,
+                note: 60,
+                flags: 0,
+            },
+        ));
+        let mut cur = UmpDrainCursor::HEAD;
+        assert!(au_ump_packet_at(&pnm, 0, UmpProtocol::Midi1, &mut cur).is_none());
+        assert!(au_ump_packet_at(&pnm, 0, UmpProtocol::Midi2, &mut cur).is_some());
+    }
+
+    #[test]
+    fn sysex_pool_prealloc_matches_header() {
+        // The Swift AU v3 template (`AudioUnitFactory.swift`)
+        // reads `MOOSE_SYSEX_POOL_PREALLOC` from `au_shim_types.h`
+        // to size its per-render `sysexOutScratch`. Confirm the C
+        // macro still expands to the same value as the Rust const
+        // - otherwise the scratch is either undersized (event
+        // drops) or wasteful (memory bloat per AU instance).
+        let needle = format!("#define MOOSE_SYSEX_POOL_PREALLOC ({SYSEX_POOL_PREALLOC})");
+        let needle_paren = format!(
+            "#define MOOSE_SYSEX_POOL_PREALLOC ({} * 1024)",
+            SYSEX_POOL_PREALLOC / 1024,
+        );
+        assert!(
+            AU_SHIM_TYPES_H.contains(&needle) || AU_SHIM_TYPES_H.contains(&needle_paren),
+            "au_shim_types.h::MOOSE_SYSEX_POOL_PREALLOC must equal \
+             moose_core::SYSEX_POOL_PREALLOC ({} bytes / {} KiB). \
+             Looked for `{}` or `{}` in the header.",
+            SYSEX_POOL_PREALLOC,
+            SYSEX_POOL_PREALLOC / 1024,
+            needle,
+            needle_paren,
+        );
+    }
+
+    #[test]
+    fn abi_version_matches_header() {
+        // The Rust `MOOSE_AU_ABI_VERSION` (stamped into
+        // `AuCallbacks::abi_version` at registration) and the header
+        // `#define` (compiled into the C shims + the Swift appex) must
+        // agree, or the version handshake reports a value the appex
+        // reads against a different scale.
+        let parsed = AU_SHIM_TYPES_H
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("#define MOOSE_AU_ABI_VERSION "))
+            .map(|v| v.trim().trim_end_matches('u'))
+            .and_then(|v| {
+                v.strip_prefix("0x").map_or_else(
+                    || v.parse::<u32>().ok(),
+                    |h| u32::from_str_radix(h, 16).ok(),
+                )
+            })
+            .expect("au_shim_types.h must #define MOOSE_AU_ABI_VERSION as an integer");
+        assert_eq!(
+            parsed,
+            crate::ffi::MOOSE_AU_ABI_VERSION,
+            "au_shim_types.h::MOOSE_AU_ABI_VERSION ({parsed}) differs from Rust \
+             crate::ffi::MOOSE_AU_ABI_VERSION ({}); bump both together when appending a callback",
+            crate::ffi::MOOSE_AU_ABI_VERSION,
+        );
+    }
+
+    #[test]
+    fn v13_sink_lifecycle_context_name_live_catalog_and_rt_drain() {
+        use std::ffi::{CStr, CString};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::callbacks::{
+            cb_create_with_sink, cb_destroy, cb_param_clump_name, cb_param_ids,
+            cb_param_info_by_id, cb_reset, cb_set_active, cb_set_context_name,
+        };
+        use crate::ffi::{AuParamInfoOut, MooseAuHostSink};
+        use crate::gui::editor_context;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use crate::output_events::{cb_latency_samples, cb_tail_samples};
+        use moose_core::editor::PluginContextReadF64;
+        use moose_core::host_queue::HostSignal;
+
+        type P = LargePlugin<16>;
+
+        #[derive(Default)]
+        struct FakeAuHost {
+            edits: Mutex<Vec<(&'static str, u32, f32)>>,
+            latency_notifs: AtomicUsize,
+            tail_notifs: AtomicUsize,
+            param_values_notifs: AtomicUsize,
+            param_pres_notifs: AtomicUsize,
+            released: AtomicBool,
+            seen_latency_in_cb: AtomicUsize,
+            seen_tail_in_cb: AtomicUsize,
+            ctx: Mutex<usize>,
+        }
+
+        unsafe extern "C" fn on_begin(ud: *mut std::ffi::c_void, id: u32) {
+            // SAFETY: `ud` is the `user_data` of the sink built below, a `FakeAuHost` boxed in
+            // `host` that outlives the instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            h.edits.lock().unwrap().push(("begin", id, 0.0));
+        }
+        unsafe extern "C" fn on_set(ud: *mut std::ffi::c_void, id: u32, val: f32) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            h.edits.lock().unwrap().push(("set", id, val));
+        }
+        unsafe extern "C" fn on_end(ud: *mut std::ffi::c_void, id: u32) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            h.edits.lock().unwrap().push(("end", id, 0.0));
+        }
+        unsafe extern "C" fn on_latency(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            let ctx = *h.ctx.lock().unwrap() as *mut std::ffi::c_void;
+            // AU hosts re-read latency synchronously inside the notification!
+            // SAFETY: `ctx` was stored right after `cb_create_with_sink` and this notification only
+            // fires from a drain of that live instance.
+            let lat = unsafe { cb_latency_samples::<P>(ctx) };
+            h.seen_latency_in_cb.store(lat as usize, Ordering::Relaxed);
+            h.latency_notifs.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_tail(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            let ctx = *h.ctx.lock().unwrap() as *mut std::ffi::c_void;
+            // SAFETY: `ctx` was stored right after `cb_create_with_sink` and this notification only
+            // fires from a drain of that live instance.
+            let tail = unsafe { cb_tail_samples::<P>(ctx) };
+            h.seen_tail_in_cb.store(tail as usize, Ordering::Relaxed);
+            h.tail_notifs.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_values(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            h.param_values_notifs.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_pres(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            h.param_pres_notifs.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_release(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `FakeAuHost` registered as `user_data`; `release_user_data`
+            // runs once inside `cb_destroy`, while `host` is still alive.
+            let h = unsafe { &*ud.cast::<FakeAuHost>() };
+            h.released.store(true, Ordering::Release);
+        }
+
+        let host = Box::new(FakeAuHost::default());
+        let host_ptr = std::ptr::from_ref(&*host)
+            .cast_mut()
+            .cast::<std::ffi::c_void>();
+        let sink = MooseAuHostSink {
+            user_data: host_ptr,
+            release_user_data: Some(on_release),
+            begin_edit: Some(on_begin),
+            set_param: Some(on_set),
+            end_edit: Some(on_end),
+            latency_changed: Some(on_latency),
+            tail_changed: Some(on_tail),
+            param_values_changed: Some(on_values),
+            param_presentation_changed: Some(on_pres),
+            ..MooseAuHostSink::default()
+        };
+
+        // SAFETY: `sink` and `host` outlive `ctx`, which is used on this thread only between
+        // `cb_create_with_sink` and `cb_destroy` as the shim contract requires. Every buffer passed
+        // (`ids`, `info`, `clump_buf`, `track`) is live and sized as declared.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            assert!(!ctx.is_null());
+            *host.ctx.lock().unwrap() = ctx as usize;
+
+            // Live per-instance parameter catalog query
+            let count = cb_param_ids::<P>(ctx, std::ptr::null_mut(), 0);
+            assert!(count >= 1);
+            let mut ids = vec![0_u32; count as usize];
+            assert_eq!(cb_param_ids::<P>(ctx, ids.as_mut_ptr(), count), count);
+            let mut info = AuParamInfoOut::default();
+            assert_eq!(cb_param_info_by_id::<P>(ctx, ids[0], &raw mut info), 1);
+            assert_eq!(info.id, ids[0]);
+            let name = CStr::from_ptr(info.name.as_ptr()).to_str().unwrap();
+            assert_ne!(name, "");
+            assert_eq!(cb_param_info_by_id::<P>(ctx, 0xDEAD_BEEF, &raw mut info), 0);
+            let mut clump_buf = [0 as std::os::raw::c_char; 64];
+            assert_eq!(
+                cb_param_clump_name::<P>(ctx, 9999, clump_buf.as_mut_ptr(), 64),
+                0
+            );
+
+            // Context name forwarding (safe with valid UTF-8 and NULL)
+            let track = CString::new("Lead Synth").unwrap();
+            cb_set_context_name::<P>(ctx, track.as_ptr());
+            cb_set_context_name::<P>(ctx, std::ptr::null());
+
+            // Editor gestures flow through MooseAuHostSink on Linux too!
+            // On macOS, `libtest` runs unit tests on worker threads where
+            // `pthread_main_np() == 0`, so gestures queue for the main-queue
+            // drain; drain explicitly so the assertion works on every OS.
+            let ed = editor_context::<P>(ctx);
+            ed.automate(ids[0], 0.5);
+            assert!((PluginContextReadF64::get_param(&ed, ids[0]) - 0.5).abs() < 1e-6);
+            let main = moose_core::thread::MainThread::assume();
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            {
+                let edits = host.edits.lock().unwrap();
+                assert_eq!(edits.len(), 3);
+                assert_eq!(edits[0].0, "begin");
+                assert_eq!(edits[1].0, "set");
+                assert_eq!(edits[2].0, "end");
+            }
+
+            // Activate, simulate RT latency + tail change + process param feedback,
+            // drain via the event-driven main-queue handler, and verify synchronous
+            // re-read sees the new values!
+            cb_reset::<P>(ctx, 48_000.0, 512);
+            cb_set_active::<P>(ctx, 1);
+
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            inst.delay.observe_and_signal(256, 4096, &inst.host_queue);
+            let epoch = crate::instance::FeedbackEpoch {
+                edits: inst.current_edit_seq(),
+                automation: inst.current_edit_seq(),
+            };
+            assert!(inst.param_out_queue.push((ids[0], 0.25, epoch)).is_ok());
+            inst.host_queue.signal(HostSignal::PARAM_RESCAN);
+
+            let main = moose_core::thread::MainThread::assume();
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(host.latency_notifs.load(Ordering::Relaxed), 1);
+            assert_eq!(host.seen_latency_in_cb.load(Ordering::Relaxed), 256);
+            assert_eq!(host.tail_notifs.load(Ordering::Relaxed), 1);
+            assert_eq!(host.seen_tail_in_cb.load(Ordering::Relaxed), 4096);
+            assert_eq!(host.param_values_notifs.load(Ordering::Relaxed), 1);
+            assert_eq!(host.param_pres_notifs.load(Ordering::Relaxed), 0);
+
+            // Deactivate clears `prepared`.
+            cb_set_active::<P>(ctx, 0);
+            assert!(!inst.audio.enter().prepared);
+
+            assert!(!host.released.load(Ordering::Acquire));
+            cb_destroy::<P>(ctx);
+            assert!(host.released.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn retained_block_split_ramps_keep_both_terminals_with_two_event_slots() {
+        use crate::callbacks::push_param_events_v2;
+        use crate::ffi::AU_PROCESS_OK;
+        use crate::instance::ActiveAuRamp;
+        use crate::large_state_fixture::LargePlugin;
+        use moose_core::export::PluginExport;
+        use moose_core::info::Automation;
+
+        let params = LargePlugin::<16>::create().params_arc();
+        let mut list = EventList::with_capacity(2);
+        let mut active_ramps = vec![
+            ActiveAuRamp {
+                param_id: 0,
+                current_val: 0.25,
+                target_val: 1.0,
+                remaining_frames: 64,
+            },
+            ActiveAuRamp {
+                param_id: 1,
+                current_val: 0.75,
+                target_val: 0.0,
+                remaining_frames: 64,
+            },
+        ];
+        let mut tracker = Vec::with_capacity(2);
+
+        let (status, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::BlockSplit { min: 32 },
+            &[],
+            64,
+            &mut active_ramps,
+            &mut tracker,
+        );
+
+        assert_eq!(status, AU_PROCESS_OK);
+        assert_eq!(list.len(), 2);
+        assert!(active_ramps.is_empty());
+        for (event, (param_id, target)) in list.iter().zip([(0, 1.0_f64), (1, 0.0)]) {
+            assert_eq!(event.sample_offset, 64);
+            assert!(matches!(event.body, EventBody::ParamChange { id, value }
+                if id == param_id && value.to_bits() == target.to_bits()));
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises both ramp modes end-to-end"
+    )]
+    fn v13_ramps_emit_param_ramp_for_per_sample_and_subdivide_for_block_split() {
+        use crate::callbacks::push_param_events_v2;
+        use crate::ffi::{AU_PARAM_EVENT_HAS_START_VALUE, AU_PROCESS_OK, AuParamEventV2};
+        use crate::large_state_fixture::LargePlugin;
+        use moose_core::export::PluginExport;
+        use moose_core::info::Automation;
+        use moose_params::Params;
+
+        type P = LargePlugin<16>;
+        let plugin = P::create();
+        let params = plugin.params_arc();
+        params.set_plain(0, 0.0);
+
+        // 1. PerSample + AUv2 cross-block ramp starting at -256 for 1024 frames (0.0 -> 1.0)
+        // Over block [0, 512): t0 = 256/1024 = 0.25, t1 = 768/1024 = 0.75.
+        let mut list = EventList::with_capacity(64);
+        let mut active_ramps = Vec::with_capacity(64);
+        let mut tracker = Vec::with_capacity(512);
+        let auv2_ramp = [AuParamEventV2 {
+            start_offset: -256,
+            duration_frames: 1024,
+            param_id: 0,
+            flags: AU_PARAM_EVENT_HAS_START_VALUE,
+            start_value: 0.0,
+            end_value: 1.0,
+        }];
+        let (status, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &auv2_ramp,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(status, AU_PROCESS_OK);
+        assert!(
+            active_ramps.is_empty(),
+            "AUv2 ramps with explicit start are not retained"
+        );
+        assert_eq!(list.len(), 1);
+        match list.get(0).unwrap().body {
+            EventBody::ParamRamp {
+                id,
+                start,
+                end,
+                len,
+            } => {
+                assert_eq!(id, 0);
+                assert!((start - 0.25).abs() < 1e-6);
+                assert!((end - 0.75).abs() < 1e-6);
+                assert_eq!(len, 512);
+            }
+            other => panic!("expected ParamRamp, got {other:?}"),
+        }
+
+        // 2. PerSample + AUv3 multi-block ramp (no start_value):
+        // Block 1 [0..512): start=256, dur=512, target=1.0 -> ramps 0.0..0.5 over 256 frames
+        // Block 2a (empty input, real AUv3 host): retained ramp finishes 0.5..1.0 over 256 frames
+        list.clear();
+        let auv3_b1 = [AuParamEventV2 {
+            start_offset: 256,
+            duration_frames: 512,
+            param_id: 0,
+            flags: 0,
+            start_value: 0.0,
+            end_value: 1.0,
+        }];
+        let (s1, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &auv3_b1,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s1, AU_PROCESS_OK);
+        assert_eq!(active_ramps.len(), 1);
+        match list.get(0).unwrap().body {
+            EventBody::ParamRamp {
+                start, end, len, ..
+            } => {
+                assert_eq!(list.get(0).unwrap().sample_offset, 256);
+                assert!((start - 0.0).abs() < 1e-6);
+                assert!((end - 0.5).abs() < 1e-6);
+                assert_eq!(len, 256);
+                params.set_plain(0, end);
+            }
+            other => panic!("expected ParamRamp, got {other:?}"),
+        }
+        // Real AUv3 host delivers empty `input` in Block 2: retained ramp finishes cleanly.
+        let mut active_ramps_empty = active_ramps.clone();
+        list.clear();
+        let (s2_empty, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &[],
+            512,
+            &mut active_ramps_empty,
+            &mut tracker,
+        );
+        assert_eq!(s2_empty, AU_PROCESS_OK);
+        assert!(active_ramps_empty.is_empty());
+        assert_eq!(list.len(), 1);
+        match list.get(0).unwrap().body {
+            EventBody::ParamRamp {
+                start, end, len, ..
+            } => {
+                assert_eq!(list.get(0).unwrap().sample_offset, 0);
+                assert!((start - 0.5).abs() < 1e-6);
+                assert!((end - 1.0).abs() < 1e-6);
+                assert_eq!(len, 256);
+            }
+            other => panic!("expected ParamRamp, got {other:?}"),
+        }
+        // A host repeating the original ramp still starts from the retained
+        // interpolated value even if the store has since changed.
+        params.set_plain(0, 0.75);
+        list.clear();
+        let auv3_b2 = [AuParamEventV2 {
+            start_offset: -256,
+            duration_frames: 512,
+            param_id: 0,
+            flags: 0,
+            start_value: 0.0,
+            end_value: 1.0,
+        }];
+        let (s2, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &auv3_b2,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s2, AU_PROCESS_OK);
+        assert!(active_ramps.is_empty());
+        assert_eq!(list.len(), 1);
+        match list.get(0).unwrap().body {
+            EventBody::ParamRamp {
+                start, end, len, ..
+            } => {
+                assert_eq!(list.get(0).unwrap().sample_offset, 0);
+                assert!((start - 0.5).abs() < 1e-6);
+                assert!((end - 1.0).abs() < 1e-6);
+                assert_eq!(len, 256);
+            }
+            other => panic!("expected ParamRamp, got {other:?}"),
+        }
+
+        // 3. BlockSplit samples chunk starts and emits the terminal value at 512.
+        list.clear();
+        let full_ramp = [AuParamEventV2 {
+            start_offset: 0,
+            duration_frames: 512,
+            param_id: 0,
+            flags: AU_PARAM_EVENT_HAS_START_VALUE,
+            start_value: 0.0,
+            end_value: 1.0,
+        }];
+        let (s3, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::BlockSplit { min: 32 },
+            &full_ramp,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s3, AU_PROCESS_OK);
+        assert_eq!(list.len(), 17);
+        for (index, event) in (0..=16_u32).zip(list.iter()) {
+            assert_eq!(event.sample_offset, index * 32);
+            assert!(matches!(event.body, EventBody::ParamChange { value, .. }
+                    if (value - f64::from(index) / 16.0).abs() < 1e-6));
+        }
+
+        // The last slot carries the terminal, even if a later ramp starts
+        // exactly at the next slice and must not cancel this continuation.
+        let mut last_slot = EventList::with_capacity(1);
+        let boundary = [
+            AuParamEventV2 {
+                duration_frames: 1024,
+                flags: 0,
+                ..full_ramp[0]
+            },
+            AuParamEventV2 {
+                start_offset: 512,
+                ..full_ramp[0]
+            },
+        ];
+        params.set_plain(0, 0.0);
+        let (status, _) = push_param_events_v2(
+            &mut last_slot,
+            params.as_ref(),
+            Automation::BlockSplit { min: 32 },
+            &boundary,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(status, AU_PROCESS_OK);
+        assert_eq!(active_ramps.len(), 1);
+        assert_eq!(active_ramps[0].remaining_frames, 512);
+        let terminal = last_slot.get(0).unwrap();
+        assert_eq!(terminal.sample_offset, 512);
+        assert!(
+            matches!(terminal.body, EventBody::ParamChange { value, .. } if (value - 0.5).abs() < 1e-6)
+        );
+        active_ramps.clear();
+
+        // 4. Future ramp is ignored; past-ended ramp snaps to target at offset 0
+        list.clear();
+        let edge_ramps = [
+            AuParamEventV2 {
+                start_offset: 600,
+                duration_frames: 100,
+                param_id: 0,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 0.9,
+            },
+            AuParamEventV2 {
+                start_offset: -200,
+                duration_frames: 100,
+                param_id: 0,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 0.8,
+            },
+        ];
+        let (s4, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &edge_ramps,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s4, AU_PROCESS_OK);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.get(0).unwrap().sample_offset, 0);
+        match list.get(0).unwrap().body {
+            EventBody::ParamChange { value, .. } => assert!((value - 0.8).abs() < 1e-6),
+            other => panic!("expected ParamChange, got {other:?}"),
+        }
+
+        // 5. Mid-ramp replacement at frame 256 derives exact midpoint 0.5 (not end 1.0)
+        params.set_plain(0, 0.0);
+        list.clear();
+        active_ramps.clear();
+        let mid_replace = [
+            AuParamEventV2 {
+                start_offset: 0,
+                duration_frames: 512,
+                param_id: 0,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 1.0,
+            },
+            AuParamEventV2 {
+                start_offset: 256,
+                duration_frames: 256,
+                param_id: 0,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 0.0,
+            },
+        ];
+        let (s5, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &mid_replace,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s5, AU_PROCESS_OK);
+        assert_eq!(list.len(), 2);
+        match list.get(0).unwrap().body {
+            EventBody::ParamRamp {
+                start, end, len, ..
+            } => {
+                assert_eq!(list.get(0).unwrap().sample_offset, 0);
+                assert!((start - 0.0).abs() < 1e-6);
+                assert!(
+                    (end - 0.5).abs() < 1e-6,
+                    "preceding ramp must end at replacement midpoint 0.5, got {end}"
+                );
+                assert_eq!(
+                    len, 256,
+                    "preceding ramp must truncate at replacement frame"
+                );
+            }
+            other => panic!("expected truncated ParamRamp, got {other:?}"),
+        }
+        match list.get(1).unwrap().body {
+            EventBody::ParamRamp {
+                start, end, len, ..
+            } => {
+                assert_eq!(list.get(1).unwrap().sample_offset, 256);
+                assert!(
+                    (start - 0.5).abs() < 1e-6,
+                    "mid-ramp start must be 0.5, got {start}"
+                );
+                assert!((end - 0.0).abs() < 1e-6);
+                assert_eq!(len, 256);
+            }
+            other => panic!("expected ParamRamp, got {other:?}"),
+        }
+
+        // Both explicit ramps start before the slice. Only the newer ramp's
+        // remaining 16 frames should be audible.
+        list.clear();
+        let overlapping = [
+            AuParamEventV2 {
+                start_offset: -64,
+                duration_frames: 512,
+                ..full_ramp[0]
+            },
+            AuParamEventV2 {
+                start_offset: -16,
+                duration_frames: 32,
+                end_value: 0.25,
+                ..full_ramp[0]
+            },
+        ];
+        let (status, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::BlockSplit { min: 32 },
+            &overlapping,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(status, AU_PROCESS_OK);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.get(0).unwrap().sample_offset, 0);
+        assert_eq!(list.get(1).unwrap().sample_offset, 16);
+        assert!(
+            matches!(list.get(0).unwrap().body, EventBody::ParamChange { value, .. } if (value - 0.125).abs() < 1e-6)
+        );
+        assert!(
+            matches!(list.get(1).unwrap().body, EventBody::ParamChange { value, .. } if (value - 0.25).abs() < 1e-6)
+        );
+
+        // 6. Tracker supports >64 distinct parameters without truncating
+        let mut big_list = EventList::with_capacity(256);
+        let mut many_events = Vec::with_capacity(81);
+        for id in 0..80_u32 {
+            many_events.push(AuParamEventV2 {
+                start_offset: 0,
+                duration_frames: 0,
+                param_id: id,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 0.75,
+            });
+        }
+        many_events.push(AuParamEventV2 {
+            start_offset: 16,
+            duration_frames: 64,
+            param_id: 79,
+            flags: 0,
+            start_value: 0.0,
+            end_value: 1.0,
+        });
+        let (s6, _) = push_param_events_v2(
+            &mut big_list,
+            params.as_ref(),
+            Automation::PerSample,
+            &many_events,
+            512,
+            &mut active_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s6, AU_PROCESS_OK);
+        match big_list.get(80).unwrap().body {
+            EventBody::ParamRamp {
+                id,
+                start,
+                end,
+                len,
+            } => {
+                assert_eq!(id, 79);
+                assert!((start - 0.75).abs() < 1e-6);
+                assert!((end - 1.0).abs() < 1e-6);
+                assert_eq!(len, 64);
+            }
+            other => panic!("expected ParamRamp, got {other:?}"),
+        }
+
+        // 7. Retained active_ramps overflow reports AU_PROCESS_QUEUE_FULL instead of dropping
+        let mut tiny_ramps = Vec::with_capacity(1);
+        list.clear();
+        let two_continuing = [
+            AuParamEventV2 {
+                start_offset: 256,
+                duration_frames: 512,
+                param_id: 0,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 1.0,
+            },
+            AuParamEventV2 {
+                start_offset: 256,
+                duration_frames: 512,
+                param_id: 1,
+                flags: 0,
+                start_value: 0.0,
+                end_value: 1.0,
+            },
+        ];
+        let (s7, _) = push_param_events_v2(
+            &mut list,
+            params.as_ref(),
+            Automation::PerSample,
+            &two_continuing,
+            512,
+            &mut tiny_ramps,
+            &mut tracker,
+        );
+        assert_eq!(s7, crate::ffi::AU_PROCESS_QUEUE_FULL);
+    }
+
+    #[test]
+    fn catalog_growth_preserves_independent_feedback_sequences() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use moose_params::{ParamCatalog, Params};
+        type P = LargePlugin<16>;
+        // SAFETY: `ctx` is a fresh instance (null sink is allowed) used only on this thread until
+        // `cb_destroy`; `inst` is not used after that call.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(std::ptr::null());
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let original = inst.params_arc.param_catalog()[0];
+            let catalog = ParamCatalog::new(vec![
+                original,
+                moose_params::ParamInfo {
+                    id: 10_001,
+                    ..original
+                },
+                moose_params::ParamInfo {
+                    id: 10_002,
+                    ..original
+                },
+            ]);
+            inst.edit_param(original.id, || ());
+            let first = inst.param_edit_seq(original.id);
+            inst.param_edit_seqs.extend_catalog(&catalog);
+            inst.edit_param(10_001, || ());
+            assert_eq!(inst.param_edit_seq(original.id), first);
+            assert!(inst.param_edit_seq(10_001) > first);
+            assert_eq!(inst.param_edit_seq(10_002), 0);
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn v13_feedback_epoch_skips_stale_and_allows_reentrant_siblings() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy, cb_param_set_value};
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use std::sync::Mutex;
+
+        type P = LargePlugin<16>;
+
+        #[derive(Default)]
+        struct ReentrantHost {
+            intervening_edit: std::cell::Cell<bool>,
+            ctx: Mutex<usize>,
+            received: Mutex<Vec<(u32, f32)>>,
+        }
+
+        unsafe extern "C" fn on_set(ud: *mut std::ffi::c_void, id: u32, val: f32) {
+            // SAFETY: `ud` is the boxed `ReentrantHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<ReentrantHost>() };
+            h.received.lock().unwrap().push((id, val));
+            // Simulate AUv2 AudioUnitSetParameter synchronously calling back
+            // into cb_param_set_value during feedback drain.
+            let ctx = *h.ctx.lock().unwrap() as *mut std::ffi::c_void;
+            if h.intervening_edit.replace(false) {
+                // SAFETY: `ctx` is the live instance whose drain is invoking this callback;
+                // `cb_param_set_value` is a re-entrant main-thread call the shim allows.
+                unsafe { cb_param_set_value::<P>(ctx, id, 0.875) };
+            }
+            // SAFETY: Same live, re-entrant `ctx` as the call above.
+            unsafe { cb_param_set_value::<P>(ctx, id, f64::from(val)) };
+        }
+
+        let host = Box::new(ReentrantHost::default());
+        let sink = MooseAuHostSink {
+            user_data: std::ptr::from_ref(&*host)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            set_param: Some(on_set),
+            ..MooseAuHostSink::default()
+        };
+
+        // SAFETY: `sink` and `host` outlive `ctx`, which is used only on this thread until
+        // `cb_destroy`; `inst` and the audio guard are dropped before that call.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            *host.ctx.lock().unwrap() = ctx as usize;
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let main = moose_core::thread::MainThread::assume();
+
+            // Two sibling feedback entries from the same render block share a block_seq:
+            // re-entrant `cb_param_set_value` during the first must NOT cancel the second.
+            let ep0 = crate::instance::FeedbackEpoch {
+                edits: inst.current_edit_seq(),
+                automation: inst.current_edit_seq(),
+            };
+            assert!(inst.param_out_queue.push((0, 0.25, ep0)).is_ok());
+            assert!(inst.param_out_queue.push((0, 0.40, ep0)).is_ok());
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(*host.received.lock().unwrap(), vec![(0, 0.25), (0, 0.40)]);
+
+            // Editing an unrelated param ID (233) must NOT cancel feedback for param ID 0
+            // (collision-free per-ID sequence tracking).
+            host.received.lock().unwrap().clear();
+            let ep_unrelated = crate::instance::FeedbackEpoch {
+                edits: inst.current_edit_seq(),
+                automation: inst.current_edit_seq(),
+            };
+            assert!(inst.param_out_queue.push((0, 0.35, ep_unrelated)).is_ok());
+            cb_param_set_value::<P>(ctx, 233, 0.5);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(*host.received.lock().unwrap(), vec![(0, 0.35)]);
+
+            // The drain has already checked the sequence when the sink reenters.
+            host.intervening_edit.set(true);
+            assert!(inst.param_out_queue.push((0, 0.20, ep_unrelated)).is_ok());
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert!((crate::callbacks::cb_param_get_value::<P>(ctx, 0) - 0.875).abs() < 1e-6);
+
+            // Now a newer host write to the SAME param ID 0 bumps its sequence BEFORE drain:
+            // stale feedback must be skipped.
+            host.received.lock().unwrap().clear();
+            let stale_ep = crate::instance::FeedbackEpoch {
+                edits: inst.current_edit_seq(),
+                automation: inst.current_edit_seq(),
+            };
+            assert!(inst.param_out_queue.push((0, 0.10, stale_ep)).is_ok());
+            cb_param_set_value::<P>(ctx, 0, 0.90);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert!(
+                host.received.lock().unwrap().is_empty(),
+                "stale feedback must not overwrite a newer host edit"
+            );
+
+            // And a host edit to param 0 that happens DURING process (after the edit cutoff
+            // was captured) must be skipped by `cb_commit_output_params` without clobbering `params_arc`.
+            let block_seq = inst.current_edit_seq();
+            cb_param_set_value::<P>(ctx, 0, 0.88);
+            {
+                let mut audio = inst.audio.enter();
+                audio.feedback_epoch.edits = block_seq;
+                audio.output_events.clear();
+                audio
+                    .output_events
+                    .push(Event::new(0, EventBody::ParamChange { id: 0, value: 0.12 }));
+            }
+            assert_eq!(
+                crate::output_events::cb_commit_output_params::<P>(ctx),
+                crate::ffi::AU_OUTPUT_END
+            );
+            assert!((crate::callbacks::cb_param_get_value::<P>(ctx, 0) - 0.88).abs() < 1e-6);
+
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn feedback_publication_yields_to_an_in_flight_edit() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy, cb_param_get_value};
+        use crate::instance::{AuInstance, FeedbackEpoch};
+        use crate::large_state_fixture::LargePlugin;
+        use moose_params::Params;
+
+        type P = LargePlugin<16>;
+        // SAFETY: `ctx` is a fresh instance used only on this thread until `cb_destroy`; `inst` is
+        // not used after that call.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(std::ptr::null());
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let epoch = FeedbackEpoch::default();
+            inst.edit_param(0, || {
+                inst.params_arc.set_plain(0, 0.875);
+                // The edit's sequence has not advanced yet. Holding the
+                // write reservation alone must stop concurrent publication.
+                assert!(!inst.publish_feedback(0, epoch, || inst.params_arc.set_plain(0, 0.25)));
+                assert!(!inst.feedback_is_current(0, epoch));
+            });
+            assert!(!inst.publish_feedback(0, epoch, || inst.params_arc.set_plain(0, 0.25)));
+            assert!((cb_param_get_value::<P>(ctx, 0) - 0.875).abs() < 1e-6);
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn accepted_automation_does_not_hide_an_edit_during_staging() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::instance::{AuInstance, FeedbackEpoch};
+        use crate::large_state_fixture::LargePlugin;
+
+        type P = LargePlugin<16>;
+        // SAFETY: `ctx` is a fresh instance used only on this thread until `cb_destroy`; `inst` is
+        // not used after that call.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(std::ptr::null());
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let edits = inst.current_edit_seq();
+            inst.accept_automation(0);
+            let epoch = FeedbackEpoch {
+                edits,
+                automation: inst.current_edit_seq(),
+            };
+            assert!(inst.publish_feedback(0, epoch, || ()));
+            // The same accepted automation must invalidate older queued feedback.
+            assert!(!inst.feedback_is_current(0, FeedbackEpoch::default()));
+            assert!(inst.feedback_is_current(0, epoch));
+
+            // An asynchronous edit lands after staging read the old value.
+            inst.edit_param(0, || ());
+            inst.accept_automation(0);
+            let epoch = FeedbackEpoch {
+                edits,
+                automation: inst.current_edit_seq(),
+            };
+            assert!(!inst.publish_feedback(0, epoch, || panic!("stale feedback published")));
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn v13_truncated_host_sink_copies_only_complete_fields() {
+        use crate::ffi::MooseAuHostSink;
+        use crate::host_drain::HostSink;
+
+        unsafe extern "C" fn dummy_set(_ud: *mut std::ffi::c_void, _id: u32, _v: f32) {}
+
+        // Declare a size that ends halfway through `set_param`: `set_param` must NOT be copied.
+        let truncated_size = std::mem::offset_of!(MooseAuHostSink, set_param) + 4;
+        #[allow(clippy::cast_possible_truncation)]
+        let raw = MooseAuHostSink {
+            size: truncated_size as u32,
+            set_param: Some(dummy_set),
+            ..MooseAuHostSink::default()
+        };
+        // SAFETY: `raw` is a live local `MooseAuHostSink`; `from_raw` copies only the fields its
+        // `size` covers.
+        let sink = unsafe { HostSink::from_raw(&raw const raw) };
+        assert!(!sink.has_set_param());
+
+        // Full size copies `set_param` normally.
+        let full = MooseAuHostSink {
+            set_param: Some(dummy_set),
+            ..MooseAuHostSink::default()
+        };
+        // SAFETY: `full` is a live local `MooseAuHostSink` with the full default `size`.
+        let sink_full = unsafe { HostSink::from_raw(&raw const full) };
+        assert!(sink_full.has_set_param());
+    }
+
+    #[test]
+    fn mark_dirty_and_audio_ports_reach_the_host_sink() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use moose_core::host_queue::HostSignal;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type P = LargePlugin<16>;
+
+        #[derive(Default)]
+        struct Counts {
+            state: AtomicUsize,
+            ports: AtomicUsize,
+        }
+        unsafe extern "C" fn on_state(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `Counts` registered as `user_data`; it outlives every sink
+            // copy.
+            unsafe { &*ud.cast::<Counts>() }
+                .state
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_ports(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `Counts` registered as `user_data`; it outlives every sink
+            // copy.
+            unsafe { &*ud.cast::<Counts>() }
+                .ports
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let counts = Box::new(Counts::default());
+        let sink = MooseAuHostSink {
+            user_data: std::ptr::from_ref(&*counts)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            state_changed: Some(on_state),
+            audio_ports_changed: Some(on_ports),
+            ..MooseAuHostSink::default()
+        };
+
+        // A v13 shim's sink ends at `request_resize`: the new fields stay unset.
+        let v13_size = std::mem::offset_of!(MooseAuHostSink, state_changed);
+        #[allow(clippy::cast_possible_truncation)]
+        let v13 = MooseAuHostSink {
+            size: v13_size as u32,
+            ..sink
+        };
+        // SAFETY: `v13` is a live local sink whose `size` deliberately stops before
+        // `state_changed`.
+        let v13_sink = unsafe { crate::host_drain::HostSink::from_raw(&raw const v13) };
+        // SAFETY: `v13_sink` has no `state_changed` entry, so the call is a no-op; `user_data` is
+        // live regardless.
+        unsafe { v13_sink.state_changed() };
+        // SAFETY: `v13_sink` has no `audio_ports_changed` entry, so the call is a no-op.
+        unsafe { v13_sink.audio_ports_changed() };
+        assert_eq!(counts.state.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.ports.load(Ordering::Relaxed), 0);
+
+        // SAFETY: `sink` and `counts` outlive `ctx`, which is used only on this thread until
+        // `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let main = moose_core::thread::MainThread::assume();
+            inst.host_queue
+                .signal(HostSignal::MARK_DIRTY | HostSignal::AUDIO_PORTS);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(counts.state.load(Ordering::Relaxed), 1);
+            assert_eq!(counts.ports.load(Ordering::Relaxed), 1);
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn combined_presentation_and_rescan_with_live_catalog_swap() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy, cb_reset, cb_set_active};
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use moose_core::host_queue::HostSignal;
+        use moose_params::Params;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type P = LargePlugin<16>;
+
+        #[derive(Default)]
+        struct NotifCounts {
+            values: AtomicUsize,
+            pres: AtomicUsize,
+        }
+        unsafe extern "C" fn on_values(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `NotifCounts` registered as `user_data`; it outlives the
+            // instance.
+            unsafe { &*ud.cast::<NotifCounts>() }
+                .values
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_pres(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `NotifCounts` registered as `user_data`; it outlives the
+            // instance.
+            unsafe { &*ud.cast::<NotifCounts>() }
+                .pres
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let counts = Box::new(NotifCounts::default());
+        let sink = MooseAuHostSink {
+            user_data: std::ptr::from_ref(&*counts)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            param_values_changed: Some(on_values),
+            param_presentation_changed: Some(on_pres),
+            ..MooseAuHostSink::default()
+        };
+
+        // SAFETY: `sink` and `counts` outlive `ctx`, used only on this thread until `cb_destroy`.
+        // The process call passes null event pointers with zero lengths and zero channels, which
+        // `cb_process_impl` accepts.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let main = moose_core::thread::MainThread::assume();
+
+            cb_reset::<P>(ctx, 48_000.0, 32);
+            cb_set_active::<P>(ctx, 1);
+            // Keep only the audio reference to this generation so reclaim
+            // can be distinguished from the render-time swap.
+            let retired = inst.params_arc.param_catalog();
+            let old = std::sync::Arc::downgrade(&retired);
+            inst.audio.enter().catalog = retired;
+            let replacement = inst.params_arc.param_catalog();
+            let replacement_ptr = std::sync::Arc::as_ptr(&replacement);
+            inst.render_catalog.publish(replacement);
+            assert_ne!(
+                std::sync::Arc::as_ptr(&inst.audio.enter().catalog),
+                replacement_ptr
+            );
+            let status = crate::callbacks::cb_process_native_v13::<P>(
+                ctx,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                32,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_eq!(status, crate::ffi::AU_PROCESS_OK);
+            assert_eq!(
+                std::sync::Arc::as_ptr(&inst.audio.enter().catalog),
+                replacement_ptr
+            );
+            assert!(
+                old.upgrade().is_some(),
+                "render retains the retired Arc for control"
+            );
+
+            // Combined PRESENTATION + PARAM_RESCAN must still deliver PARAM_RESCAN
+            // even when presentation didn't change, and vice versa.
+            inst.host_queue
+                .signal(HostSignal::PRESENTATION | HostSignal::PARAM_RESCAN);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(counts.values.load(Ordering::Relaxed), 1);
+            assert!(
+                old.upgrade().is_none(),
+                "control reclaims the render catalog"
+            );
+
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn v13_reentrant_destroy_inside_host_drain_does_not_deadlock() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::ffi::MooseAuHostSink;
+        use crate::host_drain::run_host_drain;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        type P = LargePlugin<16>;
+
+        #[derive(Default)]
+        struct ReentrantTeardownHost {
+            ctx: AtomicUsize,
+            latency_hits: AtomicUsize,
+            tail_hits: AtomicUsize,
+            released: AtomicBool,
+        }
+
+        unsafe extern "C" fn on_latency(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `ReentrantTeardownHost` registered as `user_data`;
+            // `release_user_data` runs before the box drops.
+            let h = unsafe { &*ud.cast::<ReentrantTeardownHost>() };
+            h.latency_hits.fetch_add(1, Ordering::Relaxed);
+            // Simulate a host dropping its last AU reference inside KVO ->
+            // synchronous `deinit` -> `cb_destroy` on the same main queue.
+            let ctx = h.ctx.load(Ordering::Acquire) as *mut std::ffi::c_void;
+            // SAFETY: `ctx` is live: this notification runs inside `run_host_drain`'s `with_open`,
+            // so `cb_destroy` defers finalization until the drain exits.
+            unsafe { cb_destroy::<P>(ctx) };
+        }
+        unsafe extern "C" fn on_tail(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `ReentrantTeardownHost` registered as `user_data`.
+            unsafe { &*ud.cast::<ReentrantTeardownHost>() }
+                .tail_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_release(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `ReentrantTeardownHost`, still alive when the deferred
+            // destroy releases it.
+            unsafe { &*ud.cast::<ReentrantTeardownHost>() }
+                .released
+                .store(true, Ordering::Release);
+        }
+
+        let host = Box::new(ReentrantTeardownHost::default());
+        let sink = MooseAuHostSink {
+            user_data: std::ptr::from_ref(&*host)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            release_user_data: Some(on_release),
+            latency_changed: Some(on_latency),
+            tail_changed: Some(on_tail),
+            ..MooseAuHostSink::default()
+        };
+
+        // SAFETY: `sink` and `host` outlive `ctx`; the instance is only read before
+        // `run_host_drain`, which is the test's single (main-thread) drain and the place the
+        // re-entrant destroy happens.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            assert!(!ctx.is_null());
+            host.ctx.store(ctx as usize, Ordering::Release);
+            let queue = Arc::clone(&(*ctx.cast::<AuInstance<P>>()).host_queue);
+            (*ctx.cast::<AuInstance<P>>())
+                .delay
+                .observe_and_signal(128, 2048, &queue);
+
+            run_host_drain::<P>(&queue, ctx);
+        }
+        assert_eq!(host.latency_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            host.tail_hits.load(Ordering::Relaxed),
+            0,
+            "callbacks after re-entrant destroy must be skipped"
+        );
+        assert!(
+            host.released.load(Ordering::Acquire),
+            "deferred destroy must finalize and invoke release_user_data once with_open exits"
+        );
+    }
+
+    #[test]
+    fn direct_begin_can_destroy_its_instance() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::ffi::MooseAuHostSink;
+        use crate::large_state_fixture::LargePlugin;
+        use std::cell::Cell;
+        type P = LargePlugin<16>;
+        struct Host {
+            ctx: Cell<*mut std::ffi::c_void>,
+            released: Cell<bool>,
+        }
+        unsafe extern "C" fn begin(data: *mut std::ffi::c_void, _: u32) {
+            // SAFETY: `data` is `&raw mut host`, a stack local that outlives the instance.
+            let host = unsafe { &*data.cast::<Host>() };
+            // SAFETY: `host.ctx` holds the live instance; `cb_destroy` from inside `begin_edit` is
+            // the re-entrant case this test covers.
+            unsafe { cb_destroy::<P>(host.ctx.get()) };
+            assert!(!host.released.get());
+        }
+        unsafe extern "C" fn release(data: *mut std::ffi::c_void) {
+            // SAFETY: `data` is `&raw mut host`, which outlives the instance.
+            unsafe { &*data.cast::<Host>() }.released.set(true);
+        }
+        let mut host = Host {
+            ctx: Cell::default(),
+            released: Cell::default(),
+        };
+        let sink = MooseAuHostSink {
+            user_data: (&raw mut host).cast(),
+            begin_edit: Some(begin),
+            release_user_data: Some(release),
+            ..MooseAuHostSink::default()
+        };
+        // SAFETY: `sink` and `host` outlive `ctx`; the instance is destroyed re-entrantly inside
+        // `begin_edit` and not touched afterwards.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            host.ctx.set(ctx);
+            crate::gui::editor_context::<P>(ctx).begin_edit(0_u32);
+        }
+        assert!(host.released.get());
+    }
+
+    #[test]
+    fn saturated_gesture_queue_keeps_end() {
+        use crate::instance::{EditorGesture, GestureQueue};
+        let mut q = GestureQueue::default();
+        q.push(EditorGesture::BeginEdit(3));
+        q.pending.pop_front();
+        for _ in 0..300 {
+            q.push(EditorGesture::SetParam(3, 1.0));
+        }
+        q.push(EditorGesture::EndEdit(3));
+        assert_eq!(q.pending.len(), 256);
+        assert!(matches!(q.pending.back(), Some(EditorGesture::EndEdit(3))));
+    }
+
+    #[test]
+    fn v13_worker_thread_editor_gestures_queue_for_ui_thread() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::ffi::MooseAuHostSink;
+        use crate::gui::editor_context;
+        use crate::large_state_fixture::LargePlugin;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        type P = LargePlugin<16>;
+
+        struct ThreadCaptureHost {
+            calls: Mutex<Vec<(&'static str, u32, ThreadId)>>,
+        }
+
+        unsafe extern "C" fn on_begin(ud: *mut std::ffi::c_void, id: u32) {
+            // SAFETY: `ud` is the boxed `ThreadCaptureHost` registered as `user_data`; it outlives
+            // the instance.
+            unsafe { &*ud.cast::<ThreadCaptureHost>() }
+                .calls
+                .lock()
+                .unwrap()
+                .push(("begin", id, std::thread::current().id()));
+        }
+        unsafe extern "C" fn on_set(ud: *mut std::ffi::c_void, id: u32, _v: f32) {
+            // SAFETY: `ud` is the boxed `ThreadCaptureHost` registered as `user_data`; it outlives
+            // the instance.
+            unsafe { &*ud.cast::<ThreadCaptureHost>() }
+                .calls
+                .lock()
+                .unwrap()
+                .push(("set", id, std::thread::current().id()));
+        }
+        unsafe extern "C" fn on_end(ud: *mut std::ffi::c_void, id: u32) {
+            // SAFETY: `ud` is the boxed `ThreadCaptureHost` registered as `user_data`; it outlives
+            // the instance.
+            unsafe { &*ud.cast::<ThreadCaptureHost>() }
+                .calls
+                .lock()
+                .unwrap()
+                .push(("end", id, std::thread::current().id()));
+        }
+
+        let main_tid = std::thread::current().id();
+        let host = Box::new(ThreadCaptureHost {
+            calls: Mutex::new(Vec::new()),
+        });
+        let sink = MooseAuHostSink {
+            user_data: std::ptr::from_ref(&*host)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            begin_edit: Some(on_begin),
+            set_param: Some(on_set),
+            end_edit: Some(on_end),
+            ..MooseAuHostSink::default()
+        };
+
+        // SAFETY: `sink` and `host` outlive `ctx`. The worker thread is joined before the drain,
+        // and `cb_destroy` runs last on this (owner) thread.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            let ed = editor_context::<P>(ctx);
+
+            std::thread::spawn(move || {
+                ed.automate(0_u32, 0.75);
+            })
+            .join()
+            .unwrap();
+
+            assert!(
+                host.calls.lock().unwrap().is_empty(),
+                "worker thread must NOT call host_sink callbacks inline"
+            );
+
+            let main = moose_core::thread::MainThread::assume();
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            let calls = host.calls.lock().unwrap();
+            assert_eq!(
+                *calls,
+                vec![
+                    ("begin", 0, main_tid),
+                    ("set", 0, main_tid),
+                    ("end", 0, main_tid),
+                ]
+            );
+            drop(calls);
+
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn v14_lifecycle_store_sync_and_can_ramp_flag() {
+        use crate::callbacks::{
+            cb_create_with_sink, cb_destroy, cb_param_get_value, cb_set_active,
+        };
+        use crate::catalog::AuExposedParams;
+        use crate::ffi::{
+            AU_OUTPUT_EMITTED, AU_PARAM_FLAG_CAN_RAMP, AuParamInfoOut, MooseAuHostSink,
+        };
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use crate::output_events::cb_commit_output_params;
+        use moose_core::events::{Event, EventBody};
+        use moose_core::info::Automation;
+        use moose_params::Params;
+
+        type P = LargePlugin<16>;
+
+        unsafe extern "C" fn dummy_set(_ud: *mut std::ffi::c_void, _id: u32, _v: f32) {}
+
+        // SAFETY: `sink` outlives `ctx`, which is used only on this thread until `cb_destroy`; the
+        // audio guard and `inst` are not used after that call.
+        unsafe {
+            // `cb_create_with_sink` starts known-inactive, flips active, and back.
+            let sink = MooseAuHostSink {
+                set_param: Some(dummy_set),
+                ..MooseAuHostSink::default()
+            };
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            assert!(inst.is_known_inactive());
+            cb_set_active::<P>(ctx, 1);
+            assert!(!inst.is_known_inactive());
+            cb_set_active::<P>(ctx, 0);
+            assert!(inst.is_known_inactive());
+
+            // Output ParamChange commit must update `params_arc` BEFORE queuing so
+            // synchronous host `implementorValueProvider` reads see the emitted value.
+            {
+                let mut audio = inst.audio.enter();
+                audio.output_events.clear();
+                audio.output_events.push(Event::new(
+                    0,
+                    EventBody::ParamChange {
+                        id: 0,
+                        value: 0.625,
+                    },
+                ));
+            }
+            assert_eq!(cb_commit_output_params::<P>(ctx), AU_OUTPUT_EMITTED);
+            assert!((cb_param_get_value::<P>(ctx, 0) - 0.625).abs() < 1e-6);
+
+            // CAN_RAMP is advertised in PerSample mode for continuous params,
+            // and in BlockSplit mode only when the param carries ParamFlags::CHUNKED.
+            let catalog = inst.params_arc.param_catalog();
+            let first_id = catalog[0].id;
+            let first_chunked = catalog[0].flags.contains(moose_params::ParamFlags::CHUNKED);
+            let mut per_sample_info = AuParamInfoOut::default();
+            let per_sample_exposed =
+                AuExposedParams::capture(inst.params_arc.as_ref(), Automation::PerSample);
+            assert!(per_sample_exposed.fill_info(first_id, &mut per_sample_info));
+            assert_ne!(per_sample_info.flags & AU_PARAM_FLAG_CAN_RAMP, 0);
+
+            let mut block_split_info = AuParamInfoOut::default();
+            let block_split_exposed = AuExposedParams::capture(
+                inst.params_arc.as_ref(),
+                Automation::BlockSplit { min: 32 },
+            );
+            assert!(block_split_exposed.fill_info(first_id, &mut block_split_info));
+            assert_eq!(
+                (block_split_info.flags & AU_PARAM_FLAG_CAN_RAMP) != 0,
+                first_chunked,
+                "BlockSplit CAN_RAMP must match ParamFlags::CHUNKED"
+            );
+
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    /// Build a prefilled free-list mirroring the constructor.
+    fn sysex_queues() -> (SysExQueue, SysExQueue) {
+        let free = SysExQueue::new(SYSEX_INPUT_SLOTS);
+        for _ in 0..SYSEX_INPUT_SLOTS {
+            let _ = free.push(SysExInput::default());
+        }
+        (free, SysExQueue::new(SYSEX_INPUT_SLOTS))
+    }
+
+    /// The host-thread queue and the audio-thread drain round-trip every
+    /// message, in order, and recycle every buffer (no leak, no growth).
+    /// This is the handoff that replaced the direct audio-scratch mutation
+    /// that raced `cb_process`.
+    #[test]
+    fn sysex_input_handoff_delivers_and_recycles() {
+        let (free, ready) = sysex_queues();
+        let msgs: [(u32, &[u8]); 3] = [
+            (0, &[0x7e, 0x00, 0x06, 0x01]), // universal device inquiry
+            (10, &[0x43, 0x12, 0x40]),
+            (0, &[0x11]),
+        ];
+        for (off, bytes) in msgs {
+            queue_sysex_input(&free, &ready, off, bytes);
+        }
+        assert_eq!(ready.len(), 3);
+        assert_eq!(free.len(), SYSEX_INPUT_SLOTS - 3);
+
+        let mut events = EventList::with_capacity(EVENT_LIST_PREALLOC);
+        drain_sysex_input(&ready, &free, &mut events);
+
+        let sysex: Vec<&Event> = events
+            .iter()
+            .filter(|e| matches!(e.body, EventBody::SysEx { .. }))
+            .collect();
+        assert_eq!(sysex.len(), 3, "every queued message delivered");
+        for (i, (off, bytes)) in msgs.iter().enumerate() {
+            assert_eq!(sysex[i].sample_offset, *off);
+            assert_eq!(events.sysex_bytes(&sysex[i].body), *bytes);
+        }
+
+        // Buffers all recycled: total stays constant, none leaked or freed.
+        assert_eq!(ready.len(), 0);
+        assert_eq!(
+            free.len(),
+            SYSEX_INPUT_SLOTS,
+            "all buffers returned to free"
+        );
+    }
+
+    /// When the audio thread hasn't drained, the queue saturates at
+    /// `SYSEX_INPUT_SLOTS` and further messages drop rather than allocate
+    /// an unbounded backlog.
+    #[allow(clippy::cast_possible_truncation)]
+    #[test]
+    fn sysex_input_drops_when_saturated() {
+        let (free, ready) = sysex_queues();
+        for i in 0..SYSEX_INPUT_SLOTS as u32 + 5 {
+            queue_sysex_input(&free, &ready, i, &[i as u8]);
+        }
+        assert_eq!(ready.len(), SYSEX_INPUT_SLOTS, "capped at the buffer count");
+        assert_eq!(free.len(), 0, "no free buffer left, extras dropped");
+    }
+
+    /// The plugin's declared version packs into the AU component version
+    /// `(major << 16) | (minor << 8) | patch`, so a shipped update changes
+    /// the value hosts key their AU caches on.
+    #[test]
+    fn au_version_packs_semver() {
+        assert_eq!(au_version_u32("1.0.0"), 0x0001_0000);
+        assert_eq!(au_version_u32("1.2.3"), 0x0001_0203);
+        assert_eq!(au_version_u32("2.10.5"), 0x0002_0A05);
+        assert_eq!(au_version_u32("0.38.0"), 0x0000_2600);
+        // Unparseable components fall back per position (major -> 1).
+        assert_eq!(au_version_u32(""), 0x0001_0000);
+        assert_eq!(au_version_u32("1.2.3-beta"), 0x0001_0200);
+    }
+
+    #[test]
+    fn v13_200_instances_sink_lifecycle_and_release() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy};
+        use crate::ffi::MooseAuHostSink;
+        use crate::gui::editor_context;
+        use crate::large_state_fixture::LargePlugin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const N: usize = 200;
+        type P = LargePlugin<16>;
+
+        struct BulkCounters {
+            edits: AtomicUsize,
+            releases: AtomicUsize,
+        }
+
+        unsafe extern "C" fn on_set(ud: *mut std::ffi::c_void, _id: u32, _v: f32) {
+            // SAFETY: `ud` is the boxed `BulkCounters` shared by every instance; it outlives all of
+            // them.
+            unsafe { &*ud.cast::<BulkCounters>() }
+                .edits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_release(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `BulkCounters`; each instance calls `release_user_data`
+            // once while the box is alive.
+            unsafe { &*ud.cast::<BulkCounters>() }
+                .releases
+                .fetch_add(1, Ordering::AcqRel);
+        }
+
+        let counters = Box::new(BulkCounters {
+            edits: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
+        });
+        let ud = std::ptr::from_ref(&*counters)
+            .cast_mut()
+            .cast::<std::ffi::c_void>();
+        let sink = MooseAuHostSink {
+            user_data: ud,
+            release_user_data: Some(on_release),
+            set_param: Some(on_set),
+            ..MooseAuHostSink::default()
+        };
+
+        let mut ctxs = Vec::with_capacity(N);
+        // SAFETY: `sink` and `counters` outlive every `ctx`; each instance is used only on this
+        // thread and destroyed exactly once.
+        unsafe {
+            let main = moose_core::thread::MainThread::assume();
+            for _ in 0..N {
+                let ctx = cb_create_with_sink::<P>(&raw const sink);
+                assert!(!ctx.is_null());
+                let ed = editor_context::<P>(ctx);
+                ed.automate(0_u32, 0.5);
+                crate::gui::drain_host_queue::<P>(ctx, &main);
+                ctxs.push(ctx);
+            }
+            assert_eq!(counters.edits.load(Ordering::Relaxed), N);
+            assert_eq!(counters.releases.load(Ordering::Acquire), 0);
+            for ctx in ctxs {
+                cb_destroy::<P>(ctx);
+            }
+        }
+        assert_eq!(counters.releases.load(Ordering::Acquire), N);
+    }
+
+    #[test]
+    fn v13_stopped_latency_and_tail_change_notifies_independently() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy, cb_reset, cb_set_active};
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use crate::output_events::{cb_latency_samples, cb_tail_samples};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type P = LargePlugin<16>;
+
+        #[derive(Default)]
+        struct DelayHost {
+            ctx: AtomicUsize,
+            lat_calls: AtomicUsize,
+            tail_calls: AtomicUsize,
+            lat_seen: AtomicUsize,
+            tail_seen: AtomicUsize,
+        }
+
+        unsafe extern "C" fn on_lat(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `DelayHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<DelayHost>() };
+            let ctx = h.ctx.load(Ordering::Acquire) as *mut std::ffi::c_void;
+            h.lat_seen.store(
+                // SAFETY: `ctx` was stored right after creation, and this notification only fires
+                // from a drain of that live instance.
+                unsafe { cb_latency_samples::<P>(ctx) } as usize,
+                Ordering::Relaxed,
+            );
+            h.lat_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_tail(ud: *mut std::ffi::c_void) {
+            // SAFETY: `ud` is the boxed `DelayHost` registered as `user_data`; it outlives the
+            // instance.
+            let h = unsafe { &*ud.cast::<DelayHost>() };
+            let ctx = h.ctx.load(Ordering::Acquire) as *mut std::ffi::c_void;
+            h.tail_seen.store(
+                // SAFETY: `ctx` was stored right after creation, and this notification only fires
+                // from a drain of that live instance.
+                unsafe { cb_tail_samples::<P>(ctx) } as usize,
+                Ordering::Relaxed,
+            );
+            h.tail_calls.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let host = Box::new(DelayHost::default());
+        let sink = MooseAuHostSink {
+            user_data: std::ptr::from_ref(&*host)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            latency_changed: Some(on_lat),
+            tail_changed: Some(on_tail),
+            ..MooseAuHostSink::default()
+        };
+
+        // SAFETY: `sink` and `host` outlive `ctx`, which is used only on this thread until
+        // `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            assert!(!ctx.is_null());
+            host.ctx.store(ctx as usize, Ordering::Release);
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let main = moose_core::thread::MainThread::assume();
+
+            // Stopped latency-only change must NOT notify tail.
+            inst.delay.observe_and_signal(512, 0, &inst.host_queue);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(host.lat_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(host.lat_seen.load(Ordering::Relaxed), 512);
+            assert_eq!(host.tail_calls.load(Ordering::Relaxed), 0);
+
+            // Stopped tail-only change must NOT re-notify latency.
+            inst.delay.observe_and_signal(512, 2048, &inst.host_queue);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(host.lat_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(host.tail_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(host.tail_seen.load(Ordering::Relaxed), 2048);
+
+            // A render observation survives off-main deactivation and a
+            // reset that republishes both delay slots before the main drain.
+            cb_set_active::<P>(ctx, 1);
+            assert!(
+                inst.delay
+                    .observe_and_signal_no_wake(32, 2048, &inst.host_queue)
+            );
+            let ctx_address = ctx as usize;
+            std::thread::spawn(move || {
+                cb_set_active::<P>(ctx_address as *mut std::ffi::c_void, 0);
+            })
+            .join()
+            .unwrap();
+            cb_reset::<P>(ctx, 48_000.0, 64);
+            cb_set_active::<P>(ctx, 1);
+            assert_eq!(host.lat_calls.load(Ordering::Relaxed), 1);
+            crate::gui::drain_host_queue::<P>(ctx, &main);
+            assert_eq!(host.lat_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(host.tail_calls.load(Ordering::Relaxed), 1);
+
+            cb_destroy::<P>(ctx);
+        }
+    }
+
+    #[test]
+    fn v13_main_thread_hooks_connected_and_context_name_forwarded() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy, cb_set_context_name};
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::{LargeParams, LargePlugin};
+        use moose_core::buffer::AudioBuffer;
+        use moose_core::config::AudioConfig;
+        use moose_core::events::EventList;
+        use moose_core::export::PluginExport;
+        use moose_core::host_queue::HostSignal;
+        use moose_core::info::PluginInfo;
+        use moose_core::main_thread::{HostNotice, HostNotifier, MainThreadHooks, TrackInfo};
+        use moose_core::meters::MeterStore;
+        use moose_core::plugin::PluginRuntime;
+        use moose_core::process::{ProcessContext, ProcessStatus};
+        use moose_core::snapshot::SnapshotSlot;
+        use std::ffi::CString;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        static HOOK_LOG: std::sync::OnceLock<Mutex<Vec<Option<String>>>> =
+            std::sync::OnceLock::new();
+        static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+        struct HookRecorder {
+            notifier: Option<HostNotifier>,
+        }
+        impl MainThreadHooks for HookRecorder {
+            fn connect(&mut self, host: HostNotifier) {
+                CONNECTED.store(true, Ordering::Release);
+                host.notify(HostNotice::NOTE_NAMES);
+                self.notifier = Some(host);
+            }
+            fn track_info_changed(
+                &mut self,
+                _main: &moose_core::thread::MainThread,
+                info: &TrackInfo,
+            ) {
+                assert_ne!(info.name.as_deref(), Some("panic probe"), "plugin panic");
+                HOOK_LOG
+                    .get_or_init(|| Mutex::new(Vec::new()))
+                    .lock()
+                    .unwrap()
+                    .push(info.name.clone());
+            }
+        }
+
+        struct HookPlugin {
+            params: Arc<LargeParams>,
+            meters: Arc<MeterStore>,
+            snapshot: Arc<SnapshotSlot>,
+        }
+        impl PluginRuntime for HookPlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                LargePlugin::<16>::info()
+            }
+            fn reset(&mut self, _: &AudioConfig) {}
+            fn process(
+                &mut self,
+                _: &mut AudioBuffer<'_, f32>,
+                _: &EventList,
+                _: &mut ProcessContext,
+            ) -> ProcessStatus {
+                ProcessStatus::Normal
+            }
+        }
+        impl PluginExport for HookPlugin {
+            type Params = LargeParams;
+            fn create() -> Self {
+                Self {
+                    params: Arc::new(LargeParams::new()),
+                    meters: MeterStore::new(),
+                    snapshot: SnapshotSlot::new(),
+                }
+            }
+            fn params(&self) -> &LargeParams {
+                &self.params
+            }
+            fn params_arc(&self) -> Arc<LargeParams> {
+                Arc::clone(&self.params)
+            }
+            fn meter_store(&self) -> Arc<MeterStore> {
+                Arc::clone(&self.meters)
+            }
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                Arc::clone(&self.snapshot)
+            }
+            fn main_thread(&self) -> Box<dyn MainThreadHooks> {
+                Box::new(HookRecorder { notifier: None })
+            }
+        }
+
+        let sink = MooseAuHostSink::default();
+
+        HOOK_LOG
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap()
+            .clear();
+        CONNECTED.store(false, Ordering::Release);
+
+        // SAFETY: `sink` outlives `ctx`, which is used only on this thread until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<HookPlugin>(&raw const sink);
+            assert!(!ctx.is_null());
+            assert!(
+                CONNECTED.load(Ordering::Acquire),
+                "MainThreadHooks::connect must run during cb_create_with_sink"
+            );
+
+            let inst = &*ctx.cast::<AuInstance<HookPlugin>>();
+            assert!(
+                inst.host_queue.pending().contains(HostSignal::NOTE_NAMES),
+                "HostNotifier passed to connect() must target the instance's HostQueue"
+            );
+
+            let drain = || {
+                crate::host_drain::run_host_drain::<HookPlugin>(&inst.host_queue, ctx);
+            };
+            let ctx_address = ctx as usize;
+            std::thread::spawn(move || {
+                let ctx = ctx_address as *mut std::ffi::c_void;
+                let first = CString::new("Scratch").unwrap();
+                let latest = CString::new("Bass Bus").unwrap();
+                cb_set_context_name::<HookPlugin>(ctx, first.as_ptr());
+                cb_set_context_name::<HookPlugin>(ctx, latest.as_ptr());
+            })
+            .join()
+            .unwrap();
+            assert!(HOOK_LOG.get().unwrap().lock().unwrap().is_empty());
+            let main = moose_core::thread::MainThread::assume();
+            let hooks = inst.main_thread.try_borrow_mut(&main).unwrap();
+            drain();
+            assert!(HOOK_LOG.get().unwrap().lock().unwrap().is_empty());
+            drop(hooks);
+            drain();
+            cb_set_context_name::<HookPlugin>(ctx, std::ptr::null());
+            drain();
+
+            let seen = HOOK_LOG.get().unwrap().lock().unwrap().clone();
+            assert_eq!(seen, vec![Some("Bass Bus".to_string()), None]);
+
+            let probe = CString::new("panic probe").unwrap();
+            cb_set_context_name::<HookPlugin>(ctx, probe.as_ptr());
+            inst.host_queue.signal(HostSignal::NOTE_NAMES);
+            drain();
+            assert!(!inst.host_queue.pending().contains(HostSignal::NOTE_NAMES));
+
+            cb_destroy::<HookPlugin>(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+extern crate self as moose;
+#[cfg(test)]
+use moose_test_fixtures::large_state_fixture;
+#[cfg(test)]
+mod large_state_tests {
+    use super::large_state_fixture::{LargePlugin, payload};
+    use super::*;
+    type Large = LargePlugin<{ 64 * 1024 * 1024 }>;
+    #[test]
+    fn large_host_state_roundtrips_through_au_callbacks() {
+        // SAFETY: `ctx` is a fresh instance used only on this thread until `cb_destroy`.
+        // `ptr`/`len` come from `cb_state_save` (a `malloc` buffer of `len` bytes), are only read
+        // back with `len` or less, and are freed once with `cb_state_free`.
+        unsafe {
+            let ctx = cb_create_with_sink::<Large>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<Large>>();
+            *inst.params_arc.payload.lock().unwrap() = payload();
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0;
+            cb_state_save::<Large>(ctx, &raw mut ptr, &raw mut len);
+            assert!(len > 32 * 1024 * 1024);
+            inst.params_arc.payload.lock().unwrap().clear();
+            assert_eq!(cb_state_load::<Large>(ctx, ptr, len), 1);
+            assert_eq!(*inst.params_arc.payload.lock().unwrap(), payload());
+            assert_eq!(cb_state_load::<Large>(ctx, ptr, len - 1), 0);
+            cb_state_free(ptr, len);
+            cb_destroy::<Large>(ctx);
+        }
+    }
+
+    /// The resuming drain returns what `filter_map(..).nth(i)` does, in
+    /// order, out of order and past the end (finding 10).
+    #[test]
+    fn nth_matching_equals_filter_nth() {
+        let mut list = EventList::with_capacity(64);
+        for i in 0..40_u8 {
+            let body = if i % 3 == 0 {
+                EventBody::ControlChange {
+                    group: 0,
+                    channel: 0,
+                    cc: 1,
+                    value: i,
+                }
+            } else {
+                EventBody::NoteOn {
+                    group: 0,
+                    channel: 0,
+                    note: i,
+                    velocity: 100,
+                }
+            };
+            list.push(Event::new(u32::from(i), body));
+        }
+        let pick = |e: &Event| {
+            matches!(e.body, EventBody::ControlChange { .. }).then_some(e.sample_offset)
+        };
+        let expect: Vec<u32> = list.iter().filter_map(pick).collect();
+        let mut cur = NthCursor::HEAD;
+        for (i, want) in expect.iter().enumerate() {
+            assert_eq!(nth_matching(&list, i, &mut cur, pick), Some(*want));
+            assert_eq!(
+                nth_matching(&list, i, &mut cur, pick),
+                Some(*want),
+                "repeat"
+            );
+        }
+        assert_eq!(nth_matching(&list, expect.len(), &mut cur, pick), None);
+        assert_eq!(
+            nth_matching(&list, 2, &mut cur, pick),
+            Some(expect[2]),
+            "backwards"
+        );
+    }
+
+    #[test]
+    fn process_is_wait_free_and_silences_when_plugin_cell_is_contended() {
+        use crate::callbacks::{cb_create_with_sink, cb_destroy, cb_process, cb_reset};
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+
+        type P = LargePlugin<16>;
+
+        // SAFETY: `sink` outlives `ctx`. The spawned render thread's buffers are its own 16-frame
+        // stereo locals, and it is joined before `held` drops and before `cb_destroy`.
+        unsafe {
+            let sink = MooseAuHostSink::default();
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            assert!(!ctx.is_null());
+            cb_reset::<P>(ctx, 48_000.0, 64);
+
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let ctx_addr = ctx as usize;
+            let held = inst.plugin.enter();
+
+            let (out_l, out_r) = std::thread::spawn(move || {
+                let ctx = ctx_addr as *mut std::ffi::c_void;
+                let in_l = [0.5f32; 16];
+                let in_r = [0.5f32; 16];
+                let mut out_l = [1.0f32; 16];
+                let mut out_r = [1.0f32; 16];
+                let in_ptrs = [in_l.as_ptr(), in_r.as_ptr()];
+                let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+                cb_process::<P>(
+                    ctx,
+                    in_ptrs.as_ptr(),
+                    out_ptrs.as_mut_ptr(),
+                    2,
+                    2,
+                    16,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                );
+                (out_l, out_r)
+            })
+            .join()
+            .expect("AU audio thread must not park on overlap");
+
+            assert!(out_l.iter().all(|&s| s == 0.0));
+            assert!(out_r.iter().all(|&s| s == 0.0));
+
+            drop(held);
+            cb_destroy::<P>(ctx);
+        }
+    }
+}

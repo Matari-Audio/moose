@@ -1,0 +1,50 @@
+[package]
+name = "moose-loader"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hot-reloadable plugin logic for moose (native ABI, dylib loading)"
+
+[dependencies]
+moose-core = { workspace = true }
+moose-params = { workspace = true }
+# `moose-plugin` carries the `Plugin` / `PluginLogicCore` traits the
+# macro-generated wrappers reference. Always required.
+moose-plugin = { workspace = true }
+
+# Already in the workspace dep graph via image / png; pulled as an optional
+# dep for the `shell` feature so the file-fingerprint path uses the
+# SIMD-accelerated implementation (~30× faster than a hand-rolled table-free
+# CRC32) without pulling an unused dep into default builds.
+[dependencies.crc32fast]
+version = "1.5"
+optional = true
+
+[dependencies.libloading]
+version = "0.9"
+optional = true
+
+[dependencies.log]
+version = "0.4"
+optional = true
+
+[dependencies.parking_lot]
+version = "0.12"
+optional = true
+
+# Integration tests live in the sibling `moose-loader-tests` crate.
+# They need the umbrella `moose` (because `#[derive(Params)]` /
+# `#[derive(State)]` expand to `::moose::params::*` / `::moose::core::*`
+# paths), and `moose` already depends on us for the
+# `moose::plugin!` macro's HotShell wiring. Holding those tests in
+# a separate crate keeps the dev edge from forming a `moose <->
+# moose-loader` cycle in cargo metadata.
+
+[features]
+default = []
+shell = ["dep:crc32fast", "dep:libloading", "dep:log", "dep:parking_lot"]
+hot-debug = []
+
+[lints]
+workspace = true

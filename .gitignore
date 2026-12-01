@@ -1,0 +1,10 @@
+/target
+# Local checkout of https://github.com/Matari-Audio/moose-fuzz-tests
+# (CI checks it out here too; its ../crates path deps need this spot).
+/fuzz/
+crates/*/target
+crates/*/.cargo
+.DS_STORE
+.cargo/config.toml
+**/*.pyc
+**/*.swp

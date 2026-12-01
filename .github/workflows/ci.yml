@@ -1,0 +1,289 @@
+name: CI
+
+# Core workspace gate: fmt (Linux), clippy, every test (unit, integration,
+# doc, screenshot, scaffold_e2e) and the SIMD perf guard, on all three OSes.
+# Also calls the install / validate / package round-trips (cli-e2e.yml) and
+# the example rt-paranoid check (ci-rt-paranoid.yml).
+#
+# On a PR, `changes` picks the OSes from the changed paths
+# (scripts/ci/changed-oses.sh): a macOS-only change runs only the macOS
+# jobs, a docs-only change runs none. Pushes to main run every OS. `ci-ok`
+# always runs and fails if any selected job failed.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Strip debug info in CI: keeps target/ under the runners' disk/cache
+  # ceiling and cuts link time (the MSVC linker + PDBs dominated the
+  # Windows job). PanicLatch uses std::panic::Location, not DWARF.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      # JSON lists of runner labels, e.g. ["macos-15"]
+      oses: ${{ steps.pick.outputs.oses }}
+      rt_oses: ${{ steps.pick.outputs.rt_oses }}
+      gui: ${{ steps.pick.outputs.gui }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: pick
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            # HEAD is the PR merge commit: HEAD^1 is the base it merges into.
+            git diff --name-only --no-renames HEAD^1 HEAD > changed.txt
+            picked=$(scripts/ci/changed-oses.sh < changed.txt)
+            gui=false
+            while IFS= read -r p; do
+              case "$p" in
+                crates/moose-gui/* | \
+                crates/moose-gpu/* | \
+                crates/moose-morf/* | \
+                crates/moose-egui/* | \
+                crates/moose-baseview/* | \
+                crates/moose-standalone/* | \
+                examples/gain/* | \
+                scripts/gui-window-test.sh | \
+                scripts/macos-cursor-poke.swift | \
+                .github/workflows/ci.yml | \
+                Cargo.toml | \
+                Cargo.lock)
+                  gui=true
+                  break
+                  ;;
+              esac
+            done < changed.txt
+          else
+            picked="macos windows linux"
+            gui=true
+          fi
+          echo "OSes: ${picked:-none (docs only)} (gui=$gui)"
+          oses=(); rt=()
+          for o in $picked; do
+            case $o in
+              linux) oses+=(ubuntu-24.04); rt+=(ubuntu-24.04) ;;
+              macos) oses+=(macos-15) ;;
+              windows) oses+=(windows-latest); rt+=(windows-latest) ;;
+            esac
+          done
+          json() { printf '%s\n' "$@" | jq -Rnc '[inputs | select(. != "")]'; }
+          echo "oses=$(json "${oses[@]}")" >> "$GITHUB_OUTPUT"
+          echo "rt_oses=$(json "${rt[@]}")" >> "$GITHUB_OUTPUT"
+          echo "gui=$gui" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.oses != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.oses) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The image ships several Xcodes + simulator runtimes (~40 GB) this job
+      # never touches, and the debug target can peak past the free space.
+      - name: Free runner disk
+        if: runner.os == 'macOS'
+        run: |
+          avail_gb=$(df -g / | awk 'NR==2 {print $4}')
+          if [ "${avail_gb:-0}" -ge 40 ]; then
+            echo "Disk OK (${avail_gb} GiB free); skipping Xcode cleanup"
+            exit 0
+          fi
+          keep="$(xcode-select -p)"; keep="${keep%/Contents/Developer}"
+          sudo xcrun simctl runtime delete all 2>/dev/null || true
+          for x in /Applications/Xcode*.app; do
+            [ "$(readlink -f "$x")" = "$(readlink -f "$keep")" ] || sudo rm -rf "$x" &
+          done
+          wait
+          df -h /
+
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: rustfmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      # `cache-bin: false` keeps the rustup proxies out of the cache (a
+      # restored stale `rustup-init` once shadowed `cargo`). Only main saves:
+      # PRs restore main's entry, so per-PR copies don't evict it from the
+      # 10 GB repo cache. ci-rt-paranoid.yml and the gui-window job below
+      # restore this same entry via `shared-key`.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-${{ matrix.os }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Linux system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev mesa-vulkan-drivers \
+            libwayland-dev \
+            libasound2-dev libjack-jackd2-dev \
+            libfontconfig1-dev libfreetype-dev \
+            alsa-utils xvfb xauth
+          sudo tee /etc/asound.conf >/dev/null <<'EOF'
+          pcm.!default { type null }
+          ctl.!default { type null }
+          EOF
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # One test build: lib/bin/test/example targets plus doctests (the
+      # old `build --all-targets` + `test` pair compiled everything twice).
+      # Benches are the one target `cargo test` skips; only moose-simd has
+      # any, so build and smoke-run them on their own.
+      - name: test
+        # Windows runs cargo-moose's tests (scaffold_e2e: ~6 min of
+        # scaffolded cargo builds) in the parallel `cargo-moose tests
+        # (windows-latest)` job below; Linux/macOS keep them here.
+        run: cargo test --workspace ${{ runner.os == 'Windows' && '--exclude cargo-moose' || '' }}
+      - name: CLAP activation allocation checks
+        run: cargo test --locked -p moose-clap --features rt-paranoid --lib lifecycle_tests
+          -- --ignored --test-threads=1
+      - name: benches (test mode)
+        run: cargo test -p moose-simd --benches
+
+      # Ratio guard: gain_simd_fast must run >= 5x faster than the naive
+      # gain shape on the same runner (~22x locally).
+      - name: perf regression (gain vs gain-simd)
+        run: cargo test --release -p moose-simd --test gain_perf_regression -- --ignored --nocapture
+
+      # macOS runs the rt-paranoid example check here instead of in its own
+      # job (ci-rt-paranoid.yml covers Linux/Windows): macOS queue slots are
+      # the scarce resource, and this job already has the deps compiled.
+      - name: rt-paranoid (macOS)
+        if: runner.os == 'macOS'
+        run: ./scripts/ci/rt-paranoid.sh
+
+      - name: upload failing screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failing-screenshots-${{ runner.os }}
+          path: target/screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  msrv:
+    name: msrv (1.92.0)
+    needs: changes
+    if: needs.changes.outputs.oses != '[]'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.92.0
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Linux system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libasound2-dev libjack-jackd2-dev
+      - name: check workspace (MSRV 1.92.0)
+        # Library crates that promise rust-version 1.92. The MORF stack
+        # (1.98) and drag-and-drop (1.95) declare newer MSRVs, so the
+        # workspace-wide check cannot pass on 1.92 by construction.
+        run: >-
+          cargo check --lib -p moose-utils -p moose-params -p moose-simd
+          -p moose-dsp -p moose-core -p moose-plugin -p moose-derive
+          -p moose-loader -p moose-clap -p moose-vst3 -p moose-au -p moose-aax
+          -p moose-driver -p moose-test -p moose-build -p cargo-moose
+
+  cargo-moose-windows:
+    # cargo-moose's own tests on Windows, split out of `test (windows)` to
+    # run in parallel: scaffold_e2e scaffolds and builds real projects.
+    name: cargo-moose tests (windows-latest)
+    needs: changes
+    if: contains(needs.changes.outputs.oses, 'windows')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-windows-latest
+          cache-bin: false
+          save-if: false
+      - name: cargo test -p cargo-moose
+        run: cargo test -p cargo-moose
+
+  gui-window:
+    # Newest macOS on purpose: the baseview hitTest: crash was an AppKit
+    # isa-swizzling regression that only surfaced on a new OS.
+    name: gui hitTest (windowed, newest macOS)
+    needs: changes
+    if: needs.changes.outputs.gui == 'true' && contains(needs.changes.outputs.oses, 'macos')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-macos-15
+          cache-bin: false
+          save-if: false
+      - name: windowed hitTest smoke
+        run: ./scripts/gui-window-test.sh
+
+  cli-e2e:
+    name: cli
+    needs: changes
+    if: needs.changes.outputs.oses != '[]'
+    uses: ./.github/workflows/cli-e2e.yml
+    with:
+      oses: ${{ needs.changes.outputs.oses }}
+
+  rt-paranoid:
+    name: rt-paranoid
+    needs: changes
+    if: needs.changes.outputs.rt_oses != '[]'
+    uses: ./.github/workflows/ci-rt-paranoid.yml
+    with:
+      oses: ${{ needs.changes.outputs.rt_oses }}
+
+  # The one check to watch: green when every selected job passed (skipped
+  # jobs are fine), red if any failed or was cancelled.
+  ci-ok:
+    needs: [changes, test, msrv, cargo-moose-windows, gui-window, cli-e2e, rt-paranoid]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo '${{ toJSON(needs.*.result) }}'
+          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}

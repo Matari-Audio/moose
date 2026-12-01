@@ -1,0 +1,126 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/moose",
+    "crates/moose-core",
+    "crates/moose-params",
+    "crates/moose-clap",
+    "crates/moose-vst3",
+    "crates/moose-au",
+    "crates/moose-aax",
+    "crates/moose-standalone",
+    "crates/moose-driver",
+    "crates/moose-plugin",
+    "crates/moose-test",
+    "test-support",
+    "crates/moose-build",
+    "crates/moose-loader",
+    "crates/moose-loader-tests",
+    "crates/moose-loader-tests/fixtures/reload-fixture-common",
+    "crates/moose-loader-tests/fixtures/reload-fixture-keep-a",
+    "crates/moose-loader-tests/fixtures/reload-fixture-keep-b",
+    "crates/moose-loader-tests/fixtures/reload-fixture-reset",
+    "crates/moose-derive",
+    "crates/cargo-moose",
+    "crates/moose-morf",
+    "crates/moose-shim-types",
+    "crates/moose-simd",
+    "crates/moose-font",
+    "crates/moose-utils",
+    "crates/moose-dsp",
+    "crates/moose-grain",
+    "examples/moose-example-gain",
+    "examples/moose-example-gain-morf",
+    "examples/moose-example-sidechain",
+    "examples/moose-example-synth",
+    "examples/moose-example-multiport",
+]
+
+[workspace.package]
+version = "7.1.0"
+edition = "2024"
+# The Truce License: the dual Apache-2.0 / MIT permissive grant (texts
+# in LICENSE-APACHE, LICENSE-MIT) plus a permission-gated rider for
+# redistributing moose as a commercial framework or service. Full text
+# in LICENSE; the SPDX `LicenseRef-` carries it as a custom identifier
+# (the rider is not captured by `Apache-2.0 OR MIT` alone).
+license = "LicenseRef-TruceLicense-1.0"
+rust-version = "1.92"
+repository = "https://github.com/Matari-Audio/moose"
+
+# Workspace-wide lint config. Crates opt in with `lints.workspace = true`.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Every `unsafe` block and `unsafe impl` states the invariant it relies on.
+undocumented_unsafe_blocks = "deny"
+# New in clippy 1.98 (style); `as_chunks` would churn every SIMD kernel.
+chunks_exact_to_as_chunks = "allow"
+# Stack-budget guard: never materialize >64 KiB arrays or structs on the stack
+# (host secondary threads can be 512 KiB on macOS AU / 128 KiB on musl).
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+large_types_passed_by_value = "warn"
+
+# Workspace deps. Every internal `moose-*` entry pins
+# `version = "<workspace version>"` alongside `path = "..."`. The
+# version is load-bearing for `cargo publish` — cargo strips `path`
+# at publish time and embeds the registry version, so every internal
+# dep referenced by `workspace = true` from another published crate
+# must declare the registry version up front. `bump.sh` rewrites all
+# of these in one pass with a global sed on the version string.
+[workspace.dependencies]
+# `default-features = false` at the workspace so individual examples
+# can override per-format gating. The examples each
+# explicitly enable `moose/<format>` in their own `[features]` block
+# (`clap = ["…", "moose/clap"]`).
+moose = { version = "7.1.0", path = "crates/moose", default-features = false }
+moose-core = { version = "7.1.0", path = "crates/moose-core" }
+moose-params = { version = "7.1.0", path = "crates/moose-params" }
+moose-clap = { version = "7.1.0", path = "crates/moose-clap" }
+moose-vst3 = { version = "7.1.0", path = "crates/moose-vst3" }
+moose-au = { version = "7.1.0", path = "crates/moose-au" }
+moose-aax = { version = "7.1.0", path = "crates/moose-aax" }
+moose-standalone = { version = "7.1.0", path = "crates/moose-standalone" }
+moose-driver = { version = "7.1.0", path = "crates/moose-driver" }
+moose-plugin = { version = "7.1.0", path = "crates/moose-plugin" }
+moose-test = { version = "7.1.0", path = "crates/moose-test" }
+moose-test-fixtures = { path = "test-support" }
+moose-loader = { version = "7.1.0", path = "crates/moose-loader" }
+moose-derive = { version = "7.1.0", path = "crates/moose-derive" }
+moose-morf = { version = "7.1.0", path = "crates/moose-morf" }
+moose-font = { version = "7.1.0", path = "crates/moose-font" }
+moose-build = { version = "7.1.0", path = "crates/moose-build" }
+moose-dsp = { version = "7.1.0", path = "crates/moose-dsp" }
+moose-simd = { version = "7.1.0", path = "crates/moose-simd" }
+moose-shim-types = { version = "7.1.0", path = "crates/moose-shim-types" }
+moose-utils = { version = "7.1.0", path = "crates/moose-utils" }
+
+# Common third-party deps consumed by multiple workspace crates.
+# Hoisted here so version bumps are a one-line change.
+thiserror = "2"
+toml = "1"
+# Plist `<data>` payloads and the
+# `.preset` TOML `extra` field. Build-time crates only - moose-utils
+# and the runtime wrappers stay base64-free.
+base64 = "0.22"
+# The one windows-sys version for Win32 imports in workspace crates;
+# members add the `Win32_*` features they call.
+windows-sys = "0.61"
+# Test-only property/fuzz engines (dev-dependencies only; never shipped).
+bolero = "0.13"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+# Native windowing and MORF UI stack.
+baseview = { package = "moose-baseview", git = "https://github.com/Matari-Audio/MORF" }
+morf = { git = "https://github.com/Matari-Audio/MORF", features = ["gpu-quad", "cpu"] }
+morf-baseview = { git = "https://github.com/Matari-Audio/MORF" }
+
+# Custom profile for shell-mode (hot-reload) builds. `cargo moose
+# install --shell` invokes `cargo build --profile shell --features
+# ...,shell`, so the shell binary lands at `target/shell/lib<crate>.dylib`
+# — independent of `target/release/` and `target/debug/`. Inheriting
+# from "release" gives release-quality DSP perf for testing while
+# leaving the regular release / debug profiles untouched for
+# `cargo build` / `cargo build --release`.
+[profile.shell]
+inherits = "release"

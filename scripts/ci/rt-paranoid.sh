@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#
+# rt-paranoid.sh - run the rt-paranoid audio-thread allocation check on
+# every example crate that opts into it.
+#
+# Each such crate has an `rt-paranoid` feature, `moose::enable_rt_paranoid!()`
+# at its root, and at least one `assert_no_audio_alloc` test. Building the
+# crate with `--features rt-paranoid` installs the checking global
+# allocator; the `assert_no_audio_alloc` / `assert_audio_alloc` helpers
+# gate each test on the allocation count directly, so no mode needs setting.
+#
+# Only the DSP-distinct examples carry the check. The GUI-backend variants
+# (gain-egui*, gui-zoo-*) share their `process`
+# byte-for-byte with their base example, so re-checking them adds build
+# cost with no new coverage.
+
+set -euo pipefail
+
+# The moose root, whether checked out alone or inside the monorepo.
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+if command -v cargo >/dev/null 2>&1; then
+    CARGO=cargo
+elif command -v cargo.exe >/dev/null 2>&1; then
+    CARGO=cargo.exe
+else
+    echo "Error: cargo not found on PATH" >&2
+    exit 1
+fi
+
+# Collect example crates that declare the `rt-paranoid` feature.
+pkgs=()
+for manifest in examples/*/Cargo.toml; do
+    grep -qE '^rt-paranoid[[:space:]]*=' "$manifest" || continue
+    pkg="$(sed -nE 's/^name = "(.*)"/\1/p' "$manifest" | head -1)"
+    pkgs+=("$pkg")
+done
+
+if [[ ${#pkgs[@]} -eq 0 ]]; then
+    echo "::error::no example crate declares the rt-paranoid feature" >&2
+    exit 1
+fi
+
+echo "rt-paranoid: checking ${#pkgs[@]} example crates"
+
+pkg_args=()
+for pkg in "${pkgs[@]}"; do
+    pkg_args+=(-p "$pkg")
+done
+
+# The generated screenshot tests need a GPU adapter, which headless CI
+# runners lack; they check the editor, not the audio thread.
+"$CARGO" test "${pkg_args[@]}" --features rt-paranoid --lib --no-fail-fast -- --skip gui_screenshot
