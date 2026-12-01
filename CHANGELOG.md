@@ -7,9 +7,6 @@ Notable changes per release.
 
 ## 7.1.0 (2026-12-01)
 
-<!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->
-- feat: TODO
-
 - **v7.1.0 Hardening, Unified Multi-Arch SIMD & All-Atomic Core (`docs/specs/v7-hardening-and-consolidation.md`).**
   - **`moose-vst3`:** Fixed `getParamValueByString` UTF-16 OOB read (`256 -> 128`), enforced active-state `Host::contract` checks on `setupProcessing`/`setBusArrangements`, replaced all 9 blocking `audio.enter()` calls with a single per-block `try_enter()` guard + O(1) output param emission, added teardown-safe `com_teardown` + `ComLatch` + RAII `ProcessingGuard`, deleted global `INSTANCES` mutex (`Weak<Host>` + `Weak<HostWakes>`), fixed nested `group_depth`, dynamic FNV-1a-31 `LiveUnitTree`, 5.0/7.0 speaker arrangements, Retina `context_menu` scaling, `kNeedSystemTime`, `IPrefetchableSupport`, and suspended flush handling.
   - **`moose-au`:** Bounded render by allocated `outputBufferSize`/channels, enforced `kAudioUnitErr_Initialized` + `inSize`/null checks across `MaximumFramesPerSlice`/`StreamFormat`/`SampleRate`, fixed view UAF via main-thread-safe `RetainedView` (`CFRetain`/`isKindOfClass:`), replaced off-thread reset race with flag-drained reset preserving post-reset downbeat MIDI/automation, added lock-free MPSC MIDI ring with `_Alignas(64)` separation, `_Alignas(AudioBufferList)` + `notifyDepth <= 8` stack safety, lazy 260 KiB SysEx buffers, `SupportsMPE`, deterministic hashed clumps, `RenderContextObserver` (`os_workgroup_t`), `auval` spec parity, and a Linux ASan+UBSan+TSan hostile C-shim suite.
