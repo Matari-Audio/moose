@@ -14,11 +14,13 @@
 //! | `tanh_block`         | 2 ULP   |
 //! | `exp_block`          | 1 ULP   |
 //! | `ln_block`           | 2 ULP   |
-//! | `sin_cos_block`      | 2 ULP   |
+//! | `sin_cos_block`      | 2 ULP or `2^-24` absolute |
 //! | `rsqrt_block`        | 1 ULP   |
 //! | `softplus_block`     | 3 ULP   |
 //!
-//! `sin_cos_block` holds its bound for `|x| <= 6000`; inputs beyond `6400`
+//! `sin_cos_block` holds its bound for `|x| <= 6000`, whichever of the two is
+//! larger: next to a zero of sin or cos the result is tiny, so a reduction
+//! error far below `2^-24` is still many ULP. Inputs beyond `6400`
 //! are clamped there, so they stay finite but lose phase.
 //!
 //! The `*_scalar` variants call `libm` one element at a time.
