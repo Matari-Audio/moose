@@ -4,8 +4,6 @@ use crate::au_process_capacity;
 use crate::catalog::{self, AuExposedParams};
 use crate::gui::free;
 use crate::gui::malloc;
-#[cfg(target_os = "macos")]
-use crate::gui::moose_au_view_detach;
 use crate::host_drain::{self, HostSink, RenderSignals};
 use crate::instance::ActiveAuRamp;
 use crate::instance::AuAudio;
@@ -99,6 +97,35 @@ use std::sync::{Arc, Mutex, PoisonError};
 //   AURenderEvent linked list (v3).
 // ---------------------------------------------------------------------------
 
+/// FFI boundary that runs plugin or wrapper code able to leave the instance
+/// half-mutated. A null `ctx` returns `fallback`. A panic is contained,
+/// trips the instance's `PanicLatch` (render outputs silence until the next
+/// successful `reset`), and returns `fallback`. Never allocates or prints,
+/// so the render thread may use it too.
+///
+/// # Safety
+/// `ctx` is null or a live instance returned by `cb_create_with_sink`.
+pub(crate) unsafe fn latched<P: PluginExport, R>(
+    ctx: *mut std::ffi::c_void,
+    action: &str,
+    fallback: R,
+    body: impl FnOnce(&AuInstance<P>) -> R,
+) -> R {
+    if ctx.is_null() {
+        return fallback;
+    }
+    // SAFETY: Non-null, so the caller's contract makes it a live instance; only a shared
+    // reference is formed.
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+    moose_core::wrapper::run_extern_callback_latched::<P, R>(
+        &inst.panic_latch,
+        "au",
+        action,
+        || body(inst),
+    )
+    .unwrap_or(fallback)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
     sink: *const MooseAuHostSink,
@@ -118,6 +145,16 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             let mut plugin = P::create_for(InstanceContext::new(host_identity.clone()));
             plugin.init();
             let info = P::info();
+            let in_pool = if info.accepts_midi_in {
+                SYSEX_POOL_PREALLOC
+            } else {
+                0
+            };
+            let out_pool = if info.emits_midi {
+                SYSEX_POOL_PREALLOC
+            } else {
+                0
+            };
             let layouts = P::bus_layouts();
             let input_bus_count = layouts.first().map_or(0, |layout| layout.inputs.len());
             let output_bus_count = layouts.first().map_or(0, |layout| layout.outputs.len());
@@ -126,6 +163,9 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 .and_then(|layout| layout.inputs.get(1))
                 .map_or(0, |bus| bus.channels.channel_count());
             let params_arc = plugin.params_arc();
+            let snapshot_slot = plugin.snapshot_slot();
+            // One audio heartbeat serves the state queue and the snapshot slot.
+            let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot_slot));
             let wants_persist = params_arc.wants_persist_notifications();
 
             let render_signals = Arc::new(RenderSignals::default());
@@ -190,7 +230,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 params_arc,
                 exposed,
                 meter_store: plugin.meter_store(),
-                snapshot: plugin.snapshot_slot(),
+                snapshot: snapshot_slot,
                 task_spawner: plugin.task_spawner(),
                 editor_builder: plugin.editor_builder(),
                 plugin: PluginCell::new(plugin),
@@ -222,8 +262,12 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     catalog: param_infos,
                     // Preallocate enough capacity for a full AUv2 shim block
                     // (256 MIDI + 512 parameter events) plus ramp subdivisions.
-                    event_list: EventList::with_capacity(EVENT_LIST_PREALLOC.max(1024)),
-                    output_events: EventList::with_capacity(EVENT_LIST_PREALLOC),
+                    // A plugin with no MIDI/SysEx port skips the SysEx pool.
+                    event_list: EventList::with_capacity_and_pool(
+                        EVENT_LIST_PREALLOC.max(1024),
+                        in_pool,
+                    ),
+                    output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
                     ump_drain_cursor: UmpDrainCursor::HEAD,
                     midi_drain_cursor: NthCursor::HEAD,
                     sysex_drain_cursor: NthCursor::HEAD,
@@ -234,8 +278,17 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     native_output_max_absolute_offset: u32::MAX,
                     native_output_ump_time_valid: true,
                     native_output_status: AU_OUTPUT_END,
-                    sub_event_scratch: EventList::with_capacity(EVENT_LIST_PREALLOC.max(1024)),
-                    sysex_assembler: SysExAssembler::with_capacity(SYSEX_POOL_PREALLOC),
+                    sub_event_scratch: EventList::with_capacity_and_pool(
+                        EVENT_LIST_PREALLOC.max(1024),
+                        in_pool,
+                    ),
+                    // `SysEx` input only reaches a plugin that takes MIDI: the
+                    // others skip the 128 KiB reassembly buffer.
+                    sysex_assembler: SysExAssembler::with_capacity(if info.accepts_midi_in {
+                        SYSEX_POOL_PREALLOC
+                    } else {
+                        0
+                    }),
                     sample_rate: 44100.0,
                     max_block_size: 8192,
                     prepared: false,
@@ -244,11 +297,11 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 }),
                 gui: PluginCell::new(AuGui {
                     editor: None,
-                    view: 0,
+                    view: None,
                 }),
                 pending_resize: AtomicU64::new(0),
                 transport_slot: TransportSlot::new(),
-                pending_state: Arc::new(StateLoadQueue::new(1)),
+                pending_state,
                 panic_latch: moose_core::wrapper::PanicLatch::new(),
                 sysex_ready: sysex_ready_q,
                 sysex_free: sysex_free_q,
@@ -313,13 +366,10 @@ pub(crate) unsafe fn finalize_destroy<P: PluginExport>(raw: *mut AuInstance<P>) 
     // every `with_open` drain to return, so `Box::from_raw` frees memory no other thread can still
     // reach.
     unsafe {
-        #[cfg(target_os = "macos")]
-        {
-            let view = std::mem::take(&mut (*raw).gui.enter().view);
-            if view != 0 {
-                moose_au_view_detach(view as *mut std::ffi::c_void);
-            }
-        }
+        // Detach first so a host-cached container can never call back into
+        // this instance; drop our retain only after the editor (whose view
+        // lives inside the container) is gone.
+        let view = (*raw).gui.enter().take_view();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (*raw).host_queue.close();
             // Dropping `AuInstance` tears down dispatch sources, editor,
@@ -327,6 +377,8 @@ pub(crate) unsafe fn finalize_destroy<P: PluginExport>(raw: *mut AuInstance<P>) 
             // last, after every in-flight `with_open` has returned).
             drop(Box::from_raw(raw));
         }));
+        // Detached above; drop the retain only now that the editor is gone.
+        drop(view);
     }
 }
 
@@ -334,58 +386,57 @@ pub(crate) unsafe extern "C" fn cb_set_active<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
     active: u32,
 ) {
-    // SAFETY: `ctx` is null-checked and otherwise the live instance (module contract); only a
-    // shared `&AuInstance` is formed and its mutable parts go through their own cells and locks.
-    run_extern_callback_with::<P, ()>("au", "set_active", (), || unsafe {
-        if ctx.is_null() {
-            return;
-        }
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let lifecycle = inst
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if active != 0 {
-            if !inst.is_active()
-                && let Some(dispatch) = &inst.host_dispatch
-            {
-                dispatch.start_render_polling(&inst.render_signals);
+    // SAFETY: `latched` null-checks `ctx`, otherwise the live instance (module contract); its
+    // mutable parts go through their own cells and locks.
+    unsafe {
+        latched::<P, ()>(ctx, "AU set_active", (), |inst| {
+            let lifecycle = inst
+                .lifecycle_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if active != 0 {
+                if !inst.is_active()
+                    && let Some(dispatch) = &inst.host_dispatch
+                {
+                    dispatch.start_render_polling(&inst.render_signals);
+                }
+                inst.lifecycle_state
+                    .store(LIFECYCLE_ACTIVE, Ordering::Release);
+                return;
             }
+
             inst.lifecycle_state
-                .store(LIFECYCLE_ACTIVE, Ordering::Release);
-            return;
-        }
-
-        inst.lifecycle_state
-            .store(LIFECYCLE_INACTIVE, Ordering::Release);
-        {
-            let mut audio = inst.audio.enter();
-            inst.prepared_flag.store(false, Ordering::Release);
-            audio.prepared = false;
-            audio.active_ramps.clear();
-            audio.active_ramps_scratch.clear();
-            inst.render_catalog.reclaim();
-            inst.render_catalog.install(&mut audio.catalog);
-            inst.render_catalog.reclaim();
-            let mut plugin = enter_plugin(&inst.plugin);
-            inst.pending_state.mark_audio_inactive();
-            inst.snapshot.mark_audio_inactive();
-            if apply_queued_state(&mut *plugin, &inst.pending_state).is_some() {
-                plugin.republish_snapshot();
+                .store(LIFECYCLE_INACTIVE, Ordering::Release);
+            {
+                let mut audio = inst.audio.enter();
+                inst.prepared_flag.store(false, Ordering::Release);
+                audio.prepared = false;
+                audio.active_ramps.clear();
+                audio.active_ramps_scratch.clear();
+                inst.render_catalog.reclaim();
+                inst.render_catalog.install(&mut audio.catalog);
+                inst.render_catalog.reclaim();
+                let mut plugin = enter_plugin(&inst.plugin);
+                inst.pending_state.mark_audio_inactive();
+                inst.snapshot.mark_audio_inactive();
+                if apply_queued_state(&mut *plugin, &inst.pending_state).is_some() {
+                    plugin.republish_snapshot();
+                }
+                inst.pending_state.rollback_failed(&*inst.params_arc);
             }
-        }
-        if let Some(dispatch) = &inst.host_dispatch {
-            dispatch.stop_render_polling();
-        }
-        drop(lifecycle);
+            if let Some(dispatch) = &inst.host_dispatch {
+                dispatch.stop_render_polling();
+            }
+            drop(lifecycle);
 
-        if inst.is_ui_thread() {
-            let queue = Arc::clone(&inst.host_queue);
-            host_drain::run_host_drain::<P>(&queue, ctx);
-        } else if let Some(dispatch) = &inst.host_dispatch {
-            dispatch.trigger_now();
-        }
-    });
+            if inst.is_ui_thread() {
+                let queue = Arc::clone(&inst.host_queue);
+                host_drain::run_host_drain::<P>(&queue, ctx);
+            } else if let Some(dispatch) = &inst.host_dispatch {
+                dispatch.trigger_now();
+            }
+        });
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_set_context_name<P: PluginExport>(
@@ -484,97 +535,99 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
     // SAFETY: The shim calls `reset` only with a live context (`au_v2_shim.c` checks `rustCtx`
     // first); mutable state is reached through `audio`/`plugin` cells, with `try_enter` on the
     // render thread.
-    run_extern_callback_with::<P, ()>("au", "reset", (), || unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        // Clamp host-supplied max_frames to a sane minimum.
-        let max_frames = (max_frames as usize).max(1024);
-        let mode_raw = inst.render_mode.load(Ordering::Relaxed);
-        let mode = ProcessMode::from_u8(mode_raw);
+    unsafe {
+        latched::<P, ()>(ctx, "AU reset", (), |inst| {
+            // Clamp host-supplied max_frames to a sane minimum.
+            let max_frames = (max_frames as usize).max(1024);
+            let mode_raw = inst.render_mode.load(Ordering::Relaxed);
+            let mode = ProcessMode::from_u8(mode_raw);
 
-        // The shim calls this from both `AudioUnitInitialize` (main thread)
-        // and `AudioUnitReset`, which hosts may send from the render thread.
-        // Detect a same-config reset atomically before entering any cell so a
-        // render-thread `AudioUnitReset` never blocks even under host overlap.
-        let likely_same_config = inst.prepared_flag.load(Ordering::Acquire)
-            && inst.prepared_rate_bits.load(Ordering::Relaxed) == sample_rate.to_bits()
-            && inst.prepared_max_frames.load(Ordering::Relaxed) == max_frames
-            && inst.prepared_mode.load(Ordering::Relaxed) == mode_raw;
-        let mut audio = if likely_same_config {
-            let Some(guard) = inst.audio.try_enter() else {
-                return;
+            // The shim calls this from both `AudioUnitInitialize` (main thread)
+            // and `AudioUnitReset`, which hosts may send from the render thread.
+            // Detect a same-config reset atomically before entering any cell so a
+            // render-thread `AudioUnitReset` never blocks even under host overlap.
+            let likely_same_config = inst.prepared_flag.load(Ordering::Acquire)
+                && inst.prepared_rate_bits.load(Ordering::Relaxed) == sample_rate.to_bits()
+                && inst.prepared_max_frames.load(Ordering::Relaxed) == max_frames
+                && inst.prepared_mode.load(Ordering::Relaxed) == mode_raw;
+            let mut audio = if likely_same_config {
+                let Some(guard) = inst.audio.try_enter() else {
+                    return;
+                };
+                guard
+            } else {
+                inst.audio.enter()
             };
-            guard
-        } else {
-            inst.audio.enter()
-        };
 
-        audio.active_ramps.clear();
-        audio.active_ramps_scratch.clear();
+            audio.active_ramps.clear();
+            audio.active_ramps_scratch.clear();
 
-        #[allow(clippy::float_cmp, reason = "same host value, not arithmetic")]
-        let same_config = audio.prepared
-            && audio.sample_rate == sample_rate
-            && audio.max_block_size == max_frames
-            && audio.prepared_mode == mode_raw;
-        if same_config {
-            let Some(mut plugin) = inst.plugin.try_enter() else {
+            #[allow(clippy::float_cmp, reason = "same host value, not arithmetic")]
+            let same_config = audio.prepared
+                && audio.sample_rate == sample_rate
+                && audio.max_block_size == max_frames
+                && audio.prepared_mode == mode_raw;
+            if same_config {
+                let Some(mut plugin) = inst.plugin.try_enter() else {
+                    return;
+                };
+                {
+                    let _render_signals = inst.render_signals.enter();
+                    let _rt = RtSection::enter();
+                    plugin
+                        .reset(&AudioConfig::new(sample_rate, max_frames).with_process_mode(mode));
+                }
+                // A plain reset (maybe on the render thread) keeps the reported
+                // latency and tail; a change shows up at the next block.
                 return;
-            };
+            }
+            inst.prepared_flag.store(false, Ordering::Release);
+            audio.prepared = false;
+            inst.render_catalog.reclaim();
+            inst.render_catalog.install(&mut audio.catalog);
+            inst.render_catalog.reclaim();
+            audio.sample_rate = sample_rate;
+            audio.max_block_size = max_frames;
+            // Match the exact AU flattening: main + first sidechain input and
+            // one main output across only the layouts AU actually advertises.
+            // AUv3's transport-only dummy output stays in the Swift adapter and
+            // is never exposed to Rust processing.
+            let (num_in, num_out) = au_process_capacity(&P::bus_layouts());
+            audio
+                .scratch
+                .ensure_capacity(num_in as usize, num_out as usize, max_frames);
+            // Host-set offline flag (`kAudioUnitProperty_OfflineRender` /
+            // `isRenderingOffline`), forwarded by the shim before the host
+            // (re)initializes. Prepares the plugin for the render mode the
+            // host is about to drive.
             {
-                let _render_signals = inst.render_signals.enter();
-                let _rt = RtSection::enter();
-                plugin.reset(&AudioConfig::new(sample_rate, max_frames).with_process_mode(mode));
+                let mut plugin = enter_plugin(&inst.plugin);
+                let config = PreparationConfig::new(
+                    AudioConfig::new(sample_rate, max_frames).with_process_mode(mode),
+                    PreparationFrameBound::NegotiatedHost,
+                )
+                .with_host(inst.host_identity.clone());
+                if plugin.prepare(&config).is_err() {
+                    // Stays unprepared: `cb_process` outputs silence.
+                    return;
+                }
+                inst.pending_state
+                    .set_block_interval(sample_rate, max_frames);
+                inst.snapshot.set_block_interval(sample_rate, max_frames);
+                inst.panic_latch.clear();
+                // The activation: the only place the reported values change.
+                inst.delay.publish(plugin.latency(), plugin.tail());
             }
-            // A plain reset (maybe on the render thread) keeps the reported
-            // latency and tail; a change shows up at the next block.
-            return;
-        }
-        inst.prepared_flag.store(false, Ordering::Release);
-        audio.prepared = false;
-        inst.render_catalog.reclaim();
-        inst.render_catalog.install(&mut audio.catalog);
-        inst.render_catalog.reclaim();
-        audio.sample_rate = sample_rate;
-        audio.max_block_size = max_frames;
-        // Match the exact AU flattening: main + first sidechain input and
-        // one main output across only the layouts AU actually advertises.
-        // AUv3's transport-only dummy output stays in the Swift adapter and
-        // is never exposed to Rust processing.
-        let (num_in, num_out) = au_process_capacity(&P::bus_layouts());
-        audio
-            .scratch
-            .ensure_capacity(num_in as usize, num_out as usize, max_frames);
-        // Host-set offline flag (`kAudioUnitProperty_OfflineRender` /
-        // `isRenderingOffline`), forwarded by the shim before the host
-        // (re)initializes. Prepares the plugin for the render mode the
-        // host is about to drive.
-        {
-            let mut plugin = enter_plugin(&inst.plugin);
-            let config = PreparationConfig::new(
-                AudioConfig::new(sample_rate, max_frames).with_process_mode(mode),
-                PreparationFrameBound::NegotiatedHost,
-            )
-            .with_host(inst.host_identity.clone());
-            if plugin.prepare(&config).is_err() {
-                // Stays unprepared: `cb_process` outputs silence.
-                return;
-            }
-            inst.pending_state
-                .set_block_interval(sample_rate, max_frames);
-            inst.snapshot.set_block_interval(sample_rate, max_frames);
-            inst.panic_latch.clear();
-            // The activation: the only place the reported values change.
-            inst.delay.publish(plugin.latency(), plugin.tail());
-        }
-        audio.prepared_mode = mode_raw;
-        audio.prepared = true;
-        inst.prepared_rate_bits
-            .store(sample_rate.to_bits(), Ordering::Relaxed);
-        inst.prepared_max_frames
-            .store(max_frames, Ordering::Relaxed);
-        inst.prepared_mode.store(mode_raw, Ordering::Relaxed);
-        inst.prepared_flag.store(true, Ordering::Release);
-    });
+            audio.prepared_mode = mode_raw;
+            audio.prepared = true;
+            inst.prepared_rate_bits
+                .store(sample_rate.to_bits(), Ordering::Relaxed);
+            inst.prepared_max_frames
+                .store(max_frames, Ordering::Relaxed);
+            inst.prepared_mode.store(mode_raw, Ordering::Relaxed);
+            inst.prepared_flag.store(true, Ordering::Release);
+        });
+    }
 }
 
 /// Host toggled AU offline rendering. `mode` is a [`ProcessMode`]
@@ -585,16 +638,19 @@ pub(crate) unsafe extern "C" fn cb_set_render_mode<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
     mode: u32,
 ) {
-    // SAFETY: The shim passes its live context; only an atomic is stored through the shared
-    // reference.
-    unsafe {
+    // SAFETY: `ctx` is null-checked and otherwise live; only an atomic is stored through the
+    // shared reference.
+    run_extern_callback_with::<P, ()>("au", "set_render_mode", (), || unsafe {
+        if ctx.is_null() {
+            return;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         // Normalize through `from_u8` so an out-of-range discriminant
         // folds to `Realtime` before it reaches the audio thread.
         let disc = u8::try_from(mode).unwrap_or(0);
         inst.render_mode
             .store(ProcessMode::from_u8(disc).as_u8(), Ordering::Relaxed);
-    }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -1424,7 +1480,10 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
 ) -> u32 {
     let nf = num_frames as usize;
     let mut process_status = AU_PROCESS_OK;
-    // SAFETY: `ctx` is this wrapper's live instance.
+    if ctx.is_null() || (outputs.is_null() && num_output_channels > 0) {
+        return AU_PROCESS_INVALID;
+    }
+    // SAFETY: `ctx` is non-null (checked above), so it is this wrapper's live instance.
     let latch = unsafe { &(*ctx.cast::<AuInstance<P>>()).panic_latch };
     // SAFETY: `ctx` is the live instance and only a shared reference is formed; per-block state
     // goes through `try_enter` cells. Each `outputs.add(ch)` stays below `num_output_channels`, and
@@ -1511,7 +1570,14 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
         // entire block. See `pending_state` field comment for the
         // queue-overflow policy.
         inst.pending_state.record_audio_block();
-        apply_queued_state(&mut *plugin, &inst.pending_state);
+        if matches!(
+            apply_queued_state(&mut *plugin, &inst.pending_state),
+            Some(Err(_))
+        ) {
+            // Rejected load: the host drain owes `rollback_failed` (it
+            // locks and allocates, so not here). Wake it.
+            inst.render_signals.mark();
+        }
 
         // Paranoid allocation check (the `rt-paranoid` feature): guard the
         // wrapper's per-block glue - event conversion, transport, process,
@@ -1917,22 +1983,29 @@ pub fn rt_paranoid_smoke<P: PluginExport>() -> u32 {
 }
 
 pub(crate) unsafe extern "C" fn cb_param_count<P: PluginExport>(ctx: *mut std::ffi::c_void) -> u32 {
-    // SAFETY: The shim passes its live context; only a shared reference is formed.
-    unsafe {
+    // SAFETY: `ctx` is null-checked and otherwise live; only a shared reference is formed.
+    run_extern_callback_with::<P, u32>("au", "param_count", 0, || unsafe {
+        if ctx.is_null() {
+            return 0;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         len_u32(catalog::control_snapshot(ctx, &inst.exposed).len())
-    }
+    })
 }
 
 pub(crate) unsafe extern "C" fn cb_param_get_value<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
     id: u32,
 ) -> f64 {
-    // SAFETY: The shim passes its live context; parameter reads are atomic through `params_arc`.
-    unsafe {
+    // SAFETY: `ctx` is null-checked and otherwise live; parameter reads are atomic through
+    // `params_arc`.
+    run_extern_callback_with::<P, f64>("au", "param_get_value", 0.0, || unsafe {
+        if ctx.is_null() {
+            return 0.0;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         inst.params_arc.get_plain(id).unwrap_or(0.0)
-    }
+    })
 }
 
 pub(crate) unsafe extern "C" fn cb_param_set_value<P: PluginExport>(
@@ -1940,18 +2013,19 @@ pub(crate) unsafe extern "C" fn cb_param_set_value<P: PluginExport>(
     id: u32,
     value: f64,
 ) {
-    // SAFETY: The shim passes its live context; the write goes through atomics and `edit_param`'s
-    // sequence slot.
+    // The write goes through atomics and `edit_param`'s sequence slot.
+    // SAFETY: `latched` null-checks `ctx`; otherwise it is the live instance.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        // Process feedback is already committed. Replaying its host echo here
-        // could overwrite a host edit after the drain checked its sequence.
-        if !crate::gui::take_feedback_echo(ctx, id, value) {
-            inst.edit_param(id, || inst.params_arc.set_plain(id, value));
-        }
-        if inst.params_arc.parameter_affects_presentation(id) {
-            inst.host_queue.signal(HostSignal::PRESENTATION);
-        }
+        latched::<P, ()>(ctx, "AU param_set_value", (), |inst| {
+            // Process feedback is already committed. Replaying its host echo here
+            // could overwrite a host edit after the drain checked its sequence.
+            if !crate::gui::take_feedback_echo(ctx, id, value) {
+                inst.edit_param(id, || inst.params_arc.set_plain(id, value));
+            }
+            if inst.params_arc.parameter_affects_presentation(id) {
+                inst.host_queue.signal(HostSignal::PRESENTATION);
+            }
+        });
     }
 }
 
@@ -1965,6 +2039,9 @@ pub(crate) unsafe extern "C" fn cb_param_format_value<P: PluginExport>(
     // SAFETY: The shim passes its live context. `out` is null-checked against `out_len` before
     // `copy_c_str`, which writes at most `out_len` bytes.
     run_extern_callback_with::<P, u32>("au", "format_value", 0, || unsafe {
+        if ctx.is_null() {
+            return 0;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         if let Some(snapshot) = catalog::scoped_snapshot(ctx, &inst.exposed)
             && let Some(label) = snapshot.choice_label(id, value)
@@ -1993,6 +2070,9 @@ pub(crate) unsafe extern "C" fn cb_param_parse_value<P: PluginExport>(
     // SAFETY: The shim passes its live context; `parse_param_from_c_str` null-checks `text` and
     // `out_plain`.
     run_extern_callback_with::<P, i32>("au", "parse_value", 0, || unsafe {
+        if ctx.is_null() {
+            return 0;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         moose_core::c_abi_driver::parse_param_from_c_str(
             inst.params_arc.as_ref(),
@@ -2008,13 +2088,20 @@ pub(crate) unsafe extern "C" fn cb_state_save<P: PluginExport>(
     out_data: *mut *mut u8,
     out_len: *mut u32,
 ) {
-    // SAFETY: The shim always passes valid out-pointers for the saved bytes and their length.
+    if out_data.is_null() || out_len.is_null() {
+        return;
+    }
+    // SAFETY: Both out-pointers are non-null (checked above) and the shim's locals.
     unsafe {
         *out_data = std::ptr::null_mut();
         *out_len = 0;
     }
-    // SAFETY: The shim passes its live context and the out-pointers written just above; ownership
-    // of the `malloc` buffer transfers to the caller, who returns it through `cb_state_free`.
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is non-null, so the shim's live context, and the out-pointers were written just
+    // above; ownership of the `malloc` buffer transfers to the caller, who returns it through
+    // `cb_state_free`.
     run_extern_callback_with::<P, ()>("au", "save_state", (), || unsafe {
         let inst = &*ctx.cast::<AuInstance<P>>();
         if let Some((ptr, len)) = moose_core::c_abi_driver::save_state_to_host_buf(
@@ -2038,55 +2125,69 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
     data: *const u8,
     len: u32,
 ) -> i32 {
-    // SAFETY: The shim passes its live context, and `data` (null-checked) points to `len` bytes for
-    // this call.
-    run_extern_callback_with::<P, i32>("au", "load_state", 0, || unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        if data.is_null() || len == 0 {
-            return 0;
-        }
-        let blob = slice::from_raw_parts(data, len as usize);
-        let Some((deserialized, backup)) = moose_core::c_abi_driver::load_state_from_host_slice::<P>(
-            blob,
-            inst.plugin_id_hash,
-            state::PluginFormat::Au,
-            Some("truce_state"),
-            &inst.params_arc,
-        ) else {
-            return 0;
-        };
-        if !load_custom_state(inst, deserialized, &backup) {
-            return 0;
-        }
-        if let Some(ref mut editor) = inst.gui.enter().editor {
-            editor.state_changed();
-        }
-        1
-    })
+    // SAFETY: `latched` null-checks `ctx`, and `data` (null-checked) points to `len` bytes for
+    // this call. A panic mid-load trips the latch: params may be half-restored.
+    unsafe {
+        latched::<P, i32>(ctx, "AU load_state", 0, |inst| {
+            if data.is_null() || len == 0 {
+                return 0;
+            }
+            let blob = slice::from_raw_parts(data, len as usize);
+            let Some((deserialized, backup)) =
+                moose_core::c_abi_driver::load_state_from_host_slice::<P>(
+                    blob,
+                    inst.plugin_id_hash,
+                    state::PluginFormat::Au,
+                    Some("truce_state"),
+                    &inst.params_arc,
+                )
+            else {
+                return 0;
+            };
+            if !load_custom_state(inst, deserialized, &backup) {
+                return 0;
+            }
+            if let Some(ref mut editor) = inst.gui.enter().editor {
+                editor.state_changed();
+            }
+            1
+        })
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_legacy_state_key_count<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
 ) -> u32 {
-    // SAFETY: The shim passes its live context; only a shared reference is formed.
-    unsafe {
+    // SAFETY: `ctx` is null-checked and otherwise live; only a shared reference is formed.
+    run_extern_callback_with::<P, u32>("au", "legacy_state_key_count", 0, || unsafe {
+        if ctx.is_null() {
+            return 0;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         len_u32(inst.legacy_key_cstrings.len())
-    }
+    })
 }
 
 pub(crate) unsafe extern "C" fn cb_legacy_state_key_at<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
     index: u32,
 ) -> *const c_char {
-    // SAFETY: The shim passes its live context. The returned pointer borrows a `CString` owned by
-    // the instance, valid until `destroy`.
-    unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        inst.legacy_key_cstrings
-            .get(index as usize)
-            .map_or(std::ptr::null(), |k| k.as_ptr())
-    }
+    // SAFETY: `ctx` is null-checked and otherwise live. The returned pointer borrows a `CString`
+    // owned by the instance, valid until `destroy`.
+    run_extern_callback_with::<P, *const c_char>(
+        "au",
+        "legacy_state_key_at",
+        std::ptr::null(),
+        || unsafe {
+            if ctx.is_null() {
+                return std::ptr::null();
+            }
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            inst.legacy_key_cstrings
+                .get(index as usize)
+                .map_or(std::ptr::null(), |k| k.as_ptr())
+        },
+    )
 }
 
 /// Bytes found under a legacy `ClassInfo` key (moose's own entry was
@@ -2101,33 +2202,34 @@ pub(crate) unsafe extern "C" fn cb_state_load_foreign<P: PluginExport>(
 ) -> i32 {
     // SAFETY: The shim passes its live context. `key` and `data` are null-checked; `key` is
     // NUL-terminated and `data` holds `len` bytes for this call.
-    run_extern_callback_with::<P, i32>("au", "migrate_state", 0, || unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        if key.is_null() || data.is_null() || len == 0 {
-            return 0;
-        }
-        let Ok(key) = std::ffi::CStr::from_ptr(key).to_str() else {
-            return 0;
-        };
-        let bytes = slice::from_raw_parts(data, len as usize);
-        let Some((deserialized, backup)) =
-            moose_core::c_abi_driver::load_foreign_state_from_host_slice::<P>(
-                state::PluginFormat::Au,
-                Some(key),
-                bytes,
-                &inst.params_arc,
-            )
-        else {
-            return 0;
-        };
-        if !load_custom_state(inst, deserialized, &backup) {
-            return 0;
-        }
-        if let Some(ref mut editor) = inst.gui.enter().editor {
-            editor.state_changed();
-        }
-        1
-    })
+    unsafe {
+        latched::<P, i32>(ctx, "AU migrate_state", 0, |inst| {
+            if key.is_null() || data.is_null() || len == 0 {
+                return 0;
+            }
+            let Ok(key) = std::ffi::CStr::from_ptr(key).to_str() else {
+                return 0;
+            };
+            let bytes = slice::from_raw_parts(data, len as usize);
+            let Some((deserialized, backup)) =
+                moose_core::c_abi_driver::load_foreign_state_from_host_slice::<P>(
+                    state::PluginFormat::Au,
+                    Some(key),
+                    bytes,
+                    &inst.params_arc,
+                )
+            else {
+                return 0;
+            };
+            if !load_custom_state(inst, deserialized, &backup) {
+                return 0;
+            }
+            if let Some(ref mut editor) = inst.gui.enter().editor {
+                editor.state_changed();
+            }
+            1
+        })
+    }
 }
 
 /// Custom part of an AU state load, through the render-thread queue (AU has
@@ -2187,6 +2289,7 @@ pub(crate) fn load_custom_state<P: PluginExport>(
                     match apply_queued_state(&mut *plugin, &inst.pending_state) {
                         Some(Ok(())) => plugin.republish_snapshot(),
                         Some(Err(e)) => {
+                            inst.pending_state.rollback_failed(&*inst.params_arc);
                             eprintln!("[moose AU] state load rejected by load_state: {e}");
                             return false;
                         }

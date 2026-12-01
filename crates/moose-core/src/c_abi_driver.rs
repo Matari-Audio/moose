@@ -469,7 +469,9 @@ pub fn load_state_from_host_slice<P: PluginExport>(
         return None;
     }
     let len = blob.len();
-    let backup = ParamsBackup::capture(params);
+    // Restores params if the read panics (a plugin's migration or persist
+    // hook) or fails after a partial apply; disarmed only on success.
+    let rollback = state::ParamsRollbackGuard::capture(params);
     let deserialized = state::read_and_apply_params::<P>(
         |dst| std::io::Read::read(&mut blob, dst).map_or(-1, |n| i64::try_from(n).unwrap_or(-1)),
         plugin_id_hash,
@@ -478,7 +480,7 @@ pub fn load_state_from_host_slice<P: PluginExport>(
         params,
         len,
     )?;
-    Some((deserialized, backup))
+    Some((deserialized, rollback.into_backup()))
 }
 
 /// Offer a foreign-format state blob to `P::migrate_state`, applying migrated
@@ -499,9 +501,9 @@ pub fn load_foreign_state_from_host_slice<P: PluginExport>(
         bytes,
     })?;
     let deserialized: DeserializedState = migrated.into();
-    let backup = ParamsBackup::capture(params);
+    let rollback = state::ParamsRollbackGuard::capture(params);
     state::apply_params(params, &deserialized);
-    Some((deserialized, backup))
+    Some((deserialized, rollback.into_backup()))
 }
 
 /// Helper to read a `ProcessMode` stored in an `AtomicU8`.

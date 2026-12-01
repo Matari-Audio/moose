@@ -137,15 +137,15 @@ pub(crate) fn cmd_screenshot(args: &[String]) -> Res {
     crate::vprintln!("Building {} cdylib...", plugin.name);
     // No format feature (the screenshot loads the cdylib directly), but keep
     // the plugin's non-format default features (e.g. `ara`) so the rendered
-    // editor matches what the plugin ships.
+    // editor matches what the plugin ships, and enable `moose/screenshot` so
+    // `__moose_screenshot` includes PNG encoding.
     let mut build_args: Vec<&str> =
         vec!["-p", &plugin.crate_name, "--no-default-features", "--lib"];
-    let defaults = crate::namespaced_nonformat_defaults(&root, &[plugin.crate_name.as_str()]);
-    let defaults = defaults.join(",");
-    if !defaults.is_empty() {
-        build_args.push("--features");
-        build_args.push(&defaults);
-    }
+    let mut features = crate::namespaced_nonformat_defaults(&root, &[plugin.crate_name.as_str()]);
+    features.push("moose/screenshot".to_string());
+    let features = features.join(",");
+    build_args.push("--features");
+    build_args.push(&features);
     if debug {
         cargo_build_debug(&[], &build_args, dt)?;
     } else {

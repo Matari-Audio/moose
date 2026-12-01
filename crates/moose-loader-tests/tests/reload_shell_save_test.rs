@@ -59,6 +59,7 @@ mod test {
         let mut output = vec![0.0f32; 64];
         let inputs: Vec<&[f32]> = vec![&input];
         let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+        // SAFETY: `inputs` and `outputs` are disjoint slices of length 64 outliving `buffer`.
         let mut buffer = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 64) };
         let events = EventList::default();
         let transport = TransportInfo::default();
@@ -86,7 +87,7 @@ mod test {
         let scratch = scratch_path();
         std::fs::copy(&keep_a, &scratch).expect("seed scratch with keep-a");
 
-        let mut shell = HotShell::new(FxParams::new(), scratch.clone());
+        let mut shell = HotShell::new(std::sync::Arc::new(FxParams::new()), scratch.clone());
         shell.reset(&AudioConfig::new(44100.0, 64));
         for _ in 0..3 {
             tick(&mut shell);

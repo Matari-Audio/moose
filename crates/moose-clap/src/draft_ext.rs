@@ -1,26 +1,31 @@
 //! CLAP 1.2 draft extensions wired behind `feature = "clap-draft"`:
 //! - `clap.params-origin/1` (plugin visual/bipolar parameter origin)
+//! - `clap.gain-adjustment-metering/0` (live mixer-strip gain-reduction metering in dB)
 //! - `clap.param-hovered/1` (host notification of hovered parameter control)
 //! - `clap.undo/4` + `clap.undo_context/4` (grouped undo boundaries, host undo/redo requests, and host undo context state)
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use clap_sys::ext::params::{CLAP_PARAM_RESCAN_VALUES, clap_host_params};
 use clap_sys::id::{CLAP_INVALID_ID, clap_id};
 use clap_sys::plugin::clap_plugin;
 use moose_core::editor::EditGroup;
 use moose_core::export::PluginExport;
 use moose_core::wrapper::run_extern_callback_with;
-use moose_params::Params;
+use moose_params::{ParamCatalog, ParamFunction, Params};
 
+#[cfg(test)]
 use crate::data_from_plugin;
 use crate::draft::{
-    clap_host_param_hovered, clap_host_undo, clap_plugin_params_origin, clap_plugin_undo_context,
+    clap_host_param_hovered, clap_host_undo, clap_plugin_gain_adjustment_metering,
+    clap_plugin_params_origin, clap_plugin_undo_context,
 };
 use crate::host_handle::{HostHandle, MainThread};
+use crate::{run_latched_main_callback, try_data_from_plugin};
 
 /// Host-supplied undo context state delivered through `clap.undo_context/4`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,11 +41,14 @@ unsafe extern "C" fn params_origin_get<P: PluginExport>(
     param_id: clap_id,
     out_value: *mut f64,
 ) -> bool {
-    run_extern_callback_with::<P, bool>("CLAP", "params_origin_get", false, || unsafe {
-        if plugin.is_null() || out_value.is_null() {
-            return false;
-        }
-        let data = data_from_plugin::<P>(plugin);
+    if out_value.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_extern_callback_with::<P, bool>("CLAP", "params_origin_get", false, || {
         let Some(origin) = data.params_arc.param_origin(param_id) else {
             return false;
         };
@@ -51,7 +59,8 @@ unsafe extern "C" fn params_origin_get<P: PluginExport>(
         if !valid_origin(&info.range, origin) {
             return false;
         }
-        *out_value = origin;
+        // SAFETY: `out_value` is non-null (checked on entry) and writable per CLAP.
+        unsafe { ptr::write(out_value, origin) };
         true
     })
 }
@@ -70,76 +79,144 @@ pub(crate) fn make_params_origin_extension<P: PluginExport>() -> clap_plugin_par
     }
 }
 
+/// Bit 63 in `ClapPluginData::gain_reduction_param` indicates the declared
+/// `ParamFunction::GainReduction` parameter uses a non-negative reduction
+/// magnitude range (`min >= 0 && max > 0`), so positive values are negated
+/// to CLAP's negative-dB gain-adjustment convention.
+const GAIN_REDUCTION_NEGATE_BIT: u64 = 1u64 << 63;
+
+/// Scan `catalog` for the plugin's [`ParamFunction::GainReduction`] parameter
+/// and encode it for wait-free audio-thread lookup (`0` when absent).
+pub(crate) fn find_gain_reduction_param(catalog: &ParamCatalog, params: &dyn Params) -> u64 {
+    for info in catalog.iter() {
+        if params.parameter_function(info.id) == Some(ParamFunction::GainReduction) {
+            let negate = info.range.min() >= 0.0 && info.range.max() > 0.0;
+            let encoded = u64::from(info.id) + 1;
+            return if negate {
+                encoded | GAIN_REDUCTION_NEGATE_BIT
+            } else {
+                encoded
+            };
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn gain_adjustment_metering_get<P: PluginExport>(
+    plugin: *const clap_plugin,
+) -> f64 {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return 0.0;
+    };
+    run_extern_callback_with::<P, f64>("CLAP", "gain_adjustment_metering_get", 0.0, || {
+        let encoded = data.gain_reduction_param.load(Ordering::Acquire);
+        if encoded == 0 {
+            return 0.0;
+        }
+        let negate = (encoded & GAIN_REDUCTION_NEGATE_BIT) != 0;
+        let Ok(param_id) = u32::try_from((encoded & !GAIN_REDUCTION_NEGATE_BIT) - 1) else {
+            return 0.0;
+        };
+        let Some(plain) = data.params_arc.get_plain(param_id) else {
+            return 0.0;
+        };
+        if !plain.is_finite() {
+            return 0.0;
+        }
+        if negate {
+            if plain == 0.0 { 0.0 } else { -plain }
+        } else {
+            plain
+        }
+    })
+}
+
+pub(crate) fn make_gain_adjustment_metering_extension<P: PluginExport>()
+-> clap_plugin_gain_adjustment_metering {
+    clap_plugin_gain_adjustment_metering {
+        get: Some(gain_adjustment_metering_get::<P>),
+    }
+}
+
 unsafe extern "C" fn undo_context_set_can_undo<P: PluginExport>(
     plugin: *const clap_plugin,
     can_undo: bool,
 ) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return;
-    }
-    let data = unsafe { data_from_plugin::<P>(plugin) };
-    data.undo_context
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .can_undo = can_undo;
+    };
+    run_latched_main_callback::<P, ()>(data, "undo_context_set_can_undo", (), || {
+        data.undo_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .can_undo = can_undo;
+    });
 }
 
 unsafe extern "C" fn undo_context_set_can_redo<P: PluginExport>(
     plugin: *const clap_plugin,
     can_redo: bool,
 ) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return;
-    }
-    let data = unsafe { data_from_plugin::<P>(plugin) };
-    data.undo_context
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .can_redo = can_redo;
+    };
+    run_latched_main_callback::<P, ()>(data, "undo_context_set_can_redo", (), || {
+        data.undo_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .can_redo = can_redo;
+    });
 }
 
 unsafe extern "C" fn undo_context_set_undo_name<P: PluginExport>(
     plugin: *const clap_plugin,
     name: *const c_char,
 ) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return;
-    }
-    let text = if name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: CLAP guarantees NUL-terminated UTF-8 when non-null.
-        unsafe { CStr::from_ptr(name) }
-            .to_string_lossy()
-            .into_owned()
     };
-    let data = unsafe { data_from_plugin::<P>(plugin) };
-    data.undo_context
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .undo_name = text;
+    run_latched_main_callback::<P, ()>(data, "undo_context_set_undo_name", (), || {
+        let text = if name.is_null() {
+            String::new()
+        } else {
+            // SAFETY: `name` is non-null (checked above) and NUL-terminated UTF-8 per CLAP.
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        data.undo_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .undo_name = text;
+    });
 }
 
 unsafe extern "C" fn undo_context_set_redo_name<P: PluginExport>(
     plugin: *const clap_plugin,
     name: *const c_char,
 ) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return;
-    }
-    let text = if name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: CLAP guarantees NUL-terminated UTF-8 when non-null.
-        unsafe { CStr::from_ptr(name) }
-            .to_string_lossy()
-            .into_owned()
     };
-    let data = unsafe { data_from_plugin::<P>(plugin) };
-    data.undo_context
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .redo_name = text;
+    run_latched_main_callback::<P, ()>(data, "undo_context_set_redo_name", (), || {
+        let text = if name.is_null() {
+            String::new()
+        } else {
+            // SAFETY: `name` is non-null (checked above) and NUL-terminated UTF-8 per CLAP.
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        data.undo_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redo_name = text;
+    });
 }
 
 pub(crate) fn make_undo_context_extension<P: PluginExport>() -> clap_plugin_undo_context {
@@ -164,7 +241,10 @@ pub(crate) unsafe fn notify_param_hovered(
     if raw.is_null() || ext.is_null() {
         return;
     }
+    // SAFETY: `ext` is non-null (checked above) and live per caller contract.
     if let Some(update) = unsafe { (*ext).update } {
+        // SAFETY: `raw` is the live host pointer and `update` is `[main-thread]`,
+        // proved by `HostHandle<MainThread>`.
         unsafe { update(raw, id.unwrap_or(CLAP_INVALID_ID)) };
     }
 }
@@ -190,6 +270,15 @@ struct QueuedEdge {
     op: UndoOp,
     gui_seq: u64,
     snapshot: Option<UndoSnapshot>,
+    /// `End` only: the action name for `change_made` (`None` = "Edit").
+    label: Option<CString>,
+}
+
+/// A host-safe undo label: non-empty, no interior NUL.
+fn undo_label(label: Option<&str>) -> Option<CString> {
+    label
+        .filter(|l| !l.is_empty())
+        .and_then(|l| CString::new(l).ok())
 }
 
 #[derive(Default)]
@@ -207,6 +296,24 @@ struct UndoGroupInner {
     staged_custom_state: Option<Vec<u8>>,
     /// Nesting depth of `begin_change` currently open on the host.
     host_open_depth: usize,
+    /// Label given when the open top-level group began, used when its `End`
+    /// carries none.
+    open_label: Option<CString>,
+}
+
+/// Result of pushing a GUI parameter event through [`UndoGroupQueue::push_gui`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuiPushStatus {
+    /// Event was enqueued into `gui_changes` and sequenced with `UndoGroupQueue`.
+    Queued,
+    /// Enclosing edit group was suppressed at queue capacity; the producer must
+    /// NOT mutate params, emit presentation notices, or trigger a rescan so the
+    /// suppressed group cannot leak ungrouped edits.
+    Suppressed,
+    /// `gui_changes` ring buffer was full. When `in_undo_group` is `true`, the
+    /// fallback `PARAM_RESCAN` must wait for the undo group boundary instead of
+    /// firing out-of-band before `begin_change`.
+    Overflow { in_undo_group: bool },
 }
 
 /// Ordered, reservation-backed `clap.undo/4` edit-group queue.
@@ -226,6 +333,9 @@ pub(crate) struct UndoGroupQueue {
     /// `flush_gui_changes` signals `HostSignal::UNDO_GROUP` once `gui_drained`
     /// reaches this sequence.
     undo_wait_seq: AtomicU64,
+    /// Wait-free mirror of whether any undo group is open, pending, or being
+    /// delivered on the host (`flush_gui_changes` checks this without locking).
+    has_group_activity: AtomicBool,
 }
 
 impl UndoGroupQueue {
@@ -237,17 +347,38 @@ impl UndoGroupQueue {
             gui_drained: AtomicU64::new(0),
             gui_begin_gate: AtomicU64::new(u64::MAX),
             undo_wait_seq: AtomicU64::new(u64::MAX),
+            has_group_activity: AtomicBool::new(false),
         }
     }
 
     /// Serialize editor producers with group edges. The audio consumer never locks.
-    pub(crate) fn push_gui(&self, push: impl FnOnce() -> bool) -> bool {
-        let _guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let pushed = push();
-        if pushed {
-            self.gui_pushed.fetch_add(1, Ordering::Release);
+    ///
+    /// When an enclosing edit group was suppressed at capacity
+    /// (`open_suppressed > 0`), `push` is NOT invoked and
+    /// [`GuiPushStatus::Suppressed`] is returned so suppressed groups never leak
+    /// ungrouped edits or mutate parameters out-of-band.
+    pub(crate) fn push_gui(&self, push: impl FnOnce() -> bool) -> GuiPushStatus {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.open_suppressed > 0 {
+            return GuiPushStatus::Suppressed;
         }
-        pushed
+        if push() {
+            self.gui_pushed.fetch_add(1, Ordering::Release);
+            GuiPushStatus::Queued
+        } else {
+            let in_undo_group = inner.open_admitted > 0
+                || !inner.pending.is_empty()
+                || inner.delivering.is_some()
+                || inner.host_open_depth > 0;
+            GuiPushStatus::Overflow { in_undo_group }
+        }
+    }
+
+    /// Wait-free audio/flush-thread check: whether any undo group is currently
+    /// open, queued, or open on the host.
+    #[inline]
+    pub(crate) fn has_group_activity(&self) -> bool {
+        self.has_group_activity.load(Ordering::Acquire)
     }
 
     /// Wait-free audio/flush-thread gate: current sequence ceiling before any
@@ -290,8 +421,13 @@ impl UndoGroupQueue {
 
     /// Record custom-state bytes written while an admitted edit group is open
     /// so the matching `End` retains them for `change_made`'s `state.save`.
+    /// Suppressed groups drop their custom-state writes atomically so nothing
+    /// leaks outside the suppressed group.
     pub(crate) fn push_custom_state(&self, data: Vec<u8>, push: impl FnOnce(Vec<u8>)) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.open_suppressed > 0 {
+            return;
+        }
         if inner.open_admitted > 0 {
             inner.staged_custom_state = Some(data.clone());
         }
@@ -303,27 +439,40 @@ impl UndoGroupQueue {
     pub(crate) fn enqueue(
         &self,
         op: UndoOp,
+        label: Option<&str>,
         capture: impl FnOnce(Option<Vec<u8>>) -> UndoSnapshot,
     ) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = self.gui_pushed.load(Ordering::Acquire);
         match op {
             UndoOp::Begin => {
-                // Keep room for every already-admitted open Begin's End plus
-                // both edges of this new pair.
-                let needed = inner.pending.len() + inner.open_admitted + 2;
+                if inner.open_suppressed > 0 {
+                    inner.open_suppressed += 1;
+                    return false;
+                }
+                if inner.open_admitted > 0 {
+                    // Already inside an admitted outer group: track nesting depth
+                    // without consuming extra queue slots.
+                    inner.open_admitted += 1;
+                    return false;
+                }
+                // Keep room for both edges (`Begin` + reserved `End`) of this
+                // top-level group.
+                let needed = inner.pending.len() + 2;
                 if needed > MAX_PENDING_GROUPS * 2 {
                     inner.open_suppressed += 1;
                     return false;
                 }
                 inner.explicit_reporting = true;
-                inner.open_admitted += 1;
+                inner.open_admitted = 1;
+                inner.open_label = undo_label(label);
                 inner.pending.push_back(QueuedEdge {
                     op: UndoOp::Begin,
                     gui_seq: seq,
                     snapshot: None,
+                    label: None,
                 });
-                Self::refresh_begin_gate(&inner, &self.gui_begin_gate);
+                self.refresh_state(&inner);
                 true
             }
             UndoOp::End => {
@@ -337,24 +486,28 @@ impl UndoGroupQueue {
                     return false;
                 }
                 inner.open_admitted -= 1;
-                let snapshot = if inner.open_admitted == 0 {
-                    Some(capture(inner.staged_custom_state.take()))
-                } else {
-                    None
-                };
+                if inner.open_admitted > 0 {
+                    // Inner nested group ended; outer group remains open.
+                    return false;
+                }
+                let snapshot = Some(capture(inner.staged_custom_state.take()));
+                let label = undo_label(label).or_else(|| inner.open_label.take());
+                inner.open_label = None;
                 inner.pending.push_back(QueuedEdge {
                     op: UndoOp::End,
                     gui_seq: seq,
                     snapshot,
+                    label,
                 });
-                Self::refresh_begin_gate(&inner, &self.gui_begin_gate);
+                self.refresh_state(&inner);
                 true
             }
             UndoOp::RequestUndo | UndoOp::RequestRedo => {
-                if !inner.explicit_reporting {
+                if !inner.explicit_reporting || inner.open_suppressed > 0 {
                     return false;
                 }
-                let needed = inner.pending.len() + inner.open_admitted + 1;
+                let reserved = usize::from(inner.open_admitted > 0);
+                let needed = inner.pending.len() + reserved + 1;
                 if needed > MAX_PENDING_GROUPS * 2 {
                     return false;
                 }
@@ -362,13 +515,15 @@ impl UndoGroupQueue {
                     op,
                     gui_seq: seq,
                     snapshot: None,
+                    label: None,
                 });
+                self.refresh_state(&inner);
                 true
             }
         }
     }
 
-    fn refresh_begin_gate(inner: &UndoGroupInner, gate: &AtomicU64) {
+    fn refresh_state(&self, inner: &UndoGroupInner) {
         let ceiling = inner.delivering.or_else(|| {
             inner
                 .pending
@@ -376,7 +531,13 @@ impl UndoGroupQueue {
                 .find(|item| matches!(item.op, UndoOp::Begin | UndoOp::End))
                 .map(|item| item.gui_seq)
         });
-        gate.store(ceiling.unwrap_or(u64::MAX), Ordering::Release);
+        self.gui_begin_gate
+            .store(ceiling.unwrap_or(u64::MAX), Ordering::Release);
+        let active = inner.open_admitted > 0
+            || !inner.pending.is_empty()
+            || inner.delivering.is_some()
+            || inner.host_open_depth > 0;
+        self.has_group_activity.store(active, Ordering::Release);
     }
 
     /// `[main-thread]` Drain ready `Begin` / `End` / undo / redo operations into
@@ -384,11 +545,16 @@ impl UndoGroupQueue {
     /// and the caller should poke `params.request_flush`.
     ///
     /// # Safety
-    /// `host` and `ext` (when non-null) must be live on the host main thread.
+    /// `host`, `ext`, and `host_params` (when non-null) must be live on the host
+    /// main thread.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn drain_main_thread(
         &self,
         host: HostHandle<MainThread>,
         ext: *const clap_host_undo,
+        host_params: *const clap_host_params,
+        gui_changes: &crate::data::GuiChangeQueue,
+        gui_overflow: &AtomicBool,
         save_override: &moose_core::thread::MainThreadCell<Option<UndoSnapshot>>,
         main: &moose_core::thread::MainThread,
     ) -> bool {
@@ -411,7 +577,7 @@ impl UndoGroupQueue {
                 }
                 let Some(front) = inner.pending.front() else {
                     self.undo_wait_seq.store(u64::MAX, Ordering::Release);
-                    Self::refresh_begin_gate(&inner, &self.gui_begin_gate);
+                    self.refresh_state(&inner);
                     break;
                 };
                 let wait_seq = front.gui_seq;
@@ -431,8 +597,8 @@ impl UndoGroupQueue {
                     UndoOp::Begin => {
                         let _ = inner.pending.pop_front();
                         inner.host_open_depth += 1;
-                        Self::refresh_begin_gate(&inner, &self.gui_begin_gate);
-                        Some((UndoOp::Begin, inner.host_open_depth == 1, None))
+                        self.refresh_state(&inner);
+                        Some((UndoOp::Begin, inner.host_open_depth == 1, None, None))
                     }
                     UndoOp::End => {
                         let edge = inner.pending.pop_front();
@@ -443,20 +609,35 @@ impl UndoGroupQueue {
                         } else {
                             false
                         };
-                        Some((UndoOp::End, close_host, edge.and_then(|item| item.snapshot)))
+                        let (snapshot, label) =
+                            edge.map_or((None, None), |item| (item.snapshot, item.label));
+                        Some((UndoOp::End, close_host, snapshot, label))
                     }
                     UndoOp::RequestUndo | UndoOp::RequestRedo => {
                         let _ = inner.pending.pop_front();
-                        Some((op, true, None))
+                        Some((op, true, None, None))
                     }
                 }
             };
-            if let Some((op, notify_host, snapshot)) = next
+            if let Some((op, notify_host, snapshot, label)) = next
                 && notify_host
             {
                 match op {
-                    UndoOp::Begin => unsafe { notify_edit_group(host, ext, EditGroup::Begin) },
+                    UndoOp::Begin => {
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_edit_group(host, ext, EditGroup::Begin, None) };
+                    }
                     UndoOp::End => {
+                        // If `gui_changes` overflowed during this group, emit the
+                        // fallback `RESCAN_VALUES` strictly inside `begin_change`
+                        // .. `change_made` once all FIFO events have drained.
+                        if gui_changes.is_empty()
+                            && self.retry_gui_change.is_empty()
+                            && gui_overflow.swap(false, Ordering::AcqRel)
+                        {
+                            // SAFETY: `host` and `host_params` are live on the host main thread.
+                            unsafe { host.params_rescan(host_params, CLAP_PARAM_RESCAN_VALUES) };
+                        }
                         let _guard = snapshot.map(|bytes| {
                             *save_override.borrow_mut(main) = Some(bytes);
                             OverrideGuard {
@@ -464,16 +645,33 @@ impl UndoGroupQueue {
                                 main,
                             }
                         });
-                        unsafe { notify_edit_group(host, ext, EditGroup::End) };
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_edit_group(host, ext, EditGroup::End, label.as_deref()) };
                     }
-                    UndoOp::RequestUndo => unsafe { notify_request_undo(host, ext) },
-                    UndoOp::RequestRedo => unsafe { notify_request_redo(host, ext) },
+                    UndoOp::RequestUndo => {
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_request_undo(host, ext) };
+                    }
+                    UndoOp::RequestRedo => {
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_request_redo(host, ext) };
+                    }
                 }
             }
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.delivering = None;
-            Self::refresh_begin_gate(&inner, &self.gui_begin_gate);
+            self.refresh_state(&inner);
             request_flush |= self.gui_pushed.load(Ordering::Acquire) > self.gui_drained();
+        }
+        // Safety net: if all groups drained while an overflow flag remained set
+        // and the FIFO is now completely empty, rescan values on the host now.
+        if !self.has_group_activity()
+            && gui_changes.is_empty()
+            && self.retry_gui_change.is_empty()
+            && gui_overflow.swap(false, Ordering::AcqRel)
+        {
+            // SAFETY: `host` and `host_params` are live on the host main thread.
+            unsafe { host.params_rescan(host_params, CLAP_PARAM_RESCAN_VALUES) };
         }
         request_flush
     }
@@ -497,15 +695,18 @@ impl UndoGroupQueue {
             self.undo_wait_seq.store(u64::MAX, Ordering::Release);
             let open = inner.host_open_depth > 0;
             inner.host_open_depth = 0;
+            inner.open_label = None;
+            self.has_group_activity.store(false, Ordering::Release);
             open
         };
         if was_open {
             let raw = host.as_raw();
-            if !raw.is_null()
-                && !ext.is_null()
-                && let Some(cancel) = unsafe { (*ext).cancel_change }
-            {
-                unsafe { cancel(raw) };
+            if !raw.is_null() && !ext.is_null() {
+                // SAFETY: `ext` is non-null (checked above) and live per caller contract.
+                if let Some(cancel) = unsafe { (*ext).cancel_change } {
+                    // SAFETY: `raw` is the live host pointer on the host main thread.
+                    unsafe { cancel(raw) };
+                }
             }
         }
     }
@@ -520,6 +721,7 @@ pub(crate) unsafe fn notify_edit_group(
     host: HostHandle<MainThread>,
     ext: *const clap_host_undo,
     edge: EditGroup,
+    name: Option<&CStr>,
 ) {
     let raw = host.as_raw();
     if raw.is_null() || ext.is_null() {
@@ -527,15 +729,22 @@ pub(crate) unsafe fn notify_edit_group(
     }
     match edge {
         EditGroup::Begin => {
+            // SAFETY: `ext` is non-null (checked above) and live per caller contract.
             if let Some(begin) = unsafe { (*ext).begin_change } {
+                // SAFETY: `raw` is the live host pointer on the host main thread.
                 unsafe { begin(raw) };
             }
         }
         EditGroup::End => {
+            // SAFETY: `ext` is non-null (checked above) and live per caller contract.
             if let Some(done) = unsafe { (*ext).change_made } {
                 // `clap/ext/draft/undo.h` requires a non-null UTF-8 name string
                 // for every `change_made` call (delta may be null when unused).
-                unsafe { done(raw, c"Edit".as_ptr(), ptr::null(), 0, false) };
+                // Unnamed groups fall back to "Edit".
+                let name = name.unwrap_or(c"Edit");
+                // SAFETY: `raw` is the live host pointer on the host main thread and
+                // `name` is a NUL-terminated C string that outlives the call.
+                unsafe { done(raw, name.as_ptr(), ptr::null(), 0, false) };
             }
         }
     }
@@ -550,7 +759,9 @@ pub(crate) unsafe fn notify_request_undo(host: HostHandle<MainThread>, ext: *con
     if raw.is_null() || ext.is_null() {
         return;
     }
+    // SAFETY: `ext` is non-null (checked above) and live per caller contract.
     if let Some(req) = unsafe { (*ext).request_undo } {
+        // SAFETY: `raw` is the live host pointer on the host main thread.
         unsafe { req(raw) };
     }
 }
@@ -564,7 +775,9 @@ pub(crate) unsafe fn notify_request_redo(host: HostHandle<MainThread>, ext: *con
     if raw.is_null() || ext.is_null() {
         return;
     }
+    // SAFETY: `ext` is non-null (checked above) and live per caller contract.
     if let Some(req) = unsafe { (*ext).request_redo } {
+        // SAFETY: `raw` is the live host pointer on the host main thread.
         unsafe { req(raw) };
     }
 }
@@ -726,6 +939,7 @@ mod tests {
             _: bool,
         ) {
             assert!(!name.is_null(), "CLAP change_made requires a non-null name");
+            // SAFETY: `name` is asserted non-null and NUL-terminated per `clap.undo/4`.
             let label = unsafe { CStr::from_ptr(name) }.to_string_lossy();
             EVENTS.lock().unwrap().push(format!("undo:made:{label}"));
         }
@@ -752,6 +966,7 @@ mod tests {
         };
 
         unsafe extern "C" fn get_ext(_: *const clap_host, id: *const c_char) -> *const c_void {
+            // SAFETY: CLAP passes a valid NUL-terminated extension identifier.
             let ext_id = unsafe { CStr::from_ptr(id) };
             if ext_id == CLAP_EXT_PARAM_HOVERED {
                 (&raw const HOVER_EXT).cast()
@@ -763,6 +978,7 @@ mod tests {
         }
 
         EVENTS.lock().unwrap().clear();
+        // SAFETY: test-owned `host`, `desc`, and `plugin` stay alive for every FFI call below.
         unsafe {
             let mut host: clap_host = std::mem::zeroed();
             host.clap_version = CLAP_VERSION;
@@ -819,6 +1035,11 @@ mod tests {
             ctx.param_hovered(None);
             ctx.begin_group();
             ctx.end_group();
+            // Named groups carry their label; a begin label covers an unnamed end.
+            ctx.begin_group();
+            ctx.end_group_named("Load preset");
+            ctx.begin_group_named("Randomize");
+            ctx.end_group();
             ctx.request_undo();
             ctx.request_redo();
             clap_plugin_on_main_thread::<DraftPlugin>(plugin);
@@ -831,6 +1052,10 @@ mod tests {
                     "subscribe:true".to_owned(),
                     "undo:begin".to_owned(),
                     "undo:made:Edit".to_owned(),
+                    "undo:begin".to_owned(),
+                    "undo:made:Load preset".to_owned(),
+                    "undo:begin".to_owned(),
+                    "undo:made:Randomize".to_owned(),
                     "undo:request_undo".to_owned(),
                     "undo:request_redo".to_owned(),
                 ]
@@ -869,6 +1094,7 @@ mod tests {
                 ctx: ptr::null_mut(),
                 try_push: Some(push_event),
             };
+            // SAFETY: `INSTANCE` holds the live test plugin for the duration of this test.
             unsafe {
                 params_flush::<DraftPlugin>(
                     INSTANCE.load(Ordering::Relaxed) as *const _,
@@ -889,6 +1115,7 @@ mod tests {
             _: bool,
         ) {
             assert!(!name.is_null());
+            // SAFETY: `name` is asserted non-null and NUL-terminated per `clap.undo/4`.
             let label = unsafe { CStr::from_ptr(name) }.to_string_lossy();
             TRACE.lock().unwrap().push(format!("undo:made:{label}"));
         }
@@ -896,6 +1123,7 @@ mod tests {
             _: *const clap_output_events,
             ev: *const clap_event_header,
         ) -> bool {
+            // SAFETY: `flush_gui_changes` passes a stack-allocated `clap_event_header`.
             let tag = match unsafe { (*ev).type_ } {
                 CLAP_EVENT_PARAM_GESTURE_BEGIN => "param:begin",
                 CLAP_EVENT_PARAM_VALUE => "param:value",
@@ -906,6 +1134,7 @@ mod tests {
                 if REFUSE_END.swap(false, Ordering::Relaxed) {
                     return false;
                 }
+                // SAFETY: `INSTANCE` holds the live test plugin for the duration of this test.
                 unsafe {
                     clap_plugin_on_main_thread::<DraftPlugin>(
                         INSTANCE.load(Ordering::Relaxed) as *const _
@@ -934,6 +1163,7 @@ mod tests {
         };
 
         unsafe extern "C" fn get_ext(_: *const clap_host, id: *const c_char) -> *const c_void {
+            // SAFETY: CLAP passes a valid NUL-terminated extension identifier.
             let ext_id = unsafe { CStr::from_ptr(id) };
             if ext_id == CLAP_EXT_STATE {
                 (&raw const STATE_EXT).cast()
@@ -951,6 +1181,7 @@ mod tests {
         fn undo_ext_is_lazy_for_dirty_only_and_keeps_group_ordered_around_gestures() {
             TRACE.lock().unwrap().clear();
             UNDO_QUERIES.store(0, Ordering::Relaxed);
+            // SAFETY: test-owned `host`, `desc`, and `plugin` stay alive for every FFI call below.
             unsafe {
                 let mut host: clap_host = std::mem::zeroed();
                 host.clap_version = CLAP_VERSION;
@@ -1055,8 +1286,10 @@ mod tests {
             buf: *const c_void,
             size: u64,
         ) -> i64 {
+            // SAFETY: `stream.ctx` points to the local `Vec<u8>` in `on_made`.
             let out = unsafe { &mut *(*stream).ctx.cast::<Vec<u8>>() };
             let len = usize::try_from(size).unwrap();
+            // SAFETY: `state_save` passes a valid buffer of `size` readable bytes.
             let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
             out.extend_from_slice(slice);
             i64::try_from(size).unwrap()
@@ -1070,6 +1303,7 @@ mod tests {
             _: bool,
         ) {
             let plugin = PLUGIN_PTR.load(Ordering::Acquire) as *const clap_plugin;
+            // SAFETY: `PLUGIN_PTR` holds the live test plugin while `on_made` runs.
             let state_ext = unsafe {
                 clap_plugin_get_extension::<DraftPlugin>(plugin, CLAP_EXT_STATE.as_ptr())
                     .cast::<clap_sys::ext::state::clap_plugin_state>()
@@ -1079,6 +1313,7 @@ mod tests {
                 ctx: (&raw mut bytes).cast(),
                 write: Some(write_vec),
             };
+            // SAFETY: `state_ext`, `plugin`, and `stream` are live for this synchronous call.
             assert!(unsafe { ((*state_ext).save.unwrap())(plugin, &raw const stream) });
             SAVED_BLOBS.lock().unwrap().push(bytes);
         }
@@ -1094,6 +1329,7 @@ mod tests {
             _: *const clap_host,
             ext_id: *const c_char,
         ) -> *const c_void {
+            // SAFETY: CLAP passes a valid NUL-terminated extension identifier.
             if unsafe { CStr::from_ptr(ext_id) } == CLAP_EXT_UNDO {
                 (&raw const UNDO_EXT).cast()
             } else {
@@ -1128,6 +1364,7 @@ mod tests {
             request_callback: Some(nop_host),
         };
 
+        // SAFETY: test-owned `desc`, `host`, and `plugin` stay alive for every FFI call below.
         unsafe {
             let plugin = create_plugin_instance::<DraftPlugin>(&raw const desc, &raw const host);
             assert!(clap_plugin_init::<DraftPlugin>(plugin));
@@ -1181,6 +1418,382 @@ mod tests {
             }
 
             PLUGIN_PTR.store(0, Ordering::Release);
+            clap_plugin_destroy::<DraftPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gain_adjustment_metering_reports_live_db_and_omits_when_absent() {
+        use crate::draft::{
+            CLAP_EXT_GAIN_ADJUSTMENT_METERING, clap_plugin_gain_adjustment_metering,
+        };
+        use moose_params::{DynamicParams, ParamFunction, SlotDef, SlotRange};
+
+        struct GrPlugin {
+            params: Arc<DynamicParams<4>>,
+            meters: Arc<MeterStore>,
+            snapshot: Arc<SnapshotSlot>,
+        }
+
+        impl PluginRuntime for GrPlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                TestPlugin::info()
+            }
+            fn reset(&mut self, _: &AudioConfig) {}
+            fn process(
+                &mut self,
+                _: &mut AudioBuffer,
+                _: &EventList,
+                _: &mut ProcessContext,
+            ) -> ProcessStatus {
+                ProcessStatus::Normal
+            }
+        }
+
+        impl PluginExport for GrPlugin {
+            type Params = DynamicParams<4>;
+            fn create() -> Self {
+                let params = Arc::new(DynamicParams::new());
+                let slot = params.slot(0).expect("slot 0");
+                params.edit(|tx| {
+                    tx.bind(
+                        slot,
+                        SlotDef::new(
+                            "Gain Reduction",
+                            SlotRange::Linear {
+                                min: -24.0,
+                                max: 0.0,
+                            },
+                        )
+                        .with_default(0.0)
+                        .with_function(ParamFunction::GainReduction),
+                    );
+                });
+                Self {
+                    params,
+                    meters: MeterStore::new(),
+                    snapshot: SnapshotSlot::new(),
+                }
+            }
+            fn params(&self) -> &DynamicParams<4> {
+                &self.params
+            }
+            fn params_arc(&self) -> Arc<DynamicParams<4>> {
+                Arc::clone(&self.params)
+            }
+            fn meter_store(&self) -> Arc<MeterStore> {
+                Arc::clone(&self.meters)
+            }
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                Arc::clone(&self.snapshot)
+            }
+        }
+
+        struct PosGrPlugin {
+            params: Arc<DynamicParams<4>>,
+            meters: Arc<MeterStore>,
+            snapshot: Arc<SnapshotSlot>,
+        }
+
+        impl PluginRuntime for PosGrPlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                TestPlugin::info()
+            }
+            fn reset(&mut self, _: &AudioConfig) {}
+            fn process(
+                &mut self,
+                _: &mut AudioBuffer,
+                _: &EventList,
+                _: &mut ProcessContext,
+            ) -> ProcessStatus {
+                ProcessStatus::Normal
+            }
+        }
+
+        impl PluginExport for PosGrPlugin {
+            type Params = DynamicParams<4>;
+            fn create() -> Self {
+                let params = Arc::new(DynamicParams::new());
+                let slot = params.slot(0).expect("slot 0");
+                params.edit(|tx| {
+                    tx.bind(
+                        slot,
+                        SlotDef::new(
+                            "GR Mag",
+                            SlotRange::Linear {
+                                min: 0.0,
+                                max: 24.0,
+                            },
+                        )
+                        .with_default(0.0)
+                        .with_function(ParamFunction::GainReduction),
+                    );
+                });
+                Self {
+                    params,
+                    meters: MeterStore::new(),
+                    snapshot: SnapshotSlot::new(),
+                }
+            }
+            fn params(&self) -> &DynamicParams<4> {
+                &self.params
+            }
+            fn params_arc(&self) -> Arc<DynamicParams<4>> {
+                Arc::clone(&self.params)
+            }
+            fn meter_store(&self) -> Arc<MeterStore> {
+                Arc::clone(&self.meters)
+            }
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                Arc::clone(&self.snapshot)
+            }
+        }
+
+        // SAFETY: Test-owned `host`, `desc`, and `plugin` stay alive for every FFI call.
+        unsafe {
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            let desc = DescriptorHolder::new(&DraftPlugin::info());
+
+            // 1. Plugin without `ParamFunction::GainReduction` does NOT expose the extension.
+            let plain_plugin =
+                create_plugin_instance::<DraftPlugin>(&raw const desc.descriptor, &raw const host);
+            assert!(clap_plugin_init::<DraftPlugin>(plain_plugin));
+            assert!(
+                clap_plugin_get_extension::<DraftPlugin>(
+                    plain_plugin,
+                    CLAP_EXT_GAIN_ADJUSTMENT_METERING.as_ptr(),
+                )
+                .is_null(),
+                "plugin without ParamFunction::GainReduction must not advertise gain-adjustment-metering"
+            );
+            clap_plugin_destroy::<DraftPlugin>(plain_plugin);
+
+            // 2. Signed dB range [-24, 0]: live plain dB value returned directly.
+            let gr_plugin =
+                create_plugin_instance::<GrPlugin>(&raw const desc.descriptor, &raw const host);
+            assert!(clap_plugin_init::<GrPlugin>(gr_plugin));
+            let ext = clap_plugin_get_extension::<GrPlugin>(
+                gr_plugin,
+                CLAP_EXT_GAIN_ADJUSTMENT_METERING.as_ptr(),
+            )
+            .cast::<clap_plugin_gain_adjustment_metering>();
+            assert!(!ext.is_null());
+            let get = (*ext).get.unwrap();
+            assert_eq!(get(ptr::null()).to_bits(), 0.0f64.to_bits());
+            assert_eq!(get(gr_plugin).to_bits(), 0.0f64.to_bits());
+            let gr_id = data_from_plugin::<GrPlugin>(gr_plugin)
+                .params_arc
+                .param_infos()[0]
+                .id;
+            data_from_plugin::<GrPlugin>(gr_plugin)
+                .params_arc
+                .set_plain(gr_id, -7.5);
+            assert!((get(gr_plugin) - (-7.5)).abs() < 1e-6);
+            clap_plugin_destroy::<GrPlugin>(gr_plugin);
+
+            // 3. Non-negative reduction magnitude range [0, 24]: negated to CLAP negative dB.
+            let pos_plugin =
+                create_plugin_instance::<PosGrPlugin>(&raw const desc.descriptor, &raw const host);
+            assert!(clap_plugin_init::<PosGrPlugin>(pos_plugin));
+            let ext = clap_plugin_get_extension::<PosGrPlugin>(
+                pos_plugin,
+                CLAP_EXT_GAIN_ADJUSTMENT_METERING.as_ptr(),
+            )
+            .cast::<clap_plugin_gain_adjustment_metering>();
+            assert!(!ext.is_null());
+            let get = (*ext).get.unwrap();
+            assert_eq!(get(pos_plugin).to_bits(), 0.0f64.to_bits());
+            let pos_id = data_from_plugin::<PosGrPlugin>(pos_plugin)
+                .params_arc
+                .param_infos()[0]
+                .id;
+            data_from_plugin::<PosGrPlugin>(pos_plugin)
+                .params_arc
+                .set_plain(pos_id, 6.0);
+            assert!((get(pos_plugin) - (-6.0)).abs() < 1e-6);
+            clap_plugin_destroy::<PosGrPlugin>(pos_plugin);
+        }
+    }
+
+    #[test]
+    fn suppressed_undo_groups_do_not_leak_ungrouped_edits_and_overflow_stays_bracketed() {
+        use clap_sys::events::{clap_event_header, clap_output_events};
+        use clap_sys::ext::params::{CLAP_EXT_PARAMS, CLAP_PARAM_RESCAN_VALUES, clap_host_params};
+
+        use crate::data::{GUI_QUEUE_CAPACITY, GuiParamChange};
+        use crate::params_ext::params_flush;
+        use moose_core::editor::PluginContextReadF64 as _;
+
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn on_begin(_: *const clap_host) {
+            EVENTS.lock().unwrap().push("undo:begin".to_owned());
+        }
+        unsafe extern "C" fn on_made(
+            _: *const clap_host,
+            _: *const c_char,
+            _: *const c_void,
+            _: usize,
+            _: bool,
+        ) {
+            EVENTS.lock().unwrap().push("undo:made".to_owned());
+        }
+        unsafe extern "C" fn on_rescan(_: *const clap_host, flags: u32) {
+            if flags & CLAP_PARAM_RESCAN_VALUES != 0 {
+                EVENTS
+                    .lock()
+                    .unwrap()
+                    .push("params:rescan_values".to_owned());
+            }
+        }
+        unsafe extern "C" fn on_push(
+            _: *const clap_output_events,
+            _: *const clap_event_header,
+        ) -> bool {
+            EVENTS.lock().unwrap().push("param:event".to_owned());
+            true
+        }
+        static PARAMS_EXT: clap_host_params = clap_host_params {
+            rescan: Some(on_rescan),
+            clear: None,
+            request_flush: None,
+        };
+        static UNDO_EXT: clap_host_undo = clap_host_undo {
+            begin_change: Some(on_begin),
+            cancel_change: None,
+            change_made: Some(on_made),
+            request_undo: None,
+            request_redo: None,
+            set_wants_context_updates: None,
+        };
+        unsafe extern "C" fn get_ext(_: *const clap_host, id: *const c_char) -> *const c_void {
+            // SAFETY: CLAP extension id string.
+            let ext_id = unsafe { CStr::from_ptr(id) };
+            if ext_id == CLAP_EXT_PARAMS {
+                (&raw const PARAMS_EXT).cast()
+            } else if ext_id == CLAP_EXT_UNDO {
+                (&raw const UNDO_EXT).cast()
+            } else {
+                ptr::null()
+            }
+        }
+
+        EVENTS.lock().unwrap().clear();
+        // SAFETY: Test-owned `host`, `desc`, and `plugin` live across all calls below.
+        unsafe {
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.get_extension = Some(get_ext);
+            let desc = DescriptorHolder::new(&DraftPlugin::info());
+            let plugin =
+                create_plugin_instance::<DraftPlugin>(&raw const desc.descriptor, &raw const host);
+            assert!(clap_plugin_init::<DraftPlugin>(plugin));
+            let data = data_from_plugin::<DraftPlugin>(plugin);
+            let id = data.params_arc.param_infos()[0].id;
+            let ctx = editor_context::<DraftPlugin>(plugin);
+
+            // 1. Fill UndoGroupQueue to MAX_PENDING_GROUPS (64 admitted groups).
+            for _ in 0..MAX_PENDING_GROUPS {
+                ctx.begin_group();
+                ctx.end_group();
+            }
+            let value_before = ctx.get_param(id);
+            ctx.set_state(b"BEFORE_SUPPRESSED".to_vec());
+
+            // 65th group is suppressed at capacity: its edits and state writes MUST NOT
+            // mutate params, push gui_changes, or trigger out-of-band rescans!
+            ctx.begin_group();
+            ctx.begin_edit(id);
+            ctx.set_param(id, if value_before > 0.5 { 0.1 } else { 0.9 });
+            ctx.set_state(b"SUPPRESSED_STATE".to_vec());
+            ctx.end_edit(id);
+            ctx.end_group();
+
+            assert!(
+                (ctx.get_param(id) - value_before).abs() < 1e-12,
+                "suppressed group must not mutate parameter value"
+            );
+            assert!(
+                data.gui_changes.is_empty(),
+                "suppressed group must not push ungrouped gui_changes"
+            );
+            assert!(
+                !data.gui_overflow.load(Ordering::Acquire),
+                "suppressed group must not trigger gui_overflow"
+            );
+            assert_eq!(ctx.get_state(), b"BEFORE_SUPPRESSED");
+
+            // Drain all 64 admitted groups and verify ZERO ungrouped param events or rescans!
+            let out = clap_output_events {
+                ctx: ptr::null_mut(),
+                try_push: Some(on_push),
+            };
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+            params_flush::<DraftPlugin>(plugin, ptr::null(), &raw const out);
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+            {
+                let evs = EVENTS.lock().unwrap();
+                assert_eq!(
+                    evs.iter().filter(|e| *e == "undo:begin").count(),
+                    MAX_PENDING_GROUPS
+                );
+                assert_eq!(
+                    evs.iter().filter(|e| *e == "undo:made").count(),
+                    MAX_PENDING_GROUPS
+                );
+                assert!(
+                    !evs.iter()
+                        .any(|e| e == "param:event" || e == "params:rescan_values"),
+                    "suppressed group leaked ungrouped events: {evs:?}"
+                );
+            }
+
+            // 2. Overflowing `gui_changes` INSIDE an admitted undo group must NOT emit
+            // `RESCAN_VALUES` before `begin_change`; it must fire strictly inside the
+            // `begin_change`..`change_made` bracket once the FIFO drains!
+            EVENTS.lock().unwrap().clear();
+            ctx.begin_group();
+            for _ in 0..GUI_QUEUE_CAPACITY {
+                let status = data.undo_groups.push_gui(|| {
+                    data.gui_changes
+                        .push(GuiParamChange::Value(id, 0.25))
+                        .is_ok()
+                });
+                assert_eq!(status, GuiPushStatus::Queued);
+            }
+            // This set_param overflows `gui_changes` inside the open group.
+            ctx.set_param(id, 0.8);
+            ctx.end_group();
+
+            // First main-thread tick delivers `undo:begin`, NEVER `params:rescan_values` before it!
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+            assert_eq!(*EVENTS.lock().unwrap(), vec!["undo:begin".to_owned()]);
+
+            // Flush all queued FIFO values, then second main-thread tick closes the group
+            // with `params:rescan_values` emitted strictly before `undo:made`!
+            params_flush::<DraftPlugin>(plugin, ptr::null(), &raw const out);
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+            {
+                let evs = EVENTS.lock().unwrap();
+                assert_eq!(evs.first().map(String::as_str), Some("undo:begin"));
+                let rescan_idx = evs
+                    .iter()
+                    .position(|e| e == "params:rescan_values")
+                    .expect("overflow rescan must fire inside group");
+                let made_idx = evs
+                    .iter()
+                    .position(|e| e == "undo:made")
+                    .expect("group must close with undo:made");
+                assert!(
+                    rescan_idx < made_idx,
+                    "overflow rescan must fire strictly inside begin_change..change_made"
+                );
+            }
+
             clap_plugin_destroy::<DraftPlugin>(plugin);
         }
     }

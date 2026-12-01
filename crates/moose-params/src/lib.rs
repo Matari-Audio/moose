@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod catalog;
 mod dynamic;
@@ -11,8 +11,13 @@ pub mod sample;
 mod smooth;
 mod types;
 
-pub use catalog::{CatalogChange, CatalogChanges, CatalogError, CatalogSignal, ParamCatalog};
-pub use dynamic::{DynamicParams, Slot, SlotDef, SlotEdit, SlotRange};
+pub use catalog::{
+    CatalogChange, CatalogChanges, CatalogError, CatalogSignal, ParamCatalog, RenderCatalog,
+    StaticCatalogCache,
+};
+pub use dynamic::{
+    DynamicParams, ResizeKindMismatch, ResizeValuePolicy, Slot, SlotDef, SlotEdit, SlotRange,
+};
 pub use info::{
     MidiSource, ParamFlags, ParamFunction, ParamInfo, ParamUnit, ParamValueKind,
     map_source_to_param,
@@ -24,8 +29,9 @@ pub use range::ParamRange;
 pub use sample::{Float, Sample};
 pub use smooth::{SmoothState, Smoother, SmoothingStyle};
 pub use types::{
-    BoolParam, EnumParam, FloatParam, FloatParamReadF32, FloatParamReadF64, IntParam, MeterSlot,
-    ParamEnum, ParamSmoother, ValueListParam,
+    AudioEditLaneGuard, BoolParam, EditEpoch, EditLane, EnumParam, FloatParam, FloatParamReadF32,
+    FloatParamReadF64, IntParam, MeterSlot, ParamEnum, ParamSmoother, ValueListParam,
+    current_edit_lane, enter_audio_edit_lane, with_audio_edit_lane,
 };
 #[expect(deprecated, reason = "re-exported until the 8.0 removal")]
 pub use types::{bump_edit_epoch, custom_edit_epoch, edit_epoch};
@@ -55,6 +61,18 @@ pub const fn hash_param_id(string_id: &str) -> u32 {
         i += 1;
     }
     h & PARAM_ID_MAX
+}
+
+/// Deterministically hash a group/module path (e.g. `"Filter/EQ"`) into a
+/// positive, non-zero 31-bit group/clump/unit ID (`1..=PARAM_ID_MAX`).
+///
+/// Uses FNV-1a-32 masked to 31 bits and clamped to `>= 1` (`(h & 0x7fff_ffff).max(1)`)
+/// so VST3 (`UnitID`, where `0` is root) and AU (`clumpID`, where `0` is reserved)
+/// share one deterministic hashing primitive.
+#[must_use]
+pub const fn stable_group_id(group: &str) -> u32 {
+    let h = hash_param_id(group);
+    if h == 0 { 1 } else { h }
 }
 
 /// Largest host-visible parameter ID. The signed-positive 31-bit
@@ -321,6 +339,13 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
         None
     }
 
+    /// Optional display/enumeration order hint for `id`, read on the host main
+    /// thread (`None` preserves declaration order). Dynamic parameter sets
+    /// override this when slots are reordered via [`SlotEdit::reorder`].
+    fn parameter_order(&self, _id: u32) -> Option<u32> {
+        None
+    }
+
     /// Bump whenever any [`Self::parameter_presentation`] result changes;
     /// wrappers read it on the host main thread and ask the host to rescan.
     /// It may refresh derived metadata; it is never an audio-thread poll.
@@ -367,6 +392,10 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// Attach the counter of a containing parameter tree during construction.
     #[doc(hidden)]
     fn set_edit_epoch(&mut self, _epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) {}
+
+    /// Attach a contention-free split audio/UI [`EditEpoch`] during construction.
+    #[doc(hidden)]
+    fn set_split_edit_epoch(&mut self, _epoch: std::sync::Arc<EditEpoch>) {}
 
     /// All parameter infos, in declaration order.
     fn param_infos(&self) -> Vec<ParamInfo>;
@@ -796,5 +825,26 @@ mod tests {
             format_param_value(&int_info(ParamUnit::Milliseconds), 50.0),
             "50 ms"
         );
+    }
+
+    #[test]
+    fn stable_group_id_is_deterministic_nonzero_and_positive_31_bit() {
+        const ROOT_CONST: u32 = stable_group_id("Filter/EQ");
+        assert_eq!(ROOT_CONST, stable_group_id("Filter/EQ"));
+        assert_ne!(stable_group_id("Filter/EQ"), stable_group_id("Osc/1"));
+
+        for group in [
+            "",
+            "Filter",
+            "Filter/EQ",
+            "Oscillators/Osc 1",
+            "Modulators/LFO 1",
+            "Master",
+        ] {
+            let id = stable_group_id(group);
+            assert!(id >= 1, "group '{group}' hashed to zero");
+            assert!(id <= PARAM_ID_MAX, "group '{group}' exceeded 31-bit domain");
+            assert_eq!(id, stable_group_id(group));
+        }
     }
 }

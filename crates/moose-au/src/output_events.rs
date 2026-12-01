@@ -7,6 +7,7 @@ use crate::instance::AuInstance;
 use crate::instance::queue_sysex_input;
 use crate::instance::try_queue_sysex_input;
 
+use crate::callbacks::latched;
 use crate::ffi::{
     AU_NATIVE_CARRIER_BYTES, AU_NATIVE_CARRIER_UMP, AU_NATIVE_EVENT_MIDI1, AU_NATIVE_EVENT_SYSEX,
     AU_NATIVE_EVENT_UMP, AU_OUTPUT_EMITTED, AU_OUTPUT_END, AU_OUTPUT_INVALID, AU_OUTPUT_QUEUE_FULL,
@@ -126,16 +127,17 @@ pub(crate) unsafe extern "C" fn cb_output_event_count<P: PluginExport>(
     // SAFETY: The shim calls output drains on the render thread with its live instance after a
     // render; per-block state is reached through `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(audio) = inst.audio.try_enter() else {
-            return 0;
-        };
-        let n = audio
-            .output_events
-            .iter()
-            .filter(|e| try_encode_au_midi(e).is_some())
-            .count();
-        len_u32(n)
+        latched::<P, u32>(ctx, "AU output_event_count", 0, |inst| {
+            let Some(audio) = inst.audio.try_enter() else {
+                return 0;
+            };
+            let n = audio
+                .output_events
+                .iter()
+                .filter(|e| try_encode_au_midi(e).is_some())
+                .count();
+            len_u32(n)
+        })
     }
 }
 
@@ -147,23 +149,27 @@ pub(crate) unsafe extern "C" fn cb_output_event_at<P: PluginExport>(
     // SAFETY: Render-thread drain with the shim's live instance; `out` is the shim's `AuMidiEvent`
     // slot for this index, written at most once.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        let scr = &mut *audio;
-        if let Some(mut packet) = nth_matching(
-            &scr.output_events,
-            index as usize,
-            &mut scr.midi_drain_cursor,
-            try_encode_au_midi,
-        ) {
-            // Route to the plugin's chosen MIDI output cable; an
-            // out-of-range port lands on 0. The appex passes `port`
-            // straight to `midiOutputEventBlock`.
-            packet.port = route_midi_port(packet.port, P::info().midi_output_ports);
-            *out = packet;
-        }
+        latched::<P, ()>(ctx, "AU output_event_at", (), |inst| {
+            if out.is_null() {
+                return;
+            }
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            let scr = &mut *audio;
+            if let Some(mut packet) = nth_matching(
+                &scr.output_events,
+                index as usize,
+                &mut scr.midi_drain_cursor,
+                try_encode_au_midi,
+            ) {
+                // Route to the plugin's chosen MIDI output cable; an
+                // out-of-range port lands on 0. The appex passes `port`
+                // straight to `midiOutputEventBlock`.
+                packet.port = route_midi_port(packet.port, P::info().midi_output_ports);
+                *out = packet;
+            }
+        });
     }
 }
 
@@ -358,17 +364,18 @@ pub(crate) unsafe extern "C" fn cb_output_ump_count<P: PluginExport>(
     // SAFETY: Render-thread drain with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(audio) = inst.audio.try_enter() else {
-            return 0;
-        };
-        let list = &audio.output_events;
-        let protocol = UmpProtocol::from_wire(protocol);
-        len_u32(
-            list.iter()
-                .map(|e| au_ump_packet_count(list, e, protocol))
-                .sum(),
-        )
+        latched::<P, u32>(ctx, "AU output_ump_count", 0, |inst| {
+            let Some(audio) = inst.audio.try_enter() else {
+                return 0;
+            };
+            let list = &audio.output_events;
+            let protocol = UmpProtocol::from_wire(protocol);
+            len_u32(
+                list.iter()
+                    .map(|e| au_ump_packet_count(list, e, protocol))
+                    .sum(),
+            )
+        })
     }
 }
 
@@ -381,22 +388,26 @@ pub(crate) unsafe extern "C" fn cb_output_ump_at<P: PluginExport>(
     // SAFETY: Render-thread drain with the shim's live instance; `out` is the shim's `AuUmpEvent`
     // slot for this index, written at most once.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        let scr = &mut *audio;
-        if let Some(mut packet) = au_ump_packet_at(
-            &scr.output_events,
-            index as usize,
-            UmpProtocol::from_wire(protocol),
-            &mut scr.ump_drain_cursor,
-        ) {
-            // Route the cable like the byte path (out-of-range lands
-            // on 0); the appex passes it to `midiOutputEventListBlock`.
-            packet.cable = route_midi_port(packet.cable, P::info().midi_output_ports);
-            *out = packet;
-        }
+        latched::<P, ()>(ctx, "AU output_ump_at", (), |inst| {
+            if out.is_null() {
+                return;
+            }
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            let scr = &mut *audio;
+            if let Some(mut packet) = au_ump_packet_at(
+                &scr.output_events,
+                index as usize,
+                UmpProtocol::from_wire(protocol),
+                &mut scr.ump_drain_cursor,
+            ) {
+                // Route the cable like the byte path (out-of-range lands
+                // on 0); the appex passes it to `midiOutputEventListBlock`.
+                packet.cable = route_midi_port(packet.cable, P::info().midi_output_ports);
+                *out = packet;
+            }
+        });
     }
 }
 
@@ -420,6 +431,9 @@ pub(crate) unsafe extern "C" fn cb_au_push_sysex_input<P: PluginExport>(
     // SAFETY: The shim passes its live instance, and `bytes` (null-checked with `len`) points to
     // `len` bytes for this call; the bytes are copied into the `SysEx` queue before returning.
     run_extern_callback_with::<P, ()>("au", "sysex_input", (), || unsafe {
+        if ctx.is_null() {
+            return;
+        }
         let inst = &*ctx.cast::<AuInstance<P>>();
         if bytes.is_null() || len == 0 {
             return;
@@ -462,17 +476,18 @@ pub(crate) unsafe extern "C" fn cb_output_sysex_count<P: PluginExport>(
     // SAFETY: Render-thread drain with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(audio) = inst.audio.try_enter() else {
-            return 0;
-        };
-        len_u32(
-            audio
-                .output_events
-                .iter()
-                .filter(|e| matches!(e.body, EventBody::SysEx { .. }))
-                .count(),
-        )
+        latched::<P, u32>(ctx, "AU output_sysex_count", 0, |inst| {
+            let Some(audio) = inst.audio.try_enter() else {
+                return 0;
+            };
+            len_u32(
+                audio
+                    .output_events
+                    .iter()
+                    .filter(|e| matches!(e.body, EventBody::SysEx { .. }))
+                    .count(),
+            )
+        })
     }
 }
 
@@ -487,22 +502,26 @@ pub(crate) unsafe extern "C" fn cb_output_sysex_at<P: PluginExport>(
     // shim's locals. The returned byte pointer borrows `output_events`, which stays untouched until
     // the next render on this thread.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        let scr = &mut *audio;
-        if let Some(event) = nth_matching(
-            &scr.output_events,
-            index as usize,
-            &mut scr.sysex_drain_cursor,
-            |e| matches!(e.body, EventBody::SysEx { .. }).then_some(e),
-        ) {
-            let bytes = scr.output_events.sysex_bytes(&event.body);
-            *out_delta_frames = event.sample_offset;
-            *out_bytes = bytes.as_ptr();
-            *out_len = len_u32(bytes.len());
-        }
+        latched::<P, ()>(ctx, "AU output_sysex_at", (), |inst| {
+            if out_delta_frames.is_null() || out_bytes.is_null() || out_len.is_null() {
+                return;
+            }
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            let scr = &mut *audio;
+            if let Some(event) = nth_matching(
+                &scr.output_events,
+                index as usize,
+                &mut scr.sysex_drain_cursor,
+                |e| matches!(e.body, EventBody::SysEx { .. }).then_some(e),
+            ) {
+                let bytes = scr.output_events.sysex_bytes(&event.body);
+                *out_delta_frames = event.sample_offset;
+                *out_bytes = bytes.as_ptr();
+                *out_len = len_u32(bytes.len());
+            }
+        });
     }
 }
 
@@ -908,19 +927,20 @@ pub(crate) unsafe extern "C" fn cb_begin_output_events<P: PluginExport>(
     // SAFETY: Render-thread call with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        begin_output_events(
-            inst,
-            &mut audio,
-            carrier_mask,
-            num_frames,
-            ump_protocol,
-            u32::MAX,
-            1,
-        );
+        latched::<P, ()>(ctx, "AU begin_output_events", (), |inst| {
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            begin_output_events(
+                inst,
+                &mut audio,
+                carrier_mask,
+                num_frames,
+                ump_protocol,
+                u32::MAX,
+                1,
+            );
+        });
     }
 }
 
@@ -935,19 +955,20 @@ pub(crate) unsafe extern "C" fn cb_begin_output_events_v9<P: PluginExport>(
     // SAFETY: Render-thread call with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        begin_output_events(
-            inst,
-            &mut audio,
-            carrier_mask,
-            num_frames,
-            ump_protocol,
-            max_absolute_offset,
-            ump_time_valid,
-        );
+        latched::<P, ()>(ctx, "AU begin_output_events_v9", (), |inst| {
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            begin_output_events(
+                inst,
+                &mut audio,
+                carrier_mask,
+                num_frames,
+                ump_protocol,
+                max_absolute_offset,
+                ump_time_valid,
+            );
+        });
     }
 }
 
@@ -962,19 +983,20 @@ pub(crate) unsafe extern "C" fn cb_begin_output_events_v14<P: PluginExport>(
     // SAFETY: Render-thread call with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        begin_output_events(
-            inst,
-            &mut audio,
-            carrier_mask,
-            num_frames,
-            ump_protocol,
-            max_absolute_offset,
-            ump_time_valid,
-        );
+        latched::<P, ()>(ctx, "AU begin_output_events_v14", (), |inst| {
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            begin_output_events(
+                inst,
+                &mut audio,
+                carrier_mask,
+                num_frames,
+                ump_protocol,
+                max_absolute_offset,
+                ump_time_valid,
+            );
+        });
     }
 }
 
@@ -984,50 +1006,51 @@ pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
 ) -> u32 {
     // SAFETY: `out` is null-checked; `ctx` is the shim's live instance on the render thread.
     unsafe {
-        if out.is_null() {
-            return AU_OUTPUT_INVALID;
-        }
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return AU_OUTPUT_END;
-        };
-        let scr = &mut *audio;
-        if scr.native_output_status != AU_OUTPUT_END {
-            return std::mem::replace(&mut scr.native_output_status, AU_OUTPUT_END);
-        }
-        let event = loop {
-            let Some(event) = scr
-                .output_events
-                .lossless_next(&mut scr.native_output_cursor)
-            else {
+        latched::<P, u32>(ctx, "AU next_output_event", AU_OUTPUT_INVALID, |inst| {
+            if out.is_null() {
+                return AU_OUTPUT_INVALID;
+            }
+            let Some(mut audio) = inst.audio.try_enter() else {
                 return AU_OUTPUT_END;
             };
-            if !matches!(
+            let scr = &mut *audio;
+            if scr.native_output_status != AU_OUTPUT_END {
+                return std::mem::replace(&mut scr.native_output_status, AU_OUTPUT_END);
+            }
+            let event = loop {
+                let Some(event) = scr
+                    .output_events
+                    .lossless_next(&mut scr.native_output_cursor)
+                else {
+                    return AU_OUTPUT_END;
+                };
+                if !matches!(
+                    event,
+                    LosslessEventRef::Typed(Event {
+                        body: EventBody::ParamChange { .. },
+                        ..
+                    })
+                ) {
+                    break event;
+                }
+            };
+            match encode_native_output_checked::<P>(
                 event,
-                LosslessEventRef::Typed(Event {
-                    body: EventBody::ParamChange { .. },
-                    ..
-                })
+                &scr.output_events,
+                scr.native_output_carriers,
+                scr.native_output_num_frames,
+                scr.native_output_ump_protocol,
+                scr.native_output_max_absolute_offset,
+                scr.native_output_ump_time_valid,
             ) {
-                break event;
+                NativeEncodeResult::Emitted(event) => {
+                    out.write(event);
+                    AU_OUTPUT_EMITTED
+                }
+                NativeEncodeResult::Unsupported => AU_OUTPUT_UNSUPPORTED,
+                NativeEncodeResult::Invalid => AU_OUTPUT_INVALID,
             }
-        };
-        match encode_native_output_checked::<P>(
-            event,
-            &scr.output_events,
-            scr.native_output_carriers,
-            scr.native_output_num_frames,
-            scr.native_output_ump_protocol,
-            scr.native_output_max_absolute_offset,
-            scr.native_output_ump_time_valid,
-        ) {
-            NativeEncodeResult::Emitted(event) => {
-                out.write(event);
-                AU_OUTPUT_EMITTED
-            }
-            NativeEncodeResult::Unsupported => AU_OUTPUT_UNSUPPORTED,
-            NativeEncodeResult::Invalid => AU_OUTPUT_INVALID,
-        }
+        })
     }
 }
 
@@ -1037,52 +1060,53 @@ pub(crate) unsafe extern "C" fn cb_commit_output_params<P: PluginExport>(
     // SAFETY: Render-thread call with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(audio) = inst.audio.try_enter() else {
-            return AU_OUTPUT_END;
-        };
-        if audio.output_events.overflow().is_some() {
-            return AU_OUTPUT_QUEUE_FULL;
-        }
-
-        let epoch = audio.feedback_epoch;
-        let _render_signals = inst.render_signals.enter();
-        let mut emitted = false;
-        for event in audio.output_events.lossless_iter() {
-            let LosslessEventRef::Typed(Event {
-                body: EventBody::ParamChange { id, value },
-                ..
-            }) = event
-            else {
-                continue;
+        latched::<P, u32>(ctx, "AU commit_output_params", AU_OUTPUT_INVALID, |inst| {
+            let Some(audio) = inst.audio.try_enter() else {
+                return AU_OUTPUT_END;
             };
-            if !inst.host_sink.has_set_param() {
-                return AU_OUTPUT_UNSUPPORTED;
-            }
-            // Check the epoch and update the store under one reservation.
-            // Render never waits for an edit. Publish before notifying the
-            // host so synchronous parameter getters see the committed value.
-            if !inst.publish_feedback(*id, epoch, || inst.params_arc.set_plain(*id, *value)) {
-                continue;
-            }
-            if inst
-                .param_out_queue
-                .push((*id, f32::from_f64(*value), epoch))
-                .is_err()
-            {
-                if emitted {
-                    inst.render_signals.mark();
-                }
+            if audio.output_events.overflow().is_some() {
                 return AU_OUTPUT_QUEUE_FULL;
             }
-            emitted = true;
-        }
-        if emitted {
-            inst.render_signals.mark();
-            AU_OUTPUT_EMITTED
-        } else {
-            AU_OUTPUT_END
-        }
+
+            let epoch = audio.feedback_epoch;
+            let _render_signals = inst.render_signals.enter();
+            let mut emitted = false;
+            for event in audio.output_events.lossless_iter() {
+                let LosslessEventRef::Typed(Event {
+                    body: EventBody::ParamChange { id, value },
+                    ..
+                }) = event
+                else {
+                    continue;
+                };
+                if !inst.host_sink.has_set_param() {
+                    return AU_OUTPUT_UNSUPPORTED;
+                }
+                // Check the epoch and update the store under one reservation.
+                // Render never waits for an edit. Publish before notifying the
+                // host so synchronous parameter getters see the committed value.
+                if !inst.publish_feedback(*id, epoch, || inst.params_arc.set_plain(*id, *value)) {
+                    continue;
+                }
+                if inst
+                    .param_out_queue
+                    .push((*id, f32::from_f64(*value), epoch))
+                    .is_err()
+                {
+                    if emitted {
+                        inst.render_signals.mark();
+                    }
+                    return AU_OUTPUT_QUEUE_FULL;
+                }
+                emitted = true;
+            }
+            if emitted {
+                inst.render_signals.mark();
+                AU_OUTPUT_EMITTED
+            } else {
+                AU_OUTPUT_END
+            }
+        })
     }
 }
 
@@ -1093,19 +1117,20 @@ pub(crate) unsafe extern "C" fn cb_finish_output_events<P: PluginExport>(
     // SAFETY: Render-thread call with the shim's live instance; per-block state is reached through
     // `try_enter`.
     unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        let status = audio.output_events.overflow().map_or_else(
-            || match status {
-                AU_OUTPUT_END | AU_OUTPUT_EMITTED => OutputEventStatus::Success,
-                AU_OUTPUT_UNSUPPORTED => OutputEventStatus::Unsupported,
-                AU_OUTPUT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
-                _ => OutputEventStatus::Invalid,
-            },
-            OutputEventStatus::BufferFull,
-        );
-        audio.output_events.set_output_status(status);
+        latched::<P, ()>(ctx, "AU finish_output_events", (), |inst| {
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            let status = audio.output_events.overflow().map_or_else(
+                || match status {
+                    AU_OUTPUT_END | AU_OUTPUT_EMITTED => OutputEventStatus::Success,
+                    AU_OUTPUT_UNSUPPORTED => OutputEventStatus::Unsupported,
+                    AU_OUTPUT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
+                    _ => OutputEventStatus::Invalid,
+                },
+                OutputEventStatus::BufferFull,
+            );
+            audio.output_events.set_output_status(status);
+        });
     }
 }

@@ -78,7 +78,7 @@ pub fn apply_queued_state<P: PluginExport>(
     use moose_params::Params;
 
     let queued = queue.pop_queued()?;
-    let state_ptr = std::sync::Arc::as_ptr(&queued.state) as usize;
+    let load_id = queued.id;
     if queued.decoded.is_some() || queued.decoded_persist.is_some() {
         let slot = plugin.snapshot_slot();
         let has_extra = queued.state.extra.is_some();
@@ -99,11 +99,11 @@ pub fn apply_queued_state<P: PluginExport>(
                 }
                 if has_extra {
                     slot.mark_state_loaded();
-                    queue.set_accepted_custom(state_ptr);
+                    queue.set_accepted_custom(load_id);
                 }
                 let ticket = slot.request_fresh();
-                slot.record_load_ticket(state_ptr, ticket);
-                queue.mark_applied(&queued.state, true);
+                slot.record_load_ticket(load_id, ticket);
+                queue.mark_applied_id(load_id, true);
             }
             return Some(Ok(()));
         }
@@ -115,19 +115,18 @@ pub fn apply_queued_state<P: PluginExport>(
         }
     }
     let result = crate::state::try_apply_state_with_context(plugin, &queued.state, queued.context);
-    if result.is_err()
-        && let Some(backup) = &queued.backup
-    {
-        backup.restore(plugin.params());
-    }
+    // A rejected load is NOT rolled back here: restoring `#[persist]` takes
+    // locks and allocates. `mark_applied_id(.., false)` records it, and the
+    // host thread undoes it with `StateLoadQueue::rollback_failed`, keeping
+    // any parameter edits made since the load.
     let slot = plugin.snapshot_slot();
     if result.is_ok() && queued.state.extra.is_some() {
         slot.mark_state_loaded();
-        queue.set_accepted_custom(state_ptr);
+        queue.set_accepted_custom(load_id);
     }
     let ticket = slot.request_fresh();
-    slot.record_load_ticket(state_ptr, ticket);
-    queue.mark_applied(&queued.state, result.is_ok());
+    slot.record_load_ticket(load_id, ticket);
+    queue.mark_applied_id(load_id, result.is_ok());
     Some(result)
 }
 
@@ -196,6 +195,9 @@ pub fn apply_or_queue_state_with_context<P: PluginExport>(
 ) -> Result<(), crate::state::StateLoadError> {
     use moose_params::Params;
 
+    // A load the audio thread rejected since the last host call is owed its
+    // rollback before this one lands on top of it.
+    queue.rollback_failed(params);
     // Host thread, before anything is applied or queued: a queued load may
     // answer the host before the audio thread runs, so validation and
     // off-thread decoding both run synchronously here.
@@ -285,6 +287,7 @@ pub fn apply_or_queue_state_with_context<P: PluginExport>(
     match queue.wait_applied(&handle, AUDIO_HANDSHAKE_WAIT) {
         Some(false) => {
             queue.reclaim_retired();
+            queue.rollback_failed(params);
             Err(crate::state::StateLoadError::Other(
                 "plugin load_state rejected the state".into(),
             ))
@@ -296,7 +299,7 @@ pub fn apply_or_queue_state_with_context<P: PluginExport>(
         Some(true) => {
             queue.reclaim_retired();
             let ticket = slot
-                .ticket_for_load(std::sync::Arc::as_ptr(&handle) as usize)
+                .ticket_for_load(queue.id_of(&handle).unwrap_or(0))
                 .unwrap_or_else(|| slot.request_fresh());
             // A late snapshot only delays freshness; the load itself landed.
             let _ = slot.wait_served(ticket, AUDIO_HANDSHAKE_WAIT);
@@ -835,6 +838,17 @@ pub fn run_audio_block_latched<P, R>(
     format: &str,
     body: impl FnOnce() -> R,
 ) -> Option<R> {
+    run_extern_callback_latched::<P, R>(latch, format, "process()", body)
+}
+
+/// Like [`run_audio_block_latched`], naming the exact FFI `action` in the
+/// latched diagnostic message (for example `"param_set"` or `"state_save"`).
+pub fn run_extern_callback_latched<P, R>(
+    latch: &PanicLatch,
+    format: &str,
+    action: &str,
+    body: impl FnOnce() -> R,
+) -> Option<R> {
     let result = quiet_panic_hook::silenced(|| catch_unwind(AssertUnwindSafe(body)));
     match result {
         Ok(r) => Some(r),
@@ -843,7 +857,9 @@ pub fn run_audio_block_latched<P, R>(
                 latch.record(&[
                     "[moose ",
                     format,
-                    "] panic in process() for ",
+                    "] panic in ",
+                    action,
+                    " for ",
                     type_name::<P>(),
                     location,
                     ": ",
@@ -1360,6 +1376,12 @@ mod state_handshake_tests {
             }
             Ok(None)
         }
+        fn load_state(&mut self, data: &[u8]) -> Result<(), StateLoadError> {
+            if data == b"REJECT" {
+                return Err(StateLoadError::Malformed("rejected on the audio thread"));
+            }
+            Ok(())
+        }
         fn apply_decoded_state(&mut self, decoded: &mut DecodedState) {
             if let Some(table) = &mut self.table {
                 decoded.swap_with(table);
@@ -1459,6 +1481,48 @@ mod state_handshake_tests {
         assert!(queue.unapplied().is_none(), "failed load was not queued");
     }
 
+    /// A load the audio thread rejects is not rolled back there; the host
+    /// rolls it back, and only parameters nobody moved since the load.
+    #[test]
+    fn rejected_queued_load_rolls_back_on_host_and_keeps_newer_edits() {
+        for user_edits_after_failure in [false, true] {
+            let plugin = PluginCell::new(SwapPlugin::create());
+            let params = plugin.enter().params_arc();
+            let slot = plugin.enter().snapshot_slot();
+            let queue = StateLoadQueue::new(1);
+            let gain = params.param_infos()[0].id;
+
+            params.set_plain(gain, 0.25);
+            let backup = ParamsBackup::capture(&*params);
+            // The host applied the load's params before queueing it.
+            params.set_plain(gain, 0.9);
+            let state = DeserializedState {
+                params: vec![(gain, 0.9)],
+                extra: Some(b"REJECT".to_vec()),
+                ..Default::default()
+            };
+            apply_or_queue_state(&plugin, &*params, &slot, &queue, state, &backup, false)
+                .expect("queued");
+
+            let res = apply_queued_state(&mut *plugin.enter(), &queue);
+            assert!(matches!(res, Some(Err(_))));
+            assert!(
+                (params.get_plain(gain).unwrap() - 0.9).abs() < 1e-9,
+                "audio thread must not roll back"
+            );
+            if user_edits_after_failure {
+                params.set_plain(gain, 0.5);
+            }
+            assert!(queue.rollback_failed(&*params));
+            let expected = if user_edits_after_failure { 0.5 } else { 0.25 };
+            assert!(
+                (params.get_plain(gain).unwrap() - expected).abs() < 1e-9,
+                "edits after failure: {user_edits_after_failure}"
+            );
+            assert!(!queue.rollback_failed(&*params), "rollback runs once");
+        }
+    }
+
     #[test]
     fn params_rollback_guard_restores_params_on_unwind() {
         let plugin = PluginCell::new(SwapPlugin::create());
@@ -1471,6 +1535,13 @@ mod state_handshake_tests {
             let _rollback = crate::state::ParamsRollbackGuard::new(&backup, &*params);
             params.set_plain(gain_id, 0.99);
             panic!("simulated context decoder panic");
+        }));
+        assert!(result.is_err());
+        // The owning form behaves the same and can hand its backup on.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _rollback = crate::state::ParamsRollbackGuard::capture(&*params);
+            params.set_plain(gain_id, 0.77);
+            panic!("simulated owned-guard panic");
         }));
         assert!(result.is_err());
         assert!(

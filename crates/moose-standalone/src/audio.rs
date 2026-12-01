@@ -30,6 +30,7 @@ use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus};
 use moose_core::export::PluginExport;
 use moose_core::tasks::InstanceContext;
+use moose_core::wrapper::{PanicLatch, run_audio_block_latched};
 use moose_params::{ParamInfo, Params};
 
 use crate::cli::Options;
@@ -174,8 +175,23 @@ pub struct AudioHandles<P: PluginExport> {
     /// header gets the correct sample count.
     #[cfg(feature = "playback")]
     pub capture: Option<crate::playback::CaptureSink>,
+    /// Handle to the audio worker thread; joined in `Drop` after sending
+    /// `EngineCmd::Shutdown` so both cpal streams stop before `SESSION`
+    /// releases.
+    worker: Option<std::thread::JoinHandle<()>>,
     /// Unregisters these controllers from [`reopen_audio`] on drop.
     _live: LiveAudio,
+}
+
+impl<P: PluginExport> Drop for AudioHandles<P> {
+    fn drop(&mut self) {
+        // Explicit shutdown stops the worker even if leaked UI handles (e.g.
+        // macOS menu targets) still hold clones of `Engine::tx`.
+        let _ = self.output.engine.send(EngineCmd::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +462,8 @@ enum EngineCmd {
     InputDevice(Option<String>),
     InputEnabled(bool),
     Layout(usize),
+    /// Tear down both streams and exit the worker thread cleanly.
+    Shutdown,
 }
 
 /// `Send + Sync` handle to the audio worker; clones share it.
@@ -1147,6 +1165,7 @@ fn start_session<P: PluginExport>(
     let ring_frames = (sample_count_usize(sample_rate) / 10).max(1);
     let res = OutputResources {
         plugin: Arc::clone(&plugin),
+        panic_latch: Arc::new(PanicLatch::new()),
         pending: Arc::clone(&pending),
         pending_state: Arc::clone(&pending_state),
         input_ring: Arc::new(ArrayQueue::new(ring_frames)),
@@ -1190,7 +1209,7 @@ fn start_session<P: PluginExport>(
 
     let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<AudioOpened, String>>(1);
     let launch_extras = Extras::launch(&patch);
-    std::thread::Builder::new()
+    let worker_handle = std::thread::Builder::new()
         .name("moose-standalone-audio".into())
         .spawn(move || {
             let mut worker = Worker::<P> {
@@ -1212,9 +1231,17 @@ fn start_session<P: PluginExport>(
 
     // The worker reports the launch open synchronously, so a failure
     // reaches `start_audio`'s caller.
-    let opened = reply_rx
+    let opened = match reply_rx
         .recv()
-        .map_err(|_| "the audio worker exited before reporting".to_string())??;
+        .map_err(|_| "the audio worker exited before reporting".to_string())
+        .and_then(|r| r)
+    {
+        Ok(opened) => opened,
+        Err(e) => {
+            let _ = worker_handle.join();
+            return Err(e);
+        }
+    };
     live.register(engine);
 
     if !output.is_enabled() {
@@ -1239,6 +1266,7 @@ fn start_session<P: PluginExport>(
 
     Ok((
         AudioHandles {
+            worker: Some(worker_handle),
             _live: live,
             pending,
             pending_state,
@@ -1269,6 +1297,10 @@ fn start_session<P: PluginExport>(
 /// the same plugin / pending / transport state across reopens.
 struct OutputResources<P: PluginExport> {
     plugin: Arc<Mutex<P>>,
+    /// Per-instance audio-callback panic latch. Catches panics on the cpal
+    /// audio thread without printing/allocating or unwinding across C FFI,
+    /// silencing outputs until the next successful `Worker::prepare`.
+    panic_latch: Arc<PanicLatch>,
     pending: Arc<ArrayQueue<MidiEvent>>,
     /// Editor-initiated `load_state` blobs, drained at the block top (see
     /// [`AudioHandles::pending_state`]).
@@ -1378,11 +1410,17 @@ impl<P: PluginExport> Worker<P> {
                 EngineCmd::InputDevice(name) => next.input_device = name,
                 EngineCmd::InputEnabled(on) => next.input_enabled = on,
                 EngineCmd::Layout(index) => next.layout = index,
+                EngineCmd::Shutdown => break,
             }
             let result =
                 check_layout::<P>(next.layout).and_then(|()| self.apply(&next, extras, force));
             notify_audio_opened(result);
         }
+        // Drop live streams explicitly before the worker exits so cpal stops
+        // callbacks before `AudioHandles::drop` releases `SESSION`.
+        self.res.input_enabled.store(false, Ordering::Release);
+        self.live = None;
+        self.res.panic_latch.report();
     }
 
     /// Commit `next` completely, or restore the previous configuration.
@@ -1400,25 +1438,22 @@ impl<P: PluginExport> Worker<P> {
             Err(e) => e,
         };
         before.store(&self.res);
-        let restored = self
-            .reconfigure(&prev, Extras::default(), false)
-            .or_else(|e2| {
+        let restore_msg = match self.reconfigure(&prev, Extras::default(), false) {
+            Ok(_) => format!("{e} (the previous configuration was restored)"),
+            Err(e2) if prev.input_enabled => {
                 // Keep the output playing even if the old input is gone.
                 let output_only = AudioRequest {
                     input_enabled: false,
-                    ..prev.clone()
+                    ..prev
                 };
-                if prev.input_enabled {
-                    self.reconfigure(&output_only, Extras::default(), false)
-                        .map_err(|_| e2)
-                } else {
-                    Err(e2)
+                match self.reconfigure(&output_only, Extras::default(), false) {
+                    Ok(_) => format!("{e} (the previous output was restored without input: {e2})"),
+                    Err(_) => format!("{e}; restoring the previous configuration failed too: {e2}"),
                 }
-            });
-        Err(match restored {
-            Ok(_) => format!("{e} (the previous configuration was restored)"),
+            }
             Err(e2) => format!("{e}; restoring the previous configuration failed too: {e2}"),
-        })
+        };
+        Err(restore_msg)
     }
 
     /// Close what `req` replaces, open it, and commit on success.
@@ -1430,7 +1465,7 @@ impl<P: PluginExport> Worker<P> {
     ) -> Result<AudioOpened, String> {
         // Release the streams first: some backends refuse a second
         // exclusive stream on one device.
-        self.res.input_enabled.store(false, Ordering::Relaxed);
+        self.res.input_enabled.store(false, Ordering::Release);
         if let Some(live) = &mut self.live {
             live.input = None;
         }
@@ -1443,7 +1478,7 @@ impl<P: PluginExport> Worker<P> {
             Some(live) => (live, false),
             None => (self.open_output(req)?, true),
         };
-        let result = self.open_input_and_commit(&mut live, req, extras);
+        let result = self.open_input_and_commit(&mut live, req, extras, reopened);
         // A kept output stays playing; a new, uncommitted one is dropped.
         if result.is_ok() || !reopened {
             self.live = Some(live);
@@ -1530,7 +1565,11 @@ impl<P: PluginExport> Worker<P> {
         // fallible preparation, including equal-B changes in provenance.
         // Legacy plugins keep the old reset timing, so the launch
         // state/preset load is not erased by a gratuitous second reset.
-        if renew_device_preparation(p.requires_fallible_preparation(), bound_grew, force) {
+        if renew_device_preparation(
+            p.requires_fallible_preparation() || self.res.panic_latch.is_failed(),
+            bound_grew,
+            force,
+        ) {
             p.prepare(
                 &moose_core::plugin::PreparationConfig::new(
                     AudioConfig::new(f64::from(sample_rate), frame_bound),
@@ -1544,6 +1583,7 @@ impl<P: PluginExport> Worker<P> {
                 max_frames: frame_bound,
                 layout,
             };
+            self.res.panic_latch.clear();
         }
         Ok(())
     }
@@ -1553,8 +1593,12 @@ impl<P: PluginExport> Worker<P> {
         live: &mut Live,
         req: &AudioRequest,
         extras: Extras,
+        reopened: bool,
     ) -> Result<AudioOpened, String> {
-        // Capture opens at the mic-ring width of the target geometry.
+        // Capture opens and starts BEFORE mutating shared output state: while
+        // `input_enabled` is false the output callback ignores `input_ring`, so
+        // a capture open/play failure leaves the running output untouched and
+        // avoids dirtying `layout`/`api`/`transport`/`extras`.
         let input = if self.is_effect && req.input_enabled {
             let device = resolve_device(&live.host, req.input_device.as_deref(), false)
                 .map_err(|e| format!("input: {e}"))?;
@@ -1565,30 +1609,47 @@ impl<P: PluginExport> Worker<P> {
                 Arc::clone(&self.res.input_ring),
             )
             .map_err(|e| format!("input: {e}"))?;
+            stream
+                .play()
+                .map_err(|e| format!("input: could not start the capture stream: {e}"))?;
             Some((stream, width, device_name(&device)))
         } else {
             None
         };
 
-        // Commit: everything the request carries lands together.
+        // Snapshot shared state so a failed `live.output.play()` rolls back
+        // completely without leaving stale uncommitted values behind.
+        let prev_extras = Extras::snapshot(&self.res);
+        let prev_layout = self.res.layout.load(Ordering::Relaxed);
+        let prev_api = *lock(&self.res.api);
+        let prev_output_name = lock(&self.res.output_name).clone();
+
+        // Commit output metadata before starting a newly opened output stream
+        // so its first callback sees the new routes, mute state, and rate.
         extras.store(&self.res);
         self.res.layout.store(req.layout, Ordering::Relaxed);
         self.res
             .transport
             .set_sample_rate(f64::from(live.opened.sample_rate));
         *lock(&self.res.api) = req.api;
-        live.output
-            .play()
-            .map_err(|e| format!("could not start the output stream: {e}"))?;
+        // Only call `play()` on a freshly constructed output stream; a kept
+        // stream (`!reopened`) is already playing.
+        if reopened && let Err(e) = live.output.play() {
+            prev_extras.store(&self.res);
+            self.res.layout.store(prev_layout, Ordering::Relaxed);
+            self.res
+                .transport
+                .set_sample_rate(f64::from(self.prepared.sample_rate));
+            *lock(&self.res.api) = prev_api;
+            *lock(&self.res.output_name) = prev_output_name;
+            return Err(format!("could not start the output stream: {e}"));
+        }
         lock(&self.res.output_name).clone_from(&live.opened.output_device);
         let mut opened = live.opened.clone();
         match input {
             Some((stream, width, name)) => {
-                stream
-                    .play()
-                    .map_err(|e| format!("input: could not start the capture stream: {e}"))?;
                 live.input = Some(stream);
-                self.res.input_enabled.store(true, Ordering::Relaxed);
+                self.res.input_enabled.store(true, Ordering::Release);
                 opened.input_channels = Some(width);
                 *lock(&self.res.input_name) = name;
             }
@@ -1641,6 +1702,7 @@ fn build_output_stream<P: PluginExport>(
         ));
     }
     let plugin_a = Arc::clone(&res.plugin);
+    let panic_latch_a = Arc::clone(&res.panic_latch);
     let pending_a = Arc::clone(&res.pending);
     let pending_state_a = Arc::clone(&res.pending_state);
     let ring_a = Arc::clone(&res.input_ring);
@@ -1696,9 +1758,11 @@ fn build_output_stream<P: PluginExport>(
                     spec.num_main_in,
                     spec.num_out,
                     spec.sample_rate,
+                    spec.frame_bound,
                     spec.is_effect,
                     bus_routing,
                     &plugin_a,
+                    &panic_latch_a,
                     &pending_a,
                     &pending_state_a,
                     &ring_a,
@@ -1906,9 +1970,13 @@ fn layout_at_index<P: PluginExport>(idx: usize) -> (usize, usize, usize) {
         (
             l.total_input_channels() as usize,
             l.total_output_channels() as usize,
-            l.inputs
-                .first()
-                .map_or(0, |b| b.channels.channel_count() as usize),
+            l.inputs.first().map_or(0, |b| {
+                if b.enabled {
+                    b.channels.channel_count() as usize
+                } else {
+                    0
+                }
+            }),
         )
     })
 }
@@ -2134,9 +2202,14 @@ fn audio_callback<P: PluginExport>(
     num_main_in: usize,
     num_out: usize,
     sample_rate: f64,
+    // Negotiated upper bound the callback scratch and plugin were prepared
+    // for. Larger OS bursts are split into chunks of at most `frame_bound`
+    // frames so the audio thread never reallocates or violates `max_block_size`.
+    frame_bound: usize,
     is_effect: bool,
     bus_routing: BusRouting,
     plugin: &Arc<Mutex<P>>,
+    panic_latch: &PanicLatch,
     pending: &Arc<ArrayQueue<MidiEvent>>,
     pending_state: &Arc<ArrayQueue<Vec<u8>>>,
     input_ring: &Arc<InputRing>,
@@ -2163,213 +2236,235 @@ fn audio_callback<P: PluginExport>(
     // supplies a file source to feed it.
     #[cfg(not(feature = "playback"))]
     let _ = num_main_in;
-    let num_frames = data.len() / channels;
+    if channels == 0 || data.is_empty() || panic_latch.is_failed() {
+        data.fill(0.0);
+        return;
+    }
+    let total_frames = data.len() / channels;
+    if total_frames == 0 {
+        data.fill(0.0);
+        return;
+    }
 
     let Ok(mut plugin) = plugin.try_lock() else {
         data.fill(0.0);
         return;
     };
 
-    // Apply an editor-initiated state load before this block's work, under
-    // the `&mut plugin` we now hold. The UI thread only pushed the bytes to
-    // the lock-free `pending_state`, so it never blocked us or stalled this
-    // callback's `try_lock`. `load_state` legitimately allocates (a sampler
-    // decoding, say); accepted here at the block top, the same handoff the
-    // VST3 wrapper uses for its queued state.
-    if let Some(bytes) = pending_state.pop()
-        && let Err(e) = plugin.load_state(&bytes)
-    {
-        // Debug-only breadcrumb: this runs on the audio thread (the editor's
-        // load pops off the handoff queue here), and `eprintln!` locks stderr
-        // and allocates, so it must never fire in a release build. Matches
-        // `moose_core::state::apply_state`, which defers the same log.
-        #[cfg(debug_assertions)]
-        eprintln!("moose-standalone: load_state failed: {e}");
-        #[cfg(not(debug_assertions))]
-        let _ = e;
-    }
+    let chunk_limit = frame_bound.max(1);
+    let chunk_samples = chunk_limit.saturating_mul(channels).max(channels);
+    // Split oversized OS bursts into chunks `<= frame_bound` so preallocated
+    // scratch lanes never grow on the audio thread and the plugin never sees
+    // more frames than `prepare()` promised.
+    for chunk in data.chunks_mut(chunk_samples) {
+        let num_frames = chunk.len() / channels;
+        if num_frames == 0 || panic_latch.is_failed() {
+            chunk.fill(0.0);
+            continue;
+        }
 
-    // Drain queued MIDI only after the lock is held. A lost try_lock
-    // (an editor state read in flight) returns early above, and events
-    // drained before it would be wiped by the next callback's
-    // `event_list.clear()` - dropped notes. Left in `pending` they
-    // arrive one block late at offset 0 instead.
-    event_list.clear();
-    output_events.clear();
-    output_events.clear_overflow();
-    while let Some(ev) = pending.pop() {
-        event_list.push(Event {
-            sample_offset: 0,
-            port: ev.port,
-            body: ev.body,
-        });
-    }
-
-    // Re-shape the plugin's output scratch to (num_out, num_frames) and
-    // zero it. Preallocated per stream for the frame bound, so this never
-    // allocates on the audio thread.
-    shape_lanes(channel_bufs, num_out, num_frames);
-
-    // Effect-only input plumbing: mic + file are independent input
-    // sources that *sum* into the plugin's input bus (`input_bufs`, sized
-    // `num_in`), separate from the output the plugin writes (`channel_bufs`,
-    // sized `num_out`). Instruments skip the whole block and just clear
-    // `input_bufs`.
-    if is_effect {
-        // Input scratch: (num_in, num_frames), zeroed, allocation-free
-        // within the preallocated frame bound.
-        shape_lanes(input_bufs, num_in, num_frames);
-        // (1) Mic ring → input_bufs (per-block sum). Pop up to one
-        // block of frames off the lock-free ring (each already
-        // normalized to the ring width `w`).
-        if input_enabled.load(Ordering::Relaxed) {
-            // Map device input channels onto the plugin's input bus per
-            // the selected route. `Direct` is the 1:1 default (clamped to
-            // `num_in`, so a narrower plugin bus drops the extra device
-            // channels); `Stereo` pulls a chosen device pair into plugin in
-            // 0/1; `Mono` feeds one device channel into both plugin inputs.
-            // Bounds checks keep an out-of-range base (e.g. after a device
-            // swap to fewer channels) from indexing past the frame.
-            let route = ChannelRoute::decode(input_channel_route.load(Ordering::Relaxed));
-            let n_in = input_bufs.len();
-            let w = input_ring_width(channels, num_in);
-            let frames = input_ring.len().min(num_frames);
-            // `i` is the frame index: each iteration pops one ring frame
-            // and writes it into every `input_bufs` channel at `[i]`, so a
-            // range loop (not an iterator) is the clear form.
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..frames {
-                let Some(popped) = input_ring.pop() else {
-                    break;
-                };
-                let frame = &popped.samples[..w];
-                match route {
-                    ChannelRoute::Direct => {
-                        for ch in 0..w.min(n_in) {
-                            input_bufs[ch][i] += frame[ch];
-                        }
+        let succeeded = run_audio_block_latched::<P, _>(panic_latch, "standalone", || {
+            // Apply an editor-initiated state load before this block's work, under
+            // the `&mut plugin` we now hold. The UI thread only pushed the bytes to
+            // the lock-free `pending_state`, so it never blocked us or stalled this
+            // callback's `try_lock`. `load_state` legitimately allocates (a sampler
+            // decoding, say); accepted here at the block top, the same handoff the
+            // VST3 wrapper uses for its queued state.
+            if let Some(bytes) = pending_state.pop() {
+                moose_core::rt::allow_alloc(|| {
+                    if let Err(e) = plugin.load_state(&bytes) {
+                        // Debug-only breadcrumb: this runs on the audio thread (the editor's
+                        // load pops off the handoff queue here), and `eprintln!` locks stderr
+                        // and allocates, so it must never fire in a release build. Matches
+                        // `moose_core::state::apply_state`, which defers the same log.
+                        #[cfg(debug_assertions)]
+                        eprintln!("moose-standalone: load_state failed: {e}");
+                        #[cfg(not(debug_assertions))]
+                        let _ = e;
                     }
-                    ChannelRoute::Stereo { base } => {
-                        if base < w && n_in > 0 {
-                            input_bufs[0][i] += frame[base];
-                        }
-                        if n_in > 1 && base + 1 < w {
-                            input_bufs[1][i] += frame[base + 1];
-                        }
-                    }
-                    ChannelRoute::Mono { base } => {
-                        if base < w && n_in > 0 {
-                            let s = frame[base];
-                            input_bufs[0][i] += s;
-                            if n_in > 1 {
-                                input_bufs[1][i] += s;
+                    drop(bytes);
+                });
+            }
+
+            // Drain queued MIDI only after the lock is held. Bound to
+            // `event_list.capacity()` via `try_push` so a concurrent producer
+            // burst can never reallocate or livelock the audio callback.
+            event_list.clear();
+            output_events.clear();
+            output_events.clear_overflow();
+            while event_list.len() < event_list.capacity()
+                && let Some(ev) = pending.pop()
+            {
+                let _ = event_list.try_push(Event {
+                    sample_offset: 0,
+                    port: ev.port,
+                    body: ev.body,
+                });
+            }
+
+            // Re-shape the plugin's output scratch to (num_out, num_frames) and
+            // zero it. Preallocated per stream for `frame_bound`, so this never
+            // allocates on the audio thread.
+            shape_lanes(channel_bufs, num_out, num_frames);
+
+            // Effect-only input plumbing: mic + file are independent input
+            // sources that *sum* into the plugin's input bus (`input_bufs`, sized
+            // `num_in`), separate from the output the plugin writes (`channel_bufs`,
+            // sized `num_out`). Instruments skip the whole block and just clear
+            // `input_bufs`.
+            if is_effect {
+                // Input scratch: (num_in, num_frames), zeroed, allocation-free
+                // within the preallocated frame bound.
+                shape_lanes(input_bufs, num_in, num_frames);
+                // (1) Mic ring → input_bufs (per-block sum). Pop up to one
+                // block of frames off the lock-free ring (each already
+                // normalized to the ring width `w`).
+                if input_enabled.load(Ordering::Acquire) {
+                    let route = ChannelRoute::decode(input_channel_route.load(Ordering::Relaxed));
+                    let n_in = input_bufs.len();
+                    let w = input_ring_width(channels, num_in);
+                    let frames = input_ring.len().min(num_frames);
+                    #[allow(clippy::needless_range_loop)]
+                    for i in 0..frames {
+                        let Some(popped) = input_ring.pop() else {
+                            break;
+                        };
+                        let frame = &popped.samples[..w];
+                        match route {
+                            ChannelRoute::Direct => {
+                                for ch in 0..w.min(n_in) {
+                                    input_bufs[ch][i] += frame[ch];
+                                }
+                            }
+                            ChannelRoute::Stereo { base } => {
+                                if base < w && n_in > 0 {
+                                    input_bufs[0][i] += frame[base];
+                                }
+                                if n_in > 1 && base + 1 < w {
+                                    input_bufs[1][i] += frame[base + 1];
+                                }
+                            }
+                            ChannelRoute::Mono { base } => {
+                                if base < w && n_in > 0 {
+                                    let s = frame[base];
+                                    input_bufs[0][i] += s;
+                                    if n_in > 1 {
+                                        input_bufs[1][i] += s;
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // (2) Playback files → their buses. The main file sums onto the
-        // main bus (alongside the mic); the sidechain file feeds the
-        // sidechain bus, so the two are independent sources you can drive
-        // and test separately.
-        #[cfg(feature = "playback")]
-        {
-            if let Some(src) = playback {
-                src.mix_into(&mut input_bufs[..num_main_in], num_frames);
-            }
-            if let Some(src) = sidechain_playback
-                && num_in > num_main_in
-            {
-                src.mix_into(&mut input_bufs[num_main_in..num_in], num_frames);
-            }
-        }
-    } else {
-        input_bufs.clear();
-    }
-    // Raw-pointer arrays mirroring `input_bufs` / `channel_bufs`, fed through
-    // the shared `RawBufferScratch::build` helper (one unsafe path for every host).
-    ptr_scratch.fill(input_bufs, channel_bufs);
-    let num_frames_u32 = u32::try_from(num_frames).unwrap_or(u32::MAX);
-    let num_in_u32 = u32::try_from(ptr_scratch.inputs.len()).unwrap_or(u32::MAX);
-    let num_out_u32 = u32::try_from(ptr_scratch.outputs.len()).unwrap_or(u32::MAX);
-    // SAFETY: the `*const f32` / `*mut f32` entries above all point
-    // into `input_bufs` / `channel_bufs`, both alive for the rest of
-    // this call (they're owned by the cpal closure and not mutated
-    // until the next block); each `Vec<f32>` was sized to
-    // `num_frames` above, satisfying `build`'s readability /
-    // writability requirements.
-    let mut audio_buffer = unsafe {
-        scratch.build(
-            ptr_scratch.inputs.as_ptr(),
-            ptr_scratch.outputs.as_mut_ptr(),
-            num_in_u32,
-            num_out_u32,
-            num_frames_u32,
-            P::supports_in_place(),
-        )
-    };
-
-    let transport_info = transport.tick_audio(num_frames);
-    let mut transport_snap = transport_info;
-    let chunk_args = ChunkedProcess {
-        events: event_list,
-        sub_event_scratch,
-        transport: &mut transport_snap,
-        sample_rate,
-        // The standalone is a live host; offline render goes through
-        // `offline.rs` + the driver, not this realtime path.
-        process_mode: ProcessMode::Realtime,
-        output_events,
-        params_fn: None,
-        meters_fn: None,
-        latency_change_request: None,
-        param_infos,
-        automation,
-    };
-    process_chunked_with_bus_routing(
-        &mut *plugin,
-        params_arc.as_ref() as &dyn Params,
-        &mut audio_buffer,
-        chunk_args,
-        bus_routing,
-    );
-    let _ = audio_buffer;
-    let output_status = output_events.overflow().map_or_else(
-        || {
-            if output_events.is_empty() {
-                OutputEventStatus::Success
+                // (2) Playback files → their buses. Clamp slice bounds to
+                // `input_bufs.len()` so a disabled or narrower layout can
+                // never panic out of bounds on the audio thread.
+                #[cfg(feature = "playback")]
+                {
+                    let main_end = num_main_in.min(input_bufs.len());
+                    if let Some(src) = playback
+                        && main_end > 0
+                    {
+                        src.mix_into(&mut input_bufs[..main_end], num_frames);
+                    }
+                    let total_end = num_in.min(input_bufs.len());
+                    if let Some(src) = sidechain_playback
+                        && total_end > main_end
+                    {
+                        src.mix_into(&mut input_bufs[main_end..total_end], num_frames);
+                    }
+                }
             } else {
-                OutputEventStatus::Unsupported
+                input_bufs.clear();
             }
-        },
-        OutputEventStatus::BufferFull,
-    );
-    output_events.set_output_status(output_status);
-    // Narrow rendered f64 output back to host f32 when the plugin's
-    // `Sample = f64`. No-op for `f32` plugins.
-    // SAFETY: `ptr_scratch.outputs` lives through this function;
-    // `num_out_u32` / `num_frames_u32` match the build above.
-    unsafe {
-        scratch.finish_widening(
-            ptr_scratch.outputs.as_mut_ptr(),
-            num_out_u32,
-            num_frames_u32,
-        );
-    }
+            // Raw-pointer arrays mirroring `input_bufs` / `channel_bufs`, fed through
+            // the shared `RawBufferScratch::build` helper (one unsafe path for every host).
+            ptr_scratch.fill(input_bufs, channel_bufs);
+            let num_frames_u32 = u32::try_from(num_frames).unwrap_or(u32::MAX);
+            let num_in_u32 = u32::try_from(ptr_scratch.inputs.len()).unwrap_or(u32::MAX);
+            let num_out_u32 = u32::try_from(ptr_scratch.outputs.len()).unwrap_or(u32::MAX);
+            // SAFETY: the `*const f32` / `*mut f32` entries above all point
+            // into `input_bufs` / `channel_bufs`, both alive for the rest of
+            // this call (they're owned by the cpal closure and not mutated
+            // until the next block); each `Vec<f32>` was sized to
+            // `num_frames` above, satisfying `build`'s readability /
+            // writability requirements.
+            let mut audio_buffer = unsafe {
+                scratch.build(
+                    ptr_scratch.inputs.as_ptr(),
+                    ptr_scratch.outputs.as_mut_ptr(),
+                    num_in_u32,
+                    num_out_u32,
+                    num_frames_u32,
+                    P::supports_in_place(),
+                )
+            };
 
-    let route = ChannelRoute::decode(output_channel_route.load(Ordering::Relaxed));
-    write_output_to_device(
-        data,
-        channels,
-        num_frames,
-        channel_bufs,
-        output_enabled.load(Ordering::Relaxed),
-        route,
-        #[cfg(feature = "playback")]
-        capture,
-    );
+            let transport_info = transport.tick_audio(num_frames);
+            let mut transport_snap = transport_info;
+            let chunk_args = ChunkedProcess {
+                events: event_list,
+                sub_event_scratch,
+                transport: &mut transport_snap,
+                sample_rate,
+                // The standalone is a live host; offline render goes through
+                // `offline.rs` + the driver, not this realtime path.
+                process_mode: ProcessMode::Realtime,
+                output_events,
+                params_fn: None,
+                meters_fn: None,
+                latency_change_request: None,
+                param_infos,
+                automation,
+            };
+            process_chunked_with_bus_routing(
+                &mut *plugin,
+                params_arc.as_ref() as &dyn Params,
+                &mut audio_buffer,
+                chunk_args,
+                bus_routing,
+            );
+            let _ = audio_buffer;
+            let output_status = output_events.overflow().map_or_else(
+                || {
+                    if output_events.is_empty() {
+                        OutputEventStatus::Success
+                    } else {
+                        OutputEventStatus::Unsupported
+                    }
+                },
+                OutputEventStatus::BufferFull,
+            );
+            output_events.set_output_status(output_status);
+            // Narrow rendered f64 output back to host f32 when the plugin's
+            // `Sample = f64`. No-op for `f32` plugins.
+            // SAFETY: `ptr_scratch.outputs` lives through this function;
+            // `num_out_u32` / `num_frames_u32` match the build above.
+            unsafe {
+                scratch.finish_widening(
+                    ptr_scratch.outputs.as_mut_ptr(),
+                    num_out_u32,
+                    num_frames_u32,
+                );
+            }
+
+            let route = ChannelRoute::decode(output_channel_route.load(Ordering::Relaxed));
+            write_output_to_device(
+                chunk,
+                channels,
+                num_frames,
+                channel_bufs,
+                output_enabled.load(Ordering::Relaxed),
+                route,
+                #[cfg(feature = "playback")]
+                capture,
+            );
+        });
+        if succeeded.is_none() {
+            chunk.fill(0.0);
+        }
+    }
 }
 
 /// Map the plugin's rendered output onto the interleaved device buffer
@@ -2874,6 +2969,305 @@ mod host_control_tests {
         let host = standalone_host();
         assert_eq!(host.format, moose_core::info::HostFormat::Standalone);
         assert_eq!(host.name.as_deref(), Some("moose-standalone"));
+    }
+
+    struct CallbackTestPlugin {
+        params: Arc<moose_params::DynamicParams<0>>,
+        meters: Arc<moose_core::meters::MeterStore>,
+        snapshots: Arc<moose_core::snapshot::SnapshotSlot>,
+        calls: usize,
+        max_seen_frames: usize,
+        total_frames: usize,
+        panic_on_process: bool,
+    }
+
+    impl moose_core::plugin::PluginRuntime for CallbackTestPlugin {
+        type Sample = f32;
+        fn info() -> moose_core::info::PluginInfo {
+            moose_core::info::PluginInfo {
+                name: "standalone-cb-test",
+                vendor: "test",
+                url: "test",
+                version: "0.0.0",
+                category: moose_core::info::PluginCategory::Effect,
+                description: None,
+                clap_manual_url: None,
+                clap_support_url: None,
+                clap_features: &[],
+                accepts_midi_in: true,
+                emits_midi: false,
+                midi_input_dialect: moose_core::info::MidiDialect::default(),
+                midi_output_dialect: moose_core::info::MidiDialect::default(),
+                midi_input_ports: 1,
+                midi_output_ports: 0,
+                bundle_id: "test.cb",
+                vst3_id: "test.cb",
+                clap_id: "test.cb",
+                fourcc: *b"Test",
+                au_type: *b"aufx",
+                au_manufacturer: *b"Test",
+                vst3_subcategory: None,
+                preset_user_dir: None,
+                preset_extension: "test",
+                vst3_name: None,
+                clap_name: None,
+                au_name: None,
+                au3_name: None,
+                mute_preview_output: false,
+                automation: moose_core::info::Automation::DEFAULT,
+                legacy_au_keys: &[],
+                legacy_aax_chunks: &[],
+            }
+        }
+        fn bus_layouts() -> Vec<moose_core::bus::BusLayout> {
+            let mut disabled_main = moose_core::bus::BusLayout::stereo();
+            disabled_main.inputs[0].enabled = false;
+            vec![moose_core::bus::BusLayout::stereo(), disabled_main]
+        }
+        fn reset(&mut self, _: &AudioConfig) {}
+        fn process(
+            &mut self,
+            buffer: &mut moose_core::buffer::AudioBuffer<f32>,
+            _events: &EventList,
+            _ctx: &mut moose_core::process::ProcessContext,
+        ) -> moose_core::process::ProcessStatus {
+            self.calls += 1;
+            let n = buffer.num_samples();
+            self.max_seen_frames = self.max_seen_frames.max(n);
+            self.total_frames += n;
+            if self.panic_on_process {
+                buffer.output(0).fill(0.99);
+                panic!("hostile standalone audio panic");
+            }
+            for ch in 0..buffer.num_output_channels() {
+                buffer.output(ch).fill(0.5);
+            }
+            moose_core::process::ProcessStatus::Normal
+        }
+    }
+
+    impl PluginExport for CallbackTestPlugin {
+        type Params = moose_params::DynamicParams<0>;
+        fn create() -> Self {
+            Self {
+                params: Arc::new(moose_params::DynamicParams::default()),
+                meters: moose_core::meters::MeterStore::new(),
+                snapshots: moose_core::snapshot::SnapshotSlot::new(),
+                calls: 0,
+                max_seen_frames: 0,
+                total_frames: 0,
+                panic_on_process: false,
+            }
+        }
+        fn params(&self) -> &Self::Params {
+            &self.params
+        }
+        fn params_arc(&self) -> Arc<Self::Params> {
+            Arc::clone(&self.params)
+        }
+        fn meter_store(&self) -> Arc<moose_core::meters::MeterStore> {
+            Arc::clone(&self.meters)
+        }
+        fn snapshot_slot(&self) -> Arc<moose_core::snapshot::SnapshotSlot> {
+            Arc::clone(&self.snapshots)
+        }
+    }
+
+    #[test]
+    fn disabled_main_input_bus_reports_zero_main_in_width() {
+        assert_eq!(layout_at_index::<CallbackTestPlugin>(0), (2, 2, 2));
+        assert_eq!(
+            layout_at_index::<CallbackTestPlugin>(1),
+            (0, 2, 0),
+            "disabled main input bus must report 0 main input channels"
+        );
+    }
+
+    struct CallbackHarness {
+        plugin: Arc<Mutex<CallbackTestPlugin>>,
+        panic_latch: PanicLatch,
+        pending: Arc<ArrayQueue<MidiEvent>>,
+        pending_state: Arc<ArrayQueue<Vec<u8>>>,
+        input_ring: Arc<InputRing>,
+        input_enabled: Arc<AtomicBool>,
+        output_enabled: Arc<AtomicBool>,
+        in_route: Arc<AtomicUsize>,
+        out_route: Arc<AtomicUsize>,
+        transport: Transport,
+        frame_bound: usize,
+        channel_bufs: Vec<Vec<f32>>,
+        input_bufs: Vec<Vec<f32>>,
+        event_list: EventList,
+        output_events: EventList,
+        sub_event_scratch: EventList,
+        param_infos: Vec<ParamInfo>,
+        params_arc: Arc<moose_params::DynamicParams<0>>,
+        ptr_scratch: CallbackPtrScratch,
+        scratch: RawBufferScratch<f32>,
+    }
+
+    impl CallbackHarness {
+        fn new(frame_bound: usize) -> Self {
+            let plugin = Arc::new(Mutex::new(CallbackTestPlugin::create()));
+            let params_arc = plugin.lock().unwrap().params_arc();
+            let mut scratch = RawBufferScratch::<f32>::default();
+            scratch.ensure_capacity(2, 2, frame_bound);
+            Self {
+                plugin,
+                panic_latch: PanicLatch::new(),
+                pending: Arc::new(ArrayQueue::new(16)),
+                pending_state: Arc::new(ArrayQueue::new(1)),
+                input_ring: Arc::new(ArrayQueue::new(64)),
+                input_enabled: Arc::new(AtomicBool::new(false)),
+                output_enabled: Arc::new(AtomicBool::new(true)),
+                in_route: Arc::new(AtomicUsize::new(0)),
+                out_route: Arc::new(AtomicUsize::new(0)),
+                transport: Transport::new(120.0, 48_000.0),
+                frame_bound,
+                channel_bufs: preallocated_lanes(2, frame_bound),
+                input_bufs: preallocated_lanes(2, frame_bound),
+                event_list: EventList::with_capacity(4),
+                output_events: EventList::with_capacity(4),
+                sub_event_scratch: EventList::with_capacity(4),
+                param_infos: Vec::new(),
+                params_arc,
+                ptr_scratch: CallbackPtrScratch {
+                    inputs: Vec::with_capacity(2),
+                    outputs: Vec::with_capacity(2),
+                },
+                scratch,
+            }
+        }
+
+        fn invoke(&mut self, data: &mut [f32], channels: usize) {
+            audio_callback::<CallbackTestPlugin>(
+                data,
+                channels,
+                2,
+                2,
+                2,
+                48_000.0,
+                self.frame_bound,
+                true,
+                BusRouting::new(),
+                &self.plugin,
+                &self.panic_latch,
+                &self.pending,
+                &self.pending_state,
+                &self.input_ring,
+                &self.input_enabled,
+                &self.output_enabled,
+                &self.in_route,
+                &self.out_route,
+                &self.transport,
+                &mut self.channel_bufs,
+                &mut self.input_bufs,
+                &mut self.event_list,
+                &mut self.output_events,
+                &mut self.sub_event_scratch,
+                &self.param_infos,
+                &self.params_arc,
+                moose_core::Automation::DEFAULT,
+                &mut self.ptr_scratch,
+                &mut self.scratch,
+                #[cfg(feature = "playback")]
+                None,
+                #[cfg(feature = "playback")]
+                None,
+                #[cfg(feature = "playback")]
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn audio_callback_handles_zero_channels_oversized_bursts_and_midi_bounds() {
+        let mut h = CallbackHarness::new(32);
+
+        // 1. Zero channels must silence without divide-by-zero panic.
+        let mut zero_ch_data = [1.0f32; 8];
+        h.invoke(&mut zero_ch_data, 0);
+        assert!(zero_ch_data.iter().all(|&s| s == 0.0));
+
+        // 2. Oversized burst (100 frames > frame_bound 32) + MIDI flood (> cap 4):
+        //    chunks cleanly within frame_bound and allocates ZERO bytes.
+        for note in 0..10u8 {
+            let _ = h.pending.push(MidiEvent {
+                body: EventBody::NoteOn {
+                    group: 0,
+                    channel: 0,
+                    note,
+                    velocity: 100,
+                },
+                port: 0,
+            });
+        }
+        let mut burst = vec![0.0f32; 100 * 2];
+        let ((), allocs) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            h.invoke(&mut burst, 2);
+        });
+        assert_eq!(allocs, 0, "oversized burst + MIDI flood must not allocate");
+        assert!(burst.iter().all(|&s| (s - 0.5).abs() < f32::EPSILON));
+        let p = h.plugin.lock().unwrap();
+        assert_eq!(p.total_frames, 100);
+        assert!(
+            p.max_seen_frames <= h.frame_bound,
+            "plugin must never see blocks larger than frame_bound ({} > {})",
+            p.max_seen_frames,
+            h.frame_bound
+        );
+    }
+
+    #[test]
+    fn audio_callback_latches_and_silences_on_plugin_panic() {
+        let mut h = CallbackHarness::new(32);
+        h.plugin.lock().unwrap().panic_on_process = true;
+
+        let mut out_panic = vec![0.75f32; 16 * 2];
+        h.invoke(&mut out_panic, 2);
+        assert!(h.panic_latch.is_failed());
+        assert!(out_panic.iter().all(|&s| s == 0.0));
+        assert_eq!(h.plugin.lock().unwrap().calls, 1);
+
+        // Subsequent callback while latched must NOT call the plugin and must silence.
+        out_panic.fill(0.42);
+        h.invoke(&mut out_panic, 2);
+        assert!(out_panic.iter().all(|&s| s == 0.0));
+        assert_eq!(h.plugin.lock().unwrap().calls, 1);
+    }
+
+    #[test]
+    fn shutdown_command_exits_worker_even_when_extra_engine_clones_exist() {
+        let (tx, rx) = mpsc::channel::<EngineCmd>();
+        let engine = Engine {
+            tx,
+            check_layout: |_| Ok(()),
+            api: Arc::new(Mutex::new(None)),
+        };
+        let leaked_clone = engine.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_w = Arc::clone(&exited);
+        let worker = std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                if matches!(cmd, EngineCmd::Shutdown) {
+                    break;
+                }
+            }
+            exited_w.store(true, Ordering::Release);
+        });
+
+        engine.send(EngineCmd::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert!(exited.load(Ordering::Acquire));
+        // Even with the leaked clone still alive, subsequent commands observe
+        // the stopped worker instead of hanging.
+        assert_eq!(
+            leaked_clone
+                .send(EngineCmd::InputEnabled(true))
+                .unwrap_err(),
+            WORKER_GONE
+        );
     }
 }
 

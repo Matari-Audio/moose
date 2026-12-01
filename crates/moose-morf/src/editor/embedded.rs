@@ -101,19 +101,26 @@ impl Embedded {
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut EmbeddedWindow) -> R) -> Option<R> {
         // Reap any cross-thread drops before running `f`, and take `self.key`
         // out of the table while `f` runs so a reentrant `with` from a window
-        // callback finds nothing instead of a double borrow.
-        let (window, stale) = WINDOWS.with_borrow_mut(|table| {
-            let stale = table.take_retired();
-            let window = table.windows.remove(&self.key);
-            (window, stale)
-        });
+        // callback finds nothing instead of a double borrow. Use `try_with` so
+        // calls during thread-local teardown return `None` instead of panicking.
+        let (window, stale) = WINDOWS
+            .try_with(|table| {
+                let mut table = table.borrow_mut();
+                let stale = table.take_retired();
+                let window = table.windows.remove(&self.key);
+                (window, stale)
+            })
+            .ok()?;
         drop(stale);
         let mut window = window?;
         let result = f(&mut window);
-        let stale = WINDOWS.with_borrow_mut(|table| {
-            table.windows.insert(self.key, window);
-            table.take_retired()
-        });
+        let stale = WINDOWS
+            .try_with(|table| {
+                let mut table = table.borrow_mut();
+                table.windows.insert(self.key, window);
+                table.take_retired()
+            })
+            .unwrap_or_default();
         drop(stale);
         Some(result)
     }

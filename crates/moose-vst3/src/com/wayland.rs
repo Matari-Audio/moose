@@ -215,7 +215,9 @@ struct Hook {
 impl Hook {
     fn fire(&self) {
         if let Some(host) = self.host.upgrade() {
-            (self.on)(&host);
+            super::com_guard(&host.com_latch, "wayland_loop_hook", (), || {
+                (self.on)(&host);
+            });
         }
     }
 }

@@ -9,6 +9,7 @@
 //! similar tooling that needs to produce a PNG without running through
 //! the test harness.
 
+#[cfg(feature = "screenshot")]
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,6 +178,7 @@ pub fn render_pixels_for_at_scale<P: PluginExport>(
 /// Panics if the file cannot be opened, the PNG header / info block
 /// cannot be parsed, or the frame fails to decode. All panics include
 /// the underlying error string and (where available) the path.
+#[cfg(feature = "screenshot")]
 #[must_use]
 pub fn load_png(path: &Path) -> (Vec<u8>, u32, u32) {
     let file = std::fs::File::open(path)
@@ -209,6 +211,7 @@ pub fn load_png(path: &Path) -> (Vec<u8>, u32, u32) {
 /// Panics if the file cannot be created, the PNG header cannot be
 /// written, or the encoder rejects `pixels` (typically a length
 /// mismatch versus `w * h * 4`).
+#[cfg(feature = "screenshot")]
 pub fn save_png(path: &Path, pixels: &[u8], w: u32, h: u32) {
     let file = std::fs::File::create(path)
         .unwrap_or_else(|e| panic!("Failed to create {}: {e}", path.display()));

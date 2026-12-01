@@ -21,7 +21,7 @@ use moose_core::main_thread::VoiceInfo;
 use moose_core::thread::MainThread;
 use moose_core::wrapper::run_extern_callback_with;
 
-use crate::{ClapPluginData, data_from_plugin};
+use crate::{ClapPluginData, try_data_from_plugin};
 
 pub(crate) fn make_extension<P: PluginExport>() -> clap_plugin_voice_info {
     clap_plugin_voice_info {
@@ -34,7 +34,7 @@ pub(crate) fn query<P: PluginExport>(
     data: &ClapPluginData<P>,
     main: &MainThread,
 ) -> Option<VoiceInfo> {
-    run_extern_callback_with::<P, _>("CLAP", "voice_info", None, || {
+    run_extern_callback_with::<P, Option<VoiceInfo>>("CLAP", "voice_info", None, || {
         data.with_hooks(main, |hooks| hooks.voice_info(main))
             .flatten()
     })
@@ -47,21 +47,27 @@ unsafe extern "C" fn get<P: PluginExport>(
     if out.is_null() {
         return false;
     }
-    // SAFETY: CLAP passes the live instance created for `P`.
-    let data = unsafe { data_from_plugin::<P>(plugin) };
-    // SAFETY: `clap_plugin_voice_info.get` is [main-thread] (voice-info.h).
-    let main = unsafe { MainThread::assume() };
-    let Some(info) = query(data, &main) else {
+    // SAFETY: `plugin` is null or the live instance created for `P`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return false;
     };
-    // SAFETY: the host passes a writable `clap_voice_info`, checked non-null.
-    let out = unsafe { &mut *out };
-    out.voice_count = info.count;
-    out.voice_capacity = info.capacity;
-    out.flags = if info.overlapping_notes {
-        CLAP_VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES
-    } else {
-        0
-    };
-    true
+    run_extern_callback_with::<P, bool>("CLAP", "voice_info_get", false, || {
+        // SAFETY: `clap_plugin_voice_info.get` is [main-thread] (voice-info.h).
+        let main = unsafe { MainThread::assume() };
+        let Some(info) = query(data, &main) else {
+            return false;
+        };
+        let voice = clap_voice_info {
+            voice_count: info.count,
+            voice_capacity: info.capacity,
+            flags: if info.overlapping_notes {
+                CLAP_VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES
+            } else {
+                0
+            },
+        };
+        // SAFETY: `out` is non-null (checked on entry) and writable per CLAP.
+        unsafe { std::ptr::write(out, voice) };
+        true
+    })
 }

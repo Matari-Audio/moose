@@ -88,6 +88,7 @@ mod test {
 
         let inputs: Vec<&[f32]> = vec![&input_l, &input_r];
         let mut outputs: Vec<&mut [f32]> = vec![&mut output_l, &mut output_r];
+        // SAFETY: `inputs` and `outputs` are disjoint slices of length 512 outliving `buffer`.
         let mut buffer = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 512) };
 
         let events = EventList::default();
@@ -131,6 +132,7 @@ mod test {
         let mut output = vec![0.0f32; 64];
         let inputs: Vec<&[f32]> = vec![&input];
         let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+        // SAFETY: `inputs` and `outputs` are disjoint slices of length 64 outliving `buffer`.
         let mut buffer = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 64) };
         let events = EventList::default();
         let transport = TransportInfo::default();

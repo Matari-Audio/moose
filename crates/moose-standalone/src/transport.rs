@@ -33,30 +33,46 @@ struct Inner {
 
 impl Transport {
     #[must_use]
-    // BPM and sample rate are positive, finite, and well below
-    // u64::MAX after the milli/micro scaling (max ~10^15).
+    // BPM and sample rate are validated finite and positive (falling back to
+    // safe defaults otherwise) and clamped well below u64::MAX.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn new(bpm: f64, sample_rate: f64) -> Self {
+        let bpm = if bpm.is_finite() && bpm > 0.0 {
+            bpm.min(10_000.0)
+        } else {
+            120.0
+        };
+        let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate.min(10_000_000.0)
+        } else {
+            44_100.0
+        };
         Self {
             inner: Arc::new(Inner {
                 tempo_milli: AtomicU64::new((bpm * 1000.0) as u64),
                 position_micro_beats: AtomicU64::new(0),
                 playing: AtomicBool::new(false),
-                sample_rate: AtomicU64::new(sample_rate as u64),
+                sample_rate: AtomicU64::new(sr as u64),
             }),
         }
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn set_sample_rate(&self, sr: f64) {
-        self.inner.sample_rate.store(sr as u64, Ordering::Relaxed);
+        if sr.is_finite() && sr > 0.0 {
+            self.inner
+                .sample_rate
+                .store(sr.min(10_000_000.0) as u64, Ordering::Relaxed);
+        }
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn set_tempo(&self, bpm: f64) {
-        self.inner
-            .tempo_milli
-            .store((bpm * 1000.0) as u64, Ordering::Relaxed);
+        if bpm.is_finite() && bpm > 0.0 {
+            self.inner
+                .tempo_milli
+                .store((bpm.min(10_000.0) * 1000.0) as u64, Ordering::Relaxed);
+        }
     }
 
     #[must_use]
@@ -153,5 +169,34 @@ impl Transport {
             loop_start_beats: 0.0,
             loop_end_beats: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Transport;
+
+    #[test]
+    fn rejects_non_finite_and_non_positive_bpm_and_sample_rate() {
+        for bad in [0.0, -120.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let t = Transport::new(bad, bad);
+            assert!(
+                (t.tempo() - 120.0).abs() < 1e-6,
+                "bad initial bpm {bad} must fall back to 120.0"
+            );
+            let snap = t.snapshot();
+            assert!(snap.tempo.is_finite() && snap.tempo > 0.0);
+        }
+
+        let t = Transport::new(140.0, 48_000.0);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            t.set_tempo(bad);
+            t.set_sample_rate(bad);
+        }
+        assert!((t.tempo() - 140.0).abs() < 1e-6);
+        t.toggle_playing();
+        let info = t.tick_audio(480);
+        assert!(info.position_beats.is_finite());
+        assert!(info.position_seconds.is_finite());
     }
 }

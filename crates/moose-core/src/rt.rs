@@ -181,6 +181,60 @@ mod imp {
         }
     }
 
+    /// Worker-thread section guard returned by [`RtSection::enter_worker`].
+    /// Violations the worker makes are added to the caller's sink (when
+    /// given) instead of being reported on the worker thread.
+    pub struct RtWorkerSection<'a> {
+        sink: Option<&'a std::sync::atomic::AtomicU32>,
+    }
+
+    impl RtSection {
+        /// Enter a real-time section on a worker thread of a parallel
+        /// region. Allocations and locks the worker makes are flagged like
+        /// the audio thread's own; with `audit_sink` they are summed into
+        /// that counter (so the leader can fold them into its report or
+        /// audit), otherwise reported per the global mode.
+        #[inline]
+        #[must_use]
+        pub fn enter_worker(
+            audit_sink: Option<&std::sync::atomic::AtomicU32>,
+        ) -> RtWorkerSection<'_> {
+            DEPTH.with(|d| d.set(d.get().wrapping_add(1)));
+            RtWorkerSection { sink: audit_sink }
+        }
+    }
+
+    impl Drop for RtWorkerSection<'_> {
+        fn drop(&mut self) {
+            let depth = DEPTH.with(|d| {
+                let n = d.get().wrapping_sub(1);
+                d.set(n);
+                n
+            });
+            if depth == 0 {
+                let count = VIOLATIONS.with(|v| v.replace(0));
+                if count > 0 {
+                    match self.sink {
+                        Some(sink) => {
+                            sink.fetch_add(count, Ordering::Relaxed);
+                        }
+                        None => report(count),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record `count` violations seen on worker threads as if the current
+    /// (leader) thread made them, so they surface in its section report or
+    /// enclosing [`audit`]. Call inside the leader's section.
+    pub fn note_worker_violations(count: u32) {
+        if count == 0 || DEPTH.with(Cell::get) == 0 {
+            return;
+        }
+        VIOLATIONS.with(|v| v.set(v.get().saturating_add(count)));
+    }
+
     /// Run `f` and return `(result, allocations)` where `allocations` is
     /// the number of audio-thread allocations made inside `process`
     /// sections during `f`, with the normal per-section report/panic
@@ -352,14 +406,17 @@ mod imp {
     unsafe impl GlobalAlloc for RtCheckAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             note_violation(Kind::Alloc);
+            // SAFETY: caller upholds `GlobalAlloc::alloc` preconditions for `layout`.
             unsafe { System.alloc(layout) }
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             note_violation(Kind::Alloc);
+            // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` preconditions for `layout`.
             unsafe { System.alloc_zeroed(layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             note_violation(Kind::Alloc);
+            // SAFETY: caller upholds `GlobalAlloc::realloc` preconditions for `ptr`, `layout`, and `new_size`.
             unsafe { System.realloc(ptr, layout, new_size) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -369,6 +426,7 @@ mod imp {
             if CHECK_DEALLOC.load(Ordering::Relaxed) {
                 note_violation(Kind::Free);
             }
+            // SAFETY: caller upholds `GlobalAlloc::dealloc` preconditions for `ptr` and `layout`.
             unsafe { System.dealloc(ptr, layout) }
         }
     }
@@ -389,6 +447,28 @@ mod imp {
             Self { _private: () }
         }
     }
+
+    /// No-op worker section guard with `rt-paranoid` off.
+    pub struct RtWorkerSection<'a> {
+        _sink: std::marker::PhantomData<&'a std::sync::atomic::AtomicU32>,
+    }
+
+    impl RtSection {
+        /// No-op with `rt-paranoid` off.
+        #[inline]
+        #[must_use]
+        pub fn enter_worker(
+            _audit_sink: Option<&std::sync::atomic::AtomicU32>,
+        ) -> RtWorkerSection<'_> {
+            RtWorkerSection {
+                _sink: std::marker::PhantomData,
+            }
+        }
+    }
+
+    /// No-op with `rt-paranoid` off.
+    #[inline]
+    pub fn note_worker_violations(_count: u32) {}
 
     /// No-op with `rt-paranoid` off: just calls `f`.
     #[inline]
@@ -442,7 +522,8 @@ mod imp {
 
 pub(crate) use imp::note_lock;
 pub use imp::{
-    Mode, RtSection, allow_alloc, audit, check_dealloc, is_active, set_check_dealloc, set_mode,
+    Mode, RtSection, RtWorkerSection, allow_alloc, audit, check_dealloc, is_active,
+    note_worker_violations, set_check_dealloc, set_mode,
 };
 
 #[cfg(feature = "rt-paranoid")]
@@ -704,6 +785,28 @@ mod tests {
             n >= 1,
             "blocking PluginCell::enter() inside an RtSection must be flagged"
         );
+    }
+
+    #[test]
+    fn worker_section_aggregates_into_sink() {
+        use super::RtSection;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let sink = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _rt = RtSection::enter_worker(Some(&sink));
+                let v: Vec<u8> = Vec::with_capacity(4096);
+                black_box(v.as_ptr());
+            });
+        });
+        assert!(
+            sink.load(Ordering::Relaxed) >= 1,
+            "worker alloc must reach the sink"
+        );
+        // Folded into the leader's section count.
+        let n = count_allocs(|| super::note_worker_violations(sink.load(Ordering::Relaxed)));
+        assert!(n >= 1);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fe
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::catalog::{CatalogChange, CatalogChanges, CatalogSignal};
+use crate::types::{EditEpoch, EpochSlot};
 use crate::{
     ParamFlags, ParamFunction, ParamInfo, ParamRange, ParamUnit, ParamValueKind,
     ParameterPresentation, Params,
@@ -24,8 +25,62 @@ use crate::{
 
 /// Host-facing name of every slot; the bound name is the presentation name.
 const SLOT_NAME: &str = "Slot";
-/// Leading byte of the persisted binding table.
-const PERSIST_VERSION: u8 = 1;
+/// Leading byte of the v1 persisted binding table (name, group, default, function, range).
+const PERSIST_VERSION_V1: u8 = 1;
+/// Leading byte of the v2 persisted binding table (v1 fields plus `hidden` and `order`).
+const PERSIST_VERSION_V2: u8 = 2;
+/// V2 slot flags: bit 0 = hidden, bit 1 = explicit display order present.
+const PERSIST_FLAG_HIDDEN: u8 = 0b01;
+const PERSIST_FLAG_HAS_ORDER: u8 = 0b10;
+
+/// Policy controlling how a slot's current value is preserved or remapped when
+/// its range is resized in-place via [`SlotEdit::resize_range_in_place`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeValuePolicy {
+    /// Keep the current plain value, clamping (and snapping for discrete or
+    /// choice ranges) into the new range.
+    PreservePlain,
+    /// Keep the current normalized position (`0.0..=1.0`) from the previous
+    /// range and denormalize it into the new range.
+    PreserveNormalized,
+}
+
+/// Error returned by [`SlotEdit::resize_range_in_place`] when a slot cannot be
+/// resized in-place because it is unbound or the requested range changes the
+/// parameter's value kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeKindMismatch {
+    /// The slot is currently unbound; bind it first with [`SlotEdit::bind`].
+    Unbound { slot: Slot },
+    /// The requested range has a different [`ParamValueKind`] than the slot's
+    /// current range; use [`SlotEdit::replace_destructive`] to retype it.
+    KindMismatch {
+        slot: Slot,
+        existing: ParamValueKind,
+        requested: ParamValueKind,
+    },
+}
+
+impl std::fmt::Display for ResizeKindMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Unbound { slot } => {
+                write!(f, "cannot resize unbound slot {}", slot.index())
+            }
+            Self::KindMismatch {
+                slot,
+                existing,
+                requested,
+            } => write!(
+                f,
+                "cannot resize slot {} in-place from {existing:?} to {requested:?}",
+                slot.index()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResizeKindMismatch {}
 
 /// The value shape of a bound slot. Every variant has a well-defined
 /// normalized mapping, so a slot can never hold an unencodable range.
@@ -85,6 +140,8 @@ pub struct SlotDef {
     range: SlotRange,
     default: f64,
     function: Option<ParamFunction>,
+    hidden: bool,
+    order: Option<u32>,
 }
 
 impl SlotDef {
@@ -98,6 +155,8 @@ impl SlotDef {
             range,
             default,
             function: None,
+            hidden: false,
+            order: None,
         }
     }
     /// Host group (module path) for the slot.
@@ -119,15 +178,52 @@ impl SlotDef {
         self.function = Some(function);
         self
     }
+    /// Hide or show a bound slot without unbinding or removing its parameter ID.
+    #[must_use]
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+    /// Optional display/enumeration order hint for the slot (`None` uses declaration order).
+    #[must_use]
+    pub fn with_order(mut self, order: Option<u32>) -> Self {
+        self.order = order;
+        self
+    }
     /// The display name.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
+    /// The host group (module path).
+    #[must_use]
+    pub fn group(&self) -> &str {
+        &self.group
+    }
     /// The value shape.
     #[must_use]
     pub fn range(&self) -> &SlotRange {
         &self.range
+    }
+    /// The default plain value.
+    #[must_use]
+    pub fn default_plain(&self) -> f64 {
+        self.default
+    }
+    /// The role hosts know this slot by, if any.
+    #[must_use]
+    pub fn function(&self) -> Option<ParamFunction> {
+        self.function
+    }
+    /// Whether this bound slot is hidden from host generic editors.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+    /// Optional display order hint for this slot.
+    #[must_use]
+    pub fn order(&self) -> Option<u32> {
+        self.order
     }
 }
 
@@ -295,7 +391,7 @@ pub struct DynamicParams<const N: usize> {
     revision: AtomicU64,
     pending: AtomicU8,
     signal: Mutex<Weak<CatalogSignal>>,
-    edit_epoch: Arc<AtomicU64>,
+    edit_epoch: EpochSlot,
 }
 
 impl<const N: usize> Default for DynamicParams<N> {
@@ -338,7 +434,7 @@ impl<const N: usize> DynamicParams<N> {
             revision: AtomicU64::new(0),
             pending: AtomicU8::new(0),
             signal: Mutex::new(Weak::new()),
-            edit_epoch: Arc::new(AtomicU64::new(0)),
+            edit_epoch: EpochSlot::new(),
         }
     }
 
@@ -468,15 +564,29 @@ impl<const N: usize> DynamicParams<N> {
         self.lock().defs[slot.0].clone()
     }
 
+    /// Optional display order hint of a bound `slot`. Not for the audio thread.
+    #[must_use]
+    pub fn order(&self, slot: Slot) -> Option<u32> {
+        self.lock().defs[slot.0].as_ref()?.order
+    }
+
+    /// Whether `slot` is hidden (unbound slots are always hidden). Not for the audio thread.
+    #[must_use]
+    pub fn is_hidden(&self, slot: Slot) -> bool {
+        self.lock().defs[slot.0].as_ref().is_none_or(|d| d.hidden)
+    }
+
     /// Change bindings in one transaction and tell the wrapper once.
     /// Not for the audio thread: it locks and may wake the host.
     pub fn edit<R>(&self, f: impl FnOnce(&mut SlotEdit<'_, N>) -> R) -> R {
         let mut layout = self.lock();
         let before = layout.defs.clone();
+        let mut actions = vec![SlotAction::Normal; N];
         let result = f(&mut SlotEdit {
             defs: &mut layout.defs,
+            actions: &mut actions,
         });
-        let change = self.commit(&mut layout, &before, true);
+        let change = self.commit(&mut layout, &before, &actions, true);
         if !change.is_empty() {
             self.revision.fetch_add(1, Ordering::Release);
         }
@@ -490,24 +600,50 @@ impl<const N: usize> DynamicParams<N> {
     }
 
     /// Reshape changed slots and record what the host must hear. With
-    /// `reset_values`, a newly bound or retyped slot starts at its default.
+    /// `reset_values`, a newly bound or destructively retyped slot starts at
+    /// its default. Non-destructive edits (`move_to_group`, `reorder`,
+    /// `set_hidden`, `resize_range_in_place`, `rename`) preserve the slot's
+    /// host ID and modulation and never populate `layout.removed`.
+    #[allow(clippy::too_many_lines)]
     fn commit(
         &self,
         layout: &mut Layout,
         before: &[Option<SlotDef>],
+        actions: &[SlotAction],
         reset_values: bool,
     ) -> CatalogChange {
         let mut change = CatalogChange::empty();
-        for (i, (old, new)) in before.iter().zip(layout.defs.clone()).enumerate() {
-            if *old == new {
+        for (i, ((old, new), &action)) in before
+            .iter()
+            .zip(layout.defs.clone())
+            .zip(actions.iter())
+            .enumerate()
+        {
+            let force_destructive = matches!(action, SlotAction::ReplaceDestructive);
+            if *old == new && !force_destructive {
                 continue;
             }
             let cell = &self.slots[i];
             let old_shape = old.as_ref().map_or(Shape::FREE, |d| d.range.shape());
             let new_shape = new.as_ref().map_or(Shape::FREE, |d| d.range.shape());
-            let structural = old.is_some() != new.is_some()
-                || old_shape != new_shape
-                || old.as_ref().map(|d| d.function) != new.as_ref().map(|d| d.function);
+
+            let resize_policy = match action {
+                SlotAction::ResizeInPlace { policy }
+                    if old.is_some()
+                        && new.is_some()
+                        && old.as_ref().map(|d| d.function) == new.as_ref().map(|d| d.function)
+                        && old_shape.kind() == new_shape.kind() =>
+                {
+                    Some(policy)
+                }
+                _ => None,
+            };
+
+            let structural = force_destructive
+                || old.is_some() != new.is_some()
+                || old.as_ref().map(|d| d.function) != new.as_ref().map(|d| d.function)
+                || (old_shape != new_shape && resize_policy.is_none());
+
             if structural {
                 change |= CatalogChange::STRUCTURE;
                 if old.is_some() {
@@ -530,8 +666,42 @@ impl<const N: usize> DynamicParams<N> {
                 if cell.value.swap(plain.to_bits(), Ordering::Relaxed) != plain.to_bits() {
                     change |= CatalogChange::VALUES;
                 }
-            } else {
-                change |= CatalogChange::INFO;
+            } else if let (Some(old_def), Some(new_def)) = (old.as_ref(), new.as_ref()) {
+                // Non-destructive edit of an existing bound slot: preserve cell.id,
+                // cell.modulation, and NEVER push to `layout.removed`.
+                if let Some(policy) = resize_policy {
+                    if old_shape != new_shape {
+                        cell.shape.store(new_shape);
+                    }
+                    let old_range = old_shape.param_range();
+                    let new_range = new_shape.param_range();
+                    let cur_plain = f64::from_bits(cell.value.load(Ordering::Relaxed));
+                    let new_plain = remap_in_place_value(cur_plain, old_range, new_range, policy);
+                    if cell.value.swap(new_plain.to_bits(), Ordering::Relaxed)
+                        != new_plain.to_bits()
+                    {
+                        change |= CatalogChange::VALUES;
+                    }
+                    if old_def.range != new_def.range
+                        || old_def.default.to_bits() != new_def.default.to_bits()
+                    {
+                        change |= CatalogChange::RANGE_IN_PLACE;
+                    }
+                } else if old_def.range != new_def.range
+                    || old_def.default.to_bits() != new_def.default.to_bits()
+                {
+                    // Same-shape metadata update (e.g. Choice labels renamed via `bind`).
+                    change |= CatalogChange::INFO;
+                }
+                if old_def.name != new_def.name || old_def.hidden != new_def.hidden {
+                    change |= CatalogChange::INFO;
+                }
+                if old_def.group != new_def.group {
+                    change |= CatalogChange::GROUPS;
+                }
+                if old_def.order != new_def.order {
+                    change |= CatalogChange::ORDER;
+                }
             }
         }
         change
@@ -554,7 +724,7 @@ impl<const N: usize> DynamicParams<N> {
     }
 
     fn note_edit(&self) {
-        self.edit_epoch.fetch_add(1, Ordering::Release);
+        self.edit_epoch.bump();
     }
 
     /// Store a plain value: clamped into a bound slot's range, kept as is
@@ -578,7 +748,7 @@ impl<const N: usize> DynamicParams<N> {
     fn info_at(&self, i: usize, shape: Shape, def: Option<&SlotDef>) -> ParamInfo {
         let range = shape.param_range();
         let mut flags = ParamFlags::AUTOMATABLE | ParamFlags::CHUNKED;
-        if def.is_none() {
+        if def.is_none_or(|d| d.hidden) {
             flags |= ParamFlags::HIDDEN;
         }
         ParamInfo {
@@ -607,35 +777,186 @@ impl<const N: usize> DynamicParams<N> {
     /// Bind a containing tree's edit counter (derive support).
     #[doc(hidden)]
     pub fn set_edit_epoch(&mut self, epoch: Arc<AtomicU64>) {
-        self.edit_epoch = epoch;
+        self.edit_epoch.set_atomic(epoch);
     }
+
+    /// Bind a containing tree's contention-free split audio/UI edit counter.
+    #[doc(hidden)]
+    pub fn set_split_edit_epoch(&mut self, epoch: Arc<EditEpoch>) {
+        self.edit_epoch.set_split(epoch);
+    }
+}
+
+/// Remap a slot's current plain value when its range is resized in-place.
+fn remap_in_place_value(
+    cur_plain: f64,
+    old_range: ParamRange,
+    new_range: ParamRange,
+    policy: ResizeValuePolicy,
+) -> f64 {
+    match policy {
+        ResizeValuePolicy::PreservePlain => {
+            // Preserve exact bits for continuous ranges when `cur_plain` is already
+            // strictly inside the new bounds so logarithmic exp(ln(x)) rounding does
+            // not emit a spurious `CatalogChange::VALUES`.
+            match new_range {
+                ParamRange::Linear { min, max }
+                    if min <= max && cur_plain.is_finite() && (min..=max).contains(&cur_plain) =>
+                {
+                    cur_plain
+                }
+                ParamRange::Logarithmic { min, max }
+                    if min > 0.0
+                        && min <= max
+                        && cur_plain.is_finite()
+                        && (min..=max).contains(&cur_plain) =>
+                {
+                    cur_plain
+                }
+                _ => new_range.denormalize(new_range.normalize(cur_plain)),
+            }
+        }
+        ResizeValuePolicy::PreserveNormalized => {
+            let norm = old_range.normalize(cur_plain);
+            new_range.denormalize(norm)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotAction {
+    Normal,
+    ResizeInPlace { policy: ResizeValuePolicy },
+    ReplaceDestructive,
 }
 
 /// One [`DynamicParams::edit`] transaction.
 pub struct SlotEdit<'a, const N: usize> {
     defs: &'a mut Vec<Option<SlotDef>>,
+    actions: &'a mut [SlotAction],
 }
 
 impl<const N: usize> SlotEdit<'_, N> {
     /// Bind `slot` to `def`, replacing any earlier binding.
     pub fn bind(&mut self, slot: Slot, def: SlotDef) {
         self.defs[slot.0] = Some(def);
+        self.actions[slot.0] = SlotAction::Normal;
     }
+
+    /// Explicitly replace `slot` destructively: emits [`CatalogChange::STRUCTURE`],
+    /// records `slot`'s parameter ID in [`CatalogChanges::removed`] (when
+    /// previously bound), clears modulation, and resets the value to `def`'s default.
+    pub fn replace_destructive(&mut self, slot: Slot, def: SlotDef) {
+        self.defs[slot.0] = Some(def);
+        self.actions[slot.0] = SlotAction::ReplaceDestructive;
+    }
+
     /// Free `slot`; the host stops seeing it.
     pub fn unbind(&mut self, slot: Slot) {
         self.defs[slot.0] = None;
+        self.actions[slot.0] = SlotAction::Normal;
     }
-    /// Rename a bound slot (no-op on a free one).
+
+    /// Rename a bound slot (no-op on a free one). Non-destructive: emits
+    /// [`CatalogChange::INFO`] and never populates [`CatalogChanges::removed`].
     pub fn rename(&mut self, slot: Slot, name: impl Into<String>) {
         if let Some(def) = &mut self.defs[slot.0] {
             def.name = name.into();
         }
     }
+
+    /// Move a bound slot to a new group/module path (no-op on a free one).
+    /// Non-destructive: preserves parameter ID and modulation, emits
+    /// [`CatalogChange::GROUPS`], and never populates [`CatalogChanges::removed`].
+    pub fn move_to_group(&mut self, slot: Slot, group: impl Into<String>) {
+        if let Some(def) = &mut self.defs[slot.0] {
+            def.group = group.into();
+        }
+    }
+
+    /// Update the display/enumeration order of a bound slot (no-op on a free one).
+    /// Non-destructive: preserves parameter ID and modulation, emits
+    /// [`CatalogChange::ORDER`], and never populates [`CatalogChanges::removed`].
+    pub fn reorder(&mut self, slot: Slot, order: Option<u32>) {
+        if let Some(def) = &mut self.defs[slot.0] {
+            def.order = order;
+        }
+    }
+
+    /// Update the display/enumeration order of multiple bound slots in one
+    /// transaction (no-op for free slots). Non-destructive: emits
+    /// [`CatalogChange::ORDER`] and never populates [`CatalogChanges::removed`].
+    pub fn reorder_many(&mut self, orders: impl IntoIterator<Item = (Slot, Option<u32>)>) {
+        for (slot, order) in orders {
+            self.reorder(slot, order);
+        }
+    }
+
+    /// Hide or show a bound slot without removing its parameter ID (no-op on a
+    /// free one). Non-destructive: emits [`CatalogChange::INFO`] and never
+    /// populates [`CatalogChanges::removed`].
+    pub fn set_hidden(&mut self, slot: Slot, hidden: bool) {
+        if let Some(def) = &mut self.defs[slot.0] {
+            def.hidden = hidden;
+        }
+    }
+
+    /// Resize a bound slot's range (or `Choice` label list) in-place while
+    /// preserving its parameter ID and modulation offset.
+    ///
+    /// Atomically updates the lock-free shape seqlock on commit, remaps the
+    /// current value per `policy`, emits [`CatalogChange::RANGE_IN_PLACE`]
+    /// (plus [`CatalogChange::VALUES`] if the stored plain value changed), and
+    /// **never** emits [`CatalogChange::STRUCTURE`] or populates
+    /// [`CatalogChanges::removed`].
+    ///
+    /// If `new_default` is `None`, the existing default is kept and clamped
+    /// into `new_range`.
+    ///
+    /// # Errors
+    /// - [`ResizeKindMismatch::Unbound`] if `slot` is currently free.
+    /// - [`ResizeKindMismatch::KindMismatch`] if `new_range` has a different
+    ///   [`ParamValueKind`] than the slot's current range (use
+    ///   [`Self::replace_destructive`] to retype a slot).
+    pub fn resize_range_in_place(
+        &mut self,
+        slot: Slot,
+        new_range: SlotRange,
+        new_default: Option<f64>,
+        policy: ResizeValuePolicy,
+    ) -> Result<(), ResizeKindMismatch> {
+        let Some(def) = &mut self.defs[slot.0] else {
+            return Err(ResizeKindMismatch::Unbound { slot });
+        };
+        let existing = def.range.shape().kind();
+        let requested = new_range.shape().kind();
+        if existing != requested {
+            return Err(ResizeKindMismatch::KindMismatch {
+                slot,
+                existing,
+                requested,
+            });
+        }
+        let range = new_range.shape().param_range();
+        let raw_default = match new_default {
+            Some(d) if d.is_finite() => d,
+            Some(_) => range.denormalize(0.0),
+            None => def.default,
+        };
+        def.default = range.denormalize(range.normalize(raw_default));
+        def.range = new_range;
+        if !matches!(self.actions[slot.0], SlotAction::ReplaceDestructive) {
+            self.actions[slot.0] = SlotAction::ResizeInPlace { policy };
+        }
+        Ok(())
+    }
+
     /// The first free slot.
     #[must_use]
     pub fn first_free(&self) -> Option<Slot> {
         self.defs.iter().position(Option::is_none).map(Slot)
     }
+
     /// What `slot` is bound to in this transaction.
     #[must_use]
     pub fn def(&self, slot: Slot) -> Option<&SlotDef> {
@@ -652,7 +973,7 @@ impl<const N: usize> Params for DynamicParams<N> {
             Some(def) => ParameterPresentation {
                 name: def.name,
                 group: def.group,
-                hidden: false,
+                hidden: def.hidden,
                 available: true,
             },
             None => ParameterPresentation {
@@ -662,6 +983,10 @@ impl<const N: usize> Params for DynamicParams<N> {
                 available: false,
             },
         })
+    }
+
+    fn parameter_order(&self, id: u32) -> Option<u32> {
+        self.order(self.slot_for_id(id)?)
     }
 
     fn parameter_presentation_revision(&self) -> u64 {
@@ -708,11 +1033,15 @@ impl<const N: usize> Params for DynamicParams<N> {
     }
 
     fn parameter_edit_epoch(&self) -> u64 {
-        self.edit_epoch.load(Ordering::Acquire)
+        self.edit_epoch.load()
     }
 
     fn set_edit_epoch(&mut self, epoch: Arc<AtomicU64>) {
         Self::set_edit_epoch(self, epoch);
+    }
+
+    fn set_split_edit_epoch(&mut self, epoch: Arc<EditEpoch>) {
+        Self::set_split_edit_epoch(self, epoch);
     }
 
     fn param_infos(&self) -> Vec<ParamInfo> {
@@ -839,7 +1168,8 @@ impl<const N: usize> Params for DynamicParams<N> {
         };
         let mut layout = self.lock();
         let before = std::mem::replace(&mut layout.defs, defs);
-        let change = self.commit(&mut layout, &before, false);
+        let actions = vec![SlotAction::Normal; N];
+        let change = self.commit(&mut layout, &before, &actions, false);
         self.revision.fetch_add(1, Ordering::Release);
         drop(layout);
         self.publish(change | CatalogChange::VALUES);
@@ -849,7 +1179,10 @@ impl<const N: usize> Params for DynamicParams<N> {
 /// The binding table as bytes: version, then per slot a presence byte and
 /// the definition. Little-endian, length-prefixed strings.
 mod persist {
-    use super::{PERSIST_VERSION, SlotDef, SlotRange};
+    use super::{
+        PERSIST_FLAG_HAS_ORDER, PERSIST_FLAG_HIDDEN, PERSIST_VERSION_V1, PERSIST_VERSION_V2,
+        SlotDef, SlotRange,
+    };
     use crate::ParamFunction;
 
     const FUNCTIONS: [ParamFunction; 7] = [
@@ -863,7 +1196,16 @@ mod persist {
     ];
 
     pub(super) fn encode(defs: &[Option<SlotDef>]) -> Vec<u8> {
-        let mut out = vec![PERSIST_VERSION];
+        let needs_v2 = defs
+            .iter()
+            .flatten()
+            .any(|def| def.hidden || def.order.is_some());
+        let version = if needs_v2 {
+            PERSIST_VERSION_V2
+        } else {
+            PERSIST_VERSION_V1
+        };
+        let mut out = vec![version];
         put_u32(&mut out, u32::try_from(defs.len()).unwrap_or(u32::MAX));
         for def in defs {
             let Some(def) = def else {
@@ -894,6 +1236,19 @@ mod persist {
                     }
                 }
             }
+            if needs_v2 {
+                let mut flags = 0u8;
+                if def.hidden {
+                    flags |= PERSIST_FLAG_HIDDEN;
+                }
+                if def.order.is_some() {
+                    flags |= PERSIST_FLAG_HAS_ORDER;
+                }
+                out.push(flags);
+                if let Some(order) = def.order {
+                    put_u32(&mut out, order);
+                }
+            }
         }
         out
     }
@@ -901,7 +1256,10 @@ mod persist {
     /// `None` for anything that isn't a table of exactly `slots` entries.
     pub(super) fn decode(data: &[u8], slots: usize) -> Option<Vec<Option<SlotDef>>> {
         let mut r = Reader(data);
-        if r.u8()? != PERSIST_VERSION || usize::try_from(r.u32()?).ok()? != slots {
+        let version = r.u8()?;
+        if (version != PERSIST_VERSION_V1 && version != PERSIST_VERSION_V2)
+            || usize::try_from(r.u32()?).ok()? != slots
+        {
             return None;
         }
         let mut defs = Vec::with_capacity(slots);
@@ -939,6 +1297,16 @@ mod persist {
                 .with_group(group)
                 .with_default(default);
             def.function = function;
+            if version == PERSIST_VERSION_V2 {
+                let flags = r.u8()?;
+                if flags & !(PERSIST_FLAG_HIDDEN | PERSIST_FLAG_HAS_ORDER) != 0 {
+                    return None;
+                }
+                def.hidden = (flags & PERSIST_FLAG_HIDDEN) != 0;
+                if (flags & PERSIST_FLAG_HAS_ORDER) != 0 {
+                    def.order = Some(r.u32()?);
+                }
+            }
             defs.push(Some(def));
         }
         r.0.is_empty().then_some(defs)
@@ -1149,5 +1517,290 @@ mod tests {
             assert_eq!(s.a.to_bits(), s.b.to_bits(), "torn read {s:?}");
         }
         writer.join().expect("writer");
+    }
+
+    #[test]
+    fn move_to_group_reorder_and_set_hidden_are_strictly_non_destructive() {
+        let params = DynamicParams::<3>::new();
+        let s0 = params.slot(0).expect("s0");
+        let s1 = params.slot(1).expect("s1");
+        let s2 = params.slot(2).expect("s2");
+        let id0 = params.id(s0);
+        let id1 = params.id(s1);
+
+        params.edit(|tx| {
+            tx.bind(s0, cutoff());
+            tx.bind(
+                s1,
+                SlotDef::new("Resonance", SlotRange::Linear { min: 0.0, max: 1.0 })
+                    .with_group("Osc 1")
+                    .with_default(0.25),
+            );
+        });
+        let _ = params.take_catalog_changes();
+        params.set_plain(id0, 880.0);
+        params.set_modulation(id0, 120.0);
+
+        // 1. move_to_group -> GROUPS only, NEVER touches removed, preserves ID/value/modulation.
+        let rev_before = params.parameter_presentation_revision();
+        params.edit(|tx| tx.move_to_group(s0, "Filter/Ladder"));
+        let changes = params.take_catalog_changes();
+        assert_eq!(changes.flags, CatalogChange::GROUPS);
+        assert_eq!(
+            changes.removed,
+            Vec::<u32>::new(),
+            "removed must stay empty"
+        );
+        assert_eq!(params.id(s0), id0);
+        assert!((params.plain(s0) - 880.0).abs() < 1e-9);
+        assert!((params.modulation(s0) - 120.0).abs() < 1e-9);
+        assert_eq!(
+            params.parameter_presentation(id0).expect("bound").group,
+            "Filter/Ladder"
+        );
+        assert!(params.parameter_presentation_revision() > rev_before);
+
+        // 2. reorder & reorder_many -> ORDER only, NEVER touches removed.
+        params.edit(|tx| tx.reorder(s0, Some(10)));
+        let changes = params.take_catalog_changes();
+        assert_eq!(changes.flags, CatalogChange::ORDER);
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert_eq!(params.order(s0), Some(10));
+        assert_eq!(params.parameter_order(id0), Some(10));
+
+        params.edit(|tx| tx.reorder_many([(s0, Some(1)), (s1, Some(0)), (s2, Some(99))]));
+        let changes = params.take_catalog_changes();
+        assert_eq!(changes.flags, CatalogChange::ORDER);
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert_eq!(params.parameter_order(id0), Some(1));
+        assert_eq!(params.parameter_order(id1), Some(0));
+        assert_eq!(params.order(s2), None, "free slot reorder is a no-op");
+        assert!((params.modulation(s0) - 120.0).abs() < 1e-9);
+
+        // 3. set_hidden -> INFO only, NEVER touches removed, keeps slot available.
+        params.edit(|tx| tx.set_hidden(s0, true));
+        let changes = params.take_catalog_changes();
+        assert_eq!(changes.flags, CatalogChange::INFO);
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert!(params.is_hidden(s0));
+        let pres = params.parameter_presentation(id0).expect("bound");
+        assert!(pres.hidden);
+        assert!(pres.available, "hidden bound slot remains available");
+        assert!(params.param_infos()[0].flags.contains(ParamFlags::HIDDEN));
+        assert!((params.modulation(s0) - 120.0).abs() < 1e-9);
+
+        // 4. V2 persistence round-trips hidden and order cleanly.
+        let blob = params.serialize_persist();
+        let restored = DynamicParams::<3>::new();
+        restored.load_persist(&blob);
+        assert!(restored.is_hidden(s0));
+        assert_eq!(restored.parameter_order(id0), Some(1));
+        assert_eq!(restored.parameter_order(id1), Some(0));
+        assert_eq!(
+            restored.parameter_presentation(id0).expect("bound").group,
+            "Filter/Ladder"
+        );
+    }
+
+    #[test]
+    fn resize_range_in_place_preserves_id_modulation_and_policies() {
+        let params = DynamicParams::<2>::new();
+        let s0 = params.slot(0).expect("s0");
+        let s1 = params.slot(1).expect("s1");
+        let id0 = params.id(s0);
+        let id1 = params.id(s1);
+
+        params.edit(|tx| {
+            tx.bind(
+                s0,
+                SlotDef::new(
+                    "Gain",
+                    SlotRange::Linear {
+                        min: 0.0,
+                        max: 10.0,
+                    },
+                )
+                .with_default(5.0),
+            );
+            tx.bind(
+                s1,
+                SlotDef::new(
+                    "Wave",
+                    SlotRange::Choice(vec![
+                        "Sine".into(),
+                        "Tri".into(),
+                        "Saw".into(),
+                        "Sqr".into(),
+                    ]),
+                )
+                .with_default(1.0),
+            );
+        });
+        let _ = params.take_catalog_changes();
+        params.set_plain(id0, 5.0); // norm = 0.5
+        params.set_modulation(id0, 0.75);
+        params.set_plain(id1, 3.0); // last choice ("Sqr"), norm = 1.0
+
+        // PreservePlain when value is still in bounds -> RANGE_IN_PLACE only, no VALUES, no removed.
+        params.edit(|tx| {
+            tx.resize_range_in_place(
+                s0,
+                SlotRange::Linear {
+                    min: 0.0,
+                    max: 20.0,
+                },
+                None,
+                ResizeValuePolicy::PreservePlain,
+            )
+            .expect("same kind resize succeeds");
+        });
+        let changes = params.take_catalog_changes();
+        assert_eq!(changes.flags, CatalogChange::RANGE_IN_PLACE);
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert_eq!(params.id(s0), id0);
+        assert!((params.plain(s0) - 5.0).abs() < 1e-12);
+        assert!((params.normalized(s0) - 0.25).abs() < 1e-12);
+        assert!((params.modulation(s0) - 0.75).abs() < 1e-12);
+        assert_eq!(
+            params.live_param_range(id0).map(|r| (r.min(), r.max())),
+            Some((0.0, 20.0))
+        );
+
+        // PreservePlain when shrunk below current plain -> clamps and emits RANGE_IN_PLACE | VALUES.
+        params.edit(|tx| {
+            tx.resize_range_in_place(
+                s0,
+                SlotRange::Linear { min: 0.0, max: 4.0 },
+                Some(2.0),
+                ResizeValuePolicy::PreservePlain,
+            )
+            .expect("shrink succeeds");
+        });
+        let changes = params.take_catalog_changes();
+        assert_eq!(
+            changes.flags,
+            CatalogChange::RANGE_IN_PLACE | CatalogChange::VALUES
+        );
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert!((params.plain(s0) - 4.0).abs() < 1e-12);
+        assert!((params.def(s0).expect("bound").default_plain() - 2.0).abs() < 1e-12);
+        assert!((params.modulation(s0) - 0.75).abs() < 1e-12);
+
+        // PreserveNormalized -> keeps normalized position (0.5 -> 50.0 in [0..100]).
+        params.set_plain(id0, 2.0); // norm = 0.5 in [0..4]
+        params.edit(|tx| {
+            tx.resize_range_in_place(
+                s0,
+                SlotRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+                None,
+                ResizeValuePolicy::PreserveNormalized,
+            )
+            .expect("preserve normalized succeeds");
+        });
+        let changes = params.take_catalog_changes();
+        assert_eq!(
+            changes.flags,
+            CatalogChange::RANGE_IN_PLACE | CatalogChange::VALUES
+        );
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert!((params.plain(s0) - 50.0).abs() < 1e-9);
+        assert!((params.normalized(s0) - 0.5).abs() < 1e-9);
+        assert!((params.modulation(s0) - 0.75).abs() < 1e-12);
+
+        // Choice resize in-place with PreservePlain shrinks & clamps without STRUCTURE/removed.
+        params.edit(|tx| {
+            tx.resize_range_in_place(
+                s1,
+                SlotRange::Choice(vec!["Sine".into(), "Saw".into()]),
+                None,
+                ResizeValuePolicy::PreservePlain,
+            )
+            .expect("choice shrink succeeds");
+        });
+        let changes = params.take_catalog_changes();
+        assert_eq!(
+            changes.flags,
+            CatalogChange::RANGE_IN_PLACE | CatalogChange::VALUES
+        );
+        assert_eq!(changes.removed, Vec::<u32>::new());
+        assert!((params.plain(s1) - 1.0).abs() < 1e-12);
+        assert_eq!(params.format_value(id1, 1.0).as_deref(), Some("Saw"));
+    }
+
+    #[test]
+    fn resize_range_in_place_rejects_mismatch_and_replace_destructive_removes() {
+        let params = DynamicParams::<2>::new();
+        let s0 = params.slot(0).expect("s0");
+        let s_free = params.slot(1).expect("s1");
+        let id0 = params.id(s0);
+
+        params.edit(|tx| {
+            tx.bind(
+                s0,
+                SlotDef::new(
+                    "Gain",
+                    SlotRange::Linear {
+                        min: 0.0,
+                        max: 10.0,
+                    },
+                )
+                .with_default(5.0),
+            );
+        });
+        let _ = params.take_catalog_changes();
+        params.set_modulation(id0, 0.75);
+
+        // Kind mismatch and unbound errors are rejected cleanly with zero changes.
+        let err_mismatch = params.edit(|tx| {
+            tx.resize_range_in_place(
+                s0,
+                SlotRange::Int { min: 0, max: 10 },
+                None,
+                ResizeValuePolicy::PreservePlain,
+            )
+        });
+        assert_eq!(
+            err_mismatch,
+            Err(ResizeKindMismatch::KindMismatch {
+                slot: s0,
+                existing: ParamValueKind::Float,
+                requested: ParamValueKind::Int,
+            })
+        );
+        assert!(params.take_catalog_changes().flags.is_empty());
+
+        let err_unbound = params.edit(|tx| {
+            tx.resize_range_in_place(
+                s_free,
+                SlotRange::Toggle,
+                None,
+                ResizeValuePolicy::PreservePlain,
+            )
+        });
+        assert_eq!(
+            err_unbound,
+            Err(ResizeKindMismatch::Unbound { slot: s_free })
+        );
+        assert!(params.take_catalog_changes().flags.is_empty());
+
+        // Explicit replace_destructive DOES emit STRUCTURE, pushes to removed, clears modulation.
+        params.edit(|tx| {
+            tx.replace_destructive(
+                s0,
+                SlotDef::new("Mode", SlotRange::Int { min: 0, max: 4 }).with_default(2.0),
+            );
+        });
+        let changes = params.take_catalog_changes();
+        assert!(changes.flags.contains(CatalogChange::STRUCTURE));
+        assert_eq!(changes.removed, vec![id0]);
+        assert!((params.plain(s0) - 2.0).abs() < 1e-12);
+        assert_eq!(
+            params.modulation(s0).to_bits(),
+            0.0_f64.to_bits(),
+            "destructive replace clears mod"
+        );
     }
 }

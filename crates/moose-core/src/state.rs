@@ -460,13 +460,45 @@ impl ParamsBackup {
         params.restore_state(&self.values, &self.persist);
         params.snap_smoothers();
     }
+
+    /// Roll back a failed load without clobbering edits made since it was
+    /// applied: a parameter returns to its backed-up value only if it still
+    /// holds the value `loaded` set (compare-and-swap per parameter); one the
+    /// user or automation moved since keeps its newer value. `#[persist]` is
+    /// restored as a whole. Host thread only (persist takes locks).
+    ///
+    /// ponytail: "still holds the loaded value" compares plain values with a
+    /// small tolerance, so a loaded value the store clamped or quantized
+    /// counts as edited and is kept. Track applied values if that matters.
+    pub fn restore_unless_edited<P: moose_params::Params>(
+        &self,
+        params: &P,
+        loaded: &[(u32, f64)],
+    ) {
+        let mut restore: Vec<(u32, f64)> = Vec::with_capacity(self.values.len());
+        for &(id, before) in &self.values {
+            let untouched = match loaded.iter().find(|(lid, _)| *lid == id) {
+                // Not part of the load: nothing to undo, keep live value.
+                None => continue,
+                Some(&(_, after)) => params
+                    .get_plain(id)
+                    .is_some_and(|now| (now - after).abs() <= 1e-9 * after.abs().max(1.0)),
+            };
+            if untouched {
+                restore.push((id, before));
+            }
+        }
+        params.restore_values(&restore);
+        params.restore_state(&[], &self.persist);
+        params.snap_smoothers();
+    }
 }
 
 /// RAII rollback guard that restores a [`ParamsBackup`] on drop unless
 /// [`Self::commit`] is called — keeping pre-applied parameter mutations atomic
 /// across both `Err` returns and caught panics inside plugin state hooks.
 pub struct ParamsRollbackGuard<'a, P: moose_params::Params> {
-    backup: &'a ParamsBackup,
+    backup: std::borrow::Cow<'a, ParamsBackup>,
     params: &'a P,
     committed: bool,
 }
@@ -476,10 +508,46 @@ impl<'a, P: moose_params::Params> ParamsRollbackGuard<'a, P> {
     #[must_use]
     pub fn new(backup: &'a ParamsBackup, params: &'a P) -> Self {
         Self {
-            backup,
+            backup: std::borrow::Cow::Borrowed(backup),
             params,
             committed: false,
         }
+    }
+
+    /// Arm rollback with an owned backup, e.g. one captured right here.
+    #[must_use]
+    pub fn owned(backup: ParamsBackup, params: &'a P) -> Self {
+        Self {
+            backup: std::borrow::Cow::Owned(backup),
+            params,
+            committed: false,
+        }
+    }
+
+    /// Capture `params` now and arm rollback to that capture.
+    #[must_use]
+    pub fn capture(params: &'a P) -> Self {
+        Self::owned(ParamsBackup::capture(params), params)
+    }
+
+    /// The backup this guard restores.
+    #[must_use]
+    pub fn backup(&self) -> &ParamsBackup {
+        &self.backup
+    }
+
+    /// Disarm and hand back the backup (e.g. to queue it with a deferred load).
+    #[must_use]
+    pub fn into_backup(mut self) -> ParamsBackup {
+        self.committed = true;
+        std::mem::replace(
+            &mut self.backup,
+            std::borrow::Cow::Owned(ParamsBackup {
+                values: Vec::new(),
+                persist: Vec::new(),
+            }),
+        )
+        .into_owned()
     }
 
     /// Disarm rollback once the state load has been accepted.
@@ -1223,10 +1291,20 @@ impl AudioHeartbeat {
     #[inline]
     pub(crate) fn record_block(&self) {
         use std::sync::atomic::Ordering;
-        self.stopped.store(false, Ordering::Relaxed);
-        self.last_thread
-            .store(crate::wrapper::current_thread_token(), Ordering::Relaxed);
-        self.last_block_us.store(monotonic_us(), Ordering::Release);
+        // Skip stores that would not change anything: a shared heartbeat is
+        // stamped by more than one lane per block, and a redundant store
+        // still dirties the cache line other threads read.
+        if self.stopped.load(Ordering::Relaxed) {
+            self.stopped.store(false, Ordering::Relaxed);
+        }
+        let token = crate::wrapper::current_thread_token();
+        if self.last_thread.load(Ordering::Relaxed) != token {
+            self.last_thread.store(token, Ordering::Relaxed);
+        }
+        let now = monotonic_us();
+        if self.last_block_us.load(Ordering::Relaxed) != now {
+            self.last_block_us.store(now, Ordering::Release);
+        }
     }
 
     /// Host thread (on stop/deactivate): clear activity immediately and advance
@@ -1291,8 +1369,9 @@ impl AudioHeartbeat {
 const RETIRED_STATE_CAP: usize = 8;
 
 pub(crate) struct QueuedLoad {
+    /// Monotonic load ID (never 0), unique for the queue's lifetime.
+    pub(crate) id: u64,
     pub(crate) state: std::sync::Arc<DeserializedState>,
-    pub(crate) backup: Option<std::sync::Arc<ParamsBackup>>,
     pub(crate) decoded: Option<DecodedState>,
     pub(crate) decoded_persist: Option<DecodedState>,
     pub(crate) context: StateContext,
@@ -1301,6 +1380,7 @@ pub(crate) struct QueuedLoad {
 type RetainedOwner = (
     std::sync::Arc<DeserializedState>,
     Option<std::sync::Arc<ParamsBackup>>,
+    u64,
 );
 
 /// Host-produced, single audio-consumer state handoff. The host retains an Arc
@@ -1315,17 +1395,28 @@ pub struct StateLoadQueue {
     ready: crossbeam_queue::ArrayQueue<QueuedLoad>,
     retired: crossbeam_queue::ArrayQueue<DecodedState>,
     owners: std::sync::Mutex<Vec<RetainedOwner>>,
-    /// Address of the last state whose apply finished (0 = none), so the
-    /// host can tell whether its own push has landed. The host keeps an
-    /// `Arc` clone while it compares, so the address can't be reused.
-    applied: std::sync::atomic::AtomicUsize,
-    /// Last accepted queued custom load. Its host-owned Arc supplies save bytes
-    /// until a current snapshot becomes available. Never lock from apply.
-    accepted_custom: std::sync::atomic::AtomicUsize,
+    /// Source of monotonic load IDs (0 = none). IDs, not `Arc` addresses,
+    /// identify loads: an address can be reused by a later allocation (ABA),
+    /// an ID never is.
+    next_id: std::sync::atomic::AtomicU64,
+    /// ID of the last load whose apply finished (0 = none).
+    applied: std::sync::atomic::AtomicU64,
+    /// ID of the last accepted queued custom load. Its host-owned Arc
+    /// supplies save bytes until a current snapshot becomes available.
+    accepted_custom: std::sync::atomic::AtomicU64,
     /// Whether that apply's `load_state` succeeded.
     applied_ok: std::sync::atomic::AtomicBool,
-    /// Audio-thread block heartbeat for sleeping-host detection.
-    heartbeat: AudioHeartbeat,
+    /// ID of a load the audio thread rejected whose parameter rollback is
+    /// still owed by the host thread (0 = none). See [`Self::rollback_failed`].
+    failed: std::sync::atomic::AtomicU64,
+    /// The last load handed out by [`Self::pop`] (address + ID), so the
+    /// public `mark_applied(&Arc)` can name it by ID. Single consumer.
+    last_popped_ptr: std::sync::atomic::AtomicUsize,
+    last_popped_id: std::sync::atomic::AtomicU64,
+    /// Audio-thread block heartbeat for sleeping-host detection. Shareable
+    /// with the instance's [`crate::snapshot::SnapshotSlot`] so one block
+    /// stamp serves both.
+    heartbeat: std::sync::Arc<AudioHeartbeat>,
 }
 impl StateLoadQueue {
     /// Create a single-slot state handoff.
@@ -1339,10 +1430,25 @@ impl StateLoadQueue {
             ready: crossbeam_queue::ArrayQueue::new(1),
             retired: crossbeam_queue::ArrayQueue::new(RETIRED_STATE_CAP),
             owners: std::sync::Mutex::new(Vec::with_capacity(3)),
-            applied: std::sync::atomic::AtomicUsize::new(0),
-            accepted_custom: std::sync::atomic::AtomicUsize::new(0),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            applied: std::sync::atomic::AtomicU64::new(0),
+            accepted_custom: std::sync::atomic::AtomicU64::new(0),
             applied_ok: std::sync::atomic::AtomicBool::new(true),
-            heartbeat: AudioHeartbeat::new(),
+            failed: std::sync::atomic::AtomicU64::new(0),
+            last_popped_ptr: std::sync::atomic::AtomicUsize::new(0),
+            last_popped_id: std::sync::atomic::AtomicU64::new(0),
+            heartbeat: std::sync::Arc::new(AudioHeartbeat::new()),
+        }
+    }
+
+    /// A single-slot handoff sharing `slot`'s audio heartbeat, so the
+    /// per-block stamp (`record_audio_block` / `pending_request`) is written
+    /// once and both sides read the same activity.
+    #[must_use]
+    pub fn with_shared_heartbeat(slot: &crate::snapshot::SnapshotSlot) -> Self {
+        Self {
+            heartbeat: slot.heartbeat(),
+            ..Self::new(1)
         }
     }
     /// Host thread (on prepare/activate): configure the negotiated block
@@ -1404,25 +1510,30 @@ impl StateLoadQueue {
         let backup = backup.map(std::sync::Arc::new);
         state.persist = Vec::new();
         let state = std::sync::Arc::new(state);
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut owners = self
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        owners.push((std::sync::Arc::clone(&state), backup.clone()));
+        owners.push((std::sync::Arc::clone(&state), backup, id));
         drop(self.ready.force_push(QueuedLoad {
+            id,
             state: std::sync::Arc::clone(&state),
-            backup,
             decoded,
             decoded_persist,
             context,
         }));
-        // `> 2`: the ready slot or audio, plus the handle returned below.
-        owners.retain(|(s, _)| {
-            std::sync::Arc::strong_count(s) > 1 + usize::from(std::sync::Arc::ptr_eq(s, &state))
-                || self
-                    .accepted_custom
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    == std::sync::Arc::as_ptr(s) as usize
+        // Keep an entry while the ready slot or audio still holds it. The new
+        // entry always stays: audio may already have popped, applied and
+        // dropped it, and `wait_applied` needs its ID through the handle.
+        let accepted = self
+            .accepted_custom
+            .load(std::sync::atomic::Ordering::Acquire);
+        let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
+        owners.retain(|(s, _, sid)| {
+            std::sync::Arc::strong_count(s) > 1 || *sid == id || *sid == accepted || *sid == failed
         });
         debug_assert!(owners.len() <= 3, "single audio consumer contract");
         state
@@ -1443,11 +1554,65 @@ impl StateLoadQueue {
         self.pop_queued().map(|q| q.state)
     }
     pub(crate) fn pop_queued(&self) -> Option<QueuedLoad> {
-        self.ready.pop()
+        use std::sync::atomic::Ordering;
+        let queued = self.ready.pop()?;
+        self.last_popped_id.store(queued.id, Ordering::Relaxed);
+        self.last_popped_ptr.store(
+            std::sync::Arc::as_ptr(&queued.state) as usize,
+            Ordering::Relaxed,
+        );
+        Some(queued)
     }
-    pub(crate) fn set_accepted_custom(&self, state_ptr: usize) {
+    pub(crate) fn set_accepted_custom(&self, load_id: u64) {
         self.accepted_custom
-            .store(state_ptr, std::sync::atomic::Ordering::Release);
+            .store(load_id, std::sync::atomic::Ordering::Release);
+    }
+    /// Host thread: the monotonic ID of a pushed state, while its owner is
+    /// retained (always, while the caller holds the handle).
+    pub(crate) fn id_of(&self, state: &std::sync::Arc<DeserializedState>) -> Option<u64> {
+        self.owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(s, _, _)| std::sync::Arc::ptr_eq(s, state))
+            .map(|&(_, _, id)| id)
+    }
+
+    /// Audio thread: record that load `id` was applied. Atomics only.
+    #[inline]
+    pub(crate) fn mark_applied_id(&self, id: u64, ok: bool) {
+        use std::sync::atomic::Ordering;
+        if !ok {
+            self.failed.store(id, Ordering::Release);
+        }
+        self.applied_ok.store(ok, Ordering::Relaxed);
+        self.applied.store(id, Ordering::Release);
+    }
+
+    /// Host thread: undo the parameter part of a load the audio thread
+    /// rejected, if one is pending. Runs here rather than on the audio thread
+    /// because restoring `#[persist]` takes locks and allocates. Parameters
+    /// the user or automation moved since the load keep their newer value
+    /// ([`ParamsBackup::restore_unless_edited`]), and nothing is undone when
+    /// a newer load has been pushed since (it overwrites the same state).
+    /// Returns whether a rollback ran.
+    pub fn rollback_failed<P: moose_params::Params>(&self, params: &P) -> bool {
+        let id = self.failed.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if id == 0 {
+            return false;
+        }
+        let owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owners.last().is_some_and(|&(_, _, newest)| newest > id) {
+            return false;
+        }
+        let Some((state, Some(backup), _)) = owners.iter().find(|(_, _, sid)| *sid == id) else {
+            return false;
+        };
+        backup.restore_unless_edited(params, &state.params);
+        true
     }
 
     pub(crate) fn accepted_extra(&self) -> Option<Vec<u8>> {
@@ -1460,22 +1625,39 @@ impl StateLoadQueue {
             .load(std::sync::atomic::Ordering::Acquire);
         owners
             .iter()
-            .find(|(s, _)| std::sync::Arc::as_ptr(s) as usize == current)
-            .and_then(|(s, _)| s.extra.clone())
+            .find(|(_, _, id)| current != 0 && *id == current)
+            .and_then(|(s, _, _)| s.extra.clone())
     }
     /// Record that `state` (from [`Self::pop`]) has been applied.
     /// Strictly lock-free and syscall-free: safe inside `RtSection` on the
     /// audio thread (publishes completion with atomics only).
+    ///
+    /// The load is named by its monotonic ID. The fast path matches the load
+    /// most recently returned by [`Self::pop`] (ABA-safe: the caller holds
+    /// `state`, so no later pop can have reused its address). Any other
+    /// handle (e.g. one from [`Self::push_tracked`] that was never popped) is
+    /// resolved with a non-blocking `try_lock`; if the host holds that lock
+    /// right now, the mark is dropped rather than waiting.
     #[inline]
     pub fn mark_applied(&self, state: &std::sync::Arc<DeserializedState>, ok: bool) {
         use std::sync::atomic::Ordering;
-        self.applied_ok.store(ok, Ordering::Relaxed);
-        self.applied
-            .store(std::sync::Arc::as_ptr(state) as usize, Ordering::Release);
+        if self.last_popped_ptr.load(Ordering::Relaxed) == std::sync::Arc::as_ptr(state) as usize {
+            self.mark_applied_id(self.last_popped_id.load(Ordering::Relaxed), ok);
+            return;
+        }
+        let id = match self.owners.try_lock() {
+            Ok(owners) => owners
+                .iter()
+                .find(|(s, _, _)| std::sync::Arc::ptr_eq(s, state))
+                .map(|&(_, _, id)| id),
+            Err(_) => None,
+        };
+        if let Some(id) = id {
+            self.mark_applied_id(id, ok);
+        }
     }
-    fn is_applied(&self, state: &std::sync::Arc<DeserializedState>) -> bool {
-        self.applied.load(std::sync::atomic::Ordering::Acquire)
-            == std::sync::Arc::as_ptr(state) as usize
+    fn is_applied_id(&self, id: u64) -> bool {
+        id != 0 && self.applied.load(std::sync::atomic::Ordering::Acquire) == id
     }
     /// Host thread: wait up to `timeout` for the audio thread to apply
     /// `state`. `Some(ok)` is the `load_state` result; `None` means no
@@ -1497,7 +1679,8 @@ impl StateLoadQueue {
     ) -> Option<bool> {
         use std::sync::atomic::Ordering;
         let start_gen = self.heartbeat.inactive_gen();
-        if self.is_applied(state) {
+        let id = self.id_of(state).unwrap_or(0);
+        if self.is_applied_id(id) {
             return Some(self.applied_ok.load(Ordering::Relaxed));
         }
         if timeout.is_zero() || self.heartbeat.was_stopped_since(start_gen) {
@@ -1507,7 +1690,7 @@ impl StateLoadQueue {
         let mut spins = 0u8;
         loop {
             on_poll();
-            if self.is_applied(state) {
+            if self.is_applied_id(id) {
                 return Some(self.applied_ok.load(Ordering::Relaxed));
             }
             if self.heartbeat.was_stopped_since(start_gen) {
@@ -1536,9 +1719,8 @@ impl StateLoadQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         owners
             .last()
-            .map(|(state, _)| state)
-            .filter(|state| !self.is_applied(state))
-            .cloned()
+            .filter(|(_, _, id)| !self.is_applied_id(*id))
+            .map(|(state, _, _)| std::sync::Arc::clone(state))
     }
 }
 
@@ -1669,6 +1851,59 @@ mod state_handoff_tests {
         let audio = queue.pop().unwrap();
         drop(audio);
         assert_eq!(queue.owners.lock().unwrap().len(), 1);
+    }
+
+    /// ABA: A is applied and freed, then B (likely at A's address) is
+    /// pushed. Pointer IDs would report B as applied; load IDs never do.
+    #[test]
+    fn load_ids_are_immune_to_address_reuse() {
+        let queue = StateLoadQueue::new(1);
+        let a = queue.push_tracked(state(1));
+        let popped = queue.pop().unwrap();
+        queue.mark_applied(&popped, true);
+        assert_eq!(
+            queue.wait_applied(&a, std::time::Duration::ZERO),
+            Some(true)
+        );
+        drop((a, popped));
+        for round in 0..64u8 {
+            let b = queue.push_tracked(state(round));
+            assert_eq!(
+                queue.wait_applied(&b, std::time::Duration::ZERO),
+                None,
+                "round {round}: an unapplied load must never read as applied"
+            );
+            assert!(
+                queue
+                    .unapplied()
+                    .is_some_and(|u| std::sync::Arc::ptr_eq(&u, &b))
+            );
+            let c = queue.push_tracked(state(round));
+            let audio = queue.pop().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&audio, &c), "C supersedes B");
+            queue.mark_applied(&audio, true);
+            assert_eq!(queue.wait_applied(&b, std::time::Duration::ZERO), None);
+            assert_eq!(
+                queue.wait_applied(&c, std::time::Duration::ZERO),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_heartbeat_is_one_stamp_for_both_lanes() {
+        let slot = crate::snapshot::SnapshotSlot::new();
+        let queue = StateLoadQueue::with_shared_heartbeat(&slot);
+        let other = std::thread::spawn({
+            let slot = std::sync::Arc::clone(&slot);
+            move || {
+                let _ = slot.pending_request();
+            }
+        });
+        other.join().unwrap();
+        assert!(queue.is_audio_active_on_other_thread());
+        queue.mark_audio_inactive();
+        assert!(!slot.is_audio_active_on_other_thread());
     }
 
     /// The host pushes while an audio thread pops and applies, as in a live

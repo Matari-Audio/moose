@@ -346,7 +346,7 @@ pub(crate) fn cmd_uninstall(args: &[String]) -> Res {
                 let fname = t
                     .path
                     .file_stem()
-                    .map_or_default(|f| f.to_string_lossy().to_lowercase());
+                    .map_or_else(Default::default, |f| f.to_string_lossy().to_lowercase());
                 // Strip AU v3 suffixes: legacy " v3" and the new " (auv3)".
                 let display = fname.trim_end_matches(" v3").trim_end_matches(" (auv3)");
                 display == filter_lower

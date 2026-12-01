@@ -1,7 +1,7 @@
 //! Audio block processing, latency and tail on [`Vst3Instance`].
 
-use crate::backend::ProcessArgs;
-use crate::instance::Vst3Instance;
+use crate::backend::{ProcessArgs, Vst3Block, Vst3NativeEvent};
+use crate::instance::{Vst3Instance, Vst3Scratch};
 use crate::lifecycle::vst3_process_mode;
 
 use moose_core::bus_routing::{BusActivation, BusRouting, MAX_AUDIO_BUSES};
@@ -23,7 +23,11 @@ impl<P: PluginExport> Vst3Instance<P> {
     /// Channel pointers in `args.inputs` / `args.outputs` must be valid for
     /// `args.num_frames` samples of `H`.
     #[allow(clippy::too_many_lines)]
-    pub(crate) unsafe fn process_block<H: Sample>(&self, args: &mut ProcessArgs<'_>) -> bool {
+    pub(crate) unsafe fn process_block<H: Sample>(
+        &self,
+        audio: &mut Vst3Scratch<P>,
+        args: &mut ProcessArgs<'_>,
+    ) -> bool {
         let nf = args.num_frames as usize;
         let num_input_channels = len_u32(args.inputs.len());
         let num_output_channels = len_u32(args.outputs.len());
@@ -35,19 +39,6 @@ impl<P: PluginExport> Vst3Instance<P> {
         // stays inside `num_input_channels`/`num_output_channels` and `num_frames`.
         let ok = run_audio_block_latched::<P, ()>(&self.panic_latch, "VST3", || unsafe {
             let num_frames = nf;
-
-            // Strictly wait-free audio entry: if a misbehaving host overlaps a
-            // lifecycle callback with `process`, zero outputs and return instead
-            // of parking the audio thread.
-            let Some(mut audio) = self.audio.try_enter() else {
-                for ch in 0..num_output_channels as usize {
-                    let ptr = *outputs.add(ch);
-                    if !ptr.is_null() {
-                        std::ptr::write_bytes(ptr, 0, num_frames);
-                    }
-                }
-                return;
-            };
 
             if !audio.prepared || self.panic_latch.is_failed() {
                 for ch in 0..num_output_channels as usize {
@@ -204,14 +195,97 @@ impl<P: PluginExport> Vst3Instance<P> {
                     }
                 }
             }
-            if let Some(mut audio) = self.audio.try_enter() {
-                audio.event_list.clear();
-                audio.output_events.clear();
-                audio.output_events.clear_overflow();
-                audio.param_changed_this_block = false;
-            }
+            audio.event_list.clear();
+            audio.output_events.clear();
+            audio.output_events.clear_overflow();
+            audio.param_changed_this_block = false;
         }
         ok
+    }
+}
+
+/// One audio block's exclusive handle: the audio-state guard is taken once
+/// in [`Vst3Instance::audio_block_impl`] and every ingest, render and emit
+/// step of the block goes through it.
+pub(crate) struct InstanceBlock<'a, P: PluginExport> {
+    pub(crate) inst: &'a Vst3Instance<P>,
+    pub(crate) audio: &'a mut Vst3Scratch<P>,
+}
+
+impl<P: PluginExport> Vst3Instance<P> {
+    /// Run one block under a single wait-free `try_enter` of the audio state.
+    /// `None` without calling `f` when another thread (a host overlapping a
+    /// lifecycle call with `process`) holds it: the whole block is skipped, so
+    /// no step ever mixes this block's events with another call's state.
+    pub(crate) fn audio_block_impl<R>(
+        &self,
+        num_frames: u32,
+        f: impl FnOnce(&mut InstanceBlock<'_, P>) -> R,
+    ) -> Option<R> {
+        let mut audio = self.audio.try_enter()?;
+        Self::begin_input_events_impl(&mut audio, num_frames);
+        Some(f(&mut InstanceBlock {
+            inst: self,
+            audio: &mut audio,
+        }))
+    }
+}
+
+impl<P: PluginExport> Vst3Block for InstanceBlock<'_, P> {
+    fn push_input_event(&mut self, event: &Vst3NativeEvent, data: Option<&[u8]>) -> u32 {
+        Vst3Instance::<P>::push_input_event_impl(self.audio, event, data)
+    }
+
+    fn push_param_change(
+        &mut self,
+        id: u32,
+        sample_offset: i32,
+        plain: f64,
+        from_offset: i32,
+        from_plain: f64,
+    ) -> bool {
+        self.inst.push_param_change_impl(
+            self.audio,
+            id,
+            sample_offset,
+            plain,
+            from_offset,
+            from_plain,
+        )
+    }
+
+    unsafe fn process_f32(&mut self, args: &mut ProcessArgs<'_>) -> bool {
+        // SAFETY: `process_f32`'s contract is `process_block`'s.
+        unsafe { self.inst.process_block::<f32>(self.audio, args) }
+    }
+
+    unsafe fn process_f64(&mut self, args: &mut ProcessArgs<'_>) -> bool {
+        // SAFETY: `process_f64`'s contract is `process_block`'s.
+        unsafe { self.inst.process_block::<f64>(self.audio, args) }
+    }
+
+    fn begin_output_events(&mut self) {
+        self.inst.begin_output_events_impl(self.audio);
+    }
+
+    fn next_output_event(&mut self, out: &mut Vst3NativeEvent) -> u32 {
+        Vst3Instance::<P>::next_output_event_impl(self.audio, out)
+    }
+
+    fn commit_output_event(&mut self) {
+        Vst3Instance::<P>::commit_output_event_impl(self.audio);
+    }
+
+    fn finish_output_events(&mut self, status: u32) {
+        Vst3Instance::<P>::finish_output_events_impl(self.audio, status);
+    }
+
+    fn for_each_output_param(&mut self, f: &mut dyn FnMut(u32, i32, f64) -> bool) {
+        for (id, offset, value) in self.inst.output_params_impl(self.audio) {
+            if !f(id, offset, value) {
+                return;
+            }
+        }
     }
 }
 
@@ -249,7 +323,6 @@ pub fn rt_paranoid_smoke<P: PluginExport>() -> u32 {
     let mut count = 0;
     for _ in 0..3 {
         let ((), n) = audit(|| {
-            inst.begin_input_events_impl(FRAMES);
             let mut args = ProcessArgs {
                 inputs: &in_ptrs,
                 outputs: &mut out_ptrs,
@@ -261,8 +334,10 @@ pub fn rt_paranoid_smoke<P: PluginExport>() -> u32 {
                 transport: None,
                 process_mode: 0,
             };
-            // SAFETY: `in_ptrs` / `out_ptrs` point to valid `FRAMES`-sample `f32` buffers.
-            let _ = unsafe { inst.process_block::<f32>(&mut args) };
+            let _ = inst.audio_block_impl(FRAMES, |block| {
+                // SAFETY: `in_ptrs` / `out_ptrs` point to valid `FRAMES`-sample `f32` buffers.
+                unsafe { block.process_f32(&mut args) }
+            });
         });
         count = n;
     }

@@ -74,25 +74,21 @@ fn open(params: &Arc<Synth>) -> (MorfEditor<Synth>, Handler<Session<Synth>>, Log
 
 fn open_with(
     params: &Arc<Synth>,
-    editor: MorfEditor<Synth>,
+    mut editor: MorfEditor<Synth>,
 ) -> (MorfEditor<Synth>, Handler<Session<Synth>>, Log) {
     let (context, log) = context(params);
-    lock(&editor.shared)
+    let shared = editor.ensure_shared();
+    lock(&shared)
         .view
         .bridge
         .attach(context.with_params(params.clone()));
-    let mut h = Handler::new(
-        editor.shared.clone(),
-        editor.requests.clone(),
-        (400, 300),
-        1.0,
-    );
+    let mut h = Handler::new(shared, editor.requests.clone(), (400, 300), 1.0);
     h.step();
     (editor, h, log)
 }
 
 fn centre(editor: &MorfEditor<Synth>, param: u32) -> Point {
-    let s = lock(&editor.shared);
+    let s = lock(editor.ready_shared().expect("editor initialized"));
     let f =
         s.ui.scene()
             .unwrap()
@@ -183,7 +179,9 @@ fn a_drag_is_one_host_gesture_and_the_value_lands_inside_it() {
 fn a_key_step_is_one_bracket_and_the_late_pair_is_not_a_second_one() {
     let params = Arc::new(Synth::default());
     let (editor, mut h, log) = open(&params);
-    lock(&editor.shared).ui.focus(crate::widget_id(10u32));
+    lock(editor.ready_shared().unwrap())
+        .ui
+        .focus(crate::widget_id(10u32));
     h.step();
     for state in [KeyState::Down, KeyState::Up] {
         h.on_event_inner(&Event::Keyboard(KeyboardEvent {
@@ -326,7 +324,7 @@ fn a_control_that_leaves_the_tree_mid_drag_ends_its_gesture() {
     editor.requests.redraw();
     h.step();
     assert_eq!(calls(&log), [Call::End(10)]);
-    let s = lock(&editor.shared);
+    let s = lock(editor.ready_shared().unwrap());
     assert_eq!(
         s.view.bridge.value(10u32).to_bits(),
         params.get_normalized(10).unwrap().to_bits(),
@@ -347,7 +345,7 @@ fn one_parameter_bound_twice_still_paints_and_brackets_by_parameter() {
     });
     let (editor, mut h, log) = open_with(&params, editor);
     let fine = {
-        let s = lock(&editor.shared);
+        let s = lock(editor.ready_shared().unwrap());
         let scene = s.ui.scene().expect("the tree resolved");
         let f = scene.surface("param/10/fine").expect("both controls").frame;
         Point::new(f.x + f.size.width / 2.0, f.y + f.size.height / 2.0)
@@ -485,7 +483,7 @@ fn a_changed_callback_wakes_an_idle_editor() {
 /// The zoom a handler over `editor` settles at, `physical` pixels at `scale`.
 fn zoom_at(editor: &MorfEditor<Synth>, physical: (u32, u32), scale: f64) -> f64 {
     let mut h = Handler::new(
-        editor.shared.clone(),
+        Arc::clone(editor.ready_shared().unwrap()),
         editor.requests.clone(),
         physical,
         scale,
@@ -628,13 +626,15 @@ fn hooks_receive_input_and_diagnostics_after_requests_are_replaced() {
     assert_eq!(status, EventStatus::Captured);
     let paths = [std::path::PathBuf::from("sample.wav")];
     assert!(handler.driver.drop_files(
-        &mut lock(&editor.shared),
+        &mut lock(editor.ready_shared().unwrap()),
         Point::new(1.0, 2.0),
         morf::input::Mods::default(),
         &paths,
         true
     ));
-    lock(&editor.shared).view.log("renderer message");
+    lock(editor.ready_shared().unwrap())
+        .view
+        .log("renderer message");
     handler.on_event_inner(&Event::Window(WindowEvent::Unfocused));
     handler.step();
     assert_eq!(
@@ -812,4 +812,332 @@ fn bridge_request_resize_routes_to_host_context() {
     ui_bridge.attach(ctx);
     assert!(ui_bridge.request_resize(960, 640));
     assert_eq!(*requested.lock().unwrap(), vec![(960, 640)]);
+}
+
+#[test]
+fn session_zoom_rejects_zero_non_finite_and_overflowing_inputs() {
+    let params = Arc::new(Synth::default());
+    let editor =
+        MorfEditor::new(params, Ui::default(), (0.0, 0.0), |_, _| row([])).user_zoom(|_| f64::MAX);
+    let session = lock(editor.ready_shared().unwrap());
+
+    // Zero design size previously divided by 0.0 -> Inf / NaN.
+    let z = session.view.zoom(Size::new(400.0, 300.0));
+    assert!(
+        z.is_finite() && z > 0.0,
+        "zoom must stay finite positive: {z}"
+    );
+
+    // Non-finite and zero window dimensions must also stay finite positive.
+    for bad_window in [
+        Size::new(0.0, 300.0),
+        Size::new(400.0, 0.0),
+        Size::new(f64::NAN, 300.0),
+        Size::new(f64::INFINITY, 300.0),
+    ] {
+        let z = session.view.zoom(bad_window);
+        assert!(z.is_finite() && z > 0.0);
+    }
+
+    drop(session);
+
+    // Non-zero design with overflowing `fit * user_zoom` must fall back to 1.0.
+    let editor2 = MorfEditor::new(
+        Arc::new(Synth::default()),
+        Ui::default(),
+        (100.0, 100.0),
+        |_, _| row([]),
+    )
+    .user_zoom(|_| f64::MAX);
+    let session2 = lock(editor2.ready_shared().unwrap());
+    let z = session2.view.zoom(Size::new(1000.0, 1000.0));
+    assert_eq!(z, 1.0);
+    let stored = f64::from_bits(session2.view.last_zoom.load(Ordering::Relaxed));
+    assert_eq!(stored, 1.0);
+}
+
+#[test]
+fn set_scale_factor_rejects_non_finite_and_non_positive_values() {
+    let mut editor = MorfEditor::new(
+        Arc::new(Synth::default()),
+        Ui::default(),
+        (320, 200),
+        |_, _| row([]),
+    );
+    for bad in [0.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        editor.set_scale_factor(bad);
+        assert!(
+            editor.scale.policy().is_none(),
+            "degenerate scale {bad} must not populate HostScale"
+        );
+    }
+
+    editor.set_scale_factor(1.75);
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(editor.scale.policy(), Some(1.75));
+    #[cfg(target_os = "macos")]
+    assert_eq!(editor.scale.policy(), None);
+
+    // Subsequent bad scale must not overwrite a valid scale.
+    editor.set_scale_factor(f64::NAN);
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(editor.scale.policy(), Some(1.75));
+}
+
+#[test]
+fn set_size_rejects_zero_dimensions_even_with_zero_min() {
+    let mut editor = MorfEditor::new(
+        Arc::new(Synth::default()),
+        Ui::default(),
+        (320, 200),
+        |_, _| row([]),
+    )
+    .resizable((0, 0));
+    assert!(!editor.set_size(0, 200));
+    assert!(!editor.set_size(320, 0));
+    assert!(!editor.set_size(0, 0));
+    assert_eq!(editor.size(), (320, 200));
+    assert!(editor.set_size(400, 300));
+    assert_eq!(editor.size(), (400, 300));
+}
+
+#[test]
+fn close_disarms_waker_before_on_close_callback() {
+    let waker_slot: Arc<Mutex<Option<EditorWaker>>> = Arc::new(Mutex::new(None));
+    let seen_pending_after_wake = Arc::new(AtomicBool::new(true));
+    let waker_for_close = Arc::clone(&waker_slot);
+    let seen_flag = Arc::clone(&seen_pending_after_wake);
+
+    let mut editor = MorfEditor::new(
+        Arc::new(Synth::default()),
+        Ui::default(),
+        (320, 200),
+        |_, _| row([]),
+    )
+    .on_close(move || {
+        let waker = waker_for_close.lock().unwrap().clone().unwrap();
+        waker.wake();
+        // If `active_requests` was already cleared, `wake()` sees `None`
+        // and clears `pending` back to `false`.
+        seen_flag.store(waker.pending.load(Ordering::Acquire), Ordering::Release);
+    });
+    *waker_slot.lock().unwrap() = Some(editor.waker());
+
+    editor.close();
+    assert!(
+        !seen_pending_after_wake.load(Ordering::Acquire),
+        "close() must disarm active_requests before running on_close"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_requests_recovers_from_poisoned_x11_lock() {
+    let mut editor = MorfEditor::new(
+        Arc::new(Synth::default()),
+        Ui::default(),
+        (320, 200),
+        |_, _| row([]),
+    )
+    .on_x11_window(|_| {});
+    let lock_clone = Arc::clone(&editor.x11_requests);
+    let _ = std::thread::spawn(move || {
+        let _guard = lock_clone.lock().unwrap();
+        panic!("poison x11_requests");
+    })
+    .join();
+    assert!(editor.x11_requests.is_poisoned());
+    // Must recover instead of panicking on `.expect(...)`.
+    editor.reset_requests();
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn new_lazy_defers_ui_creation_until_open_and_close_releases_caches_cleanly() {
+    use std::sync::atomic::AtomicUsize;
+
+    let params = Arc::new(Synth::default());
+    let ui_builds = Arc::new(AtomicUsize::new(0));
+    let builds_headless = Arc::clone(&ui_builds);
+
+    // 1. A headless / never-opened lazy editor must never construct `Ui`, even
+    //    across builder hooks, resize, scale, param_at, state_changed, close, and drop.
+    let closed_count = Arc::new(AtomicUsize::new(0));
+    let closed_ref = Arc::clone(&closed_count);
+    let mut headless = MorfEditor::new_lazy(
+        params.clone(),
+        (400, 300),
+        move || {
+            builds_headless.fetch_add(1, Ordering::AcqRel);
+            Ui::default()
+        },
+        |ui, bridge| {
+            let gain = bridge.bind(ui, 10u32, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0));
+            row([gain])
+        },
+    )
+    .resizable((200, 150))
+    .changed(|| false)
+    .on_close(move || {
+        closed_ref.fetch_add(1, Ordering::AcqRel);
+    });
+
+    assert!(!headless.is_ui_initialized());
+    assert_eq!(ui_builds.load(Ordering::Acquire), 0);
+    assert_eq!(headless.size(), (400, 300));
+    assert!(headless.can_resize());
+    assert!(headless.set_size(480, 320));
+    headless.set_scale_factor(1.5);
+    assert_eq!(headless.param_at(50, 50), None);
+    headless.state_changed();
+    headless.close();
+    assert!(!headless.is_ui_initialized());
+    assert_eq!(ui_builds.load(Ordering::Acquire), 0);
+    assert_eq!(closed_count.load(Ordering::Acquire), 1);
+    drop(headless);
+    assert_eq!(ui_builds.load(Ordering::Acquire), 0);
+    assert_eq!(closed_count.load(Ordering::Acquire), 2);
+
+    // 2. Opening a lazy editor constructs `Ui` once; `close()` releases transient
+    //    bridge caches (bound_widgets + text_cache) cleanly; reopening repopulates
+    //    them without rebuilding `Ui`.
+    let builds_open = Arc::clone(&ui_builds);
+    let lazy = MorfEditor::new_lazy(
+        params.clone(),
+        (400, 300),
+        move || {
+            builds_open.fetch_add(1, Ordering::AcqRel);
+            Ui::default()
+        },
+        |ui, bridge| {
+            let _label = bridge.text_str(10u32).to_owned();
+            let gain = bridge.bind(ui, 10u32, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0));
+            let bypass = bridge.bind_bool(ui, 30u32, |ui, id, on| toggle(ui, id, "Bypass", on));
+            row([gain, bypass])
+        },
+    );
+    assert!(!lazy.is_ui_initialized());
+    assert_eq!(ui_builds.load(Ordering::Acquire), 0);
+
+    let (mut editor, mut h, _log) = open_with(&params, lazy);
+    assert!(editor.is_ui_initialized());
+    assert_eq!(ui_builds.load(Ordering::Acquire), 1);
+
+    // First frame populated both bound_widgets and text_cache.
+    let pt_gain = centre(&editor, 10);
+    assert_eq!(
+        editor.param_at(pt_gain.x.round() as i32, pt_gain.y.round() as i32),
+        Some(10)
+    );
+    {
+        let s = lock(editor.ready_shared().unwrap());
+        let (widgets_cap, text_cap) = s.view.bridge.transient_cache_capacities();
+        assert!(
+            widgets_cap > 0,
+            "bound_widgets should be populated while open"
+        );
+        assert!(
+            text_cap > 0,
+            "text_cache should be populated after text_str"
+        );
+    }
+
+    // Close must release transient bridge caches completely (0 retained capacity)
+    // and clear param_at hits.
+    editor.close();
+    assert_eq!(
+        editor.param_at(pt_gain.x.round() as i32, pt_gain.y.round() as i32),
+        None
+    );
+    {
+        let s = lock(editor.ready_shared().unwrap());
+        let (widgets_cap, text_cap) = s.view.bridge.transient_cache_capacities();
+        assert_eq!(widgets_cap, 0, "close() must drop bound_widgets capacity");
+        assert_eq!(text_cap, 0, "close() must drop text_cache capacity");
+    }
+
+    // Reopen cleanly: re-attach context and step a frame; `make_ui` is NOT called again,
+    // caches repopulate, and host gestures still bracket cleanly.
+    let (reopen_ctx, reopen_log) = context(&params);
+    lock(editor.ready_shared().unwrap())
+        .view
+        .bridge
+        .attach(reopen_ctx.with_params(params.clone()));
+    h.step();
+    assert_eq!(ui_builds.load(Ordering::Acquire), 1);
+    let pt_gain_reopened = centre(&editor, 10);
+    assert_eq!(
+        editor.param_at(
+            pt_gain_reopened.x.round() as i32,
+            pt_gain_reopened.y.round() as i32
+        ),
+        Some(10)
+    );
+    {
+        let s = lock(editor.ready_shared().unwrap());
+        let (widgets_cap, text_cap) = s.view.bridge.transient_cache_capacities();
+        assert!(widgets_cap > 0);
+        assert!(text_cap > 0);
+    }
+
+    // Verify interaction after reopen still brackets cleanly.
+    at(&mut h, centre(&editor, 30));
+    press(&mut h, true);
+    press(&mut h, false);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(
+        calls(&reopen_log),
+        [Call::Begin(30), Call::Set(30, 1.0), Call::End(30)]
+    );
+
+    // 3. Also verify `Editor::open` itself materializes a fresh lazy editor headlessly
+    //    (null Wayland surface short-circuits cleanly after `ensure_shared`).
+    #[cfg(target_os = "linux")]
+    {
+        let open_builds = Arc::new(AtomicUsize::new(0));
+        let builds_ref = Arc::clone(&open_builds);
+        let mut lazy_open = MorfEditor::new_lazy(
+            params.clone(),
+            (320, 200),
+            move || {
+                builds_ref.fetch_add(1, Ordering::AcqRel);
+                Ui::default()
+            },
+            |_, _| row([]),
+        )
+        .on_log(|_| {});
+        assert!(!lazy_open.is_ui_initialized());
+        let (ctx, _) = context(&params);
+        lazy_open.open(
+            RawWindowHandle::WaylandSurface {
+                display: std::ptr::null_mut(),
+                surface: std::ptr::null_mut(),
+            },
+            ctx,
+        );
+        assert!(lazy_open.is_ui_initialized());
+        assert_eq!(open_builds.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
+fn shared_font_deduplicates_static_face_and_rejects_invalid_bytes() {
+    // Minimal valid TrueType sfnt directory header (version 0x00010000, 0 tables).
+    static MINIMAL_SFNT: &[u8] = &[0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    assert!(crate::shared_font(b"not a valid font").is_none());
+    let first = crate::shared_font(MINIMAL_SFNT).expect("minimal sfnt header parses");
+    let second = crate::shared_font(MINIMAL_SFNT).expect("cached lookup succeeds");
+    assert_eq!(
+        first.id(),
+        second.id(),
+        "repeated shared_font calls must return the same Font identity"
+    );
+    assert_eq!(
+        first.as_ref().as_ptr(),
+        MINIMAL_SFNT.as_ptr(),
+        "shared_font must borrow static bytes without copying"
+    );
 }

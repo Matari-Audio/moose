@@ -161,10 +161,13 @@ fn default_sidechain_channels(layouts: &[BusLayout], main_channels: usize) -> us
     layouts
         .iter()
         .find(|l| {
-            l.inputs
-                .first()
-                .map_or(0, |b| b.channels.channel_count() as usize)
-                == main_channels
+            l.inputs.first().map_or(0, |b| {
+                if b.enabled {
+                    b.channels.channel_count() as usize
+                } else {
+                    0
+                }
+            }) == main_channels
         })
         .map_or(0, |l| {
             l.inputs
@@ -377,7 +380,7 @@ impl Script {
             ms != 0,
             "wait_ms(0) is a no-op - drop the call, or use wait_samples(0) if you mean it"
         );
-        let sr = if self.sample_rate > 0.0 {
+        let sr = if self.sample_rate.is_finite() && self.sample_rate > 0.0 {
             self.sample_rate
         } else {
             44_100.0
@@ -389,7 +392,7 @@ impl Script {
 
     /// Advance the cursor by `n` samples.
     pub fn wait_samples(&mut self, n: usize) {
-        self.cursor_samples += n;
+        self.cursor_samples = self.cursor_samples.saturating_add(n);
     }
 
     fn push(&mut self, body: EventBody) {
@@ -470,12 +473,38 @@ impl<P: PluginExport> DriverResult<P> {
                 "no audio captured (CaptureSpec::audio was false)",
             ));
         }
-        // Channel counts are < u16::MAX in practice (typical: 1-8);
-        // sample rate goes through `cast::sample_rate_u32` which
-        // debug-asserts the (positive, ≤ u32::MAX) preconditions.
-        #[allow(clippy::cast_possible_truncation)]
+        let channels = u16::try_from(self.output.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "WAV output channel count {} exceeds u16::MAX",
+                    self.output.len()
+                ),
+            )
+        })?;
+        if !self.sample_rate.is_finite()
+            || self.sample_rate <= 0.0
+            || self.sample_rate.round() > f64::from(u32::MAX)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid WAV sample rate: {}", self.sample_rate),
+            ));
+        }
+        for (idx, ch) in self.output.iter().enumerate() {
+            if ch.len() < self.total_frames {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "output channel {idx} length {} is shorter than total_frames {}",
+                        ch.len(),
+                        self.total_frames
+                    ),
+                ));
+            }
+        }
         let spec = hound::WavSpec {
-            channels: self.output.len() as u16,
+            channels,
             sample_rate: sample_rate_u32(self.sample_rate),
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
@@ -699,11 +728,19 @@ impl<P: PluginExport> PluginDriver<P> {
         // needed so any builder ordering produces correct offsets.
         let old_sr = self.script.sample_rate;
         let new_sr = self.sample_rate;
-        if old_sr > 0.0 && (old_sr - new_sr).abs() > f64::EPSILON {
+        if old_sr.is_finite()
+            && old_sr > 0.0
+            && new_sr.is_finite()
+            && new_sr > 0.0
+            && (old_sr - new_sr).abs() > f64::EPSILON
+        {
             let scale = new_sr / old_sr;
             self.script.cursor_samples =
                 sample_count_usize(((self.script.cursor_samples as f64) * scale).round());
             for (off, _) in &mut self.script.events {
+                *off = sample_count_usize(((*off as f64) * scale).round());
+            }
+            for (off, _) in &mut self.script.sysex {
                 *off = sample_count_usize(((*off as f64) * scale).round());
             }
         }
@@ -839,6 +876,13 @@ impl<P: PluginExport> PluginDriver<P> {
                 .with_process_mode(self.process_mode),
             moose_core::plugin::PreparationFrameBound::ExplicitDriver,
         );
+        // Validate preparation geometry up front so `block_size == 0` or a
+        // non-finite/`<= 0` sample rate cannot infinite-loop the render loop
+        // or produce NaN transport timestamps even if a custom
+        // `PluginRuntime::prepare` implementation skips `config.validate()`.
+        if let Err(error) = preparation.validate() {
+            panic!("driver invalid preparation geometry: {error:?}");
+        }
         // Driver::run is an assertion-style harness (its IO/state/render errors
         // already fail the run). Refusal happens before the first process and
         // cannot become a successful all-silent DriverResult.
@@ -934,7 +978,16 @@ impl<P: PluginExport> PluginDriver<P> {
         let mut bus_routing = BusRouting::new();
         if let Some(layout) = P::bus_layouts().into_iter().find(|layout| {
             layout.inputs.first().map_or(!is_effect, |bus| {
-                bus.channels.channel_count() as usize == channels
+                let main_in = if bus.enabled {
+                    bus.channels.channel_count() as usize
+                } else {
+                    0
+                };
+                if is_effect {
+                    main_in == channels
+                } else {
+                    main_in == 0
+                }
             })
         }) {
             let declared_inputs = layout
@@ -1343,7 +1396,12 @@ fn prepare_script_events(
     total_frames: usize,
 ) -> ScriptEvents {
     let build_sr = script.sample_rate;
-    if build_sr > 0.0 && (build_sr - sample_rate).abs() > f64::EPSILON {
+    if build_sr.is_finite()
+        && build_sr > 0.0
+        && sample_rate.is_finite()
+        && sample_rate > 0.0
+        && (build_sr - sample_rate).abs() > f64::EPSILON
+    {
         let scale = sample_rate / build_sr;
         for (off, _) in &mut script.events {
             *off = sample_count_usize(((*off as f64) * scale).round());
@@ -1600,5 +1658,133 @@ mod routing_tests {
         check::<1>();
         check::<2>();
         check::<3>();
+    }
+
+    #[test]
+    fn disabled_main_input_bus_does_not_match_nonzero_width() {
+        let mut disabled_main = BusLayout::stereo()
+            .with_sidechain_input("Sidechain", moose_core::bus::ChannelConfig::Stereo);
+        disabled_main.inputs[0].enabled = false;
+        assert_eq!(default_sidechain_channels(&[disabled_main], 2), 0);
+    }
+
+    #[test]
+    fn wait_samples_saturates_instead_of_overflowing() {
+        let mut script = Script::default();
+        script.wait_samples(usize::MAX - 4);
+        script.wait_samples(16);
+        assert_eq!(script.cursor_samples, usize::MAX);
+    }
+
+    #[test]
+    fn script_rescales_sysex_offsets_across_sample_rate_change() {
+        // Calling `.script(...).sample_rate(48_000.0).script(...)` overwrote
+        // `script.sample_rate` before `run()` while previously only rescaling
+        // `script.events` and forgetting `script.sysex`.
+        let driver = PluginDriver::<Probe<0>>::new()
+            .sample_rate(44_100.0)
+            .script(|s| {
+                s.wait_ms(100);
+                s.sysex(&[0x7E, 0x01]);
+            })
+            .sample_rate(48_000.0)
+            .script(|_| {});
+        assert_eq!(driver.script.sysex.len(), 1);
+        assert_eq!(driver.script.sysex[0].0, 4800);
+    }
+
+    /// Plugin whose `prepare` deliberately skips `config.validate()` so the
+    /// test proves `PluginDriver::run` itself enforces preparation geometry
+    /// instead of infinite-looping on `block_size == 0` or producing `NaN`
+    /// transport timestamps.
+    struct UncheckedPrepareProbe(Arc<TestParams>, Arc<MeterStore>, Arc<SnapshotSlot>);
+    impl PluginRuntime for UncheckedPrepareProbe {
+        type Sample = f32;
+        fn info() -> PluginInfo {
+            Probe::<0>::info()
+        }
+        fn bus_layouts() -> Vec<BusLayout> {
+            vec![BusLayout::stereo()]
+        }
+        fn prepare(
+            &mut self,
+            _config: &moose_core::plugin::PreparationConfig,
+        ) -> Result<(), moose_core::plugin::PreparationError> {
+            Ok(())
+        }
+        fn reset(&mut self, _: &AudioConfig) {}
+        fn process(
+            &mut self,
+            _: &mut AudioBuffer,
+            _: &EventList,
+            _: &mut ProcessContext,
+        ) -> ProcessStatus {
+            ProcessStatus::Normal
+        }
+    }
+    impl PluginExport for UncheckedPrepareProbe {
+        type Params = TestParams;
+        fn create() -> Self {
+            Self(
+                Arc::new(TestParams::default()),
+                MeterStore::new(),
+                SnapshotSlot::new(),
+            )
+        }
+        fn meter_store(&self) -> Arc<MeterStore> {
+            Arc::clone(&self.1)
+        }
+        fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+            Arc::clone(&self.2)
+        }
+        fn params(&self) -> &TestParams {
+            &self.0
+        }
+        fn params_arc(&self) -> Arc<TestParams> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "driver invalid preparation geometry")]
+    fn run_rejects_zero_block_size_even_when_plugin_prepare_skips_validate() {
+        let _ = PluginDriver::<UncheckedPrepareProbe>::new()
+            .block_size(0)
+            .duration(Duration::from_millis(10))
+            .run();
+    }
+
+    #[test]
+    #[should_panic(expected = "driver invalid preparation geometry")]
+    fn run_rejects_nan_sample_rate_even_when_plugin_prepare_skips_validate() {
+        let _ = PluginDriver::<UncheckedPrepareProbe>::new()
+            .sample_rate(f64::NAN)
+            .duration(Duration::from_millis(10))
+            .run();
+    }
+
+    #[cfg(feature = "wav")]
+    #[test]
+    fn write_wav_rejects_truncated_channel_buffer_and_invalid_sample_rate() {
+        let mut result = PluginDriver::<Probe<0>>::new()
+            .duration(Duration::from_millis(1))
+            .run();
+        let tmp =
+            std::env::temp_dir().join(format!("moose_driver_wav_test_{}.wav", std::process::id()));
+
+        result.output[0].truncate(1);
+        let err = result
+            .write_wav(&tmp)
+            .expect_err("truncated channel must return InvalidData");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        result.output[0].resize(result.total_frames, 0.0);
+        result.sample_rate = f64::NAN;
+        let err = result
+            .write_wav(&tmp)
+            .expect_err("NaN sample_rate must return InvalidData");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

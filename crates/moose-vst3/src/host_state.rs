@@ -49,7 +49,7 @@ pub(crate) fn apply_host_state_with_context<P: PluginExport>(
         }
     });
     inst.host_queue.signal(HostSignal::PARAM_RESCAN);
-    com::flush_host_queue(inst.host_id());
+    com::flush_host_queue(inst.com_host());
     true
 }
 

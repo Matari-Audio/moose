@@ -237,13 +237,20 @@ unsafe extern "system" fn size_limits_proc(
     _id: usize,
     refdata: usize,
 ) -> LRESULT {
-    // SAFETY: `refdata` is the `SizeLimits` box registered with `SetWindowSubclass` in
-    // `install_size_limits`, live until the `WM_NCDESTROY` arm frees it as the window's last
-    // message. Each `lparam` is the message-specific struct Win32 documents for that message, valid
-    // for the call.
+    // SAFETY: `refdata` is checked non-zero and is the `SizeLimits` box
+    // registered with `SetWindowSubclass` in `install_size_limits`, live until
+    // the `WM_NCDESTROY` arm frees it as the window's last message. Each
+    // `lparam` is checked non-zero before dereferencing as the message-specific
+    // Win32 struct.
     unsafe {
+        if refdata == 0 {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
         match msg {
             WM_GETMINMAXINFO => {
+                if lparam == 0 {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
                 let limits = &*(refdata as *const SizeLimits);
                 let dpi = match GetDpiForWindow(hwnd) {
                     0 => 96,
@@ -262,6 +269,9 @@ unsafe extern "system" fn size_limits_proc(
                 0
             }
             WM_WINDOWPOSCHANGING => {
+                if lparam == 0 {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
                 // Belt-and-braces clamp for programmatic resizes.
                 // `DefWindowProc` only honors WM_GETMINMAXINFO track
                 // sizes for windows with a sizing frame, so a
@@ -296,8 +306,11 @@ unsafe extern "system" fn size_limits_proc(
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             WM_SIZING => {
+                if lparam == 0 {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
                 let limits = &*(refdata as *const SizeLimits);
-                let Some((aw, ah)) = limits.aspect else {
+                let Some((aw, ah)) = limits.aspect.filter(|&(w, h)| w > 0 && h > 0) else {
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
                 };
                 let dpi = match GetDpiForWindow(hwnd) {
@@ -327,14 +340,18 @@ unsafe extern "system" fn size_limits_proc(
                 // is nominal.
                 #[allow(clippy::cast_possible_truncation)]
                 let edge = wparam as u32;
-                // Aspect numerator / denominator are small ratio
-                // terms (e.g. 2:3), nowhere near the sign bit.
-                let (aw, ah) = (aw.cast_signed(), ah.cast_signed());
+                let (aw, ah) = (i64::from(aw), i64::from(ah));
                 if edge == WMSZ_TOP || edge == WMSZ_BOTTOM {
-                    let w = clamp(client_h * aw / ah, limits.min_w, limits.max_w);
+                    let scaled = (i64::from(client_h) * aw / ah)
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                    #[allow(clippy::cast_possible_truncation)]
+                    let w = clamp(scaled as i32, limits.min_w, limits.max_w);
                     r.right = r.left + w + chrome_w;
                 } else {
-                    let h = clamp(client_w * ah / aw, limits.min_h, limits.max_h);
+                    let scaled = (i64::from(client_w) * ah / aw)
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                    #[allow(clippy::cast_possible_truncation)]
+                    let h = clamp(scaled as i32, limits.min_h, limits.max_h);
                     if edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT || edge == WMSZ_TOP {
                         r.top = r.bottom - h - chrome_h;
                     } else {

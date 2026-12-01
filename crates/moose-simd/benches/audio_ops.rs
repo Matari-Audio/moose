@@ -17,17 +17,14 @@
 //!    [`AudioBuffer::chunks_mut`] + [`FloatParam::read_into`] +
 //!    [`moose_simd::ops::mul_block`].
 //!
-//! 3. **`simd_ops_scalar_vs_wide`** - apples-to-apples for the
+//! 3. **`simd_ops_scalar_vs_dispatched`** - apples-to-apples for the
 //!    `moose_simd` ops themselves. Compares the `*_scalar`
-//!    variants (single-instruction scalar) to the `wide` SIMD
-//!    variants on identical input. Shows the lower bound on what
-//!    the `gain_inner_loop` comparison can recover.
+//!    variants to the runtime-dispatched kernels on identical
+//!    input. Shows the lower bound on what the `gain_inner_loop`
+//!    comparison can recover.
 //!
-//! Run with `cargo bench -p moose-simd` (default features keep the
-//! `wide` backend on). To compare against a no-SIMD build:
-//! `cargo bench -p moose-simd --no-default-features` rebuilds the
-//! `_block` variants as scalar loops; the bench then measures the
-//! scalar inner loop alone.
+//! Run with `cargo bench -p moose-simd`. `MOOSE_SIMD=baseline` (or
+//! `avx2`) caps the dispatched tier to compare instruction sets.
 #![expect(
     deprecated,
     reason = "benchmarks the shared-atomic reads it compares against"
@@ -289,11 +286,12 @@ fn bench_gain_inner_loop(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: moose-simd ops, scalar vs wide.
+// Group 3: moose-simd ops, scalar vs dispatched.
 // ---------------------------------------------------------------------------
 
-fn bench_simd_ops_scalar_vs_wide(c: &mut Criterion) {
-    let mut g = c.benchmark_group("simd_ops_scalar_vs_wide");
+fn bench_simd_ops_scalar_vs_dispatched(c: &mut Criterion) {
+    moose_simd::initialize();
+    let mut g = c.benchmark_group("simd_ops_scalar_vs_dispatched");
     for &n in &[32_usize, 128, 512] {
         g.throughput(Throughput::Elements(n as u64));
 
@@ -308,14 +306,18 @@ fn bench_simd_ops_scalar_vs_wide(c: &mut Criterion) {
                 black_box(&buf);
             });
         });
-        g.bench_with_input(BenchmarkId::new("gain_block_wide", n), &n, |bn, &n| {
-            let mut buf = vec![0.0_f32; n];
-            bn.iter(|| {
-                buf.copy_from_slice(&a[..n]);
-                ops::gain_block(&mut buf, 0.75);
-                black_box(&buf);
-            });
-        });
+        g.bench_with_input(
+            BenchmarkId::new("gain_block_dispatched", n),
+            &n,
+            |bn, &n| {
+                let mut buf = vec![0.0_f32; n];
+                bn.iter(|| {
+                    buf.copy_from_slice(&a[..n]);
+                    ops::gain_block(&mut buf, 0.75);
+                    black_box(&buf);
+                });
+            },
+        );
 
         g.bench_with_input(BenchmarkId::new("mul_block_scalar", n), &n, |bn, &n| {
             let mut out = vec![0.0_f32; n];
@@ -324,7 +326,7 @@ fn bench_simd_ops_scalar_vs_wide(c: &mut Criterion) {
                 black_box(&out);
             });
         });
-        g.bench_with_input(BenchmarkId::new("mul_block_wide", n), &n, |bn, &n| {
+        g.bench_with_input(BenchmarkId::new("mul_block_dispatched", n), &n, |bn, &n| {
             let mut out = vec![0.0_f32; n];
             bn.iter(|| {
                 ops::mul_block(&mut out, &a[..n], &b[..n]);
@@ -339,7 +341,7 @@ fn bench_simd_ops_scalar_vs_wide(c: &mut Criterion) {
                 black_box(&out);
             });
         });
-        g.bench_with_input(BenchmarkId::new("mix_block_wide", n), &n, |bn, &n| {
+        g.bench_with_input(BenchmarkId::new("mix_block_dispatched", n), &n, |bn, &n| {
             let mut out = vec![0.0_f32; n];
             bn.iter(|| {
                 ops::mix_block(&mut out, &a[..n], 0.5, &b[..n], 0.25);
@@ -626,7 +628,7 @@ criterion_group!(
     bench_smoother_traffic,
     bench_gain_inner_loop,
     bench_trim_block,
-    bench_simd_ops_scalar_vs_wide,
+    bench_simd_ops_scalar_vs_dispatched,
     bench_gain_vs_gain_simd,
 );
 criterion_main!(benches);

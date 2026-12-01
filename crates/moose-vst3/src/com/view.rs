@@ -16,7 +16,7 @@ use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper};
 
 use super::component::Host;
-use super::retain;
+use super::{com_guard, com_teardown, retain};
 
 pub(super) struct View {
     host: Arc<Host>,
@@ -267,57 +267,11 @@ impl View {
     }
 }
 
-impl Drop for View {
-    fn drop(&mut self) {
-        // SAFETY: `removed` has no preconditions beyond `&self`; it detaches whatever is attached,
-        // and does nothing if the view is already detached.
-        unsafe { self.removed() };
-        self.set_frame(None);
-        self.host.forget_view(self.id());
-    }
-}
-
-impl IPlugViewTrait for View {
-    unsafe fn isPlatformTypeSupported(&self, kind: FIDString) -> tresult {
-        let ok = match platform(kind) {
-            Some(Platform::Native) => true,
-            #[cfg(target_os = "linux")]
-            Some(Platform::Wayland) => self.supports_wayland(),
-            None => false,
-        };
-        if ok { kResultOk } else { kResultFalse }
-    }
-
-    unsafe fn attached(&self, parent: *mut c_void, kind: FIDString) -> tresult {
-        let Some(platform) = platform(kind) else {
-            return kResultFalse;
-        };
-        match platform {
-            Platform::Native => {
-                if parent.is_null() {
-                    return kResultFalse;
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Platform::Wayland => {
-                return if self.attach_wayland(parent) {
-                    kResultOk
-                } else {
-                    kResultFalse
-                };
-            }
-        }
-        self.host.attach_view(self.id());
-        // SAFETY: `parent` is non-null and is the host's native window for this platform, which the
-        // host keeps alive until `removed`, i.e. for the editor session `gui_open` requires.
-        if !unsafe { self.host.backend().gui_open(parent) } {
-            self.host.detach_view(self.id());
-            return kResultFalse;
-        }
-        kResultOk
-    }
-
-    unsafe fn removed(&self) -> tresult {
+impl View {
+    /// Close the editor and tear down any Wayland embedding. Runs even when
+    /// the instance latched, so the plugin never outlives the host's parent
+    /// window.
+    fn detach(&self) {
         #[cfg(target_os = "linux")]
         let (hooks, connection) = {
             self.wayland_attached.store(false, Ordering::Release);
@@ -337,109 +291,228 @@ impl IPlugViewTrait for View {
         }
         #[cfg(target_os = "linux")]
         drop(connection);
-        kResultOk
+    }
+
+    /// Let go of the frame. Latched: no edit drain into the host.
+    fn clear_frame(&self) {
+        if self.host.com_latch.is_failed() {
+            let old = self
+                .frame
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            self.host.drop_frame_latched(self.id());
+            drop(old);
+        } else {
+            self.set_frame(None);
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        com_teardown(&self.host.com_latch, "~View", (), || {
+            self.detach();
+            self.clear_frame();
+            self.host.forget_view(self.id());
+        });
+    }
+}
+
+impl IPlugViewTrait for View {
+    unsafe fn isPlatformTypeSupported(&self, kind: FIDString) -> tresult {
+        com_guard(
+            &self.host.com_latch,
+            "isPlatformTypeSupported",
+            kInternalError,
+            || {
+                let ok = match platform(kind) {
+                    Some(Platform::Native) => true,
+                    #[cfg(target_os = "linux")]
+                    Some(Platform::Wayland) => self.supports_wayland(),
+                    None => false,
+                };
+                if ok { kResultOk } else { kResultFalse }
+            },
+        )
+    }
+
+    unsafe fn attached(&self, parent: *mut c_void, kind: FIDString) -> tresult {
+        com_guard(&self.host.com_latch, "attached", kInternalError, || {
+            let Some(platform) = platform(kind) else {
+                return kResultFalse;
+            };
+            match platform {
+                Platform::Native => {
+                    if parent.is_null() {
+                        return kResultFalse;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Platform::Wayland => {
+                    return if self.attach_wayland(parent) {
+                        kResultOk
+                    } else {
+                        kResultFalse
+                    };
+                }
+            }
+            self.host.attach_view(self.id());
+            // SAFETY: `parent` is non-null and is the host's native window for this platform, which the
+            // host keeps alive until `removed`, i.e. for the editor session `gui_open` requires.
+            if !unsafe { self.host.backend().gui_open(parent) } {
+                self.host.detach_view(self.id());
+                return kResultFalse;
+            }
+            kResultOk
+        })
+    }
+
+    unsafe fn removed(&self) -> tresult {
+        com_teardown(&self.host.com_latch, "removed", kInternalError, || {
+            self.detach();
+            kResultOk
+        })
     }
 
     unsafe fn onWheel(&self, _distance: f32) -> tresult {
-        kResultFalse
+        com_guard(&self.host.com_latch, "onWheel", kInternalError, || {
+            kResultFalse
+        })
     }
 
     unsafe fn onKeyDown(&self, _key: char16, _code: int16, _modifiers: int16) -> tresult {
-        kResultFalse
+        com_guard(&self.host.com_latch, "onKeyDown", kInternalError, || {
+            kResultFalse
+        })
     }
 
     unsafe fn onKeyUp(&self, _key: char16, _code: int16, _modifiers: int16) -> tresult {
-        kResultFalse
+        com_guard(&self.host.com_latch, "onKeyUp", kInternalError, || {
+            kResultFalse
+        })
     }
 
     unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
-        // SAFETY: The host passes `size` as null or a writable `ViewRect`; `as_mut` maps null to
-        // `None`.
-        let Some(r) = (unsafe { size.as_mut() }) else {
-            return kResultFalse;
-        };
-        let (w, h) = self.host.backend().gui_get_size();
-        *r = ViewRect {
-            left: 0,
-            top: 0,
-            right: w as i32,
-            bottom: h as i32,
-        };
-        kResultOk
+        com_guard(&self.host.com_latch, "getSize", kInternalError, || {
+            // SAFETY: The host passes `size` as null or a writable `ViewRect`; `as_mut` maps null to
+            // `None`.
+            let Some(r) = (unsafe { size.as_mut() }) else {
+                return kResultFalse;
+            };
+            let (w, h) = self.host.backend().gui_get_size();
+            *r = ViewRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            kResultOk
+        })
     }
 
     unsafe fn onSize(&self, size: *mut ViewRect) -> tresult {
-        // SAFETY: The host passes `size` as null or a readable `ViewRect`; `as_ref` maps null to
-        // `None`.
-        if let Some(r) = unsafe { size.as_ref() } {
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            if w > 0 && h > 0 {
-                let backend = self.host.backend();
-                #[cfg(target_os = "linux")]
-                let wayland = self.is_wayland_attached();
-                #[cfg(not(target_os = "linux"))]
-                let wayland = false;
-                if wayland {
-                    backend.gui_wayland_set_sync(true);
-                }
-                backend.gui_set_size(w as u32, h as u32);
-                if wayland {
-                    backend.gui_on_fd();
-                    backend.gui_wayland_set_sync(false);
+        com_guard(&self.host.com_latch, "onSize", kInternalError, || {
+            // SAFETY: The host passes `size` as null or a readable `ViewRect`; `as_ref` maps null to
+            // `None`.
+            if let Some(r) = unsafe { size.as_ref() } {
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if w > 0 && h > 0 {
+                    let backend = self.host.backend();
+                    #[cfg(target_os = "linux")]
+                    let wayland = self.is_wayland_attached();
+                    #[cfg(not(target_os = "linux"))]
+                    let wayland = false;
+                    if wayland {
+                        backend.gui_wayland_set_sync(true);
+                    }
+                    backend.gui_set_size(w as u32, h as u32);
+                    if wayland {
+                        backend.gui_on_fd();
+                        backend.gui_wayland_set_sync(false);
+                    }
                 }
             }
-        }
-        kResultOk
+            kResultOk
+        })
     }
 
     unsafe fn onFocus(&self, _state: TBool) -> tresult {
-        kResultOk
+        com_guard(&self.host.com_latch, "onFocus", kInternalError, || {
+            kResultOk
+        })
     }
 
     unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
-        // SAFETY: The host passes `frame` as null or a live `IPlugFrame`; `retain` takes our own
-        // reference.
-        self.set_frame(unsafe { retain(frame) });
-        kResultOk
+        if frame.is_null() {
+            // Clearing always runs, latched or not, so the frame reference
+            // (and the cycle through it) is let go.
+            return com_teardown(&self.host.com_latch, "setFrame", kInternalError, || {
+                self.clear_frame();
+                kResultOk
+            });
+        }
+        com_guard(&self.host.com_latch, "setFrame", kInternalError, || {
+            // SAFETY: The host passes `frame` as a live `IPlugFrame`; `retain` takes our own
+            // reference.
+            self.set_frame(unsafe { retain(frame) });
+            kResultOk
+        })
     }
 
     unsafe fn canResize(&self) -> tresult {
-        if self.host.backend().gui_can_resize() {
-            kResultOk
-        } else {
-            kResultFalse
-        }
+        com_guard(&self.host.com_latch, "canResize", kInternalError, || {
+            if self.host.backend().gui_can_resize() {
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn checkSizeConstraint(&self, rect: *mut ViewRect) -> tresult {
-        // SAFETY: The host passes `rect` as null or a read-write `ViewRect`; `as_mut` maps null to
-        // `None`.
-        if let Some(r) = unsafe { rect.as_mut() } {
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            if w > 0 && h > 0 {
-                let (w, h) = self
-                    .host
-                    .backend()
-                    .gui_check_size_constraint(w as u32, h as u32);
-                r.right = r.left + w as i32;
-                r.bottom = r.top + h as i32;
-            }
-        }
-        kResultOk
+        com_guard(
+            &self.host.com_latch,
+            "checkSizeConstraint",
+            kInternalError,
+            || {
+                // SAFETY: The host passes `rect` as null or a read-write `ViewRect`; `as_mut` maps null to
+                // `None`.
+                if let Some(r) = unsafe { rect.as_mut() } {
+                    let (w, h) = (r.right - r.left, r.bottom - r.top);
+                    if w > 0 && h > 0 {
+                        let (w, h) = self
+                            .host
+                            .backend()
+                            .gui_check_size_constraint(w as u32, h as u32);
+                        r.right = r.left + w as i32;
+                        r.bottom = r.top + h as i32;
+                    }
+                }
+                kResultOk
+            },
+        )
     }
 }
 
 impl IPlugViewContentScaleSupportTrait for View {
     unsafe fn setContentScaleFactor(&self, factor: ScaleFactor) -> tresult {
-        if cfg!(target_os = "macos") {
-            return kResultFalse;
-        }
-        #[cfg(target_os = "linux")]
-        if self.is_wayland_attached() {
-            return kResultFalse;
-        }
-        self.host.backend().gui_set_content_scale(f64::from(factor));
-        kResultOk
+        com_guard(
+            &self.host.com_latch,
+            "setContentScaleFactor",
+            kInternalError,
+            || {
+                if cfg!(target_os = "macos") {
+                    return kResultFalse;
+                }
+                #[cfg(target_os = "linux")]
+                if self.is_wayland_attached() {
+                    return kResultFalse;
+                }
+                self.host.backend().gui_set_content_scale(f64::from(factor));
+                kResultOk
+            },
+        )
     }
 }
 
@@ -450,16 +523,23 @@ impl IParameterFinderTrait for View {
         y_pos: int32,
         result_tag: *mut ParamID,
     ) -> tresult {
-        // SAFETY: The host passes `result_tag` as null or a writable `ParamID`; `as_mut` maps null
-        // to `None`.
-        let Some(out) = (unsafe { result_tag.as_mut() }) else {
-            return kInvalidArgument;
-        };
-        if let Some(id) = self.host.backend().gui_param_at(x_pos, y_pos) {
-            *out = id;
-            kResultOk
-        } else {
-            kResultFalse
-        }
+        com_guard(
+            &self.host.com_latch,
+            "findParameter",
+            kInternalError,
+            || {
+                // SAFETY: The host passes `result_tag` as null or a writable `ParamID`; `as_mut` maps null
+                // to `None`.
+                let Some(out) = (unsafe { result_tag.as_mut() }) else {
+                    return kInvalidArgument;
+                };
+                if let Some(id) = self.host.backend().gui_param_at(x_pos, y_pos) {
+                    *out = id;
+                    kResultOk
+                } else {
+                    kResultFalse
+                }
+            },
+        )
     }
 }

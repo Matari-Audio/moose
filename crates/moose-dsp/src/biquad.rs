@@ -243,10 +243,198 @@ impl<T: Float> Biquad<T> {
     }
 }
 
+/// `LANES` independent [`Biquad`]s with coefficients and state stored lane
+/// by lane (structure of arrays), stepped together. Each lane computes
+/// exactly what [`Biquad::process`] does, bit for bit, on every tier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BiquadBank<T, const LANES: usize> {
+    pub b0: [T; LANES],
+    pub b1: [T; LANES],
+    pub b2: [T; LANES],
+    pub a1: [T; LANES],
+    pub a2: [T; LANES],
+    pub z1: [T; LANES],
+    pub z2: [T; LANES],
+}
+
+impl<T: Float, const LANES: usize> Default for BiquadBank<T, LANES> {
+    /// Identity sections at rest.
+    fn default() -> Self {
+        Self::new([Coeffs::default(); LANES])
+    }
+}
+
+impl<T: Float, const LANES: usize> BiquadBank<T, LANES> {
+    /// One section per lane, at rest.
+    #[must_use]
+    pub fn new(coeffs: [Coeffs<T>; LANES]) -> Self {
+        let mut bank = Self {
+            b0: [T::ZERO; LANES],
+            b1: [T::ZERO; LANES],
+            b2: [T::ZERO; LANES],
+            a1: [T::ZERO; LANES],
+            a2: [T::ZERO; LANES],
+            z1: [T::ZERO; LANES],
+            z2: [T::ZERO; LANES],
+        };
+        for (lane, c) in coeffs.into_iter().enumerate() {
+            bank.set(lane, c);
+        }
+        bank
+    }
+
+    /// Replaces `lane`'s coefficients, keeping its state.
+    ///
+    /// # Panics
+    /// If `lane >= LANES`.
+    pub fn set(&mut self, lane: usize, c: Coeffs<T>) {
+        self.b0[lane] = c.b0;
+        self.b1[lane] = c.b1;
+        self.b2[lane] = c.b2;
+        self.a1[lane] = c.a1;
+        self.a2[lane] = c.a2;
+    }
+
+    /// Filters one sample per lane.
+    #[inline(always)]
+    pub fn tick(&mut self, x: [T; LANES]) -> [T; LANES] {
+        let mut y = [T::ZERO; LANES];
+        for l in 0..LANES {
+            y[l] = self.b0[l] * x[l] + self.z1[l];
+            self.z1[l] = self.b1[l] * x[l] - self.a1[l] * y[l] + self.z2[l];
+            self.z2[l] = self.b2[l] * x[l] - self.a2[l] * y[l];
+        }
+        y
+    }
+
+    /// Feeds `input` to every lane and writes the lanes' sum, in lane order,
+    /// to `output` (a parallel filter bank: resonators, a graphic EQ's
+    /// bands). Covers the shorter of the two slices.
+    pub fn process_block_summed(&mut self, input: &[T], output: &mut [T]) {
+        moose_simd::vectorize(Summed(self, input, output));
+    }
+
+    /// Filters `channels[lane]` in place through `lane`'s section, over the
+    /// shortest channel.
+    pub fn process_block_planar(&mut self, channels: &mut [&mut [T]; LANES]) {
+        moose_simd::vectorize(Planar(self, channels));
+    }
+
+    /// Zeroes state words that have decayed below `floor`.
+    pub fn flush(&mut self, floor: T) {
+        for z in self.z1.iter_mut().chain(&mut self.z2) {
+            crate::flush(z, floor);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = [T::ZERO; LANES];
+        self.z2 = [T::ZERO; LANES];
+    }
+}
+
+struct Summed<'a, T, const LANES: usize>(&'a mut BiquadBank<T, LANES>, &'a [T], &'a mut [T]);
+
+impl<T: Float, const LANES: usize> moose_simd::Vectorize for Summed<'_, T, LANES> {
+    type Output = ();
+    #[inline(always)]
+    fn run(self) {
+        let Self(bank, input, output) = self;
+        for (&x, o) in input.iter().zip(output) {
+            let y = bank.tick([x; LANES]);
+            let mut sum = T::ZERO;
+            for v in y {
+                sum += v;
+            }
+            *o = sum;
+        }
+    }
+}
+
+struct Planar<'a, 'c, T, const LANES: usize>(
+    &'a mut BiquadBank<T, LANES>,
+    &'a mut [&'c mut [T]; LANES],
+);
+
+impl<T: Float, const LANES: usize> moose_simd::Vectorize for Planar<'_, '_, T, LANES> {
+    type Output = ();
+    #[inline(always)]
+    fn run(self) {
+        let Self(bank, channels) = self;
+        for i in 0..crate::frames(&channels[..]) {
+            let y = bank.tick(core::array::from_fn(|l| channels[l][i]));
+            for l in 0..LANES {
+                channels[l][i] = y[l];
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{LENGTHS, noise};
     use core::f64::consts::TAU;
+    use moose_simd::{Tier, with_tier};
+
+    fn bank_coeffs() -> [Coeffs<f32>; 4] {
+        let design = |hz: f64, q: f64| {
+            let w = TAU * hz / 48_000.0;
+            cookbook::low_pass(w.cos(), w.sin() / (2.0 * q)).to_f32()
+        };
+        [
+            design(200.0, 0.7),
+            design(1_000.0, 2.0),
+            design(5_000.0, 0.5),
+            cookbook::bell(0.3, 0.2, 1.5).to_f32(),
+        ]
+    }
+
+    /// Every lane is its scalar `Biquad`, bit for bit, at every tier, and
+    /// the summed output is their lane-order sum.
+    #[test]
+    fn bank_matches_scalar_biquads_bit_for_bit() {
+        let coeffs = bank_coeffs();
+        for tier in Tier::available() {
+            with_tier(tier, || {
+                for n in LENGTHS {
+                    let input = noise(n, 3);
+                    let mut scalar = coeffs.map(Biquad::new);
+                    let want: Vec<u32> = input
+                        .iter()
+                        .map(|&x| {
+                            let mut sum = 0.0;
+                            for f in &mut scalar {
+                                sum += f.process(x);
+                            }
+                            f32::to_bits(sum)
+                        })
+                        .collect();
+                    let mut bank = BiquadBank::new(coeffs);
+                    let mut out = vec![0.0; n];
+                    bank.process_block_summed(&input, &mut out);
+                    let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(got, want, "summed {tier:?} n={n}");
+
+                    let mut scalar = coeffs.map(Biquad::new);
+                    let mut chans: [Vec<f32>; 4] = core::array::from_fn(|l| noise(n, l as u64));
+                    let want: Vec<Vec<u32>> = chans
+                        .iter()
+                        .zip(&mut scalar)
+                        .map(|(c, f)| c.iter().map(|&x| f.process(x).to_bits()).collect())
+                        .collect();
+                    let mut bank = BiquadBank::new(coeffs);
+                    let [a, b, c, d] = &mut chans;
+                    bank.process_block_planar(&mut [a, b, c, d]);
+                    let got: Vec<Vec<u32>> = chans
+                        .iter()
+                        .map(|c| c.iter().map(|v| v.to_bits()).collect())
+                        .collect();
+                    assert_eq!(got, want, "planar {tier:?} n={n}");
+                }
+            });
+        }
+    }
 
     fn impulse_response(c: Coeffs<f64>, n: usize) -> Vec<f64> {
         let mut f = Biquad::new(c);

@@ -23,6 +23,8 @@ use moose_params::{ParamFlags, Params};
 pub mod callbacks;
 pub mod ffi;
 mod host_sink;
+#[cfg(test)]
+mod hostile_ffi_tests;
 mod instance;
 
 pub use callbacks::rt_paranoid_smoke;
@@ -246,6 +248,11 @@ pub fn callbacks<P: PluginExport>() -> &'static MooseAaxCallbacks {
     }
 }
 
+#[doc(hidden)]
+pub mod __macro_deps {
+    pub use moose_core::wrapper::run_extern_callback_with;
+}
+
 /// Export the static-linked AAX entry points (`moose_aax_abi_version`,
 /// `moose_aax_descriptor`, `moose_aax_callbacks`) for `$plugin_type`.
 #[macro_export]
@@ -262,12 +269,22 @@ macro_rules! export_aax {
 
             #[unsafe(no_mangle)]
             pub extern "C" fn moose_aax_descriptor() -> *const $crate::MooseAaxDescriptor {
-                $crate::descriptor::<$plugin_type>()
+                $crate::__macro_deps::run_extern_callback_with::<
+                    $plugin_type,
+                    *const $crate::MooseAaxDescriptor,
+                >("aax", "moose_aax_descriptor", ::std::ptr::null(), || {
+                    ::std::ptr::from_ref($crate::descriptor::<$plugin_type>())
+                })
             }
 
             #[unsafe(no_mangle)]
             pub extern "C" fn moose_aax_callbacks() -> *const $crate::MooseAaxCallbacks {
-                $crate::callbacks::<$plugin_type>()
+                $crate::__macro_deps::run_extern_callback_with::<
+                    $plugin_type,
+                    *const $crate::MooseAaxCallbacks,
+                >("aax", "moose_aax_callbacks", ::std::ptr::null(), || {
+                    ::std::ptr::from_ref($crate::callbacks::<$plugin_type>())
+                })
             }
         }
     };
@@ -951,6 +968,289 @@ mod tests {
         drop(held);
         // SAFETY: `ctx` was created above and is destroyed exactly once, after the render thread
         // joined.
+        unsafe { (cbs.destroy)(ctx) };
+    }
+
+    #[test]
+    fn param_info_by_id_applies_live_parameter_presentation_and_hidden_flag() {
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Params)]
+        #[params(presentation = "live_presentation")]
+        struct PresentedParams {
+            #[param(id = 10, name = "Static Name", range = "linear(0, 1)", default = 0.5)]
+            drive: FloatParam,
+            #[skip]
+            alt_mode: AtomicBool,
+        }
+
+        impl PresentedParams {
+            fn live_presentation(&self, id: u32) -> Option<moose_params::ParameterPresentation> {
+                if id != 10 {
+                    return None;
+                }
+                if self.alt_mode.load(Ordering::Acquire) {
+                    Some(moose_params::ParameterPresentation {
+                        name: "Live Harmonic Drive".into(),
+                        group: String::new(),
+                        hidden: true,
+                        available: true,
+                    })
+                } else {
+                    Some(moose_params::ParameterPresentation {
+                        name: "Warm Drive".into(),
+                        group: String::new(),
+                        hidden: false,
+                        available: true,
+                    })
+                }
+            }
+        }
+
+        struct PresentedPlugin {
+            params: Arc<PresentedParams>,
+            meters: Arc<MeterStore>,
+            snapshot: Arc<SnapshotSlot>,
+        }
+
+        impl PluginRuntime for PresentedPlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                TestPlugin::info()
+            }
+            fn bus_layouts() -> Vec<BusLayout> {
+                vec![BusLayout::stereo()]
+            }
+            fn reset(&mut self, _: &AudioConfig) {}
+            fn process(
+                &mut self,
+                _: &mut AudioBuffer,
+                _: &EventList,
+                _: &mut ProcessContext,
+            ) -> ProcessStatus {
+                ProcessStatus::Normal
+            }
+        }
+
+        impl PluginExport for PresentedPlugin {
+            type Params = PresentedParams;
+            fn create() -> Self {
+                Self {
+                    params: Arc::new(PresentedParams::default()),
+                    meters: MeterStore::new(),
+                    snapshot: SnapshotSlot::new(),
+                }
+            }
+            fn params(&self) -> &PresentedParams {
+                &self.params
+            }
+            fn params_arc(&self) -> Arc<PresentedParams> {
+                Arc::clone(&self.params)
+            }
+            fn meter_store(&self) -> Arc<MeterStore> {
+                Arc::clone(&self.meters)
+            }
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                Arc::clone(&self.snapshot)
+            }
+        }
+
+        let cbs = callbacks::<PresentedPlugin>();
+        // SAFETY: Null sink is accepted.
+        let ctx = unsafe { (cbs.create_with_sink)(std::ptr::null()) };
+        assert!(!ctx.is_null());
+
+        let mut info = MooseAaxParamInfo::default();
+        // SAFETY: Live `ctx` and writable `info`.
+        assert_eq!(unsafe { (cbs.param_info_by_id)(ctx, 10, &raw mut info) }, 1);
+        // SAFETY: `info.name` is NUL-terminated by `copy_c_str`.
+        let name1 = unsafe { CStr::from_ptr(info.name.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(name1, "Warm Drive");
+        assert_eq!(info.flags & ffi::MOOSE_AAX_PARAM_FLAG_HIDDEN, 0);
+
+        // Flip presentation live -> updated name + MOOSE_AAX_PARAM_FLAG_HIDDEN!
+        // SAFETY: Live `ctx`.
+        let inst = unsafe { &*ctx.cast::<crate::instance::AaxInstance<PresentedPlugin>>() };
+        inst.params_arc.alt_mode.store(true, Ordering::Release);
+
+        // SAFETY: Live `ctx` and writable `info`.
+        assert_eq!(unsafe { (cbs.param_info_by_id)(ctx, 10, &raw mut info) }, 1);
+        // SAFETY: `info.name` is NUL-terminated by `copy_c_str`.
+        let name2 = unsafe { CStr::from_ptr(info.name.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(name2, "Live Harmonic Drive");
+        assert_ne!(info.flags & ffi::MOOSE_AAX_PARAM_FLAG_HIDDEN, 0);
+
+        // SAFETY: Destroy once.
+        unsafe { (cbs.destroy)(ctx) };
+    }
+
+    #[test]
+    fn catalog_values_change_forwards_param_values_changed_to_host_sink() {
+        use moose_params::{DynamicParams, SlotDef, SlotRange};
+
+        struct DynamicPlugin {
+            params: Arc<DynamicParams<4>>,
+            meters: Arc<MeterStore>,
+            snapshot: Arc<SnapshotSlot>,
+        }
+
+        impl PluginRuntime for DynamicPlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                TestPlugin::info()
+            }
+            fn bus_layouts() -> Vec<BusLayout> {
+                vec![BusLayout::stereo()]
+            }
+            fn reset(&mut self, _: &AudioConfig) {}
+            fn process(
+                &mut self,
+                _: &mut AudioBuffer,
+                _: &EventList,
+                _: &mut ProcessContext,
+            ) -> ProcessStatus {
+                ProcessStatus::Normal
+            }
+        }
+
+        impl PluginExport for DynamicPlugin {
+            type Params = DynamicParams<4>;
+            fn create() -> Self {
+                let params = Arc::new(DynamicParams::new());
+                let slot = params.slot(0).expect("slot 0");
+                params.edit(|tx| {
+                    tx.bind(
+                        slot,
+                        SlotDef::new("Macro 1", SlotRange::Linear { min: 0.0, max: 1.0 })
+                            .with_default(0.25),
+                    );
+                });
+                Self {
+                    params,
+                    meters: MeterStore::new(),
+                    snapshot: SnapshotSlot::new(),
+                }
+            }
+            fn params(&self) -> &DynamicParams<4> {
+                &self.params
+            }
+            fn params_arc(&self) -> Arc<DynamicParams<4>> {
+                Arc::clone(&self.params)
+            }
+            fn meter_store(&self) -> Arc<MeterStore> {
+                Arc::clone(&self.meters)
+            }
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                Arc::clone(&self.snapshot)
+            }
+        }
+
+        struct SinkCounters {
+            values_changed: AtomicU32,
+            presentation_changed: AtomicU32,
+        }
+
+        unsafe extern "C" fn on_values_changed(ud: *mut c_void) {
+            // SAFETY: `ud` points to `counters` outliving the plugin instance.
+            unsafe { &*ud.cast::<SinkCounters>() }
+                .values_changed
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn on_presentation_changed(ud: *mut c_void) {
+            // SAFETY: `ud` points to `counters` outliving the plugin instance.
+            unsafe { &*ud.cast::<SinkCounters>() }
+                .presentation_changed
+                .fetch_add(1, Ordering::SeqCst);
+        }
+
+        let counters = Box::new(SinkCounters {
+            values_changed: AtomicU32::new(0),
+            presentation_changed: AtomicU32::new(0),
+        });
+        let sink = MooseAaxHostSink {
+            size: u32::try_from(std::mem::size_of::<MooseAaxHostSink>()).unwrap(),
+            user_data: std::ptr::from_ref(counters.as_ref()).cast_mut().cast(),
+            param_values_changed: Some(on_values_changed),
+            param_presentation_changed: Some(on_presentation_changed),
+            ..MooseAaxHostSink::default()
+        };
+
+        let cbs = callbacks::<DynamicPlugin>();
+        // SAFETY: `sink` and `counters` outlive the instance.
+        let ctx = unsafe { (cbs.create_with_sink)(&raw const sink) };
+        assert!(!ctx.is_null());
+
+        // Drain initial creation notices.
+        // SAFETY: Live `ctx`.
+        unsafe { (cbs.drain_host_queue)(ctx) };
+        counters.values_changed.store(0, Ordering::SeqCst);
+        counters.presentation_changed.store(0, Ordering::SeqCst);
+
+        // Bind a new dynamic slot -> raises `CatalogChange::STRUCTURE | CatalogChange::VALUES`
+        // and wakes the registered `CatalogSignal`!
+        // SAFETY: Live `ctx`.
+        let inst = unsafe { &*ctx.cast::<crate::instance::AaxInstance<DynamicPlugin>>() };
+        let slot1 = inst.params_arc.slot(1).expect("slot 1");
+        inst.params_arc.edit(|tx| {
+            tx.bind(
+                slot1,
+                SlotDef::new("Macro 2", SlotRange::Linear { min: 0.0, max: 1.0 }).with_default(0.8),
+            );
+        });
+
+        // Draining the host queue must consume `CatalogChange::VALUES` in `sync_catalog()`
+        // and forward `param_values_changed` to the host sink!
+        // SAFETY: Live `ctx`.
+        unsafe { (cbs.drain_host_queue)(ctx) };
+        assert_eq!(
+            counters.values_changed.load(Ordering::SeqCst),
+            1,
+            "CatalogChange::VALUES must set sink.param_values and call host_sink.param_values_changed"
+        );
+
+        // SAFETY: Destroy once.
+        unsafe { (cbs.destroy)(ctx) };
+    }
+
+    #[test]
+    fn ui_thread_tracking_is_lock_free_and_thread_accurate() {
+        let cbs = callbacks::<TestPlugin>();
+        // SAFETY: Null sink is accepted.
+        let ctx = unsafe { (cbs.create_with_sink)(std::ptr::null()) };
+        assert!(!ctx.is_null());
+        // SAFETY: Live `ctx`.
+        let inst = unsafe { &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>() };
+
+        // Thread that created the instance is initially the UI thread.
+        assert!(inst.is_ui_thread());
+
+        // A worker thread must report `false` without taking any lock.
+        let ctx_addr = ctx as usize;
+        let worker_saw_ui = std::thread::spawn(move || {
+            // SAFETY: `ctx` stays alive until after join.
+            let inst = unsafe { &*(ctx_addr as *const crate::instance::AaxInstance<TestPlugin>) };
+            let before = inst.is_ui_thread();
+            inst.record_ui_thread();
+            let after = inst.is_ui_thread();
+            (before, after)
+        })
+        .join()
+        .expect("worker finished");
+        assert_eq!(worker_saw_ui, (false, true));
+        // After the worker recorded itself as UI thread, the original thread is no longer UI thread
+        // until `drain_host_queue` / `record_ui_thread` runs here again.
+        assert!(!inst.is_ui_thread());
+        // SAFETY: Live `ctx`.
+        unsafe { (cbs.drain_host_queue)(ctx) };
+        assert!(inst.is_ui_thread());
+
+        // SAFETY: Destroy once.
         unsafe { (cbs.destroy)(ctx) };
     }
 }

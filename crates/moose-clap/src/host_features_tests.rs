@@ -461,6 +461,57 @@ fn structure_while_active_restarts_then_publishes_at_deactivate() {
 }
 
 #[test]
+fn non_destructive_catalog_changes_never_clear_automation() {
+    // SAFETY: `with_modular` hands the closure a live plugin instance, initialised on this (main)
+    // thread and destroyed only after the closure returns.
+    with_modular(|plugin, log, params| unsafe {
+        let slot = params.slots.slot(0).expect("slot 0");
+        let id = params.slots.id(slot);
+        params.slots.edit(|tx| tx.bind(slot, linear(1.0)));
+        (*plugin).on_main_thread.unwrap()(plugin);
+        let _ = log.rescans();
+        assert!((*plugin).activate.unwrap()(plugin, 48_000.0, 1, 256));
+
+        // GROUPS: info-only rescan while active, new module path visible.
+        params.slots.edit(|tx| tx.move_to_group(slot, "Filter"));
+        (*plugin).on_main_thread.unwrap()(plugin);
+        assert_eq!(log.restarts.load(Ordering::Relaxed), 0, "no restart");
+        assert_eq!(
+            log.rescans(),
+            [CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT]
+        );
+        let info = info_for(plugin, id).expect("listed");
+        assert_eq!(
+            CStr::from_ptr(info.module.as_ptr()).to_str().expect("utf8"),
+            "Filter"
+        );
+
+        // RANGE_IN_PLACE: restart while active, RESCAN_ALL at deactivate,
+        // and no automation clear either way.
+        params.slots.edit(|tx| {
+            tx.resize_range_in_place(
+                slot,
+                SlotRange::Linear { min: 0.0, max: 2.0 },
+                None,
+                moose_params::ResizeValuePolicy::PreservePlain,
+            )
+            .expect("same kind");
+        });
+        (*plugin).on_main_thread.unwrap()(plugin);
+        assert_eq!(log.restarts.load(Ordering::Relaxed), 1, "one restart");
+        (*plugin).deactivate.unwrap()(plugin);
+        let rescans = log.rescans();
+        assert_ne!(
+            rescans.last().copied().unwrap_or(0) & CLAP_PARAM_RESCAN_ALL,
+            0,
+            "{rescans:?}"
+        );
+        assert_eq!(info_for(plugin, id).expect("listed").max_value, 2.0);
+        assert_eq!(log.clears(), [], "non-destructive: nothing cleared");
+    });
+}
+
+#[test]
 fn track_info_reaches_the_hooks_at_init_and_on_change() {
     // SAFETY: `with_modular` hands the closure a live plugin instance, initialised on this (main)
     // thread and destroyed only after the closure returns. Every host pointer passed below is a

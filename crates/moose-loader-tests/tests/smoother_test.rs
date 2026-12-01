@@ -229,7 +229,7 @@ mod hot_shell {
             eprintln!("build it first: cargo build --workspace");
             return None;
         }
-        Some(HotShell::new(FxParams::new(), path))
+        Some(HotShell::new(<FxParams as Params>::new_arc(), path))
     }
 
     /// Regression for the hot-shell variant of the every-block snap bug:
@@ -255,6 +255,7 @@ mod hot_shell {
         let mut output = vec![0.0f32; 64];
         let inputs: Vec<&[f32]> = vec![&input];
         let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+        // SAFETY: `inputs` and `outputs` are disjoint slices of length 64 outliving `buffer`.
         let mut buffer = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 64) };
 
         let transport = TransportInfo::default();

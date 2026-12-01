@@ -17,6 +17,7 @@ moose-plugin = { workspace = true }
 moose-params = { workspace = true }
 moose-loader = { workspace = true }
 moose-derive = { workspace = true }
+moose-simd = { workspace = true }
 
 [features]
 default = ["clap"]
@@ -34,6 +35,8 @@ hot-debug = ["moose-loader/hot-debug"]
 # `process`; install the allocator at your crate root with
 # `moose::enable_rt_paranoid!()`.
 rt-paranoid = ["moose-core/rt-paranoid"]
+# Headless PNG encoding for `cargo moose screenshot` (`__moose_screenshot`).
+screenshot = ["moose-core/screenshot"]
 
 [dependencies.moose-clap]
 workspace = true

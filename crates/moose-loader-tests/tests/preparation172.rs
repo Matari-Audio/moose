@@ -119,7 +119,8 @@ fn real_complete_exports_gate_initial_and_reload_and_direct_hot_prepare() {
     let rejected = NativeLoader::<f32>::new(required.clone(), pointer);
     assert!(!rejected.is_loaded());
     assert!(rejected.init_state().is_none());
-    let mut required_shell = HotShell::<FxParams>::new(FxParams::default(), required.clone());
+    let mut required_shell =
+        HotShell::<FxParams>::new(Arc::new(FxParams::default()), required.clone());
     let request = PreparationConfig::new(
         AudioConfig::new(48000., 71),
         PreparationFrameBound::ExplicitDriver,
@@ -129,7 +130,7 @@ fn real_complete_exports_gate_initial_and_reload_and_direct_hot_prepare() {
         Err(PreparationError::NotReady)
     );
     assert_eq!(required_shell.latency(), 0);
-    let mut legacy_shell = HotShell::<FxParams>::new(FxParams::default(), legacy.clone());
+    let mut legacy_shell = HotShell::<FxParams>::new(Arc::new(FxParams::default()), legacy.clone());
     assert_eq!(legacy_shell.prepare(&request), Ok(()));
     assert_eq!(
         legacy_shell.latency(),

@@ -1,9 +1,8 @@
 //! Per-instance state behind the AAX shim's opaque context pointer.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::ThreadId;
 
 use moose_core::TransportSlot;
 use moose_core::buffer::RawBufferScratch;
@@ -22,7 +21,20 @@ use moose_core::state::StateLoadQueue;
 use moose_core::tasks::AnyTaskSpawner;
 use moose_core::thread::MainThreadCell;
 use moose_core::wrapper::{PanicLatch, PluginCell};
-use moose_params::{CatalogSignal, ParamCatalog, Params, PersistChangeSignal};
+use moose_params::{
+    CatalogChanges, CatalogSignal, ParamCatalog, Params, PersistChangeSignal, RenderCatalog,
+};
+
+/// A never-zero per-thread token (`0` is reserved for "unset").
+pub(crate) fn current_thread_token() -> u64 {
+    thread_local! {
+        static TOKEN: u64 = {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+    }
+    TOKEN.with(|&t| t)
+}
 
 use crate::ffi::MOOSE_AAX_EVENT_END;
 use crate::host_sink::AaxHostSink;
@@ -115,6 +127,8 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     pub(crate) params_arc: Arc<P::Params>,
     /// Live parameter catalog queried on the host control thread.
     pub(crate) exposed: Mutex<Arc<ParamCatalog>>,
+    /// Lock-free mailbox handing fresh catalogs to the audio thread.
+    pub(crate) render_catalog: RenderCatalog,
     /// Shared meter storage.
     pub(crate) meter_store: Arc<MeterStore>,
     /// Lock-free custom-state snapshot slot.
@@ -127,8 +141,8 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     pub(crate) delay: ReportedDelay,
     /// Current `ProcessMode` discriminant (`0` realtime, `1` buffered, `2` offline).
     pub(crate) render_mode: AtomicU8,
-    /// Thread ID of the host UI/main thread (`create_with_sink` / `drain_host_queue`).
-    pub(crate) ui_thread: Mutex<ThreadId>,
+    /// Lock-free token of the host UI/main thread (`create_with_sink` / `drain_host_queue`).
+    pub(crate) ui_thread: AtomicU64,
     /// Bounded off-UI-thread editor gesture queue drained on `TimerWakeup`.
     pub(crate) editor_gestures: Mutex<GestureQueue>,
     /// Configured parameter automation mode.
@@ -156,31 +170,27 @@ pub(crate) struct AaxInstance<P: PluginExport> {
 
 impl<P: PluginExport> AaxInstance<P> {
     pub(crate) fn record_ui_thread(&self) {
-        let mut guard = self
-            .ui_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = std::thread::current().id();
+        self.ui_thread
+            .store(current_thread_token(), Ordering::Release);
     }
 
     pub(crate) fn is_ui_thread(&self) -> bool {
-        let guard = self
-            .ui_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard == std::thread::current().id()
+        self.ui_thread.load(Ordering::Acquire) == current_thread_token()
     }
 
-    /// Rebuild the live exposed catalog snapshot from `params_arc`.
-    pub(crate) fn sync_catalog(&self) {
-        let _ = self.params_arc.take_catalog_changes();
+    /// Rebuild the live exposed catalog snapshot from `params_arc` and return
+    /// any consumed [`CatalogChanges`] so the caller can forward `VALUES` /
+    /// `INFO` / `STRUCTURE` notices to the host sink.
+    pub(crate) fn sync_catalog(&self) -> CatalogChanges {
+        let changes = self.params_arc.take_catalog_changes();
         let fresh = self.params_arc.param_catalog();
         let mut guard = self.exposed.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Arc::clone(&fresh);
         drop(guard);
-        if let Some(mut audio) = self.audio.try_enter() {
-            audio.catalog = fresh;
-        }
+        // The audio thread adopts it at its next block, never dropped.
+        self.render_catalog.reclaim_retired();
+        self.render_catalog.publish(fresh);
+        changes
     }
 
     /// Snapshot the current live parameter catalog.

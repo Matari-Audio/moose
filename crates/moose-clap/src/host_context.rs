@@ -100,8 +100,8 @@ impl<P: PluginExport> ClapHost<P> {
     }
 
     #[cfg(feature = "clap-draft")]
-    fn enqueue_undo(&self, op: crate::draft_ext::UndoOp) {
-        if self.undo_groups.enqueue(op, |staged| {
+    fn enqueue_undo(&self, op: crate::draft_ext::UndoOp, label: Option<&str>) {
+        if self.undo_groups.enqueue(op, label, |staged| {
             moose_core::wrapper::run_extern_callback_with::<P, _>(
                 "CLAP",
                 "capture undo state",
@@ -136,14 +136,23 @@ impl<P: PluginExport> ClapHost<P> {
         });
     }
 
+    /// Queue a gesture for the audio thread and poke the host.
+    #[cfg(feature = "clap-draft")]
+    fn push(&self, change: impl FnOnce() -> GuiParamChange) -> crate::draft_ext::GuiPushStatus {
+        let status = self
+            .undo_groups
+            .push_gui(|| self.gui_changes.push(change()).is_ok());
+        if status != crate::draft_ext::GuiPushStatus::Suppressed {
+            self.request_flush();
+        }
+        status
+    }
+
     /// Queue a gesture for the audio thread and poke the host. `false` when
     /// the queue was full.
+    #[cfg(not(feature = "clap-draft"))]
     fn push(&self, change: impl FnOnce() -> GuiParamChange) -> bool {
-        let push = || self.gui_changes.push(change()).is_ok();
-        #[cfg(feature = "clap-draft")]
-        let queued = self.undo_groups.push_gui(push);
-        #[cfg(not(feature = "clap-draft"))]
-        let queued = push();
+        let queued = self.gui_changes.push(change()).is_ok();
         self.request_flush();
         queued
     }
@@ -154,30 +163,59 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
         // The queue drops a gesture only if the audio thread hasn't drained
         // `GUI_QUEUE_CAPACITY` of them; values still reach the host through
         // the rescan fallback in `set_param`.
-        self.push(|| GuiParamChange::GestureBegin(id));
+        let _ = self.push(|| GuiParamChange::GestureBegin(id));
     }
 
     fn set_param(&self, id: u32, normalized: f64) {
-        let queued = self.push(|| {
-            let plain = self.params.set_normalized_returning_plain(id, normalized);
-            GuiParamChange::Value(id, plain)
-        });
-        if self.params.parameter_affects_presentation(id) {
-            self.queue.signal(HostSignal::PRESENTATION);
+        #[cfg(feature = "clap-draft")]
+        {
+            let status = self.push(|| {
+                let plain = self.params.set_normalized_returning_plain(id, normalized);
+                GuiParamChange::Value(id, plain)
+            });
+            match status {
+                crate::draft_ext::GuiPushStatus::Suppressed => {
+                    // Enclosing edit group was suppressed at queue capacity: do not
+                    // mutate params, emit presentation notices, or trigger an
+                    // ungrouped rescan.
+                    return;
+                }
+                crate::draft_ext::GuiPushStatus::Queued => {}
+                crate::draft_ext::GuiPushStatus::Overflow { in_undo_group } => {
+                    self.gui_overflow.store(true, Ordering::Release);
+                    if !in_undo_group {
+                        self.queue.signal(HostSignal::PARAM_RESCAN);
+                    }
+                    self.request_flush();
+                }
+            }
+            if self.params.parameter_affects_presentation(id) {
+                self.queue.signal(HostSignal::PRESENTATION);
+            }
         }
-        // The queued PARAM_VALUE event is how the host hears this edit. A
-        // values rescan per drag frame made hosts (Bitwig) re-read every
-        // parameter mid-gesture, so it is only the fallback for a value the
-        // full queue dropped.
-        if !queued {
-            self.gui_overflow.store(true, Ordering::Release);
-            self.queue.signal(HostSignal::PARAM_RESCAN);
-            self.request_flush();
+        #[cfg(not(feature = "clap-draft"))]
+        {
+            let queued = self.push(|| {
+                let plain = self.params.set_normalized_returning_plain(id, normalized);
+                GuiParamChange::Value(id, plain)
+            });
+            if self.params.parameter_affects_presentation(id) {
+                self.queue.signal(HostSignal::PRESENTATION);
+            }
+            // The queued PARAM_VALUE event is how the host hears this edit. A
+            // values rescan per drag frame made hosts (Bitwig) re-read every
+            // parameter mid-gesture, so it is only the fallback for a value the
+            // full queue dropped.
+            if !queued {
+                self.gui_overflow.store(true, Ordering::Release);
+                self.queue.signal(HostSignal::PARAM_RESCAN);
+                self.request_flush();
+            }
         }
     }
 
     fn end_edit(&self, id: u32) {
-        self.push(|| GuiParamChange::GestureEnd(id));
+        let _ = self.push(|| GuiParamChange::GestureEnd(id));
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
@@ -261,7 +299,17 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
             moose_core::editor::EditGroup::Begin => crate::draft_ext::UndoOp::Begin,
             moose_core::editor::EditGroup::End => crate::draft_ext::UndoOp::End,
         };
-        self.enqueue_undo(op);
+        self.enqueue_undo(op, None);
+    }
+
+    #[cfg(feature = "clap-draft")]
+    fn begin_group_named(&self, label: &str) {
+        self.enqueue_undo(crate::draft_ext::UndoOp::Begin, Some(label));
+    }
+
+    #[cfg(feature = "clap-draft")]
+    fn end_group_named(&self, label: &str) {
+        self.enqueue_undo(crate::draft_ext::UndoOp::End, Some(label));
     }
 
     #[cfg(feature = "clap-draft")]
@@ -278,12 +326,12 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
 
     #[cfg(feature = "clap-draft")]
     fn request_undo(&self) {
-        self.enqueue_undo(crate::draft_ext::UndoOp::RequestUndo);
+        self.enqueue_undo(crate::draft_ext::UndoOp::RequestUndo, None);
     }
 
     #[cfg(feature = "clap-draft")]
     fn request_redo(&self) {
-        self.enqueue_undo(crate::draft_ext::UndoOp::RequestRedo);
+        self.enqueue_undo(crate::draft_ext::UndoOp::RequestRedo, None);
     }
 
     fn request_restart(&self) {

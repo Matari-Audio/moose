@@ -178,9 +178,14 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
         config: &moose_core::plugin::PreparationConfig,
     ) -> Result<(), moose_core::plugin::PreparationError> {
         config.validate()?;
+        let prev_sr = self.sample_rate;
         self.params.set_sample_rate(config.audio.sample_rate);
         self.params.snap_smoothers();
-        L::prepare(&mut self.state, &self.params, config)?;
+        if let Err(err) = L::prepare(&mut self.state, &self.params, config) {
+            self.params.set_sample_rate(prev_sr);
+            self.params.snap_smoothers();
+            return Err(err);
+        }
         self.sample_rate = config.audio.sample_rate;
         Ok(())
     }
@@ -202,31 +207,22 @@ impl<P: Params + Default + 'static, L: PluginLogicCore<S, Params = P> + 'static,
 
         // No sync needed - plugin reads from the same Arc<Params>.
 
-        // Build a ProcessContext with param/meter callbacks for the logic.
-        let latency_change_request = context.deferred_latency_change_request();
+        // Reborrow the host context so every field (thread pool, tasks,
+        // process mode, bus routing, latency request) carries over; only
+        // the param/meter callbacks and the block size are shell-local.
         let params = &self.params;
         let meters = &self.meters;
         let param_fn = |id: u32| -> f64 { params.get_plain(id).unwrap_or(0.0) };
         let meter_fn = |id: u32, v: f32| meters.write(id, v);
-        let ctx = ProcessContext::new(
-            context.transport,
-            context.sample_rate,
-            buffer.num_samples(),
-            &mut *context.output_events,
-        )
-        .with_process_mode(context.process_mode)
-        .with_bus_routing(context.bus_routing)
-        .with_params(&param_fn)
-        .with_meters(&meter_fn);
-        let ctx = match latency_change_request {
-            Some(request) => ctx.with_deferred_latency_changes(request),
-            None => ctx,
-        };
+        let mut ctx = context
+            .reborrow()
+            .with_params(&param_fn)
+            .with_meters(&meter_fn);
+        ctx.block_size = buffer.num_samples();
         // Stamp the background-task spawner so `ctx.tasks::<T>()` works.
-        let mut ctx = match &self.tasks {
-            Some(t) => ctx.with_tasks(t),
-            None => ctx,
-        };
+        if let Some(t) = &self.tasks {
+            ctx = ctx.with_tasks(t);
+        }
 
         let status = L::process(&mut self.state, &self.params, buffer, events, &mut ctx);
         if let Some(ticket) = self.snapshots.pending_request() {

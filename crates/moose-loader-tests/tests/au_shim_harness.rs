@@ -1191,7 +1191,9 @@ fn au_v2_shim_context_name_live_catalog_ramps_midi_and_class_info() {
         .to_str()
         .unwrap();
     assert_eq!(name, "Gain");
-    assert_eq!(info.clump_id, 1);
+    // Clump IDs are the deterministic hashed group ID, not an ordinal.
+    assert_ne!(info.clump_id, 0, "Gain carries a clump");
+    let clump_id = info.clump_id;
     if !info.cf_name_string.is_null() {
         // SAFETY: `cf_name_string` is non-null and owned by the caller per
         // `kAudioUnitParameterFlag_CFNameRelease`, so it is released once.
@@ -1204,7 +1206,7 @@ fn au_v2_shim_context_name_live_catalog_ramps_midi_and_class_info() {
             K_SCOPE_GLOBAL,
             0,
             AudioUnitParameterNameInfo {
-                in_id: 1,
+                in_id: clump_id,
                 in_desired_length: -1,
                 out_name: ptr::null(),
             },

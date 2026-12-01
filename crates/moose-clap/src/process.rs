@@ -9,6 +9,7 @@ use crate::data::HostOutPtr;
 use crate::data::input_channel_slice;
 use crate::data::input_overlaps_outputs;
 use crate::data::output_channel_slice;
+#[cfg(test)]
 use crate::data_from_plugin;
 use crate::events::ExactEmit;
 use crate::events::build_transport_info;
@@ -21,6 +22,7 @@ use crate::events::typed_output_body_is_valid;
 use crate::params_ext::params_flush;
 use crate::state_ext::request_changed_presentation;
 use crate::state_ext::request_value_rescan;
+use crate::try_data_from_plugin;
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::events::{
@@ -44,6 +46,7 @@ use moose_core::chunked_process::{
     ChunkedProcess, process_chunked_with_bus_routing_catalog_and_pool,
 };
 use moose_core::config::ProcessMode;
+use moose_core::denormal::DenormalGuard;
 use moose_core::events::{EventBody, LosslessEventRef, OutputEventStatus, TransportInfo};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
@@ -52,7 +55,9 @@ use moose_core::midi::pitch_bend_to_bytes;
 use moose_core::process::ProcessStatus;
 use moose_core::rt::{RtSection, audit};
 use moose_core::ump::encode_ump_channel_voice_2;
-use moose_core::wrapper::{apply_queued_state, run_audio_block_latched};
+use moose_core::wrapper::{
+    apply_queued_state, run_audio_block_latched, run_extern_callback_latched,
+};
 use moose_params::Params;
 use std::ffi::{c_char, c_void};
 use std::mem::transmute;
@@ -168,9 +173,17 @@ pub(crate) unsafe fn flush_gui_changes<P: PluginExport>(
         if data.undo_groups.should_wake_main_thread() {
             data.host_queue.signal(HostSignal::UNDO_GROUP);
         }
-        // A rescan before draining could be overwritten by older FIFO values.
-        // Re-read only after all of those events have reached the host.
-        if data.gui_changes.is_empty() && data.gui_overflow.swap(false, Ordering::AcqRel) {
+        // A rescan before draining could be overwritten by older FIFO values,
+        // and emitting a rescan while an undo group is open/pending would tear
+        // the undo transaction; `UndoGroupQueue::drain_main_thread` flushes
+        // deferred overflow rescans inside the enclosing group bracket instead.
+        #[cfg(feature = "clap-draft")]
+        let overflow_ready = data.gui_changes.is_empty()
+            && data.undo_groups.retry_gui_change.is_empty()
+            && !data.undo_groups.has_group_activity();
+        #[cfg(not(feature = "clap-draft"))]
+        let overflow_ready = data.gui_changes.is_empty();
+        if overflow_ready && data.gui_overflow.swap(false, Ordering::AcqRel) {
             request_value_rescan(data);
         }
         true
@@ -198,27 +211,42 @@ pub(crate) unsafe extern "C" fn thread_pool_exec<P: PluginExport>(
     plugin: *const clap_plugin,
     task_index: u32,
 ) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or the live instance while `request_exec` is active.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return;
+    };
+    if data.panic_latch.is_failed() {
         return;
     }
-    // SAFETY: the host passes its live plugin instance while `request_exec`
-    // is active on the audio thread.
-    let data = unsafe { data_from_plugin::<P>(plugin) };
     // Route worker panics through the same silent latched audio boundary as
     // `clap_plugin_process` so a panicking worker records to `panic_latch`
     // without printing on a host RT thread.
-    // SAFETY: `data` is our live plugin data during `request_exec`. `raw` is null-checked, and the
-    // `PoolTask` it points to stays pinned until every worker `exec` joins.
-    let _ = run_audio_block_latched::<P, ()>(&data.panic_latch, "CLAP", || unsafe {
+    if run_extern_callback_latched::<P, ()>(&data.panic_latch, "CLAP", "thread_pool_exec", || {
+        if data.panic_latch.is_failed() {
+            return;
+        }
         let raw = data.active_pool_task.load(Ordering::Acquire);
         if raw.is_null() {
             return;
         }
-        // SAFETY: `raw` points to a stack-pinned `PoolTask` kept alive by
-        // `request_exec` on the audio thread until all worker `exec` calls join.
-        let task = &*raw.cast::<PoolTask<'_>>();
+        // Match the audio thread's FTZ/DAZ denormal flushing and
+        // `rt-paranoid` allocation/lock auditing on host RT worker threads.
+        let _denormal = DenormalGuard::new();
+        let _rt = RtSection::enter();
+        // SAFETY: `raw` is non-null (checked above) and points to a stack-pinned
+        // `PoolTask` kept alive by `request_exec` on the audio thread until all
+        // worker `exec` calls join.
+        let task = unsafe { &*raw.cast::<PoolTask<'_>>() };
         (task.f)(task_index);
-    });
+    })
+    .is_none()
+    {
+        // SAFETY: `data.host` is live for the instance's lifetime and
+        // `request_callback` is `[thread-safe]`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            data.host.on_audio_thread().as_any().request_callback();
+        }));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,21 +282,26 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
     process: *const clap_process,
 ) -> i32 {
     let mut audio_buffers_valid = false;
-    // SAFETY: the host passes its live plugin instance.
-    let latch = unsafe { &data_from_plugin::<P>(plugin).panic_latch };
+    // SAFETY: `plugin` is null or the live instance created for `P`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return CLAP_PROCESS_ERROR;
+    };
+    let latch = &data.panic_latch;
     // SAFETY: The host calls `process` with our live instance on the audio thread. `process` is
     // null-checked, and its buffers and event lists are valid for this call.
     let result = run_audio_block_latched::<P, i32>(latch, "CLAP", || unsafe {
-        if process.is_null() {
+        if process.is_null() || !data.active.load(Ordering::Acquire) {
             return CLAP_PROCESS_ERROR;
         }
 
         let proc = &*process;
-        let data = data_from_plugin::<P>(plugin);
         data.host.debug_assert_audio_thread(data.host_thread_check);
         let num_frames = proc.frames_count as usize;
 
         if num_frames == 0 {
+            if data.panic_latch.is_failed() {
+                return CLAP_PROCESS_SLEEP;
+            }
             params_flush::<P>(plugin, proc.in_events, proc.out_events);
             return CLAP_PROCESS_CONTINUE;
         }
@@ -1008,13 +1041,9 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
         // First panic: print the latched message from the main thread.
         // SAFETY: the wrapper retains the host for the instance's lifetime;
         // `request_callback` is thread-safe (CLAP host.h).
-        unsafe {
-            data_from_plugin::<P>(plugin)
-                .host
-                .on_audio_thread()
-                .as_any()
-                .request_callback();
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            data.host.on_audio_thread().as_any().request_callback();
+        }));
         CLAP_PROCESS_ERROR
     });
     // A mid-process panic is caught by `run_audio_block_latched`, which latches and returns
@@ -1046,6 +1075,9 @@ pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process) {
     unsafe {
         let proc = &*process;
         let num_frames = proc.frames_count as usize;
+        if num_frames == 0 || proc.audio_outputs.is_null() {
+            return;
+        }
         for bus_idx in 0..proc.audio_outputs_count {
             let buf = &*proc.audio_outputs.add(bus_idx as usize);
             let ch_count = buf.channel_count as usize;
@@ -1622,6 +1654,86 @@ mod thread_pool_tests {
 
             (vtable.stop_processing.unwrap())(plugin);
             (vtable.deactivate.unwrap())(plugin);
+            (vtable.destroy.unwrap())(plugin);
+        }
+    }
+
+    #[test]
+    fn thread_pool_exec_enters_denormal_guard_and_rt_section_on_workers() {
+        use clap_sys::ext::thread_pool::{CLAP_EXT_THREAD_POOL, clap_plugin_thread_pool};
+        use std::sync::atomic::AtomicBool;
+
+        static SUBNORMAL_FLUSHED: AtomicBool = AtomicBool::new(false);
+        static RAN_ON_WORKER: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn nop_host(_: *const clap_host) {}
+
+        let desc = clap_plugin_descriptor {
+            clap_version: CLAP_VERSION,
+            id: c"com.matari.test.pool_denormal".as_ptr(),
+            name: c"PoolDenormal".as_ptr(),
+            vendor: c"Matari".as_ptr(),
+            url: c"".as_ptr(),
+            manual_url: c"".as_ptr(),
+            support_url: c"".as_ptr(),
+            version: c"1.0.0".as_ptr(),
+            description: c"".as_ptr(),
+            features: [ptr::null()].as_ptr(),
+        };
+        let host = clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: ptr::null_mut(),
+            name: c"TestHost".as_ptr(),
+            vendor: c"".as_ptr(),
+            url: c"".as_ptr(),
+            version: c"".as_ptr(),
+            get_extension: None,
+            request_restart: Some(nop_host),
+            request_process: Some(nop_host),
+            request_callback: Some(nop_host),
+        };
+
+        SUBNORMAL_FLUSHED.store(false, Ordering::SeqCst);
+        RAN_ON_WORKER.store(false, Ordering::SeqCst);
+
+        // SAFETY: `desc`, `host`, `plugin`, and `task` stay alive until the worker joins.
+        unsafe {
+            let plugin = create_plugin_instance::<PoolPlugin>(&raw const desc, &raw const host);
+            assert!(!plugin.is_null());
+            let vtable = &*plugin;
+            assert!((vtable.init.unwrap())(plugin));
+            let ext = (vtable.get_extension.unwrap())(plugin, CLAP_EXT_THREAD_POOL.as_ptr())
+                .cast::<clap_plugin_thread_pool>();
+            assert!(!ext.is_null());
+            let exec_fn = (*ext).exec.unwrap();
+
+            let data = data_from_plugin::<PoolPlugin>(plugin);
+            let task_fn = |_idx: u32| {
+                RAN_ON_WORKER.store(true, Ordering::SeqCst);
+                let tiny = std::hint::black_box(f32::MIN_POSITIVE);
+                let subnormal = std::hint::black_box(tiny) * std::hint::black_box(0.5_f32);
+                SUBNORMAL_FLUSHED.store(subnormal == 0.0, Ordering::SeqCst);
+            };
+            let task = PoolTask { f: &task_fn };
+            data.active_pool_task
+                .store((&raw const task).cast_mut().cast(), Ordering::Release);
+            let clear = ClearPoolTask(&data.active_pool_task);
+
+            let plugin_addr = plugin as usize;
+            std::thread::spawn(move || {
+                // SAFETY: `plugin_addr` points to the live plugin and `task` stays pinned until join.
+                exec_fn(plugin_addr as *const clap_plugin, 0);
+            })
+            .join()
+            .expect("worker thread completed cleanly");
+
+            drop(clear);
+            assert!(RAN_ON_WORKER.load(Ordering::SeqCst));
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            assert!(
+                SUBNORMAL_FLUSHED.load(Ordering::SeqCst),
+                "thread_pool_exec must enable FTZ/DAZ denormal flushing on worker threads"
+            );
+
             (vtable.destroy.unwrap())(plugin);
         }
     }

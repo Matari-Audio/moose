@@ -16,9 +16,9 @@ use clap_sys::plugin::clap_plugin;
 use moose_core::export::PluginExport;
 use moose_core::main_thread::{HostColor, TrackInfo, TrackKind};
 use moose_core::thread::MainThread;
-use moose_core::wrapper::run_extern_callback_with;
+use moose_core::wrapper::run_extern_callback_latched;
 
-use crate::{ClapPluginData, data_from_plugin};
+use crate::{ClapPluginData, run_latched_main_callback, try_data_from_plugin};
 
 pub(crate) fn make_extension<P: PluginExport>() -> clap_plugin_track_info {
     clap_plugin_track_info {
@@ -81,16 +81,25 @@ pub(crate) unsafe fn notify<P: PluginExport>(data: &ClapPluginData<P>, main: &Ma
         *last = 0;
     }
     let info = track_info(&raw);
-    run_extern_callback_with::<P, ()>("CLAP", "track_info_changed", (), || {
+    if run_extern_callback_latched::<P, ()>(&data.panic_latch, "CLAP", "track_info", || {
         data.with_hooks(main, |hooks| hooks.track_info_changed(main, &info));
-    });
+    })
+    .is_none()
+    {
+        // SAFETY: `data` belongs to a live instance on the main thread.
+        unsafe { crate::plugin::report_latched_panic(data) };
+    }
 }
 
 unsafe extern "C" fn changed<P: PluginExport>(plugin: *const clap_plugin) {
-    // SAFETY: CLAP passes the live instance created for `P`.
-    let data = unsafe { data_from_plugin::<P>(plugin) };
-    // SAFETY: `clap_plugin_track_info.changed` is [main-thread] (track-info.h).
-    let main = unsafe { MainThread::assume() };
-    // SAFETY: live instance; the host pointer was fetched at init.
-    unsafe { notify(data, &main) };
+    // SAFETY: `plugin` is null or the live instance created for `P`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return;
+    };
+    run_latched_main_callback::<P, ()>(data, "track_info_changed", (), || {
+        // SAFETY: `clap_plugin_track_info.changed` is [main-thread] (track-info.h).
+        let main = unsafe { MainThread::assume() };
+        // SAFETY: live instance; the host pointer was fetched at init.
+        unsafe { notify(data, &main) };
+    });
 }

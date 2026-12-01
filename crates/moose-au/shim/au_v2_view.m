@@ -22,6 +22,9 @@
 @import AudioToolbox;
 #import <AudioUnit/AUCocoaUIView.h>
 
+#include <pthread.h>
+#include <stdatomic.h>
+
 #include "au_shim_types.h"
 
 // Private properties exposed by `au_v2_shim.c`:
@@ -55,12 +58,27 @@
 @property(nonatomic, assign) BOOL editorOpen;
 @end
 
-@implementation MOOSE_AU_FIXED_CONTAINER_NAME
+@implementation MOOSE_AU_FIXED_CONTAINER_NAME {
+    // Set (from any thread) once the instance is gone. Every method checks
+    // it before touching `rustCtx`, so a teardown off the main thread can
+    // cut the container loose without racing AppKit for its properties.
+    atomic_bool _detached;
+}
+
+- (BOOL)isAttached {
+    return !atomic_load_explicit(&_detached, memory_order_acquire) && self.rustCtx != NULL &&
+           self.callbacks != NULL;
+}
+
+- (void)markDetached {
+    atomic_store_explicit(&_detached, true, memory_order_release);
+}
+
 - (void)setFrameSize:(NSSize)newSize {
     // Pin to the editor's natural size. Any host call to resize
     // us (Logic embedding into its plug-in pane, Ableton's frame
     // measurement, REAPER's FX panel layout) is ignored.
-    if (self.rustCtx != NULL && self.callbacks != NULL) {
+    if ([self isAttached]) {
         uint32_t natW = 0, natH = 0;
         self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
         if (natW > 0 && natH > 0) {
@@ -75,7 +93,7 @@
 /// closed when the host closes or detaches it, reopened if it comes back.
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    if (self.rustCtx == NULL || self.callbacks == NULL) return;
+    if (![self isAttached]) return;
     if (self.window == nil && self.editorOpen) {
         self.editorOpen = NO;
         self.callbacks->gui_close(self.rustCtx);
@@ -84,20 +102,52 @@
     }
 }
 
-/// A host that releases its window without detaching the view first.
+/// Rust holds a retain on this container from `gui_open` until the
+/// instance is destroyed, and detaches it before releasing it, so by the
+/// time this runs `rustCtx` is already NULL. Kept as a guard for a container
+/// that never reached `gui_open`.
 - (void)dealloc {
-    if (self.editorOpen && self.rustCtx != NULL && self.callbacks != NULL) {
+    if (self.editorOpen && [self isAttached]) {
         self.callbacks->gui_close(self.rustCtx);
     }
 }
 @end
 
-/// Called from the AudioUnit's destroy (main thread): the instance is gone.
+/// Called from the AudioUnit's destroy, before Rust drops its retain on
+/// `view`: the instance is gone, so a host that cached the view (Logic) and
+/// re-shows it later must not call back into it. Any thread: off the main
+/// thread only the atomic flag is set, and the properties are cleared by the
+/// main-queue release. `view` may be an AU v3 Swift `NSView`, which has none
+/// of these properties.
 void moose_au_view_detach(void *view) {
-    MOOSE_AU_FIXED_CONTAINER_NAME *container = (__bridge MOOSE_AU_FIXED_CONTAINER_NAME *)view;
+    NSView *v = (__bridge NSView *)view;
+    if (![v isKindOfClass:[MOOSE_AU_FIXED_CONTAINER_NAME class]]) return;
+    MOOSE_AU_FIXED_CONTAINER_NAME *container = (MOOSE_AU_FIXED_CONTAINER_NAME *)v;
+    [container markDetached];
+    if (!pthread_main_np()) return;
     container.rustCtx = NULL;
     container.callbacks = NULL;
     container.editorOpen = NO;
+}
+
+static void moose_au_view_release_on_main(void *view) {
+    moose_au_view_detach(view);
+    CFRelease(view);
+}
+
+/// Detach `view` and drop the retain Rust took in `gui_open`. The last
+/// release of an `NSView` must happen on the main thread (Main Thread
+/// Checker), and AU v3 may tear an instance down on a background thread:
+/// there the release is queued with `dispatch_async_f`, never
+/// `dispatch_sync`, which would deadlock a main thread waiting on teardown.
+void moose_au_view_detach_and_release(void *view) {
+    if (!view) return;
+    if (pthread_main_np()) {
+        moose_au_view_release_on_main(view);
+        return;
+    }
+    moose_au_view_detach(view);
+    dispatch_async_f(dispatch_get_main_queue(), view, moose_au_view_release_on_main);
 }
 
 /// The editor resized itself (`request_resize`, main thread). AU v2: the

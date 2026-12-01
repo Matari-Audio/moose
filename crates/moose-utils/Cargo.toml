@@ -7,5 +7,9 @@ rust-version.workspace = true
 repository.workspace = true
 description = "Lightweight, dependency-free utilities shared across the moose workspace (numeric-cast helpers, slug)"
 
+[dev-dependencies]
+bolero = { workspace = true }
+proptest = { workspace = true }
+
 [lints]
 workspace = true

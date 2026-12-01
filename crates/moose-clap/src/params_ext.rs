@@ -2,11 +2,11 @@
 
 use crate::catalog_sync;
 use crate::copy_str_to_buf;
-use crate::data_from_plugin;
 use crate::events::convert_input_events;
 use crate::events::defer_param_change;
 use crate::process::flush_gui_changes;
 use crate::state_ext::request_changed_presentation;
+use crate::{run_latched_audio_callback, try_data_from_plugin};
 
 use clap_sys::events::{clap_input_events, clap_output_events};
 use clap_sys::ext::params::{
@@ -31,12 +31,13 @@ use std::ptr;
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn params_count<P: PluginExport>(plugin: *const clap_plugin) -> u32 {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return 0;
+    };
+    run_extern_callback_with::<P, u32>("CLAP", "params_count", 0, || {
         len_u32(catalog_sync::lock_exposed(&data.exposed).len())
-    }
+    })
 }
 
 pub(crate) unsafe extern "C" fn params_get_info<P: PluginExport>(
@@ -44,27 +45,21 @@ pub(crate) unsafe extern "C" fn params_get_info<P: PluginExport>(
     param_index: u32,
     out: *mut clap_param_info,
 ) -> bool {
-    // Author `parameter_presentation` can panic; firewall it so a panic
-    // cannot unwind across this `extern "C"` boundary.
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `out` is null-checked before it is
-    // written.
-    run_extern_callback_with::<P, bool>("CLAP", "params_get_info", false, || unsafe {
-        if out.is_null() {
-            return false;
-        }
-        let data = data_from_plugin::<P>(plugin);
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // Author `parameter_presentation` can panic; contain panics without
+    // short-circuiting on `panic_latch` so a `process()` panic never blinds
+    // the host to parameter metadata.
+    run_extern_callback_with::<P, bool>("CLAP", "params_get_info", false, || {
         let exposed = catalog_sync::lock_exposed(&data.exposed);
         let Some((catalog_index, info)) = exposed.info_with_index(param_index) else {
             return false;
         };
-        let out = &mut *out;
-
-        out.id = info.id;
-        // Strict-provenance non-null cookie encoding the dense catalog slot
-        // (`catalog_index + 1`). Validated with `ParamCatalog::validate_cookie`
-        // so stale cookies across a dynamic rescan degrade safely to ID lookup.
-        out.cookie = ptr::without_provenance_mut(ParamCatalog::cookie_for_index(catalog_index));
 
         // Convert flags
         let mut flags: u32 = 0;
@@ -88,27 +83,33 @@ pub(crate) unsafe extern "C" fn params_get_info<P: PluginExport>(
         }
         flags |= range_flags(&info.range);
         let presentation = data.params_arc.parameter_presentation(info.id);
-        out.flags = presented_flags(flags, presentation.as_ref());
 
-        out.min_value = info.range.min();
-        out.max_value = info.range.max();
-        out.default_value = info.default_plain;
-
-        // Name
-        out.name = [0; CLAP_NAME_SIZE];
+        let mut param_info = clap_param_info {
+            id: info.id,
+            flags: presented_flags(flags, presentation.as_ref()),
+            // Strict-provenance non-null cookie encoding the dense catalog slot
+            // (`catalog_index + 1`). Validated with `ParamCatalog::validate_cookie`
+            // so stale cookies across a dynamic rescan degrade safely to ID lookup.
+            cookie: ptr::without_provenance_mut(ParamCatalog::cookie_for_index(catalog_index)),
+            name: [0; CLAP_NAME_SIZE],
+            module: [0; CLAP_PATH_SIZE],
+            min_value: info.range.min(),
+            max_value: info.range.max(),
+            default_value: info.default_plain,
+        };
         copy_str_to_buf(
-            &mut out.name,
+            &mut param_info.name,
             presentation.as_ref().map_or(info.name, |p| p.name.as_str()),
         );
-
-        // Module path (use group if non-empty)
-        out.module = [0; CLAP_PATH_SIZE];
         copy_str_to_buf(
-            &mut out.module,
+            &mut param_info.module,
             presentation
                 .as_ref()
                 .map_or(info.group, |p| p.group.as_str()),
         );
+        // SAFETY: `out` is non-null (checked on entry) and writable per CLAP;
+        // `ptr::write` avoids forming `&mut` over uninitialized host memory.
+        unsafe { ptr::write(out, param_info) };
 
         true
     })
@@ -147,11 +148,14 @@ pub(crate) unsafe extern "C" fn params_get_value<P: PluginExport>(
     param_id: clap_id,
     out_value: *mut f64,
 ) -> bool {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires `out_value` to be a valid
-    // out-pointer.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    if out_value.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_extern_callback_with::<P, bool>("CLAP", "params_get_value", false, || {
         let idx = catalog_sync::lock_exposed(&data.exposed).index_of(param_id);
         let value = match idx {
             Some(index) => data.params_arc.get_plain_by_index(index, param_id),
@@ -159,12 +163,13 @@ pub(crate) unsafe extern "C" fn params_get_value<P: PluginExport>(
         };
         match value {
             Some(v) => {
-                *out_value = v;
+                // SAFETY: `out_value` is non-null (checked above) and writable per CLAP.
+                unsafe { ptr::write(out_value, v) };
                 true
             }
             None => false,
         }
-    }
+    })
 }
 
 pub(crate) unsafe extern "C" fn params_value_to_text<P: PluginExport>(
@@ -174,18 +179,19 @@ pub(crate) unsafe extern "C" fn params_value_to_text<P: PluginExport>(
     out_buffer: *mut c_char,
     out_buffer_capacity: u32,
 ) -> bool {
-    // Author `format_value` can panic; firewall it (false = no display text).
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `out_buffer` is checked non-null with a
-    // non-zero capacity before `copy_c_str` writes at most `out_buffer_capacity` bytes.
-    run_extern_callback_with::<P, bool>("CLAP", "value_to_text", false, || unsafe {
-        // A zero capacity makes `cap - 1` underflow and a null `out_buffer`
-        // plus non-zero capacity would still write the trailing NUL. Treat
-        // both as "host wants nothing" and return.
-        if out_buffer_capacity == 0 || out_buffer.is_null() {
-            return false;
-        }
-        let data = data_from_plugin::<P>(plugin);
+    // A zero capacity makes `cap - 1` underflow and a null `out_buffer`
+    // plus non-zero capacity would still write the trailing NUL. Treat
+    // both as "host wants nothing" and return.
+    if out_buffer_capacity == 0 || out_buffer.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // Author `format_value` can panic; contain panics without short-circuiting
+    // on `panic_latch` (false = no display text).
+    run_extern_callback_with::<P, bool>("CLAP", "params_value_to_text", false, || {
         let idx = catalog_sync::lock_exposed(&data.exposed).index_of(param_id);
         let formatted = match idx {
             Some(index) => data
@@ -195,7 +201,9 @@ pub(crate) unsafe extern "C" fn params_value_to_text<P: PluginExport>(
         };
         match formatted {
             Some(text) => {
-                let _ = copy_c_str(out_buffer, out_buffer_capacity as usize, &text);
+                // SAFETY: `out_buffer` is non-null with `out_buffer_capacity > 0`
+                // (checked above) and valid for writes of `out_buffer_capacity` bytes.
+                let _ = unsafe { copy_c_str(out_buffer, out_buffer_capacity as usize, &text) };
                 true
             }
             None => false,
@@ -209,16 +217,18 @@ pub(crate) unsafe extern "C" fn params_text_to_value<P: PluginExport>(
     param_value_text: *const c_char,
     out_value: *mut f64,
 ) -> bool {
-    // Author `parse_value` can panic; firewall it (false = "not parsed").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `param_value_text` is null-checked and
-    // NUL-terminated per CLAP, and `out_value` is a valid out-pointer.
-    run_extern_callback_with::<P, bool>("CLAP", "text_to_value", false, || unsafe {
-        if param_value_text.is_null() {
-            return false;
-        }
-        let data = data_from_plugin::<P>(plugin);
-        let Ok(text) = CStr::from_ptr(param_value_text).to_str() else {
+    if param_value_text.is_null() || out_value.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // Author `parse_value` can panic; contain panics without short-circuiting
+    // on `panic_latch` (false = "not parsed").
+    run_extern_callback_with::<P, bool>("CLAP", "params_text_to_value", false, || {
+        // SAFETY: `param_value_text` is non-null (checked above) and NUL-terminated per CLAP.
+        let Ok(text) = unsafe { CStr::from_ptr(param_value_text) }.to_str() else {
             return false;
         };
         let idx = catalog_sync::lock_exposed(&data.exposed).index_of(param_id);
@@ -228,7 +238,8 @@ pub(crate) unsafe extern "C" fn params_text_to_value<P: PluginExport>(
         };
         match parsed {
             Some(v) => {
-                *out_value = v;
+                // SAFETY: `out_value` is non-null (checked above) and writable per CLAP.
+                unsafe { ptr::write(out_value, v) };
                 true
             }
             None => false,
@@ -241,14 +252,15 @@ pub(crate) unsafe extern "C" fn params_flush<P: PluginExport>(
     in_events: *const clap_input_events,
     out_events: *const clap_output_events,
 ) {
-    // Event conversion + `set_plain` run here; firewall the whole sweep so a
-    // panic (a hostile-host event, a param edge) can't unwind across the C ABI
-    // - matching the other `clap_plugin_params` callbacks.
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `in`/`out` are null or the host's event
-    // lists for this call.
-    run_extern_callback_with::<P, ()>("CLAP", "params_flush", (), || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return;
+    };
+    // Event conversion + `set_plain` run here; `flush` may execute on the
+    // audio thread while active, so use the RT-safe latched boundary so a
+    // panic never prints on audio, never unwinds across C, and latches the
+    // instance.
+    run_latched_audio_callback::<P, ()>(data, "params_flush", (), || {
         // `flush` is never concurrent with `process` (CLAP contract), and runs
         // on the audio thread while active (including 0-frame `process` calls),
         // so entry must be strictly wait-free without parking or triggering
@@ -262,7 +274,8 @@ pub(crate) unsafe extern "C" fn params_flush<P: PluginExport>(
         // event list in time order, so skip the sort.
         // params_flush is a non-audio-thread param sweep; no state-load
         // race possible here, so the drain flag stays false.
-        convert_input_events::<P>(scr, &data.info, in_events, false, false, None);
+        // SAFETY: `in_events` is null or the host's input event list for this call.
+        unsafe { convert_input_events::<P>(scr, &data.info, in_events, false, false, None) };
         // `flush` doesn't enter `process()`, so the chunker's deferred
         // `set_plain` apply pass never runs. Apply `ParamChange` events
         // synchronously here so host-thread param sweeps (preset
@@ -309,8 +322,10 @@ pub(crate) unsafe extern "C" fn params_flush<P: PluginExport>(
             data.host_queue
                 .signal(moose_core::host_queue::HostSignal::EDITOR_WAKE);
         }
-        request_changed_presentation(data, &scr.event_list);
-        let _ = flush_gui_changes::<P>(data, out_events);
+        // SAFETY: `data` is live for this call.
+        unsafe { request_changed_presentation(data, &scr.event_list) };
+        // SAFETY: `out_events` is null or the host's output event list for this call.
+        let _ = unsafe { flush_gui_changes::<P>(data, out_events) };
     });
 }
 

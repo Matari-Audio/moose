@@ -22,12 +22,15 @@ pub use moose_core::tasks::{InitContext, TaskSpawner};
 
 /// Wrapper-facing plugin trait, generic over the audio sample type.
 ///
-/// Format wrappers (`StaticShell`, `HotShell`, CLAP / VST3 / AU) bind on
-/// `PluginLogicCore<S>`. Plugin authors implement [`Plugin`]; [`Lifecycle`]
-/// adapts any `Plugin<S>` to `PluginLogicCore<S>` and [`PluginEditor<S>`].
+/// **Internal ABI only — not part of the public semver contract.** External
+/// crates must implement [`Plugin`] (adapted automatically via [`Lifecycle`]
+/// and `moose::plugin!`), never `PluginLogicCore` directly; its methods and
+/// signatures may change without notice between releases.
 ///
-/// Hidden from docs: public only so the `moose::plugin!` expansion,
-/// `moose-loader` and tests can name it.
+/// Format wrappers (`StaticShell`, `HotShell`, CLAP / VST3 / AU) bind on
+/// `PluginLogicCore<S>`. Kept `pub` under `#[doc(hidden)]` solely so
+/// `moose::plugin!` macro expansions, `moose-loader`, and internal test
+/// fixtures can name it across crate boundaries.
 #[doc(hidden)]
 pub trait PluginLogicCore<S: Sample = f32>: 'static {
     /// The plugin's parameter struct.

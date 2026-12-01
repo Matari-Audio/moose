@@ -4,6 +4,33 @@ Notable changes per release.
 
 ## Unreleased
 
+
+## 7.1.0 (2026-12-01)
+
+<!-- KURV changelog categories: feat: | fix: | improvement: | optimization: -->
+- feat: TODO
+
+- **v7.1.0 Hardening, Unified Multi-Arch SIMD & All-Atomic Core (`docs/specs/v7-hardening-and-consolidation.md`).**
+  - **`moose-vst3`:** Fixed `getParamValueByString` UTF-16 OOB read (`256 -> 128`), enforced active-state `Host::contract` checks on `setupProcessing`/`setBusArrangements`, replaced all 9 blocking `audio.enter()` calls with a single per-block `try_enter()` guard + O(1) output param emission, added teardown-safe `com_teardown` + `ComLatch` + RAII `ProcessingGuard`, deleted global `INSTANCES` mutex (`Weak<Host>` + `Weak<HostWakes>`), fixed nested `group_depth`, dynamic FNV-1a-31 `LiveUnitTree`, 5.0/7.0 speaker arrangements, Retina `context_menu` scaling, `kNeedSystemTime`, `IPrefetchableSupport`, and suspended flush handling.
+  - **`moose-au`:** Bounded render by allocated `outputBufferSize`/channels, enforced `kAudioUnitErr_Initialized` + `inSize`/null checks across `MaximumFramesPerSlice`/`StreamFormat`/`SampleRate`, fixed view UAF via main-thread-safe `RetainedView` (`CFRetain`/`isKindOfClass:`), replaced off-thread reset race with flag-drained reset preserving post-reset downbeat MIDI/automation, added lock-free MPSC MIDI ring with `_Alignas(64)` separation, `_Alignas(AudioBufferList)` + `notifyDepth <= 8` stack safety, lazy 260 KiB SysEx buffers, `SupportsMPE`, deterministic hashed clumps, `RenderContextObserver` (`os_workgroup_t`), `auval` spec parity, and a Linux ASan+UBSan+TSan hostile C-shim suite.
+  - **`moose-clap` & `moose-aax`:** Firewalled all `extern "C"` boundaries with `run_extern_callback_latched` while keeping `state_save` and read-only metadata accessible when latched, fixed CLAP `deactivate` stranded-state drain, wired `clap.gain-adjustment-metering` + named undo labels + `DenormalGuard`/`RtSection` on CLAP pool workers, wired AAX live `ParameterPresentation`, `RenderCatalog`, O(1) `by_id`, and `AtomicU64` `ui_thread`, and documented all `clap-draft` `unsafe` blocks.
+  - **Unified Multi-Arch `moose-simd` & SoA `moose-dsp`:** Removed `wide`/`safe_arch` dependencies; added zero-dep runtime CPU-tier dispatch (`Baseline` SSE2, `Sse42`, `Avx2`+FMA, `Avx512` with Skylake-X `0x55` guard, and 4×-unrolled Apple Silicon NEON FMA), `exp`/`ln`/`sin_cos`/`rsqrt`/`softplus`/`clamp_finite`/stereo transpose, fixed `tanh` NaN/cancellation & vectorized `abs_max`, opt-in `portable-simd` feature, re-exported `moose::simd`, and added `#![forbid(unsafe_code)]` bit-exact SoA `BiquadBank`/`SvfBank`/`OnePoleBank`/`FollowerBank`.
+  - **All-Atomic Core, Non-Destructive Params & Reactive `moose-morf`:** Added SPSC `AudioTap` + `TelemetrySlot<T>`, monotonic `u64` load IDs (eliminating `StateLoadQueue` ABA), off-audio CAS `rollback_failed`, `ParamBatch`/`ParamBatchQueue` + overlay, lock-free `GestureMailbox`, lazy 24 B `Delta` `UndoLog`, `ProcessContext::reborrow()` (restoring `clap.thread-pool` for `StaticShell`/`HotShell`), `RtWorkerPool` + `RtSection::enter_worker`, zero-byte SysEx pools for non-MIDI plugins, non-destructive `SlotEdit::{move_to_group, reorder, resize_range_in_place}`, packed `AtomicU64` `ValueListParam`, zero-alloc `EpochSlot` + padded `EditEpoch`, heap-safe `HotShell` (`new_arc`/`init_boxed` + `ErasedDspState`), mandatory 6-signal `HostSink`, O(1) reactive `moose-morf` `Bridge` + zero-retention `close()` + `MorfEditor::new_lazy`, decoupled `png`/`keyboard-types` from default `moose-core`, MSRV 1.92 CI verification, and dev-only `bolero` + `proptest` property suites.
+- **Fixes found by the property/fuzz suites (`tests/property_merit.rs`).**
+  - `GestureMailbox` keeps edit groups balanced when its edge ring is full.
+    A dropped group `Begin` now also drops its `End`, and an `End` the ring
+    cannot take arrives on a later drain. Before, the host could see an
+    `End` without a `Begin`, or a group that was never closed.
+  - `ParamRange::Logarithmic::denormalize` returns exactly `min` at `0.0`
+    and `max` at `1.0`. Before, `exp(ln min)` could be one ulp above `min`.
+  - OAST v2 state without its `#[persist]` block is now `Corrupt`. Before,
+    a truncated v2 blob loaded with empty persist state. Every v2 writer
+    emits the block, so valid files are not affected.
+  - `moose-test` peak assertions propagate NaN. Before, a plugin that
+    output NaN passed `assert_silence`.
+  - `math::log2_block` (f32) is documented as 3 ULP, not 2. An exhaustive
+    scan of every positive normal f32 on every tier peaks at 3 ULP.
+
 - **`cargo-moose`: x86_64 release builds default to `x86-64-v2`, not `v3`.**
   AVX2/FMA/BMI2 codegen faulted with `STATUS_ILLEGAL_INSTRUCTION` while DAWs
   scanned plugins on pre-Haswell CPUs (Sandy/Ivy Bridge, Westmere Xeons).

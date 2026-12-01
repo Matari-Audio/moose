@@ -380,7 +380,10 @@ pub fn parse_state(data: &[u8], expected_plugin_id: u64) -> StateParse {
             }
             _ => return StateParse::Corrupt,
         }
-    } else if version == STATE_VERSION_V2 && offset != data.len() {
+    } else if version == STATE_VERSION_V2 {
+        // Every v2 writer emits the persist block, so a v2 blob without it
+        // (or with a partial length) is truncated: failing beats silently
+        // loading empty `#[persist]` state.
         return StateParse::Corrupt;
     } else {
         Vec::new()

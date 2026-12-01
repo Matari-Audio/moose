@@ -12,10 +12,10 @@ use vst3::Steinberg::*;
 use vst3::com_scrape_types::Unknown;
 use vst3::{Class, ComPtr, ComRef, ComWrapper};
 
+use super::Registration;
 use super::component::{Component, Host};
-use super::{Registration, build_units};
 use crate::backend::{
-    ParamDescriptor, ParamPresentation, PluginDescriptor, ProcessArgs, Vst3Backend,
+    ParamDescriptor, ParamPresentation, PluginDescriptor, ProcessArgs, Vst3Backend, Vst3Block,
     Vst3FactoryBackend, Vst3LearnSource, Vst3NativeEvent, Vst3TrackInfo, WakerFn,
 };
 
@@ -66,13 +66,10 @@ fn registration_with(
     bus: BusFn,
     params: Vec<ParamDescriptor>,
 ) -> &'static Registration {
-    let (units, param_unit) = build_units(&params);
     Box::leak(Box::new(Registration {
         desc,
         factory: Box::new(Factory { make, bus }),
         params,
-        units,
-        param_unit,
     }))
 }
 
@@ -96,12 +93,31 @@ fn raw_component(reg: &'static Registration) -> *mut IComponent {
     raw_component_id(reg).0
 }
 
-/// [`raw_component`] plus its host instance id.
-fn raw_component_id(reg: &'static Registration) -> (*mut IComponent, usize) {
+/// A copyable handle to an instance, as editor code holds it.
+type Ctx = &'static std::sync::Weak<Host>;
+
+/// Leak a `Weak<Host>` (the allocation header, never the `Host`) into a [`Ctx`].
+fn leak(host: std::sync::Weak<Host>) -> Ctx {
+    Box::leak(Box::new(host))
+}
+
+/// The [`Ctx`] of a component.
+fn ctx_of(com: &Component) -> Ctx {
+    leak(std::sync::Arc::downgrade(&com.host))
+}
+
+/// Identity of a [`Ctx`], for statics.
+#[cfg(target_os = "linux")]
+fn ctx_key(ctx: Ctx) -> usize {
+    std::sync::Weak::as_ptr(ctx) as usize
+}
+
+/// [`raw_component`] plus its host handle.
+fn raw_component_id(reg: &'static Registration) -> (*mut IComponent, Ctx) {
     let com = component(reg);
     (
         com.to_com_ptr::<IComponent>().unwrap().into_raw(),
-        com.host.id,
+        ctx_of(&com),
     )
 }
 fn create_view(com: *mut IComponent) -> *mut IPlugView {
@@ -550,7 +566,7 @@ mod editor_lifetime {
     fn alive() -> bool {
         CONTEXT_ALIVE.load(SeqCst)
     }
-    static HOST: AtomicUsize = AtomicUsize::new(0);
+    static HOST: std::sync::Mutex<Option<Ctx>> = std::sync::Mutex::new(None);
 
     /// The one live instance's backend.
     struct B;
@@ -586,16 +602,18 @@ mod editor_lifetime {
             require(alive());
             (1180, 760)
         }
-        unsafe fn bind_host_queue(&self, id: usize, host: Option<*const Host>) {
-            if host.is_some() {
-                HOST.store(id, SeqCst);
-            }
+        fn bind_host(
+            &self,
+            host: std::sync::Weak<Host>,
+            _: std::sync::Weak<super::super::HostWakes>,
+        ) {
+            *HOST.lock().unwrap() = Some(leak(host));
         }
     }
 
-    /// The live instance's host id.
-    fn ctx() -> usize {
-        HOST.load(SeqCst)
+    /// The live instance's host handle.
+    fn ctx() -> Ctx {
+        HOST.lock().unwrap().expect("bound")
     }
 
     fn view_call<R>(view: *mut IPlugView, f: impl FnOnce(&ComRef<'_, IPlugView>) -> R) -> R {
@@ -634,11 +652,7 @@ mod editor_lifetime {
             assert_eq!(release(com), 0);
             assert!(alive() && DESTROYS.load(SeqCst) == iteration);
             assert_eq!(release(first), 0);
-            assert!(
-                super::super::pin(ctx())
-                    .unwrap()
-                    .is_current_view(current as usize)
-            );
+            assert!(ctx().upgrade().unwrap().is_current_view(current as usize));
             assert_eq!(attach(current), kResultOk);
             assert_eq!(remove(current), kResultOk);
             assert_eq!(attach(current), kResultOk);
@@ -692,7 +706,7 @@ mod editor_lifetime {
         #[cfg(target_os = "macos")]
         {
             assert_eq!(frames[0].0.resizes.load(SeqCst), 0);
-            assert_eq!(super::super::pin(ctx()).unwrap().edit_counts().0, 1);
+            assert_eq!(ctx().upgrade().unwrap().edit_counts().0, 1);
         }
         assert!(set_frame(view, fp(1)) == kResultOk && refs(fp(0)) == base && refs(fp(1)) > base);
         assert!(set_frame(view, std::ptr::null_mut()) == kResultOk && refs(fp(1)) == base);
@@ -822,18 +836,23 @@ fn parameter_units() {
     // `info`/`child`/`parent` locals, which outlive each call.
     unsafe {
         assert_eq!(com.getUnitCount(), 197); // root + 98 parents/children
+        // `getUnitInfo` takes an index; units are found by id.
+        let units: std::collections::HashMap<i32, UnitInfo> = (0..com.getUnitCount())
+            .map(|index| {
+                let mut unit = zero_unit();
+                assert_eq!(com.getUnitInfo(index, &raw mut unit), kResultOk);
+                (unit.id, unit)
+            })
+            .collect();
+        assert_eq!(units.len(), 197, "unit ids are unique");
         for index in [0, 4095, 4096, 5000] {
             let mut info = zero_info();
             assert_eq!(com.getParameterInfo(index, &raw mut info), kResultOk);
             assert_eq!(info.id, ids[index as usize]);
             assert_eq!(info.stepCount, 63);
             assert_ne!(info.unitId, 0);
-            let (mut child, mut parent) = (zero_unit(), zero_unit());
-            assert_eq!(com.getUnitInfo(info.unitId, &raw mut child), kResultOk);
-            assert_eq!(
-                com.getUnitInfo(child.parentUnitId, &raw mut parent),
-                kResultOk
-            );
+            let child = &units[&info.unitId];
+            let parent = &units[&child.parentUnitId];
             assert_eq!(parent.parentUnitId, 0);
             assert_eq!(child.programListId, -1);
         }
@@ -885,12 +904,19 @@ mod output_silence {
     struct B;
 
     impl Vst3Backend for B {
-        unsafe fn process_f32(&self, args: &mut ProcessArgs<'_>) -> bool {
+        fn audio_block(&self, _: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {
+            block(&mut B);
+            true
+        }
+    }
+
+    impl Vst3Block for B {
+        unsafe fn process_f32(&mut self, args: &mut ProcessArgs<'_>) -> bool {
             // SAFETY: `process_f32`'s contract (valid channel pointers for `num_frames`) is
             // `synthesize`'s.
             unsafe { synthesize::<f32>(args) }
         }
-        unsafe fn process_f64(&self, args: &mut ProcessArgs<'_>) -> bool {
+        unsafe fn process_f64(&mut self, args: &mut ProcessArgs<'_>) -> bool {
             // SAFETY: `process_f64`'s contract (valid channel pointers for `num_frames`) is
             // `synthesize`'s.
             unsafe { synthesize::<f64>(args) }
@@ -914,6 +940,17 @@ mod output_silence {
         if unsafe { com.setupProcessing(&raw mut setup) } != kResultOk {
             return false;
         }
+        // SAFETY: `com` is a live interface owned by this test.
+        if unsafe { com.setActive(1) } != kResultOk {
+            return false;
+        }
+        let rendered = render_block::<S>(com, sample_size);
+        // SAFETY: `com` is a live interface owned by this test.
+        unsafe { com.setActive(0) };
+        rendered
+    }
+
+    fn render_block<S: Sample>(com: &Component, sample_size: i32) -> bool {
         let mut samples = [[S::ZERO; 16]; 2];
         let [a, b] = &mut samples;
         let mut channels = [a.as_mut_ptr(), b.as_mut_ptr()];
@@ -984,10 +1021,17 @@ mod output_events {
     struct B;
 
     impl Vst3Backend for B {
-        fn output_param_count(&self) -> u32 {
-            1
+        fn audio_block(&self, _: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {
+            block(&mut B);
+            true
         }
-        fn next_output_event(&self, event: &mut Vst3NativeEvent) -> u32 {
+    }
+
+    impl Vst3Block for B {
+        fn for_each_output_param(&mut self, f: &mut dyn FnMut(u32, i32, f64) -> bool) {
+            f(0, 0, 0.0);
+        }
+        fn next_output_event(&mut self, event: &mut Vst3NativeEvent) -> u32 {
             if NEXT.fetch_add(1, SeqCst) == 0 {
                 event.kind = Event_::EventTypes_::kNoteOnEvent as u32;
                 1
@@ -995,7 +1039,7 @@ mod output_events {
                 0
             }
         }
-        fn finish_output_events(&self, result: u32) {
+        fn finish_output_events(&mut self, result: u32) {
             RESULT.store(result, SeqCst);
         }
     }
@@ -1032,6 +1076,8 @@ mod output_events {
         let mut data: ProcessData = unsafe { std::mem::zeroed() };
         data.numSamples = 1;
         data.outputEvents = events.as_com_ref::<IEventList>().unwrap().as_ptr();
+        // SAFETY: `com` is a live interface owned by this test.
+        assert_eq!(unsafe { com.setActive(1) }, kResultOk);
         // SAFETY: `com` is a live interface owned by this test; every pointer argument is a local
         // or a test-owned object that outlives the call (or null, which `process` must reject or
         // accept).
@@ -1101,13 +1147,13 @@ mod threads {
     use std::thread::ThreadId;
 
     use super::super::component::{DRAIN_EDITS, EditOp, TRANSITION_EDITS};
-    use super::super::{begin_edit, end_edit, perform_edit, pin, request_resize};
+    use super::super::{begin_edit, end_edit, perform_edit, request_resize};
     use super::*;
 
     pub(super) struct State {
         ui: ThreadId,
         calls: Mutex<String>,
-        ctx: AtomicUsize,
+        ctx: std::sync::OnceLock<Ctx>,
         flood: AtomicBool,
         burst: AtomicI32,
         worker_on_begin: AtomicBool,
@@ -1185,7 +1231,7 @@ mod threads {
                 'b'
             });
             if self.st.worker_on_begin.swap(false, SeqCst) {
-                let ctx = self.st.ctx.load(SeqCst);
+                let ctx = *self.st.ctx.get().unwrap();
                 off_ui(move || end_edit(ctx, 7));
             }
             kResultOk
@@ -1211,7 +1257,7 @@ mod threads {
                 if burst > 0 {
                     self.st.burst.fetch_sub(1, SeqCst);
                 }
-                let ctx = self.st.ctx.load(SeqCst);
+                let ctx = *self.st.ctx.get().unwrap();
                 off_ui(move || perform_edit(ctx, 7, 0.5));
             }
             kResultOk
@@ -1238,15 +1284,19 @@ mod threads {
     static TEARDOWN_STAGE: AtomicI32 = AtomicI32::new(0);
     static BAD: AtomicBool = AtomicBool::new(false);
 
-    /// Records its host id, as `Vst3Instance` does from `bind_host_queue`.
+    /// Records its host, as `Vst3Instance` does from `bind_host`.
     #[derive(Default)]
     struct B {
-        host: AtomicUsize,
+        host: std::sync::OnceLock<Ctx>,
     }
 
     impl Drop for B {
         fn drop(&mut self) {
-            if self.host.load(SeqCst) == WATCH.load(SeqCst) {
+            if self
+                .host
+                .get()
+                .is_some_and(|&h| ctx_key(h) == WATCH.load(SeqCst))
+            {
                 DESTROYED.store(true, SeqCst);
             }
         }
@@ -1257,7 +1307,7 @@ mod threads {
             true
         }
         fn gui_set_size(&self, _: u32, _: u32) {
-            let ctx = self.host.load(SeqCst);
+            let ctx = *self.host.get().unwrap();
             if WORKER_ON_RESIZE.load(SeqCst) {
                 off_ui(move || end_edit(ctx, 7));
             } else {
@@ -1265,10 +1315,12 @@ mod threads {
                 end_edit(ctx, 8);
             }
         }
-        unsafe fn bind_host_queue(&self, id: usize, host: Option<*const Host>) {
-            if host.is_some() {
-                self.host.store(id, SeqCst);
-            }
+        fn bind_host(
+            &self,
+            host: std::sync::Weak<Host>,
+            _: std::sync::Weak<super::super::HostWakes>,
+        ) {
+            let _ = self.host.set(leak(host));
         }
     }
 
@@ -1291,7 +1343,7 @@ mod threads {
         let st = Arc::new(State {
             ui: std::thread::current().id(),
             calls: Mutex::new(String::new()),
-            ctx: AtomicUsize::new(0),
+            ctx: std::sync::OnceLock::new(),
             flood: AtomicBool::new(false),
             burst: AtomicI32::new(0),
             worker_on_begin: AtomicBool::new(false),
@@ -1308,8 +1360,8 @@ mod threads {
 
         let com = component(reg);
         let c: &Component = &com;
-        let ctx = com.host.id;
-        st.ctx.store(ctx, SeqCst);
+        let ctx = ctx_of(&com);
+        let _ = st.ctx.set(ctx);
         let ctx_u = ctx;
         // SAFETY: `c` is a live `IEditController` owned by this test, and callers pass a live
         // `IComponentHandler` pointer (or null) that remains valid for the call.
@@ -1510,8 +1562,8 @@ mod threads {
         {
             DESTROYED.store(false, SeqCst);
             let (other, other_ctx) = raw_component_id(reg);
-            let other_host = pin(other_ctx).unwrap();
-            WATCH.store(other_ctx, SeqCst);
+            let other_host = other_ctx.upgrade().unwrap();
+            WATCH.store(ctx_key(other_ctx), SeqCst);
             // SAFETY: `other` is a live COM object owned by this test and outlives the borrow;
             // `from_raw` maps null to `None`.
             let controller = unsafe { ComRef::from_raw(other) }
@@ -1534,7 +1586,7 @@ mod threads {
             let worker = {
                 let step = step.clone();
                 std::thread::spawn(move || {
-                    let host = pin(other_ctx).unwrap();
+                    let host = other_ctx.upgrade().unwrap();
                     host.submit(EditOp::Perform(7, 0.5));
                     step.store(1, SeqCst);
                     while step.load(SeqCst) != 2 {
@@ -1611,7 +1663,7 @@ mod threads {
             TEARDOWN_STAGE.store(0, SeqCst);
             let slow = handler(&st, Kind::Slow);
             let (other, other_ctx) = raw_component_id(reg);
-            WATCH.store(other_ctx, SeqCst);
+            WATCH.store(ctx_key(other_ctx), SeqCst);
             // SAFETY: `other` is a live COM object owned by this test and outlives the borrow;
             // `from_raw` maps null to `None`.
             let controller = unsafe { ComRef::from_raw(other) }
@@ -1645,7 +1697,7 @@ mod threads {
             DESTROYED.store(false, SeqCst);
             let dropper = handler(&st, Kind::Drop);
             let (victim, victim_ctx) = raw_component_id(reg);
-            WATCH.store(victim_ctx, SeqCst);
+            WATCH.store(ctx_key(victim_ctx), SeqCst);
             dropper.victim.store(victim as usize, SeqCst);
             // SAFETY: `victim` is a live COM object owned by this test and outlives the borrow;
             // `from_raw` maps null to `None`.
@@ -1669,7 +1721,7 @@ mod threads {
         let st = Arc::new(State {
             ui: std::thread::current().id(),
             calls: Mutex::new(String::new()),
-            ctx: AtomicUsize::new(0),
+            ctx: std::sync::OnceLock::new(),
             flood: AtomicBool::new(false),
             burst: AtomicI32::new(0),
             worker_on_begin: AtomicBool::new(false),
@@ -1686,7 +1738,7 @@ mod threads {
         // or a test-owned object that outlives the call (or null, which `setComponentHandler` must
         // reject or accept).
         assert_eq!(unsafe { com.setComponentHandler(hp(&handler)) }, kResultOk);
-        let ctx = com.host.id;
+        let ctx = ctx_of(&com);
         off_ui(move || crate::com::mark_restart(ctx, 4));
         assert_eq!(st.calls(), "");
         frame.pump();
@@ -1858,14 +1910,10 @@ mod host_features {
             }
         }
 
-        let params = Vec::new();
-        let (units, param_unit) = build_units(&params);
         let reg: &'static Registration = Box::leak(Box::new(Registration {
             desc: descriptor(),
             factory: Box::new(NamedFactory),
-            params,
-            units,
-            param_unit,
+            params: Vec::new(),
         }));
 
         let factory = super::super::factory::new_test_factory(reg);
@@ -1985,6 +2033,7 @@ mod host_features {
                 name: "Slot 2".into(),
                 hidden: true,
                 unavailable: true,
+                ..ParamPresentation::default()
             })
         }
         fn param_presentation_revision(&self) -> u64 {
@@ -2354,7 +2403,7 @@ mod host_features {
         let reg = registration::<Fake>(descriptor(), Vec::new());
         let com = component(reg);
         let recorder = attach(&com);
-        let ctx = com.host.id;
+        let ctx = ctx_of(&com);
         crate::com::group_edit(ctx, EditGroup::Begin);
         for id in [1, 2] {
             crate::com::begin_edit(ctx, id);
@@ -2384,7 +2433,7 @@ mod host_features {
         let reg = registration::<Fake>(descriptor(), Vec::new());
         let com = component(reg);
         let old = attach(&com);
-        let ctx = com.host.id;
+        let ctx = ctx_of(&com);
         crate::com::group_edit(ctx, EditGroup::Begin);
         crate::com::begin_edit(ctx, 1);
         let new = attach(&com);
@@ -2410,6 +2459,29 @@ mod host_features {
         let last = attach(&com);
         crate::com::begin_edit(ctx, 2);
         assert_eq!(last.take(), ["begin 2"]);
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nested_group_edits_reach_the_host_once() {
+        use EditGroup::{Begin, End};
+        let com = component(registration::<Fake>(descriptor(), Vec::new()));
+        let old = attach(&com);
+        let ctx = ctx_of(&com);
+        // A stray extra `End` is ignored, not sent.
+        for edge in [Begin, Begin, End, End, End] {
+            crate::com::group_edit(ctx, edge);
+        }
+        assert_eq!(old.take(), ["group", "group end"]);
+
+        // A handler swap mid-nesting closes once and reopens once.
+        crate::com::group_edit(ctx, Begin);
+        crate::com::group_edit(ctx, Begin);
+        let new = attach(&com);
+        crate::com::group_edit(ctx, End);
+        assert_eq!(new.take(), ["group"], "inner End stays inside the group");
+        crate::com::group_edit(ctx, End);
+        assert_eq!(old.take(), ["group", "group end"]);
+        assert_eq!(new.take(), ["group end"]);
     }
 }
 
@@ -3095,22 +3167,10 @@ mod input_merge {
         fn prepare(&self, rate: f64, frames: u32, mode: i32) -> bool {
             self.0.prepare(rate, frames, mode)
         }
-        fn begin_input_events(&self, frames: u32) {
-            self.0.begin_input_events(frames);
-        }
-        fn push_input_event(&self, event: &Vst3NativeEvent, data: Option<&[u8]>) -> u32 {
-            self.0.push_input_event(event, data)
-        }
-        fn push_param_change(
-            &self,
-            id: u32,
-            offset: i32,
-            plain: f64,
-            from_offset: i32,
-            from_plain: f64,
-        ) -> bool {
+        fn audio_block(&self, frames: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {
             self.0
-                .push_param_change(id, offset, plain, from_offset, from_plain)
+                .audio_block_impl(frames, |inner| block(&mut SnapshotBlock(inner)))
+                .is_some()
         }
         fn param_get_value(&self, id: u32) -> f64 {
             self.0.param_get_value(id)
@@ -3121,9 +3181,28 @@ mod input_merge {
         fn param_denormalize(&self, id: u32, normalized: f64) -> f64 {
             self.0.param_denormalize(id, normalized)
         }
-        unsafe fn process_f32(&self, args: &mut ProcessArgs<'_>) -> bool {
-            let audio = self.0.audio.enter();
-            let list = &audio.event_list;
+    }
+
+    /// The instance's block, recording the ingested list before rendering.
+    struct SnapshotBlock<'b, 'a>(&'b mut crate::process::InstanceBlock<'a, Probe>);
+
+    impl Vst3Block for SnapshotBlock<'_, '_> {
+        fn push_input_event(&mut self, event: &Vst3NativeEvent, data: Option<&[u8]>) -> u32 {
+            self.0.push_input_event(event, data)
+        }
+        fn push_param_change(
+            &mut self,
+            id: u32,
+            offset: i32,
+            plain: f64,
+            from_offset: i32,
+            from_plain: f64,
+        ) -> bool {
+            self.0
+                .push_param_change(id, offset, plain, from_offset, from_plain)
+        }
+        unsafe fn process_f32(&mut self, args: &mut ProcessArgs<'_>) -> bool {
+            let list = &self.0.audio.event_list;
             SNAPSHOT.with(|s| {
                 let mut s = s.borrow_mut();
                 s.sorted = list.is_sorted_by_offset();
@@ -3143,7 +3222,6 @@ mod input_merge {
                     });
                 }
             });
-            drop(audio);
             // SAFETY: Forwards `process_f32`'s caller contract unchanged.
             unsafe { self.0.process_f32(args) }
         }
@@ -3462,12 +3540,14 @@ mod input_merge {
 #[test]
 fn host_queue_wake_during_com_teardown_never_deadlocks_or_destroys_off_thread() {
     use moose_core::host_queue::{HostQueue, HostSignal};
-    use std::sync::atomic::{AtomicPtr, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
+
+    use super::HostWakes;
 
     struct QueueBackend {
         queue: Arc<HostQueue>,
-        target: Arc<AtomicPtr<Host>>,
+        target: Arc<OnceLock<Weak<HostWakes>>>,
     }
 
     static ACTIVE_QUEUE: Mutex<Option<Arc<HostQueue>>> = Mutex::new(None);
@@ -3476,20 +3556,17 @@ fn host_queue_wake_during_com_teardown_never_deadlocks_or_destroys_off_thread() 
     static WAKE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     fn make() -> Box<dyn Vst3Backend> {
-        let target = Arc::new(AtomicPtr::<Host>::new(std::ptr::null_mut()));
+        let target = Arc::new(OnceLock::<Weak<HostWakes>>::new());
         let target_wake = Arc::clone(&target);
         let queue = Arc::new(HostQueue::new(move || {
-            let host = target_wake.load(Ordering::Acquire);
-            if !host.is_null() {
+            if let Some(wakes) = target_wake.get().and_then(Weak::upgrade) {
                 let first = WAKE_COUNT.fetch_add(1, Ordering::AcqRel) == 0;
                 if first && let Some(barrier) = WAKE_ENTERED.lock().unwrap().clone() {
                     barrier.wait();
                     // Hold the wake open briefly while the main thread drops `Host`.
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                // SAFETY: `bind_host_queue(0, None)` closes the queue before
-                // `Host::drop` frees `host`.
-                unsafe { crate::com::wake_host_queue(host) };
+                wakes.wake_ui();
             }
         }));
         *ACTIVE_QUEUE.lock().unwrap() = Some(Arc::clone(&queue));
@@ -3497,14 +3574,11 @@ fn host_queue_wake_during_com_teardown_never_deadlocks_or_destroys_off_thread() 
     }
 
     impl Vst3Backend for QueueBackend {
-        unsafe fn bind_host_queue(&self, _: usize, host: Option<*const Host>) {
-            self.target.store(
-                host.unwrap_or(std::ptr::null()).cast_mut(),
-                Ordering::Release,
-            );
-            if host.is_none() {
-                self.queue.close();
-            }
+        fn bind_host(&self, _: Weak<Host>, wakes: Weak<HostWakes>) {
+            let _ = self.target.set(wakes);
+        }
+        fn close_host_queue(&self) {
+            self.queue.close();
         }
     }
 
@@ -3608,16 +3682,16 @@ fn construction_time_mark_dirty_delivers_on_set_component_handler() {
 
     #[derive(Default)]
     struct DrainMarkingDirty {
-        host: AtomicUsize,
+        host: std::sync::OnceLock<std::sync::Weak<Host>>,
     }
 
     impl Vst3Backend for DrainMarkingDirty {
-        unsafe fn bind_host_queue(&self, id: usize, _: Option<*const Host>) {
-            self.host.store(id, Ordering::Release);
+        fn bind_host(&self, host: std::sync::Weak<Host>, _: std::sync::Weak<super::HostWakes>) {
+            let _ = self.host.set(host);
         }
         fn drain_host_queue(&self) {
             if !EMITTED.swap(true, Ordering::AcqRel) {
-                crate::com::mark_dirty(self.host.load(Ordering::Acquire));
+                crate::com::mark_dirty(self.host.get().unwrap());
             }
         }
     }
@@ -4860,9 +4934,15 @@ mod deferred_scale_resize {
             self.0.gui_set_content_scale_impl(scale);
             drop(busy);
         }
-        unsafe fn bind_host_queue(&self, id: usize, host: Option<*const Host>) {
-            // SAFETY: Forwards the caller's `bind_host_queue` contract unchanged.
-            unsafe { self.0.bind_host_queue(id, host) };
+        fn bind_host(
+            &self,
+            host: std::sync::Weak<Host>,
+            wakes: std::sync::Weak<super::super::HostWakes>,
+        ) {
+            self.0.bind_host(host, wakes);
+        }
+        fn close_host_queue(&self) {
+            self.0.close_host_queue();
         }
     }
 
@@ -4915,3 +4995,6 @@ mod deferred_scale_resize {
         assert_eq!(unsafe { view.setFrame(std::ptr::null_mut()) }, kResultOk);
     }
 }
+
+#[path = "hostile_tests.rs"]
+mod hostile;

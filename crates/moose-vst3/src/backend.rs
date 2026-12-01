@@ -72,9 +72,11 @@ pub(crate) struct ParamDescriptor {
 }
 
 /// Runtime presentation override returned by [`Vst3Backend::param_presentation`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ParamPresentation {
     pub name: String,
+    /// Live `/`-separated group path; `None` keeps the registered group.
+    pub group: Option<String>,
     pub hidden: bool,
     pub unavailable: bool,
 }
@@ -154,6 +156,59 @@ pub(crate) struct ProcessArgs<'a> {
     pub process_mode: i32,
 }
 
+/// One audio block's exclusive handle (see [`Vst3Backend::audio_block`]).
+/// RT-safe: zero allocations. Defaults are no-ops for test backends.
+pub(crate) trait Vst3Block {
+    fn push_input_event(&mut self, _event: &Vst3NativeEvent, _data: Option<&[u8]>) -> u32 {
+        0
+    }
+
+    fn push_param_change(
+        &mut self,
+        _id: u32,
+        _sample_offset: i32,
+        _plain: f64,
+        _from_offset: i32,
+        _from_plain: f64,
+    ) -> bool {
+        true
+    }
+
+    /// Render one 32-bit float block.
+    ///
+    /// # Safety
+    /// Every non-null channel pointer in `args.inputs` / `args.outputs` must be
+    /// valid for `args.num_frames` `f32` samples.
+    unsafe fn process_f32(&mut self, _args: &mut ProcessArgs<'_>) -> bool {
+        true
+    }
+
+    /// Render one 64-bit float block.
+    ///
+    /// # Safety
+    /// Every non-null channel pointer in `args.inputs` / `args.outputs` must be
+    /// valid for `args.num_frames` `f64` samples.
+    unsafe fn process_f64(&mut self, _args: &mut ProcessArgs<'_>) -> bool {
+        true
+    }
+
+    fn begin_output_events(&mut self) {}
+
+    fn next_output_event(&mut self, _out: &mut Vst3NativeEvent) -> u32 {
+        0
+    }
+
+    fn commit_output_event(&mut self) {}
+
+    fn finish_output_events(&mut self, _status: u32) {}
+
+    /// Visit the block's output parameter points `(id, offset, value)` in
+    /// one pass; stop early when `f` returns `false`.
+    fn for_each_output_param(&mut self, _f: &mut dyn FnMut(u32, i32, f64) -> bool) {}
+}
+
+impl Vst3Block for () {}
+
 /// UI-thread wakeup callback bound for `PersistChangeSignal` / `CatalogSignal`.
 pub(crate) type WakerFn = Box<dyn Fn() + Send + Sync>;
 
@@ -213,57 +268,13 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
 
     // --- Audio & Events (RT-safe: zero allocations) ---
 
-    fn begin_input_events(&self, _num_frames: u32) {}
-
-    fn push_input_event(&self, _event: &Vst3NativeEvent, _data: Option<&[u8]>) -> u32 {
-        0
-    }
-
-    fn push_param_change(
-        &self,
-        _id: u32,
-        _sample_offset: i32,
-        _plain: f64,
-        _from_offset: i32,
-        _from_plain: f64,
-    ) -> bool {
+    /// Run one audio block: `block` gets one exclusive handle for the
+    /// block's ingest, render and emit steps, taken with a single wait-free
+    /// `try_enter`. Returns `false` without calling `block` when another
+    /// thread holds the audio state; the caller then skips the whole block.
+    fn audio_block(&self, _num_frames: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {
+        block(&mut ());
         true
-    }
-
-    /// Render one 32-bit float block.
-    ///
-    /// # Safety
-    /// Every non-null channel pointer in `args.inputs` / `args.outputs` must be
-    /// valid for `args.num_frames` `f32` samples.
-    unsafe fn process_f32(&self, _args: &mut ProcessArgs<'_>) -> bool {
-        true
-    }
-
-    /// Render one 64-bit float block.
-    ///
-    /// # Safety
-    /// Every non-null channel pointer in `args.inputs` / `args.outputs` must be
-    /// valid for `args.num_frames` `f64` samples.
-    unsafe fn process_f64(&self, _args: &mut ProcessArgs<'_>) -> bool {
-        true
-    }
-
-    fn begin_output_events(&self) {}
-
-    fn next_output_event(&self, _out: &mut Vst3NativeEvent) -> u32 {
-        0
-    }
-
-    fn commit_output_event(&self) {}
-
-    fn finish_output_events(&self, _status: u32) {}
-
-    fn output_param_count(&self) -> u32 {
-        0
-    }
-
-    fn output_param(&self, _index: u32) -> Option<(u32, i32, f64)> {
-        None
     }
 
     // --- Parameters ---
@@ -307,6 +318,11 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
     }
 
     fn param_function_name(&self, _id: u32) -> Option<&'static CStr> {
+        None
+    }
+
+    /// Live `kIsList` for `id`, when its live range is known.
+    fn param_is_list(&self, _id: u32) -> Option<bool> {
         None
     }
 
@@ -445,13 +461,18 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
 
     fn set_audio_presentation_latency(&self, _is_input: bool, _bus_index: u32, _samples: u32) {}
 
-    /// Bind (`Some`) or unbind and close (`None`) the instance's `HostQueue`
-    /// wake target against the owning COM `Host`.
-    ///
-    /// # Safety
-    /// When `host` is `Some(ptr)`, `ptr` must remain valid until
-    /// `bind_host_queue(0, None)` returns.
-    unsafe fn bind_host_queue(&self, _host_id: usize, _host: Option<*const crate::com::Host>) {}
+    /// Bind the owning COM `Host` once, from `Host::new`: `host` for editor
+    /// and lifecycle notifications, `wakes` for the `HostQueue` wake (which
+    /// may run on the audio thread, so it never pins `Host` itself).
+    fn bind_host(
+        &self,
+        _host: std::sync::Weak<crate::com::Host>,
+        _wakes: std::sync::Weak<crate::com::HostWakes>,
+    ) {
+    }
+
+    /// Close the `HostQueue`, joining any in-flight wake. `Host::drop`.
+    fn close_host_queue(&self) {}
 
     fn drain_host_queue(&self) {}
 

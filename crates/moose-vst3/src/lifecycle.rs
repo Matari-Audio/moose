@@ -1,10 +1,9 @@
 //! Lifecycle, host-notice, bus-layout, and [`Vst3Backend`] implementation for [`Vst3Instance`].
 
 use crate::backend::{
-    ParamPresentation, ProcessArgs, Vst3Backend, Vst3LearnSource, Vst3NativeEvent, Vst3TrackInfo,
-    WakerFn,
+    ParamPresentation, Vst3Backend, Vst3Block, Vst3LearnSource, Vst3TrackInfo, WakerFn,
 };
-use crate::com::{self, Host};
+use crate::com::{self, Host, HostWakes};
 use crate::input_events::VST3_EVENT_END;
 use crate::instance::{
     EditorScaleState, K_IO_CHANGED, K_KEYSWITCH_CHANGED, K_LATENCY_CHANGED, K_PARAM_VALUES_CHANGED,
@@ -21,7 +20,9 @@ use moose_core::TransportSlot;
 use moose_core::buffer::RawBufferScratch;
 use moose_core::bus::{BusConfig, BusKind, BusLayout};
 use moose_core::config::{AudioConfig, ProcessMode};
-use moose_core::events::{EVENT_LIST_PREALLOC, EventList, LosslessEventCursor};
+use moose_core::events::{
+    EVENT_LIST_PREALLOC, EventList, LosslessEventCursor, SYSEX_POOL_PREALLOC,
+};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
 use moose_core::info::HostIdentity;
@@ -37,8 +38,8 @@ use moose_core::thread::{MainThread, MainThreadCell};
 use moose_core::wrapper::{PluginCell, apply_queued_state, enter_plugin, run_extern_callback_with};
 use moose_params::{MidiSource, ParamFunction, ParamRange, Params, PersistChangeSignal};
 use std::ffi::{CStr, c_void};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 impl<P: PluginExport> Vst3Instance<P> {
     /// Construct a new plugin instance, firewalling any panic in `P::create` / `init`.
@@ -61,16 +62,15 @@ impl<P: PluginExport> Vst3Instance<P> {
             let params_arc = plugin.params_arc();
             let mut hooks = plugin.main_thread();
 
-            let host_wake_target = Arc::new(AtomicPtr::<Host>::new(std::ptr::null_mut()));
+            let wake_target = Arc::new(OnceLock::<Weak<HostWakes>>::new());
             let host_queue = Arc::new(HostQueue::new({
-                let host_wake_target = Arc::clone(&host_wake_target);
+                let wake_target = Arc::clone(&wake_target);
+                // Lock-free and audio-safe. `Host::drop` closes the queue
+                // (joining this) before it tears the wakes down, so the
+                // upgrade here is never their last owner.
                 move || {
-                    let host = host_wake_target.load(Ordering::Acquire);
-                    if !host.is_null() {
-                        // SAFETY: `bind_host_queue(0, None)` clears `host_wake_target`
-                        // and calls `host_queue.close()` before `Host::drop` tears down
-                        // `Host` or its wakes.
-                        unsafe { com::wake_host_queue(host) };
+                    if let Some(wakes) = wake_target.get().and_then(Weak::upgrade) {
+                        wakes.wake_ui();
                     }
                 }
             }));
@@ -82,11 +82,23 @@ impl<P: PluginExport> Vst3Instance<P> {
                 param_infos.iter().map(|i| i.id),
             ));
             let snapshot = plugin.snapshot_slot();
+            // One audio heartbeat serves the state queue and the snapshot slot.
+            let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot));
             let task_spawner = plugin.task_spawner();
             let editor_builder = plugin.editor_builder();
             let delay = moose_core::delay::ReportedDelay::new(plugin.latency(), plugin.tail());
             let midi_proxy_ids = allocate_midi_proxy_ids(&param_infos, midi_proxy_len::<P>());
             let event_capacity = EVENT_LIST_PREALLOC + 2 * param_infos.len();
+            let in_pool = if info.accepts_midi_in {
+                SYSEX_POOL_PREALLOC
+            } else {
+                0
+            };
+            let out_pool = if info.emits_midi {
+                SYSEX_POOL_PREALLOC
+            } else {
+                0
+            };
             let midi_proxy_values = (0..midi_proxy_ids.len())
                 .map(|i| {
                     #[allow(clippy::cast_possible_truncation)]
@@ -116,7 +128,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 param_id_indices,
                 midi_maps,
                 transport_slot: TransportSlot::new(),
-                pending_state: Arc::new(StateLoadQueue::new(1)),
+                pending_state,
                 panic_latch: moose_core::wrapper::PanicLatch::new(),
                 delay,
                 midi_proxy_ids,
@@ -125,10 +137,11 @@ impl<P: PluginExport> Vst3Instance<P> {
                 pending_resize: AtomicU64::new(0),
                 last_phys_size: AtomicU64::new(0),
                 audio: PluginCell::new(Vst3Scratch {
-                    event_list: EventList::with_capacity(event_capacity),
+                    // A plugin with no MIDI/SysEx port skips the SysEx pool.
+                    event_list: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     input_num_frames: 0,
-                    output_events: EventList::with_capacity(EVENT_LIST_PREALLOC),
-                    sub_event_scratch: EventList::with_capacity(event_capacity),
+                    output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
+                    sub_event_scratch: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     sample_rate: 44100.0,
                     max_block_size: 8192,
                     prepared: false,
@@ -141,19 +154,23 @@ impl<P: PluginExport> Vst3Instance<P> {
                 }),
                 gui: PluginCell::new(Vst3Gui { editor: None }),
                 host_queue,
-                host_id: AtomicUsize::new(0),
-                host_wake_target,
+                main_gate: crate::instance::MainGate::default(),
+                com_host: OnceLock::new(),
+                wake_target,
             })
         })
     }
 
     pub(crate) fn drain_host_queue_impl(&self) {
         run_extern_callback_with::<P, ()>("vst3", "drain_host_queue", (), || {
-            // SAFETY: the COM layer calls this only on the host UI thread.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Default::default();
+            };
+            // A queued load the audio thread rejected is rolled back here.
+            self.pending_state.rollback_failed(&*self.params_arc);
             let drain = self.host_queue.drain(&main);
             let mut sink = Vst3Sink {
-                host_id: self.host_id(),
+                host: self.com_host(),
                 inst: self,
                 main: &main,
                 restart: 0,
@@ -295,8 +312,9 @@ impl<P: PluginExport> Vst3Instance<P> {
             let mut track = TrackInfo::new();
             track.name.clone_from(&info.name);
             track.color = info.color_argb.map(argb_color);
-            // SAFETY: `IInfoListener::setChannelContextInfos` runs on the UI thread.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Default::default();
+            };
             if let Some(mut hooks) = self.main_thread.try_borrow_mut(&main) {
                 hooks.track_info_changed(&main, &track);
             }
@@ -326,8 +344,9 @@ impl<P: PluginExport> Vst3Instance<P> {
             let Some(source) = source else {
                 return false;
             };
-            // SAFETY: `IMidiLearn` / `IMidiLearn2` run on the UI thread.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Default::default();
+            };
             self.main_thread
                 .try_borrow_mut(&main)
                 .is_some_and(|mut hooks| hooks.midi_learn(&main, bus, channel, source))
@@ -336,7 +355,7 @@ impl<P: PluginExport> Vst3Instance<P> {
 }
 
 struct Vst3Sink<'a, P: PluginExport> {
-    host_id: usize,
+    host: &'a Weak<Host>,
     inst: &'a Vst3Instance<P>,
     main: &'a MainThread,
     restart: i32,
@@ -344,8 +363,14 @@ struct Vst3Sink<'a, P: PluginExport> {
 }
 
 impl<P: PluginExport> HostSink for Vst3Sink<'_, P> {
+    fn persist_changed(&mut self) {
+        // VST3 flushes `#[persist]` parameter mutations through
+        // `Host::flush_persist_change` in `com/component.rs` rather than
+        // through `Vst3Sink`.
+    }
+
     fn mark_dirty(&mut self) {
-        com::mark_dirty(self.host_id);
+        com::mark_dirty(self.host);
     }
 
     fn request_restart(&mut self) {
@@ -385,9 +410,9 @@ impl<P: PluginExport> HostSink for Vst3Sink<'_, P> {
 
     fn flush_signals(&mut self) {
         if self.restart != 0 {
-            com::mark_restart(self.host_id, self.restart);
+            com::mark_restart(self.host, self.restart);
         } else if self.presentation {
-            com::check_presentation(self.host_id);
+            com::check_presentation(self.host);
         }
     }
 
@@ -398,12 +423,13 @@ impl<P: PluginExport> HostSink for Vst3Sink<'_, P> {
             .try_borrow_mut(self.main)
             .map(|hooks| hooks.menu_items(self.main, target))
             .unwrap_or_default();
-        let scale = self.inst.host_scale();
-        #[allow(clippy::cast_possible_truncation)]
-        let hx = (f64::from(x) * scale).round() as i32;
-        #[allow(clippy::cast_possible_truncation)]
-        let hy = (f64::from(y) * scale).round() as i32;
-        com::popup_context_menu(self.host_id, target, hx, hy, &items);
+        // `ViewRect` space, not physical pixels: logical points on macOS
+        // (Retina included), the content scale elsewhere.
+        let (hx, hy) = self
+            .inst
+            .scale
+            .logical_to_view_point(x, y, cfg!(target_os = "macos"));
+        com::popup_context_menu(self.host, target, hx, hy, &items);
     }
 }
 
@@ -582,59 +608,8 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
         self.delay.tail()
     }
 
-    fn begin_input_events(&self, num_frames: u32) {
-        self.begin_input_events_impl(num_frames);
-    }
-
-    fn push_input_event(&self, event: &Vst3NativeEvent, data: Option<&[u8]>) -> u32 {
-        self.push_input_event_impl(event, data)
-    }
-
-    fn push_param_change(
-        &self,
-        id: u32,
-        sample_offset: i32,
-        plain: f64,
-        from_offset: i32,
-        from_plain: f64,
-    ) -> bool {
-        self.push_param_change_impl(id, sample_offset, plain, from_offset, from_plain)
-    }
-
-    unsafe fn process_f32(&self, args: &mut ProcessArgs<'_>) -> bool {
-        // SAFETY: `process_f32`'s contract is `process_block`'s: the channel pointers in `args`
-        // cover `num_frames` samples.
-        unsafe { self.process_block::<f32>(args) }
-    }
-
-    unsafe fn process_f64(&self, args: &mut ProcessArgs<'_>) -> bool {
-        // SAFETY: `process_f64`'s contract is `process_block`'s: the channel pointers in `args`
-        // cover `num_frames` samples.
-        unsafe { self.process_block::<f64>(args) }
-    }
-
-    fn begin_output_events(&self) {
-        self.begin_output_events_impl();
-    }
-
-    fn next_output_event(&self, out: &mut Vst3NativeEvent) -> u32 {
-        self.next_output_event_impl(out)
-    }
-
-    fn commit_output_event(&self) {
-        self.commit_output_event_impl();
-    }
-
-    fn finish_output_events(&self, status: u32) {
-        self.finish_output_events_impl(status);
-    }
-
-    fn output_param_count(&self) -> u32 {
-        self.output_param_count_impl()
-    }
-
-    fn output_param(&self, index: u32) -> Option<(u32, i32, f64)> {
-        self.output_param_impl(index)
+    fn audio_block(&self, num_frames: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {
+        self.audio_block_impl(num_frames, |b| block(b)).is_some()
     }
 
     fn param_get_value(&self, id: u32) -> f64 {
@@ -694,6 +669,10 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn param_step_count(&self, id: u32) -> Option<(i32, Option<f64>)> {
         self.param_step_count_impl(id)
+    }
+
+    fn param_is_list(&self, id: u32) -> Option<bool> {
+        self.param_is_list_impl(id)
     }
 
     fn state_load_stream(&self, read: &mut dyn FnMut(&mut [u8]) -> i64) -> bool {
@@ -846,8 +825,7 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn remap_param_id(&self, cid: [u8; 16], param_id: u32) -> Option<u32> {
         run_extern_callback_with::<P, Option<u32>>("vst3", "remap_param_id", None, || {
-            // SAFETY: `IRemapParamID::getCompatibleParamID` runs on the VST3 UI/main thread.
-            let main = unsafe { MainThread::assume() };
+            let main = self.main_gate.enter()?;
             self.main_thread
                 .try_borrow_mut(&main)
                 .and_then(|hooks| hooks.remap_param_id(&main, cid, param_id))
@@ -861,23 +839,22 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
             } else {
                 BusDirection::Output
             };
-            // SAFETY: `IAudioPresentationLatency` runs on the host main thread.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Default::default();
+            };
             if let Some(mut hooks) = self.main_thread.try_borrow_mut(&main) {
                 hooks.audio_presentation_latency_changed(&main, direction, bus_index, samples);
             }
         });
     }
 
-    unsafe fn bind_host_queue(&self, host_id: usize, host: Option<*const Host>) {
-        run_extern_callback_with::<P, ()>("vst3", "bind_host_queue", (), || {
-            self.host_id.store(host_id, Ordering::Release);
-            let ptr = host.map_or(std::ptr::null_mut(), <*const Host>::cast_mut);
-            self.host_wake_target.store(ptr, Ordering::Release);
-            if ptr.is_null() {
-                self.host_queue.close();
-            }
-        });
+    fn bind_host(&self, host: Weak<Host>, wakes: Weak<HostWakes>) {
+        let _ = self.com_host.set(host);
+        let _ = self.wake_target.set(wakes);
+    }
+
+    fn close_host_queue(&self) {
+        self.host_queue.close();
     }
 
     fn drain_host_queue(&self) {
@@ -886,8 +863,9 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn perform_menu(&self, target: MenuTarget, action: u32) -> bool {
         run_extern_callback_with::<P, bool>("vst3", "perform_menu", false, || {
-            // SAFETY: `IContextMenuTarget::executeMenuItem` is a UI-thread call.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Default::default();
+            };
             self.main_thread
                 .try_borrow_mut(&main)
                 .is_some_and(|mut hooks| hooks.perform_menu(&main, target, action))
@@ -896,8 +874,9 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn keyswitches(&self, bus: u32, channel: u8) -> Vec<Keyswitch> {
         run_extern_callback_with::<P, Vec<Keyswitch>>("vst3", "keyswitches", Vec::new(), || {
-            // SAFETY: `IKeyswitchController` callbacks run on the host UI thread.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Vec::new();
+            };
             self.main_thread
                 .try_borrow_mut(&main)
                 .map(|hooks| hooks.keyswitches(&main, bus, channel))
@@ -911,8 +890,9 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
             "program_list",
             Vec::new(),
             || {
-                // SAFETY: `IUnitInfo` / `IProgramListData` callbacks run on the host UI thread.
-                let main = unsafe { MainThread::assume() };
+                let Some(main) = self.main_gate.enter() else {
+                    return Vec::new();
+                };
                 self.main_thread
                     .try_borrow_mut(&main)
                     .map(|hooks| hooks.program_list(&main))
@@ -923,8 +903,9 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn set_program_data(&self, index: usize, data: &[u8]) -> bool {
         run_extern_callback_with::<P, bool>("vst3", "set_program_data", false, || {
-            // SAFETY: `IProgramListData::setProgramData` runs on the host UI thread.
-            let main = unsafe { MainThread::assume() };
+            let Some(main) = self.main_gate.enter() else {
+                return Default::default();
+            };
             self.main_thread
                 .try_borrow_mut(&main)
                 .is_some_and(|mut hooks| hooks.set_program_data(&main, index, data))

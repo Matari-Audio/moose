@@ -23,7 +23,7 @@ use moose_core::snapshot::SnapshotSlot;
 use moose_core::state::{self, StateLoadQueue};
 use moose_core::thread::MainThread;
 use moose_core::wrapper::custom_state_view;
-use moose_params::Params;
+use moose_params::{CatalogChange, Params};
 
 use crate::ffi::MooseAaxHostSink;
 use crate::instance::{AaxCtx, AaxInstance};
@@ -452,6 +452,10 @@ impl<P: PluginExport> HostSink for AaxSink<'_, P> {
         let _ = self.inst.delay.commit_tail();
     }
 
+    fn request_restart(&mut self) {
+        // AAX has no host-restart API for requesting plugin reactivation.
+    }
+
     fn mark_dirty(&mut self) {
         if self.inst.host_queue.is_closed() {
             return;
@@ -490,6 +494,9 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
         // SAFETY: Inside `with_open`, so `cb_destroy` has not freed the instance.
         let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
         inst.record_ui_thread();
+        inst.render_catalog.reclaim_retired();
+        // A queued load the audio thread rejected is rolled back here.
+        inst.pending_state.rollback_failed(&*inst.params_arc);
         // SAFETY: AAX invokes `TimerWakeup` strictly on the host UI/main thread.
         let main = unsafe { MainThread::assume() };
         let mut sink = AaxSink {
@@ -502,7 +509,16 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
         let drain = inst.host_queue.drain(&main);
         dispatch(drain, &mut sink);
         if sink.sync_catalog && !inst.host_queue.is_closed() {
-            inst.sync_catalog();
+            let changes = inst.sync_catalog();
+            if changes.flags.contains(CatalogChange::VALUES) {
+                sink.param_values = true;
+            }
+            if changes
+                .flags
+                .intersects(CatalogChange::INFO | CatalogChange::STRUCTURE)
+            {
+                sink.presentation = true;
+            }
         }
         if sink.presentation && !inst.host_queue.is_closed() {
             // SAFETY: UI-thread drain with the queue still open (checked just above).

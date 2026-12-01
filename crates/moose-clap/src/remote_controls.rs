@@ -3,7 +3,7 @@
 use crate::catalog_sync;
 use crate::copy_str_to_buf;
 use crate::data::ClapPluginData;
-use crate::data_from_plugin;
+use crate::try_data_from_plugin;
 
 use clap_sys::ext::remote_controls::{
     CLAP_REMOTE_CONTROLS_COUNT, clap_plugin_remote_controls, clap_remote_controls_page,
@@ -13,6 +13,7 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use moose_core::cast::len_u32;
 use moose_core::export::PluginExport;
+use moose_core::wrapper::run_extern_callback_with;
 use moose_params::Params;
 use moose_params::{ParamFlags, ParamInfo};
 
@@ -144,17 +145,18 @@ pub(crate) fn remote_controls_page_id(group: &str, chunk_index: usize) -> clap_i
 pub(crate) unsafe extern "C" fn remote_controls_count<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> u32 {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return 0;
+    };
+    run_extern_callback_with::<P, u32>("CLAP", "remote_controls_count", 0, || {
         len_u32(
             data.remote_pages
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
         )
-    }
+    })
 }
 
 pub(crate) unsafe extern "C" fn remote_controls_get<P: PluginExport>(
@@ -165,13 +167,11 @@ pub(crate) unsafe extern "C" fn remote_controls_get<P: PluginExport>(
     if out.is_null() {
         return false;
     }
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires non-null `out` to be
-    // aligned and valid for writes of `clap_remote_controls_page`; we build the struct locally
-    // and write it via `ptr::write` so potentially uninitialized host memory is never turned into
-    // `&mut`.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_extern_callback_with::<P, bool>("CLAP", "remote_controls_get", false, || {
         let pages = data
             .remote_pages
             .lock()
@@ -204,10 +204,12 @@ pub(crate) unsafe extern "C" fn remote_controls_get<P: PluginExport>(
         for (slot, &id) in page.param_ids.iter_mut().zip(ids.iter()) {
             *slot = id;
         }
-        std::ptr::write(out, page);
+        // SAFETY: `out` is non-null (checked on entry) and aligned/writable per CLAP;
+        // `ptr::write` avoids forming `&mut` over potentially uninitialized host memory.
+        unsafe { std::ptr::write(out, page) };
 
         true
-    }
+    })
 }
 
 pub(crate) fn make_remote_controls_extension<P: PluginExport>() -> clap_plugin_remote_controls {

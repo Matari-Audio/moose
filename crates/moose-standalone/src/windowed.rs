@@ -103,6 +103,7 @@ where
     };
     let Some(mut editor) = editor.filter(|editor| editor.has_ui()) else {
         eprintln!("Plugin returned no editor - falling back to headless mode.");
+        drop((midi_thread, midi_ctrl));
         drop(audio_handles);
         crate::headless::run::<P>(opts);
         return;
@@ -800,6 +801,7 @@ where
             clippy::float_cmp
         )]
         if self.editor.can_resize()
+            && scale.is_finite()
             && scale > 0.0
             && scale != self.size_hints_scale
             && let Some((d, h)) = xlib(window)
@@ -834,7 +836,7 @@ where
             self.size_hints_scale = scale;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (lw, lh) = if scale > 0.0 {
+        let (lw, lh) = if scale.is_finite() && scale > 0.0 {
             (
                 (f64::from(phys.width) / scale).round() as u32,
                 (f64::from(phys.height) / scale).round() as u32,

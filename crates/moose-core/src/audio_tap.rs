@@ -38,12 +38,14 @@
 //! params.tap.drain_with(|chunk| { /* run the FFT, publish */ });
 //! ```
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
-use crossbeam_queue::ArrayQueue;
+use crossbeam_utils::CachePadded;
 
 /// Safety-net wake interval for a dedicated [`StreamWorker`]. Normal
 /// wakeups come from `push_frames` unparking the thread; this only bounds
@@ -60,27 +62,45 @@ const DEFAULT_TAP_CHANNELS: usize = 2;
 
 /// A lock-free audio tap. The audio thread is the sole producer
 /// ([`Self::push_frames`], wait-free); a background consumer drains it
-/// ([`Self::drain_with`]). Whole-frame drop-on-full keeps a drop from
-/// desyncing channels.
+/// ([`Self::drain_with`]).
+///
+/// A single-producer single-consumer sample ring: the producer copies a
+/// whole block of frames in bulk and publishes it with one `Release` store
+/// of `tail`, so a consumer only ever sees whole frames. Drop-on-full drops
+/// whole frames. `head` and `tail` sit on their own cache lines so producer
+/// and consumer never false-share.
+///
+/// Gate it with [`Self::set_active`]: while inactive (no editor open, no
+/// analyzer listening) `push_frames` is one `Relaxed` load and returns.
 pub struct AudioTap<S> {
-    ring: ArrayQueue<S>,
+    buf: Box<[UnsafeCell<MaybeUninit<S>>]>,
     channels: usize,
-    /// Reused pop buffer whose lock also serializes drains: with a shared
-    /// pool a second worker could pick up a coalesced drain while the
-    /// first is still running, and a per-sample ring must have one
-    /// consumer at a time. `try_lock` makes the second worker bow out
-    /// (the first is already draining the same data). Locked only on the
-    /// pool thread, never on the audio thread. Also retains any trailing
-    /// partial frame between drains (see [`Self::drain_with`]): the
-    /// producer pushes a frame's channels one at a time, so a concurrent
-    /// drain can catch it mid-frame, and the leftover reassembles next call.
+    /// Consumer position (samples, monotonic; index = pos % len).
+    head: CachePadded<AtomicUsize>,
+    /// Producer position (samples, monotonic; always frame-aligned).
+    tail: CachePadded<AtomicUsize>,
+    active: AtomicBool,
+    /// Set by a dedicated worker just before it parks; the producer only
+    /// pays the unpark syscall when this is set.
+    parked: AtomicBool,
+    /// Reused contiguous drain buffer. Its lock also serializes consumers:
+    /// with a shared pool a second worker could pick up a coalesced drain
+    /// while the first is still running, and the ring has one consumer at
+    /// a time. `try_lock` makes the second worker bow out. Never locked on
+    /// the audio thread.
     scratch: Mutex<Vec<S>>,
     /// The dedicated [`StreamWorker`] thread, if one drains this tap.
-    /// `push_frames` unparks it (a lock-free atomic load + unpark) so the
-    /// consumer wakes without polling. Unset when the tap is drained by
-    /// the shared pool instead.
     waker: OnceLock<Thread>,
 }
+
+// SAFETY: slots in `buf` are written only by the single producer in the
+// free region `[tail, head + len)` and read only by the consumer (serialized
+// by `scratch`) in the published region `[head, tail)`. `tail` is published
+// with Release after the writes and `head` with Release after the reads, so
+// a slot is never accessed by both sides at once. `S: Send` moves values.
+unsafe impl<S: Send> Sync for AudioTap<S> {}
+// SAFETY: owning the ring owns its `S` values.
+unsafe impl<S: Send> Send for AudioTap<S> {}
 
 /// Builds a stereo tap at a default capacity (32768 frames, ~170 ms at
 /// 192 kHz), so a plugin can hold an `Arc<AudioTap<S>>` as a `#[skip]`
@@ -96,7 +116,8 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
     /// Build a tap holding up to `frame_capacity` interleaved frames of
     /// `channels` each. Size `frame_capacity` for the worst realistic
     /// consumer-scheduling gap; drop-on-full is the safety net beyond it
-    /// (e.g. the analyzer uses ~32k frames, ~170 ms at 192 kHz).
+    /// (e.g. the analyzer uses ~32k frames, ~170 ms at 192 kHz). Starts
+    /// active.
     ///
     /// # Panics
     ///
@@ -104,10 +125,17 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
     #[must_use]
     pub fn new(frame_capacity: usize, channels: usize) -> Self {
         assert!(channels > 0, "AudioTap needs at least one channel");
+        let len = frame_capacity.max(1) * channels;
         Self {
-            ring: ArrayQueue::new(frame_capacity * channels),
+            buf: (0..len)
+                .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
+                .collect(),
             channels,
-            scratch: Mutex::new(Vec::new()),
+            head: CachePadded::new(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicUsize::new(0)),
+            active: AtomicBool::new(true),
+            parked: AtomicBool::new(false),
+            scratch: Mutex::new(Vec::with_capacity(len)),
             waker: OnceLock::new(),
         }
     }
@@ -118,26 +146,53 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
         self.channels
     }
 
-    /// Push interleaved frames from the audio thread. Wait-free. Drops
-    /// whole frames (never a partial one, so a drop can't desync
-    /// channels) once the ring is full.
+    /// Turn the tap on or off (e.g. on editor open/close). While off,
+    /// [`Self::push_frames`] costs one `Relaxed` load and buffers nothing.
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::push_frames`] currently buffers frames.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Push interleaved frames from the audio thread. Wait-free: one bulk
+    /// copy and one `Release` store per call. Drops whole frames (never a
+    /// partial one, so a drop can't desync channels) once the ring is full;
+    /// a trailing partial frame in `interleaved` is ignored.
     pub fn push_frames(&self, interleaved: &[S]) {
-        for frame in interleaved.chunks_exact(self.channels) {
-            // The producer is the sole pusher and the consumer only frees
-            // space, so free room seen here is a lower bound - if a whole
-            // frame fits now it still fits when we push it.
-            if self.ring.capacity() - self.ring.len() < self.channels {
-                break;
-            }
-            for &sample in frame {
-                let _ = self.ring.push(sample);
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let len = self.buf.len();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let free = len - (tail - head);
+        let n = (interleaved.len().min(free) / self.channels) * self.channels;
+        if n > 0 {
+            let start = tail % len;
+            let first = n.min(len - start);
+            self.write_slots(start, &interleaved[..first]);
+            self.write_slots(0, &interleaved[first..n]);
+            self.tail.store(tail + n, Ordering::Release);
+        }
+        if let Some(worker) = self.waker.get() {
+            // Dekker pair with the worker's `parked` store + ring re-check:
+            // either we see it parked, or it sees the new tail.
+            fence(Ordering::SeqCst);
+            if self.parked.load(Ordering::Relaxed) && self.parked.swap(false, Ordering::AcqRel) {
+                worker.unpark();
             }
         }
-        // Wake a dedicated worker, if one is attached. One unpark per
-        // block; the park token means a push landing between the worker's
-        // drain and its next park is never lost.
-        if let Some(worker) = self.waker.get() {
-            worker.unpark();
+    }
+
+    fn write_slots(&self, start: usize, src: &[S]) {
+        for (slot, &sample) in self.buf[start..start + src.len()].iter().zip(src) {
+            // SAFETY: producer-only region `[tail, head + len)` (see the
+            // `Sync` impl); no reader touches these slots until `tail` moves.
+            unsafe { (*slot.get()).write(sample) };
         }
     }
 
@@ -148,44 +203,48 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
     /// the drain finishes the stale frames - `reset` should follow with
     /// the consumer's own state reset.
     pub fn clear(&self) {
-        let Ok(mut guard) = self.scratch.try_lock() else {
+        let Ok(_guard) = self.scratch.try_lock() else {
             return;
         };
-        while self.ring.pop().is_some() {}
-        // Drop any partial frame carried from an interrupted drain, so it
-        // can't prepend stale samples onto post-clear frames.
-        guard.clear();
+        let tail = self.tail.load(Ordering::Acquire);
+        self.head.store(tail, Ordering::Release);
     }
 
-    /// Drain the buffered whole frames and hand them to `f` as one
-    /// interleaved slice - always a whole number of frames. Runs on the
-    /// consumer (a pool worker); safe to call from a `BackgroundTask::run`.
-    /// If another worker is already draining this tap it returns without
+    /// Drain the buffered frames and hand them to `f` as one interleaved
+    /// slice - always a whole number of frames. Runs on the consumer (a
+    /// pool worker); safe to call from a `BackgroundTask::run`. If another
+    /// worker is already draining this tap it returns without
     /// double-draining - that worker sees the same data. `f` is not called
-    /// when no whole frame is buffered.
-    ///
-    /// The producer pushes a frame's channels one at a time, so a drain
-    /// running concurrently can catch it mid-frame. Any trailing partial
-    /// frame is held in `scratch` and reassembled on the next drain rather
-    /// than handed to `f` split - a consumer deinterleaving with
-    /// `chunks_exact(channels)` never sees a channel-swapped chunk.
+    /// when nothing is buffered.
     pub fn drain_with(&self, mut f: impl FnMut(&[S])) {
         let Ok(mut scratch) = self.scratch.try_lock() else {
             return;
         };
-        // Do NOT clear: `scratch` may hold a partial frame carried from a
-        // previous drain. Append after it so the frame reassembles.
-        while let Some(sample) = self.ring.pop() {
-            scratch.push(sample);
+        let len = self.buf.len();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let n = tail - head;
+        if n == 0 {
+            return;
         }
-        // Hand off only whole frames; keep any trailing partial for the
-        // next call. `drain` shifts the (sub-channel-count) remainder to
-        // the front and preserves the buffer's capacity for reuse.
-        let whole = scratch.len() - scratch.len() % self.channels;
-        if whole > 0 {
-            f(&scratch[..whole]);
-            scratch.drain(..whole);
+        scratch.clear();
+        let start = head % len;
+        let first = n.min(len - start);
+        for slot in self.buf[start..start + first]
+            .iter()
+            .chain(&self.buf[..n - first])
+        {
+            // SAFETY: consumer-only region `[head, tail)`, published by the
+            // producer's Release store of `tail` (Acquire above) and fully
+            // initialized by it.
+            scratch.push(unsafe { (*slot.get()).assume_init() });
         }
+        self.head.store(tail, Ordering::Release);
+        f(&scratch);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.tail.load(Ordering::Acquire) != self.head.load(Ordering::Acquire)
     }
 
     /// Spawn a dedicated thread that drains this tap sequentially. The
@@ -230,7 +289,14 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
             .spawn(move || {
                 while !shutdown_thread.load(Ordering::Acquire) {
                     tap.drain_with(&mut on_drain);
+                    tap.parked.store(true, Ordering::Relaxed);
+                    fence(Ordering::SeqCst);
+                    if tap.has_pending() || shutdown_thread.load(Ordering::Acquire) {
+                        tap.parked.store(false, Ordering::Relaxed);
+                        continue;
+                    }
                     thread::park_timeout(WORKER_PARK_TIMEOUT);
+                    tap.parked.store(false, Ordering::Relaxed);
                 }
             })
             .expect("spawn moose stream worker");
@@ -258,13 +324,154 @@ pub struct StreamWorker {
 
 impl Drop for StreamWorker {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
         // Wake the thread out of its park so it sees the flag now rather
         // than after the timeout.
         self.thread.unpark();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Triple-buffer index bit marking the middle slot as holding a frame the
+/// reader has not taken yet.
+const TELEMETRY_FRESH: u8 = 0b100;
+const TELEMETRY_INDEX: u8 = 0b011;
+
+/// Wake callback a [`TelemetrySlot`] fires on the first publish after a read.
+pub type TelemetryWake = Box<dyn Fn() + Send + Sync>;
+
+/// Wait-free latest-value mailbox for meters, scopes and spectra: the audio
+/// (or analysis) thread publishes whole frames of `T`, the GUI reads the
+/// newest one. Three slots - one being written, one being read, one
+/// published - so neither side ever waits or sees a torn frame, and nothing
+/// allocates after construction.
+///
+/// Idle costs nothing: [`Self::read_with`] returns `None` when no new frame
+/// arrived, and the optional wake callback fires once per read cycle (the
+/// first publish after a read), so a silent plugin drives a 0 Hz repaint.
+///
+/// Single writer, single reader: a second concurrent writer (or reader) is
+/// refused (`false` / `None`) instead of racing.
+pub struct TelemetrySlot<T> {
+    slots: [UnsafeCell<T>; 3],
+    /// Index of the published slot, plus [`TELEMETRY_FRESH`].
+    middle: AtomicU8,
+    /// Writer-owned slot index (touched only under `writing`).
+    back: AtomicU8,
+    /// Reader-owned slot index (touched only under `reading`).
+    front: AtomicU8,
+    writing: AtomicBool,
+    reading: AtomicBool,
+    seq: AtomicU64,
+    wake_armed: AtomicBool,
+    wake: Option<TelemetryWake>,
+}
+
+// SAFETY: the writer only touches `slots[back]`, the reader only
+// `slots[front]`, and the swap through `middle` (AcqRel) hands a slot from
+// one side to the other with a happens-before edge. `writing`/`reading`
+// keep each side single-threaded. `T: Send` lets values cross threads.
+unsafe impl<T: Send> Sync for TelemetrySlot<T> {}
+// SAFETY: owning the slot owns its `T` values.
+unsafe impl<T: Send> Send for TelemetrySlot<T> {}
+
+impl<T: Default> Default for TelemetrySlot<T> {
+    fn default() -> Self {
+        Self::new(T::default)
+    }
+}
+
+impl<T> TelemetrySlot<T> {
+    /// Three slots built by `init` (e.g. a zeroed spectrum of the right
+    /// length), so publishing never allocates.
+    #[must_use]
+    pub fn new(mut init: impl FnMut() -> T) -> Self {
+        Self {
+            slots: [
+                UnsafeCell::new(init()),
+                UnsafeCell::new(init()),
+                UnsafeCell::new(init()),
+            ],
+            middle: AtomicU8::new(1),
+            back: AtomicU8::new(0),
+            front: AtomicU8::new(2),
+            writing: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            wake_armed: AtomicBool::new(true),
+            wake: None,
+        }
+    }
+
+    /// Call `wake` on the first publish after each read (coalesced), e.g.
+    /// to request one editor repaint.
+    #[must_use]
+    pub fn with_wake(mut self, wake: TelemetryWake) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
+    /// Writer: fill the back slot in place and publish it. Wait-free.
+    /// Returns `false` (publishing nothing) if another writer is mid-publish.
+    pub fn publish_with(&self, write: impl FnOnce(&mut T)) -> bool {
+        if self.writing.swap(true, Ordering::Acquire) {
+            return false;
+        }
+        let back = self.back.load(Ordering::Relaxed);
+        // SAFETY: `back` is owned by the writer, which `writing` makes unique.
+        write(unsafe { &mut *self.slots[usize::from(back)].get() });
+        let old = self.middle.swap(back | TELEMETRY_FRESH, Ordering::AcqRel);
+        self.back.store(old & TELEMETRY_INDEX, Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
+        self.writing.store(false, Ordering::Release);
+        if let Some(wake) = &self.wake
+            && self.wake_armed.swap(false, Ordering::AcqRel)
+        {
+            wake();
+        }
+        true
+    }
+
+    /// Reader: run `read` on the newest frame if one arrived since the last
+    /// read, else `None`. Wait-free.
+    pub fn read_with<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        if self.reading.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        self.wake_armed.store(true, Ordering::Release);
+        let result = if self.middle.load(Ordering::Acquire) & TELEMETRY_FRESH == 0 {
+            None
+        } else {
+            let front = self.front.load(Ordering::Relaxed);
+            let fresh = self.middle.swap(front, Ordering::AcqRel) & TELEMETRY_INDEX;
+            self.front.store(fresh, Ordering::Relaxed);
+            // SAFETY: `fresh` is now reader-owned, and `reading` makes the
+            // reader unique.
+            Some(read(unsafe { &*self.slots[usize::from(fresh)].get() }))
+        };
+        self.reading.store(false, Ordering::Release);
+        result
+    }
+
+    /// Frames published so far.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+}
+
+impl<T: Copy> TelemetrySlot<T> {
+    /// Writer: publish `value`. See [`Self::publish_with`].
+    pub fn publish(&self, value: T) -> bool {
+        self.publish_with(|slot| *slot = value)
+    }
+
+    /// Reader: the newest value, if one arrived since the last read.
+    #[must_use]
+    pub fn read(&self) -> Option<T> {
+        self.read_with(|v| *v)
     }
 }
 
@@ -408,5 +615,106 @@ mod tests {
         let _first = tap.clone().spawn_worker("first", |_| {});
         // A second worker on the same tap is misuse and must fail loudly.
         let _second = tap.clone().spawn_worker("second", |_| {});
+    }
+
+    #[test]
+    fn inactive_tap_buffers_nothing() {
+        let tap = AudioTap::<f32>::new(16, 2);
+        tap.set_active(false);
+        assert!(!tap.is_active());
+        for _ in 0..100 {
+            tap.push_frames(&[1.0, 2.0, 3.0, 4.0]);
+        }
+        let mut calls = 0;
+        tap.drain_with(|_| calls += 1);
+        assert_eq!(calls, 0, "an inactive tap must buffer nothing");
+        tap.set_active(true);
+        tap.push_frames(&[5.0, 6.0]);
+        let mut got = Vec::new();
+        tap.drain_with(|c| got.extend_from_slice(c));
+        assert_eq!(got, vec![5.0, 6.0]);
+    }
+
+    #[test]
+    fn bulk_push_wraps_and_ignores_trailing_partial_frame() {
+        let tap = AudioTap::<i32>::new(4, 2); // 8 samples
+        tap.push_frames(&[1, 1, 2, 2, 3, 3]);
+        let mut got = Vec::new();
+        tap.drain_with(|c| got.extend_from_slice(c));
+        assert_eq!(got, vec![1, 1, 2, 2, 3, 3]);
+        // Wraps the ring end; the dangling 9 is not a whole frame.
+        tap.push_frames(&[4, 4, 5, 5, 6, 6, 9]);
+        got.clear();
+        tap.drain_with(|c| got.extend_from_slice(c));
+        assert_eq!(got, vec![4, 4, 5, 5, 6, 6]);
+    }
+
+    #[test]
+    fn clear_discards_buffered_frames() {
+        let tap = AudioTap::<i32>::new(4, 1);
+        tap.push_frames(&[1, 2, 3]);
+        tap.clear();
+        let mut called = false;
+        tap.drain_with(|_| called = true);
+        assert!(!called);
+    }
+
+    #[test]
+    fn telemetry_slot_returns_only_new_frames() {
+        let slot = TelemetrySlot::<u32>::default();
+        assert_eq!(slot.read(), None, "nothing published yet");
+        assert!(slot.publish(1));
+        assert!(slot.publish(2));
+        assert_eq!(slot.read(), Some(2), "newest wins");
+        assert_eq!(slot.read(), None, "idle: no new frame");
+        assert_eq!(slot.seq(), 2);
+    }
+
+    #[test]
+    fn telemetry_wake_is_coalesced_per_read() {
+        use std::sync::atomic::AtomicU32;
+        let wakes = Arc::new(AtomicU32::new(0));
+        let w = Arc::clone(&wakes);
+        let slot = TelemetrySlot::<u8>::default().with_wake(Box::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }));
+        for v in 0..10 {
+            slot.publish(v);
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let _ = slot.read();
+        slot.publish(1);
+        slot.publish(2);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    /// Every frame is `[k; 64]`; a torn read would mix two `k`s.
+    #[cfg_attr(miri, ignore = "concurrency soak")]
+    #[test]
+    fn telemetry_slot_never_tears() {
+        let slot = Arc::new(TelemetrySlot::new(|| [0u64; 64]));
+        let writer = {
+            let slot = Arc::clone(&slot);
+            thread::spawn(move || {
+                for k in 1..=200_000u64 {
+                    slot.publish_with(|f| f.fill(k));
+                }
+            })
+        };
+        let mut last = 0;
+        while !writer.is_finished() || last < 200_000 {
+            if let Some(k) = slot.read_with(|f| {
+                assert!(f.iter().all(|&v| v == f[0]), "torn frame");
+                f[0]
+            }) {
+                assert!(k >= last, "frames go backwards");
+                last = k;
+            }
+            if writer.is_finished() && slot.read().is_none() && last == 200_000 {
+                break;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(last, 200_000);
     }
 }

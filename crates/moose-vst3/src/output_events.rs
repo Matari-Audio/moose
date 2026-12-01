@@ -7,7 +7,9 @@ use crate::input_events::{
     VST3_EVENT_NOTE_ON, VST3_EVENT_POLY_PRESSURE, VST3_EVENT_QUEUE_FULL, VST3_EVENT_UNSUPPORTED,
     valid_unit_f32, valid_unit_f64,
 };
-use crate::instance::{OutputNoteIds, OutputSourceIdentity, PendingOutputMutation, Vst3Instance};
+use crate::instance::{
+    OutputNoteIds, OutputSourceIdentity, PendingOutputMutation, Vst3Instance, Vst3Scratch,
+};
 #[cfg(test)]
 use moose_core::midi::per_note_bend_from_semitones;
 
@@ -92,8 +94,7 @@ pub(crate) enum Vst3EncodeResult {
 }
 
 impl<P: PluginExport> Vst3Instance<P> {
-    pub(crate) fn begin_output_events_impl(&self) {
-        let mut audio = self.audio.enter();
+    pub(crate) fn begin_output_events_impl(&self, audio: &mut Vst3Scratch<P>) {
         audio.output_cursor = LosslessEventCursor::default();
         audio.output_preflight_status = if audio.output_events.overflow().is_some() {
             VST3_EVENT_QUEUE_FULL
@@ -138,10 +139,12 @@ impl<P: PluginExport> Vst3Instance<P> {
         audio.pending_output_mutation = PendingOutputMutation::None;
     }
 
-    pub(crate) fn next_output_event_impl(&self, out: &mut Vst3NativeEvent) -> u32 {
-        let mut audio = self.audio.enter();
+    pub(crate) fn next_output_event_impl(
+        audio: &mut Vst3Scratch<P>,
+        out: &mut Vst3NativeEvent,
+    ) -> u32 {
         audio.pending_output_mutation = PendingOutputMutation::None;
-        let scr = &mut *audio;
+        let scr = audio;
         if scr.output_preflight_status != VST3_EVENT_END {
             return std::mem::replace(&mut scr.output_preflight_status, VST3_EVENT_END);
         }
@@ -176,8 +179,7 @@ impl<P: PluginExport> Vst3Instance<P> {
         }
     }
 
-    pub(crate) fn finish_output_events_impl(&self, status: u32) {
-        let mut audio = self.audio.enter();
+    pub(crate) fn finish_output_events_impl(audio: &mut Vst3Scratch<P>, status: u32) {
         let status = audio.output_events.overflow().map_or_else(
             || match status {
                 VST3_EVENT_END | VST3_EVENT_EMITTED => OutputEventStatus::Success,
@@ -190,8 +192,7 @@ impl<P: PluginExport> Vst3Instance<P> {
         audio.output_events.set_output_status(status);
     }
 
-    pub(crate) fn commit_output_event_impl(&self) {
-        let mut audio = self.audio.enter();
+    pub(crate) fn commit_output_event_impl(audio: &mut Vst3Scratch<P>) {
         let mutation = std::mem::replace(
             &mut audio.pending_output_mutation,
             PendingOutputMutation::None,
@@ -199,39 +200,19 @@ impl<P: PluginExport> Vst3Instance<P> {
         audio.output_note_ids.commit(mutation);
     }
 
-    pub(crate) fn output_param_count_impl(&self) -> u32 {
-        let audio = self.audio.enter();
-        len_u32(
-            audio
-                .output_events
-                .iter()
-                .filter(|e| {
-                    valid_output_param(
-                        e,
-                        audio.input_num_frames,
-                        &self.param_infos,
-                        self.params_arc.as_ref(),
-                    )
-                    .is_some()
-                })
-                .count(),
-        )
-    }
-
-    pub(crate) fn output_param_impl(&self, index: u32) -> Option<(u32, i32, f64)> {
-        let audio = self.audio.enter();
-        audio
-            .output_events
-            .iter()
-            .filter_map(|e| {
-                valid_output_param(
-                    e,
-                    audio.input_num_frames,
-                    &self.param_infos,
-                    self.params_arc.as_ref(),
-                )
-            })
-            .nth(index as usize)
+    /// The block's valid output parameter points, in one pass.
+    pub(crate) fn output_params_impl<'a>(
+        &'a self,
+        audio: &'a Vst3Scratch<P>,
+    ) -> impl Iterator<Item = (u32, i32, f64)> + 'a {
+        audio.output_events.iter().filter_map(move |e| {
+            valid_output_param(
+                e,
+                audio.input_num_frames,
+                &self.param_infos,
+                self.params_arc.as_ref(),
+            )
+        })
     }
 }
 

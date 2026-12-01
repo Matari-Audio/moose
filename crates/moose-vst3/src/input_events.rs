@@ -29,32 +29,30 @@ pub(crate) const VST3_EVENT_RESERVED: u32 = 5;
 pub(crate) const VST3_EVENT_IS_LIVE: u32 = 1;
 
 impl<P: PluginExport> Vst3Instance<P> {
-    pub(crate) fn begin_input_events_impl(&self, num_frames: u32) {
-        let mut audio = self.audio.enter();
+    pub(crate) fn begin_input_events_impl(audio: &mut Vst3Scratch<P>, num_frames: u32) {
         audio.event_list.clear();
         audio.input_num_frames = num_frames;
     }
 
     pub(crate) fn push_input_event_impl(
-        &self,
+        audio: &mut Vst3Scratch<P>,
         event: &Vst3NativeEvent,
         data: Option<&[u8]>,
     ) -> u32 {
-        let mut audio = self.audio.enter();
-        push_vst3_input_event::<P>(&mut audio, event, data)
+        push_vst3_input_event::<P>(audio, event, data)
     }
 
     /// One host automation point, plain (denormalized) value. Returns `true` when
     /// queued, `false` when the event list is full.
     pub(crate) fn push_param_change_impl(
         &self,
+        audio: &mut Vst3Scratch<P>,
         id: u32,
         sample_offset: i32,
         plain: f64,
         from_offset: i32,
         from_plain: f64,
     ) -> bool {
-        let mut audio = self.audio.enter();
         let Ok(sample_offset) = u32::try_from(sample_offset) else {
             return false;
         };
@@ -68,7 +66,7 @@ impl<P: PluginExport> Vst3Instance<P> {
             .ok()
             .filter(|from| linear && *from <= sample_offset)
             .map(|from| (from, from_plain));
-        push_vst3_param_change::<P>(self, &mut audio, id, sample_offset, plain, ramp_from)
+        push_vst3_param_change::<P>(self, audio, id, sample_offset, plain, ramp_from)
     }
 }
 

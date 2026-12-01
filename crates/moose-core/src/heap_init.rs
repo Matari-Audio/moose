@@ -263,9 +263,21 @@ impl<T: HeapInit> HeapInit for Cell<T> {
     }
 }
 
+/// Largest `T` an interior-mutable cell may hold inline under [`HeapInit`]:
+/// `RefCell::new` / `Mutex::new` / `RwLock::new` move `T` through the stack.
+pub const MAX_CELL_INLINE_BYTES: usize = 4096;
+
 impl<T: HeapInit> HeapInit for RefCell<T> {
     #[inline]
     unsafe fn heap_init_in_place(dst: *mut Self) {
+        // The cell constructor takes `T` by value, so `T` passes through the
+        // stack; keep it small and box anything large.
+        const {
+            assert!(
+                size_of::<T>() <= MAX_CELL_INLINE_BYTES,
+                "large types inside interior-mutable cells must be boxed (e.g. Mutex<Box<T>>)"
+            );
+        }
         let mut slot = MaybeUninit::<T>::uninit();
         // Note: `RefCell` fields are private, so initialize directly via `Box`
         // if large? No: `RefCell::new` takes `T` by value; keep `RefCell<Box<T>>`
@@ -281,6 +293,14 @@ impl<T: HeapInit> HeapInit for RefCell<T> {
 impl<T: HeapInit> HeapInit for Mutex<T> {
     #[inline]
     unsafe fn heap_init_in_place(dst: *mut Self) {
+        // The cell constructor takes `T` by value, so `T` passes through the
+        // stack; keep it small and box anything large.
+        const {
+            assert!(
+                size_of::<T>() <= MAX_CELL_INLINE_BYTES,
+                "large types inside interior-mutable cells must be boxed (e.g. Mutex<Box<T>>)"
+            );
+        }
         let mut slot = MaybeUninit::<T>::uninit();
         // SAFETY: `slot` is valid writable storage for `T`.
         unsafe {
@@ -293,6 +313,14 @@ impl<T: HeapInit> HeapInit for Mutex<T> {
 impl<T: HeapInit> HeapInit for RwLock<T> {
     #[inline]
     unsafe fn heap_init_in_place(dst: *mut Self) {
+        // The cell constructor takes `T` by value, so `T` passes through the
+        // stack; keep it small and box anything large.
+        const {
+            assert!(
+                size_of::<T>() <= MAX_CELL_INLINE_BYTES,
+                "large types inside interior-mutable cells must be boxed (e.g. Mutex<Box<T>>)"
+            );
+        }
         let mut slot = MaybeUninit::<T>::uninit();
         // SAFETY: `slot` is valid writable storage for `T`.
         unsafe {

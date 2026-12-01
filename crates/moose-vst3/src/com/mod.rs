@@ -28,25 +28,24 @@ mod wayland;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{OnceLock, Weak};
 
 use vst3::Steinberg::{IBStream, IBStreamTrait, kResultFalse, kResultOk};
 use vst3::{ComPtr, ComRef};
 
 use crate::backend::{ParamDescriptor, PluginDescriptor, Vst3FactoryBackend};
 
-pub(crate) use component::Host;
+pub(crate) use component::{Host, HostWakes};
 
-/// Everything `register` hands over, plus the unit tree derived from it.
+/// Everything `register` hands over. Each instance derives its live
+/// `IUnitInfo` tree from `params` and the plugin's presentation.
 pub(crate) struct Registration {
     pub desc: PluginDescriptor,
     pub factory: Box<dyn Vst3FactoryBackend>,
     pub params: Vec<ParamDescriptor>,
-    pub units: Vec<Unit>,
-    /// `IUnitInfo` unit id per entry of `params`.
-    pub param_unit: Vec<i32>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unit {
     pub id: i32,
     pub parent: i32,
@@ -54,6 +53,79 @@ pub(crate) struct Unit {
 }
 
 static REGISTRATION: OnceLock<Registration> = OnceLock::new();
+
+/// Latched failure for one COM object family: set by the first panic
+/// [`com_guard`] catches and never cleared. A panic can leave plugin or
+/// wrapper state half-mutated (`PluginCell` does not poison), so after it every
+/// guarded call returns its fallback instead of running on that state.
+#[derive(Default)]
+pub(crate) struct ComLatch(std::sync::atomic::AtomicBool);
+
+impl ComLatch {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn trip(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The factory's latch (`IPluginFactory*`, `IPluginCompatibility`).
+pub(crate) static FACTORY_LATCH: ComLatch = ComLatch::new();
+
+/// Run one COM method body: never unwinds into the host. Returns `fallback`
+/// without running `body` once `latch` has tripped, and trips it when `body`
+/// panics.
+pub(crate) fn com_guard<R>(
+    latch: &ComLatch,
+    what: &str,
+    fallback: R,
+    body: impl FnOnce() -> R,
+) -> R {
+    if latch.is_failed() {
+        return fallback;
+    }
+    com_teardown(latch, what, fallback, body)
+}
+
+/// [`com_guard`] for teardown and reference-release paths: runs `body` even
+/// after `latch` tripped (so host windows and COM references are still let
+/// go), but still never unwinds into the host.
+pub(crate) fn com_teardown<R>(
+    latch: &ComLatch,
+    what: &str,
+    fallback: R,
+    body: impl FnOnce() -> R,
+) -> R {
+    catch_panic(what, fallback, body, || latch.trip())
+}
+
+/// Run `body`, turning a panic into `fallback` after `on_panic`.
+pub(crate) fn catch_panic<R>(
+    what: &str,
+    fallback: R,
+    body: impl FnOnce() -> R,
+    on_panic: impl FnOnce(),
+) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(r) => r,
+        Err(payload) => {
+            on_panic();
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            eprintln!("[moose vst3] panic in {what}: {msg}");
+            fallback
+        }
+    }
+}
 
 pub(crate) fn registration() -> Option<&'static Registration> {
     REGISTRATION.get()
@@ -64,48 +136,70 @@ pub(crate) fn register(
     factory: Box<dyn Vst3FactoryBackend>,
     params: Vec<ParamDescriptor>,
 ) {
-    let (units, param_unit) = build_units(&params);
     let _ = REGISTRATION.set(Registration {
         desc,
         factory,
         params,
-        units,
-        param_unit,
     });
 }
 
-/// One unit per distinct `/`-separated group path, root unit 0.
-pub(crate) fn build_units(params: &[ParamDescriptor]) -> (Vec<Unit>, Vec<i32>) {
-    let mut units = vec![Unit {
-        id: 0,
-        parent: -1,
-        name: "Root".into(),
-    }];
-    let mut paths: HashMap<String, i32> = HashMap::new();
-    let param_unit = params
-        .iter()
-        .map(|p| {
-            let mut parent = 0;
-            let mut path = String::new();
-            for name in p.group.split('/').filter(|s| !s.is_empty()) {
-                if !path.is_empty() {
-                    path.push('/');
-                }
-                path.push_str(name);
-                parent = *paths.entry(path.clone()).or_insert_with(|| {
-                    let id = i32::try_from(units.len()).unwrap_or(i32::MAX);
-                    units.push(Unit {
-                        id,
-                        parent,
-                        name: name.into(),
-                    });
-                    id
-                });
+/// The `IUnitInfo` tree: one unit per distinct `/`-separated group path,
+/// root unit 0, and the unit of every parameter.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnitTree {
+    pub units: Vec<Unit>,
+    /// `IUnitInfo` unit id per parameter, in the order the groups came in.
+    pub param_unit: Vec<i32>,
+}
+
+impl UnitTree {
+    /// Unit ids are a 31-bit FNV-1a hash of the full group path (never 0,
+    /// the root), probed upward on collision in sorted path order, so the
+    /// same set of groups always gets the same ids and a parameter that
+    /// moves between groups keeps every other unit's id.
+    pub(crate) fn build<'a>(groups: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let normalize = |g: &'a str| g.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        let mut paths = std::collections::BTreeSet::new();
+        for group in groups.clone() {
+            let segments = normalize(group);
+            for end in 1..=segments.len() {
+                paths.insert(segments[..end].join("/"));
             }
-            parent
-        })
-        .collect();
-    (units, param_unit)
+        }
+        let mut units = vec![Unit {
+            id: 0,
+            parent: -1,
+            name: "Root".into(),
+        }];
+        let mut ids: HashMap<String, i32> = HashMap::new();
+        let mut used = std::collections::HashSet::from([0]);
+        // Sorted, so a parent path is always assigned before its children.
+        for path in paths {
+            let mut id = unit_id_hash(&path);
+            while !used.insert(id) {
+                id = if id == i32::MAX { 1 } else { id + 1 };
+            }
+            let (parent, name) = match path.rsplit_once('/') {
+                Some((parent, name)) => (ids[parent], name.to_owned()),
+                None => (0, path.clone()),
+            };
+            units.push(Unit { id, parent, name });
+            ids.insert(path, id);
+        }
+        let param_unit = groups
+            .map(|g| {
+                let path = normalize(g).join("/");
+                if path.is_empty() { 0 } else { ids[&path] }
+            })
+            .collect();
+        Self { units, param_unit }
+    }
+}
+
+/// The shared deterministic group ID (same as AU clump IDs), as a VST3 `UnitID`.
+fn unit_id_hash(path: &str) -> i32 {
+    // `stable_group_id` is in `1..=0x7fff_ffff`, so it always fits.
+    moose_params::stable_group_id(path).cast_signed()
 }
 
 pub(crate) fn factory() -> *mut c_void {
@@ -247,106 +341,74 @@ pub(crate) fn write_state_chunk(stream: ComRef<'_, IBStream>, src: &[u8]) -> i64
 }
 
 // ---------------------------------------------------------------------------
-// Instance registry: monotonic instance ID -> live host object
-// ---------------------------------------------------------------------------
-
-static INSTANCES: Mutex<Vec<(usize, Weak<Host>)>> = Mutex::new(Vec::new());
-
-fn instances() -> std::sync::MutexGuard<'static, Vec<(usize, Weak<Host>)>> {
-    INSTANCES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn register_instance(host: &Arc<Host>) {
-    instances().push((host.id, Arc::downgrade(host)));
-}
-
-pub(crate) fn unregister_instance(id: usize) {
-    instances().retain(|(key, _)| *key != id);
-}
-
-/// The live instance for `id`, held for the duration of the call.
-pub(crate) fn pin(id: usize) -> Option<Arc<Host>> {
-    if id == 0 {
-        return None;
-    }
-    instances()
-        .iter()
-        .find(|(key, _)| *key == id)
-        .and_then(|(_, weak)| weak.upgrade())
-}
-
-// ---------------------------------------------------------------------------
 // Host notifications from Vst3Instance / Vst3Host
 // ---------------------------------------------------------------------------
+//
+// The instance holds a `Weak<Host>` bound once in `Host::new`; each call
+// pins the host for its own duration. No registry and no lock: a call after
+// teardown finds nothing to upgrade.
 
-pub(crate) fn begin_edit(host_id: usize, id: u32) {
-    if let Some(host) = pin(host_id) {
+pub(crate) fn begin_edit(host: &Weak<Host>, id: u32) {
+    if let Some(host) = host.upgrade() {
         host.submit(component::EditOp::Begin(id));
     }
 }
 
-pub(crate) fn perform_edit(host_id: usize, id: u32, normalized: f64) {
-    if let Some(host) = pin(host_id) {
+pub(crate) fn perform_edit(host: &Weak<Host>, id: u32, normalized: f64) {
+    if let Some(host) = host.upgrade() {
         host.submit(component::EditOp::Perform(id, normalized));
     }
 }
 
-pub(crate) fn end_edit(host_id: usize, id: u32) {
-    if let Some(host) = pin(host_id) {
+pub(crate) fn end_edit(host: &Weak<Host>, id: u32) {
+    if let Some(host) = host.upgrade() {
         host.submit(component::EditOp::End(id));
     }
 }
 
-pub(crate) fn request_resize(host_id: usize, w: u32, h: u32) -> bool {
-    pin(host_id).is_some_and(|host| host.submit(component::EditOp::Resize(w, h)) != 0)
+pub(crate) fn request_resize(host: &Weak<Host>, w: u32, h: u32) -> bool {
+    host.upgrade()
+        .is_some_and(|host| host.submit(component::EditOp::Resize(w, h)) != 0)
 }
 
-pub(crate) fn mark_dirty(host_id: usize) {
-    if let Some(host) = pin(host_id) {
+pub(crate) fn mark_dirty(host: &Weak<Host>) {
+    if let Some(host) = host.upgrade() {
         host.submit(component::EditOp::Dirty);
     }
 }
 
-pub(crate) fn group_edit(host_id: usize, edge: moose_core::editor::EditGroup) {
-    if let Some(host) = pin(host_id) {
+pub(crate) fn group_edit(host: &Weak<Host>, edge: moose_core::editor::EditGroup) {
+    if let Some(host) = host.upgrade() {
         host.submit(component::EditOp::Group(edge));
     }
 }
 
-pub(crate) fn mark_restart(host_id: usize, flags: i32) {
-    component::mark_restart(host_id, flags);
+pub(crate) fn mark_restart(host: &Weak<Host>, flags: i32) {
+    component::mark_restart(host, flags);
 }
 
-pub(crate) fn flush_host_queue(host_id: usize) {
-    component::flush_host_queue(host_id);
+pub(crate) fn flush_host_queue(host: &Weak<Host>) {
+    component::flush_host_queue(host);
 }
 
-pub(crate) unsafe fn wake_host_queue(host: *const Host) {
-    // SAFETY: Forwarded contract: the caller guarantees `host` is null or the opaque `HostWakes`
-    // token from `Host::new`, which is `component::wake_host_queue`'s contract.
-    unsafe { component::wake_host_queue(host) };
-}
-
-pub(crate) fn check_presentation(host_id: usize) {
-    if let Some(host) = pin(host_id) {
+pub(crate) fn check_presentation(host: &Weak<Host>) {
+    if let Some(host) = host.upgrade() {
         host.check_presentation();
     }
 }
 
-pub(crate) fn has_context_menu(host_id: usize) -> bool {
-    pin(host_id).is_some_and(|host| host.has_context_menu())
+pub(crate) fn has_context_menu(host: &Weak<Host>) -> bool {
+    host.upgrade().is_some_and(|host| host.has_context_menu())
 }
 
 pub(crate) fn popup_context_menu(
-    host_id: usize,
+    host: &Weak<Host>,
     target: moose_core::main_thread::MenuTarget,
     x: i32,
     y: i32,
     items: &[moose_core::main_thread::MenuItem],
 ) {
-    if let Some(host) = pin(host_id) {
+    if let Some(host) = host.upgrade() {
         host.popup_context_menu(target, x, y, items);
     }
 }
@@ -383,13 +445,28 @@ mod tests {
 
     #[test]
     fn units_follow_group_paths() {
-        let p = |g: &str| ParamDescriptor {
-            group: g.to_owned(),
-            ..ParamDescriptor::default()
+        let build = |groups: &[&str]| {
+            let tree = UnitTree::build(groups.iter().copied());
+            (tree.units, tree.param_unit)
         };
-        let (units, map) = build_units(&[p(""), p("Osc/A"), p("Osc"), p("Osc/A")]);
+        let (units, map) = build(&["", "Osc/A", "Osc", "/Osc//A/"]);
         assert_eq!(units.len(), 3);
-        assert_eq!(map, vec![0, 2, 1, 2]);
-        assert_eq!(units[2].parent, 1);
+        let osc = units.iter().find(|u| u.name == "Osc").unwrap();
+        let a = units.iter().find(|u| u.name == "A").unwrap();
+        assert_eq!(map, vec![0, a.id, osc.id, a.id]);
+        assert_eq!((osc.parent, a.parent), (0, osc.id));
+        assert!(units.iter().skip(1).all(|u| u.id > 0));
+        // Same groups, same ids, whatever order they arrive in.
+        let (again, _) = build(&["Osc/A", "Osc"]);
+        assert_eq!(again, units);
+    }
+
+    #[test]
+    fn unit_ids_are_unique_and_positive() {
+        let groups: Vec<String> = (0..2000).map(|i| format!("G{i}")).collect();
+        let tree = UnitTree::build(groups.iter().map(String::as_str));
+        let ids: std::collections::HashSet<i32> = tree.units.iter().map(|u| u.id).collect();
+        assert_eq!(ids.len(), tree.units.len());
+        assert!(tree.units.iter().skip(1).all(|u| u.id > 0));
     }
 }

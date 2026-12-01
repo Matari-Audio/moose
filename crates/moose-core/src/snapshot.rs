@@ -1,11 +1,13 @@
 //! Publish slots for a plugin's custom state, so the host can serialize
 //! it without taking the plugin lock. Two lanes cover two size regimes:
 //!
-//! - **Inline lane** (`publish`): the shell calls `snapshot_into` on the
-//!   audio thread after each *dirty* block and copies the bytes here
-//!   through `try_lock`, so it never blocks. Right for KB-scale state (a
-//!   label, a file path, a few flags). A generation token gates the copy
-//!   so an unchanged block pays O(1) (see the shell's `publish_snapshot`).
+//! - **Inline lane** (`publish` / `serve`): on-demand host-save path.
+//!   At the end of `process`, the shell polls [`SnapshotSlot::pending_request`]
+//!   (an atomic check + heartbeat stamp) and only calls [`SnapshotSlot::serve`]
+//!   — which serializes into the pre-warmed buffer through `try_lock`, so it
+//!   never blocks — when a host save has called [`SnapshotSlot::request_fresh`].
+//!   Right for KB-scale state (a label, a file path, a few flags); steady-state
+//!   blocks with no active host save pay only the atomic poll.
 //!
 //! - **Off-thread lane** (`store_arc` via [`SnapshotPublisher`]): a
 //!   background thread (e.g. a task-pool handler) serializes large state
@@ -18,7 +20,7 @@
 //! audio-thread producer (`publish`) uses `try_lock` and never blocks, so
 //! there is no priority inversion on the audio side.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,8 +43,10 @@ type TaggedSnapshot = Option<(u64, Arc<Vec<u8>>)>;
 /// (producer, audio thread) and the format wrapper (consumer, host /
 /// GUI thread), both cloned from one `Arc`.
 pub struct SnapshotSlot {
-    /// Inline lane: the audio thread copies serialized bytes here each
-    /// dirty block via `try_lock` (see [`Self::publish`]).
+    /// Inline lane: populated on demand via [`Self::pending_request`] /
+    /// [`Self::serve`] (using `try_lock` in [`Self::publish`]) when a host
+    /// save calls [`Self::request_fresh`], or via [`Self::store_inline`] on
+    /// host-owned republish.
     bytes: Mutex<(Option<u64>, Vec<u8>)>,
     slot_id: u64,
     /// Off-thread lane: a background thread swaps a whole pre-serialized
@@ -80,10 +84,10 @@ pub struct SnapshotSlot {
     /// the audio thread, published before `StateLoadQueue::mark_applied` so
     /// the waiting host waits on that original ticket instead of requesting
     /// a second block.
-    last_load_state: AtomicUsize,
+    last_load_state: AtomicU64,
     last_load_ticket: AtomicU64,
     /// Audio-thread block heartbeat recorded on every `pending_request` poll.
-    heartbeat: AudioHeartbeat,
+    heartbeat: Arc<AudioHeartbeat>,
 }
 
 impl SnapshotSlot {
@@ -112,9 +116,9 @@ impl SnapshotSlot {
             supported: AtomicBool::new(false),
             requested: AtomicU64::new(0),
             served: AtomicU64::new(0),
-            last_load_state: AtomicUsize::new(0),
+            last_load_state: AtomicU64::new(0),
             last_load_ticket: AtomicU64::new(0),
-            heartbeat: AudioHeartbeat::new(),
+            heartbeat: Arc::new(AudioHeartbeat::new()),
         };
         // Warm locks off the audio thread: some platforms' std `Mutex`
         // (macOS boxes a `pthread_mutex_t`) lazily allocate the OS mutex on
@@ -198,19 +202,26 @@ impl SnapshotSlot {
             .set_block_interval(sample_rate, max_block_size);
     }
 
-    /// Audio thread: associate `ticket` with `state_ptr` (from a queued load)
-    /// before reporting load completion. Wait-free, zero locks, zero allocs.
-    #[inline]
-    pub(crate) fn record_load_ticket(&self, state_ptr: usize, ticket: u64) {
-        self.last_load_ticket.store(ticket, Ordering::Relaxed);
-        self.last_load_state.store(state_ptr, Ordering::Release);
+    /// The audio heartbeat, for sharing with the instance's
+    /// [`crate::state::StateLoadQueue::with_shared_heartbeat`].
+    pub(crate) fn heartbeat(&self) -> Arc<AudioHeartbeat> {
+        Arc::clone(&self.heartbeat)
     }
 
-    /// Host thread: return the snapshot ticket requested for `state_ptr` when
+    /// Audio thread: associate `ticket` with monotonic `load_id` (from a
+    /// queued load) before reporting load completion. Wait-free, zero locks,
+    /// zero allocs.
+    #[inline]
+    pub(crate) fn record_load_ticket(&self, load_id: u64, ticket: u64) {
+        self.last_load_ticket.store(ticket, Ordering::Relaxed);
+        self.last_load_state.store(load_id, Ordering::Release);
+    }
+
+    /// Host thread: return the snapshot ticket requested for `load_id` when
     /// it was applied, if no newer load has superseded it.
     #[must_use]
-    pub(crate) fn ticket_for_load(&self, state_ptr: usize) -> Option<u64> {
-        if self.last_load_state.load(Ordering::Acquire) == state_ptr {
+    pub(crate) fn ticket_for_load(&self, load_id: u64) -> Option<u64> {
+        if load_id != 0 && self.last_load_state.load(Ordering::Acquire) == load_id {
             let ticket = self.last_load_ticket.load(Ordering::Relaxed);
             (ticket > 0).then_some(ticket)
         } else {

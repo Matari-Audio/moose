@@ -106,7 +106,7 @@ use clap_sys::plugin_features::{
 use moose_core::TransportSlot;
 use moose_core::bus_routing::{BusRouting, bus_layouts_fit_routing};
 use moose_core::config::ProcessMode;
-use moose_core::events::{EVENT_LIST_PREALLOC, EventList};
+use moose_core::events::{EVENT_LIST_PREALLOC, EventList, SYSEX_POOL_PREALLOC};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
 use moose_core::info::{
@@ -1316,6 +1316,93 @@ unsafe fn data_from_plugin<P: PluginExport>(
     unsafe { &*(*plugin).plugin_data.cast::<ClapPluginData<P>>() }
 }
 
+/// Null-safe resolution of `ClapPluginData<P>` from a host-supplied
+/// `clap_plugin` pointer. Returns `None` if either `plugin` or
+/// `(*plugin).plugin_data` is null.
+///
+/// # Safety
+/// `plugin` must be null or a live `clap_plugin` created for `P` whose
+/// `plugin_data` is null or the boxed `ClapPluginData<P>` freed only in
+/// `clap_plugin_destroy`.
+pub(crate) unsafe fn try_data_from_plugin<P: PluginExport>(
+    plugin: *const clap_plugin,
+) -> Option<&'static ClapPluginData<P>> {
+    // SAFETY: Caller passes null or a live `clap_plugin`.
+    let plugin_ref = unsafe { plugin.as_ref()? };
+    // SAFETY: `plugin_data` is null or the boxed `ClapPluginData<P>` freed only in `destroy`.
+    unsafe { plugin_ref.plugin_data.cast::<ClapPluginData<P>>().as_ref() }
+}
+
+/// Run a host/main-thread CLAP callback touching instance state under a
+/// panic-latching firewall.
+///
+/// - Short-circuits and returns `fallback` without calling `body` when
+///   `data.panic_latch.is_failed()` is already set.
+/// - If `body` panics, catches the unwind, trips `data.panic_latch` with
+///   `action` in the diagnostic, reports the latched message through
+///   `clap.log` (or stderr), requests a host restart so the host knows the
+///   plugin needs recovery, and returns `fallback`.
+pub(crate) fn run_latched_main_callback<P: PluginExport, R>(
+    data: &ClapPluginData<P>,
+    action: &str,
+    fallback: R,
+    body: impl FnOnce() -> R,
+) -> R {
+    if data.panic_latch.is_failed() {
+        return fallback;
+    }
+    if let Some(value) = moose_core::wrapper::run_extern_callback_latched::<P, R>(
+        &data.panic_latch,
+        "CLAP",
+        action,
+        body,
+    ) {
+        value
+    } else {
+        // SAFETY: `data` belongs to a live instance on a non-audio thread (`host` outlives `data`).
+        unsafe { crate::plugin::report_latched_panic(data) };
+        // SAFETY: `data.host` is live for the instance's lifetime, null-checked inside
+        // `request_restart`, and `request_restart` is `[thread-safe]`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            data.host.request_restart();
+        }));
+        fallback
+    }
+}
+
+/// Run an audio-thread (or dual-thread RT-safe) CLAP callback touching instance
+/// state under a wait-free, allocation-free panic-latching firewall.
+///
+/// - Short-circuits and returns `fallback` when `data.panic_latch.is_failed()`.
+/// - On panic, trips `data.panic_latch` with `action` in the diagnostic without
+///   printing or allocating on the audio thread, requests a main-thread
+///   callback so the host logs the panic, and returns `fallback`.
+pub(crate) fn run_latched_audio_callback<P: PluginExport, R>(
+    data: &ClapPluginData<P>,
+    action: &str,
+    fallback: R,
+    body: impl FnOnce() -> R,
+) -> R {
+    if data.panic_latch.is_failed() {
+        return fallback;
+    }
+    if let Some(value) = moose_core::wrapper::run_extern_callback_latched::<P, R>(
+        &data.panic_latch,
+        "CLAP",
+        action,
+        body,
+    ) {
+        value
+    } else {
+        // SAFETY: `data.host` is live for the instance's lifetime and
+        // `request_callback` is `[thread-safe]`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            data.host.on_audio_thread().as_any().request_callback();
+        }));
+        fallback
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Factory: create_plugin
 // ---------------------------------------------------------------------------
@@ -1401,6 +1488,9 @@ pub unsafe fn create_plugin_instance<P: PluginExport>(
     descriptor: *const clap_plugin_descriptor,
     host: *const clap_host,
 ) -> *const clap_plugin {
+    if descriptor.is_null() {
+        return ptr::null();
+    }
     let gate = Arc::<process_wake::WakeGate>::default();
     // SAFETY: forwarded caller contract.
     let plugin = unsafe { create_gated::<P>(descriptor, host, Arc::clone(&gate)) };
@@ -1450,6 +1540,11 @@ unsafe fn create_gated<P: PluginExport>(
             Arc::clone(&param_infos),
             params_arc.as_ref(),
         ));
+        #[cfg(feature = "clap-draft")]
+        let gain_reduction_param = AtomicU64::new(draft_ext::find_gain_reduction_param(
+            &param_infos,
+            params_arc.as_ref(),
+        ));
         let remote_pages = Mutex::new(presented_remote_control_pages(param_infos.iter(), |id| {
             params_arc.parameter_presentation(id)
         }));
@@ -1458,6 +1553,8 @@ unsafe fn create_gated<P: PluginExport>(
             param_infos.iter().map(|i| i.id),
         ));
         let snapshot = instance.snapshot_slot();
+        // One audio heartbeat serves the state queue and the snapshot slot.
+        let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot));
         let task_spawner = instance.task_spawner();
         let editor_builder = instance.editor_builder();
         let delay = moose_core::delay::ReportedDelay::new(instance.latency(), instance.tail());
@@ -1469,6 +1566,17 @@ unsafe fn create_gated<P: PluginExport>(
         // amortizes the cost into instance creation, where it belongs.
         // Read before `info` is moved into the struct literal below.
         let midi_input_ports = info.midi_input_ports;
+        // A plugin with no MIDI/SysEx port skips the per-list SysEx pool.
+        let in_pool = if info.accepts_midi_in {
+            SYSEX_POOL_PREALLOC
+        } else {
+            0
+        };
+        let out_pool = if info.emits_midi {
+            SYSEX_POOL_PREALLOC
+        } else {
+            0
+        };
         let layouts = P::bus_layouts();
         let max_in = layouts
             .iter()
@@ -1529,10 +1637,12 @@ unsafe fn create_gated<P: PluginExport>(
             undo_save_state_override: MainThreadCell::new(None),
             #[cfg(feature = "clap-draft")]
             undo_context: Mutex::new(draft_ext::UndoContextState::default()),
+            #[cfg(feature = "clap-draft")]
+            gain_reduction_param,
             ports_rescan: AtomicBool::new(false),
             gui_changes: Arc::new(GuiChangeQueue::new(GUI_QUEUE_CAPACITY)),
             gui_overflow: Arc::new(AtomicBool::new(false)),
-            pending_state: Arc::new(StateLoadQueue::new(1)),
+            pending_state,
             panic_latch: moose_core::wrapper::PanicLatch::new(),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
@@ -1548,10 +1658,16 @@ unsafe fn create_gated<P: PluginExport>(
             pending_resize: AtomicU64::new(0),
             extensions: Extensions::<P>::new(),
             audio: PluginCell::new(ClapAudio {
-                event_list: EventList::with_capacity(EVENT_LIST_PREALLOC + param_count),
+                event_list: EventList::with_capacity_and_pool(
+                    EVENT_LIST_PREALLOC + param_count,
+                    in_pool,
+                ),
                 sounding_notes: SoundingNotes::new(midi_input_ports),
-                output_events: EventList::with_capacity(EVENT_LIST_PREALLOC),
-                sub_event_scratch: EventList::with_capacity(EVENT_LIST_PREALLOC + param_count),
+                output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
+                sub_event_scratch: EventList::with_capacity_and_pool(
+                    EVENT_LIST_PREALLOC + param_count,
+                    in_pool,
+                ),
                 deferred_params: Vec::with_capacity(param_count),
                 sample_rate: 44100.0,
                 max_block_size: 1024,
@@ -1611,7 +1727,6 @@ macro_rules! export_clap {
         mod _clap_entry {
             use super::*;
             use std::ffi::{CStr, c_char, c_void};
-            use std::path::Path;
             use std::ptr;
             use std::sync::OnceLock;
 
@@ -1624,10 +1739,10 @@ macro_rules! export_clap {
             };
             use ::clap_sys::host::clap_host;
             use ::clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
-            use ::moose_clap::CLAP_VERSION;
+            use $crate::CLAP_VERSION;
 
-            use ::moose_clap::__macro_deps::moose_core::plugin::PluginRuntime;
-            use ::moose_clap::DescriptorHolder;
+            use $crate::__macro_deps::moose_core::plugin::PluginRuntime;
+            use $crate::DescriptorHolder;
 
             static DESCRIPTOR: OnceLock<DescriptorHolder> = OnceLock::new();
 
@@ -1654,11 +1769,16 @@ macro_rules! export_clap {
                 _factory: *const clap_plugin_factory,
                 index: u32,
             ) -> *const clap_plugin_descriptor {
-                if index == 0 {
-                    &get_descriptor().descriptor as *const clap_plugin_descriptor
-                } else {
-                    ptr::null()
-                }
+                $crate::__macro_deps::moose_core::wrapper::run_extern_callback_with::<
+                    $plugin_type,
+                    *const clap_plugin_descriptor,
+                >("CLAP", "factory_get_plugin_descriptor", ptr::null(), || {
+                    if index == 0 {
+                        &raw const get_descriptor().descriptor
+                    } else {
+                        ptr::null()
+                    }
+                })
             }
 
             unsafe extern "C" fn factory_create_plugin(
@@ -1666,52 +1786,73 @@ macro_rules! export_clap {
                 host: *const clap_host,
                 plugin_id: *const c_char,
             ) -> *const clap_plugin {
-                if plugin_id.is_null()
-                    || host.is_null()
-                    || !clap_sys::version::clap_version_is_compatible((*host).clap_version)
-                {
-                    return ptr::null();
-                }
-                let requested_id = CStr::from_ptr(plugin_id);
-                let info = <$plugin_type as PluginRuntime>::info();
-                let our_id = match std::ffi::CString::new(info.clap_id) {
-                    Ok(s) => s,
-                    Err(_) => return ptr::null(),
-                };
-                if requested_id != our_id.as_c_str() {
-                    return ptr::null();
-                }
-                let descriptor = &get_descriptor().descriptor as *const clap_plugin_descriptor;
-                ::moose_clap::create_plugin_instance::<$plugin_type>(descriptor, host)
+                $crate::__macro_deps::moose_core::wrapper::run_extern_callback_with::<
+                    $plugin_type,
+                    *const clap_plugin,
+                >("CLAP", "factory_create_plugin", ptr::null(), || {
+                    if plugin_id.is_null() || host.is_null() {
+                        return ptr::null();
+                    }
+                    // SAFETY: `host` is non-null (checked above) and live per CLAP factory ABI.
+                    let host_version = unsafe { (*host).clap_version };
+                    if !::clap_sys::version::clap_version_is_compatible(host_version) {
+                        return ptr::null();
+                    }
+                    // SAFETY: `plugin_id` is non-null (checked above) and NUL-terminated per CLAP.
+                    let requested_id = unsafe { CStr::from_ptr(plugin_id) };
+                    let info = <$plugin_type as PluginRuntime>::info();
+                    let Ok(our_id) = std::ffi::CString::new(info.clap_id) else {
+                        return ptr::null();
+                    };
+                    if requested_id != our_id.as_c_str() {
+                        return ptr::null();
+                    }
+                    let descriptor = &raw const get_descriptor().descriptor;
+                    // SAFETY: `descriptor` is `'static` inside `DESCRIPTOR` and `host` is the live
+                    // CLAP host passed to `factory.create_plugin`.
+                    unsafe { $crate::create_plugin_instance::<$plugin_type>(descriptor, host) }
+                })
             }
 
             unsafe extern "C" fn entry_init(plugin_path: *const c_char) -> bool {
-                // Force descriptor initialization.
-                let _ = get_descriptor();
-                // Remember where the host loaded us from - the preset
-                // discovery factory derives the factory-preset
-                // location from it.
-                ::moose_clap::presets::set_plugin_path(plugin_path);
-                true
+                $crate::__macro_deps::moose_core::wrapper::run_extern_callback_with::<
+                    $plugin_type,
+                    bool,
+                >("CLAP", "entry_init", false, || {
+                    // Force descriptor initialization.
+                    let _ = get_descriptor();
+                    // Remember where the host loaded us from - the preset
+                    // discovery factory derives the factory-preset
+                    // location from it.
+                    // SAFETY: `plugin_path` is null or a NUL-terminated path per CLAP entry ABI.
+                    unsafe { $crate::presets::set_plugin_path(plugin_path) };
+                    true
+                })
             }
 
             unsafe extern "C" fn entry_deinit() {}
 
             unsafe extern "C" fn entry_get_factory(factory_id: *const c_char) -> *const c_void {
-                if factory_id.is_null() {
-                    return ptr::null();
-                }
-                let id = CStr::from_ptr(factory_id);
-                if id == CLAP_PLUGIN_FACTORY_ID {
-                    return &FACTORY as *const clap_plugin_factory as *const c_void;
-                }
-                if id == CLAP_PRESET_DISCOVERY_FACTORY_ID
-                    || id == CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT
-                {
-                    return ::moose_clap::presets::discovery_factory::<$plugin_type>()
-                        as *const c_void;
-                }
-                ptr::null()
+                $crate::__macro_deps::moose_core::wrapper::run_extern_callback_with::<
+                    $plugin_type,
+                    *const c_void,
+                >("CLAP", "entry_get_factory", ptr::null(), || {
+                    if factory_id.is_null() {
+                        return ptr::null();
+                    }
+                    // SAFETY: `factory_id` is non-null (checked above) and NUL-terminated per CLAP.
+                    let id = unsafe { CStr::from_ptr(factory_id) };
+                    if id == CLAP_PLUGIN_FACTORY_ID {
+                        return (&raw const FACTORY).cast::<c_void>();
+                    }
+                    if id == CLAP_PRESET_DISCOVERY_FACTORY_ID
+                        || id == CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT
+                    {
+                        return $crate::presets::discovery_factory::<$plugin_type>()
+                            .cast::<c_void>();
+                    }
+                    ptr::null()
+                })
             }
 
             #[unsafe(no_mangle)]
@@ -2576,6 +2717,8 @@ mod persist_notify_tests;
 
 #[cfg(test)]
 mod host_features_tests;
+#[cfg(test)]
+mod hostile_ffi_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 

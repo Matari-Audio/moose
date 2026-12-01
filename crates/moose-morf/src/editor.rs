@@ -1,6 +1,6 @@
 //! moose's `Editor` over the window in [`crate::window`].
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use moose_core::editor::{Editor, PluginContext, RawWindowHandle};
 use moose_params::Params;
@@ -11,6 +11,29 @@ use morf::scene::{El, Size};
 use crate::Bridge;
 use crate::platform::{HostScale, ParentWindow};
 use crate::window::{self, Requests, Shared, View, lock};
+
+type SharedFontEntry = ((usize, usize), morf::prelude::Font);
+
+/// Parse a static font face once per process and return a cheap handle
+/// sharing the underlying bytes, [`morf::prelude::Font::id`], and shaper
+/// tables across every editor instance.
+///
+/// Pass any `include_bytes!` slice (such as `moose_font::JETBRAINS_MONO`).
+/// Returns `None` if `bytes` is not a valid TrueType/OpenType face.
+#[must_use]
+pub fn shared_font(bytes: &'static [u8]) -> Option<morf::prelude::Font> {
+    static CACHE: LazyLock<Mutex<Vec<SharedFontEntry>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    let key = (bytes.as_ptr() as usize, bytes.len());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, font)) = cache.iter().find(|(k, _)| *k == key) {
+        return Some(font.clone());
+    }
+    let font = morf::prelude::Font::from_static(bytes).ok()?;
+    cache.push((key, font.clone()));
+    Some(font)
+}
 
 #[cfg(target_os = "linux")]
 mod embedded;
@@ -87,15 +110,32 @@ impl<P: Params> View for Session<P> {
     }
     fn zoom(&self, window: Size) -> f64 {
         let fit = self.design.map_or(1.0, |d| {
-            (window.width / d.width).min(window.height / d.height)
+            if d.width.is_finite()
+                && d.width > 0.0
+                && d.height.is_finite()
+                && d.height > 0.0
+                && window.width.is_finite()
+                && window.width > 0.0
+                && window.height.is_finite()
+                && window.height > 0.0
+            {
+                (window.width / d.width).min(window.height / d.height)
+            } else {
+                1.0
+            }
         });
         let user = self.user_zoom.as_ref().map_or(1.0, |f| f(window));
-        let zoom = fit
+        let product = fit
             * if user.is_finite() && user > 0.0 {
                 user
             } else {
                 1.0
             };
+        let zoom = if product.is_finite() && product > 0.0 {
+            product
+        } else {
+            1.0
+        };
         self.last_zoom.store(zoom.to_bits(), Ordering::Relaxed);
         zoom
     }
@@ -176,11 +216,22 @@ impl EditorWaker {
     }
 }
 
+struct LazyInit<P: Params> {
+    make_ui: Box<dyn FnOnce() -> Ui + Send>,
+    session: Session<P>,
+}
+
+enum SharedState<P: Params> {
+    Lazy(Option<Box<LazyInit<P>>>),
+    Ready(Arc<Mutex<Shared<Session<P>>>>),
+}
+
 pub struct MorfEditor<P: Params> {
-    shared: Arc<Mutex<Shared<Session<P>>>>,
+    state: SharedState<P>,
     requests: Arc<Requests>,
     active_requests: Arc<Mutex<std::sync::Weak<Requests>>>,
     wake_pending: Arc<AtomicBool>,
+    host_wake_epoch: Arc<AtomicU64>,
     keys: Option<window::KeyHook>,
     win32_parent: Option<Box<dyn FnMut(Option<isize>) + Send>>,
     pointer: Option<window::PointerHook>,
@@ -208,10 +259,14 @@ pub struct MorfEditor<P: Params> {
     reason = "a window is a few thousand points, never negative"
 )]
 fn points(s: Size) -> (u32, u32) {
-    (
-        s.width.round().max(0.0) as u32,
-        s.height.round().max(0.0) as u32,
-    )
+    let to_u32 = |v: f64| {
+        if v.is_finite() {
+            v.round().clamp(0.0, f64::from(u32::MAX)) as u32
+        } else {
+            0
+        }
+    };
+    (to_u32(s.width), to_u32(s.height))
 }
 
 #[cfg(target_os = "linux")]
@@ -229,35 +284,20 @@ struct Handle(window::baseview::Window);
 unsafe impl Send for Handle {}
 
 impl<P: Params> MorfEditor<P> {
-    /// A fixed-size editor, `size` logical points.
-    pub fn new(
+    fn from_state(
         params: Arc<P>,
-        ui: Ui,
-        size: impl Into<Size>,
-        build: impl FnMut(&mut Ui, &mut Bridge<P>) -> El + Send + 'static,
+        size: Size,
+        wake_pending: Arc<AtomicBool>,
+        state: SharedState<P>,
     ) -> Self {
-        let size = size.into();
-        let wake_pending = Arc::new(AtomicBool::new(false));
-        let session = Session {
-            bridge: Bridge::new(Arc::clone(&params)),
-            build: Box::new(build),
-            changed: None,
-            file_drop: None,
-            cancel: None,
-            log: None,
-            closed: None,
-            user_zoom: None,
-            design: Some(size),
-            wake_pending: Arc::clone(&wake_pending),
-            last_zoom: std::sync::atomic::AtomicU64::new(1.0f64.to_bits()),
-        };
         let requests: Arc<Requests> = Arc::default();
         let active_requests = Arc::new(Mutex::new(Arc::downgrade(&requests)));
         Self {
-            shared: Arc::new(Mutex::new(Shared { ui, view: session })),
+            state,
             requests,
             active_requests,
             wake_pending,
+            host_wake_epoch: Arc::new(AtomicU64::new(0)),
             keys: None,
             win32_parent: None,
             pointer: None,
@@ -279,6 +319,106 @@ impl<P: Params> MorfEditor<P> {
         }
     }
 
+    fn make_session(
+        params: &Arc<P>,
+        size: Size,
+        wake_pending: &Arc<AtomicBool>,
+        build: Build<P>,
+    ) -> Session<P> {
+        Session {
+            bridge: Bridge::new(Arc::clone(params)),
+            build,
+            changed: None,
+            file_drop: None,
+            cancel: None,
+            log: None,
+            closed: None,
+            user_zoom: None,
+            design: Some(size),
+            wake_pending: Arc::clone(wake_pending),
+            last_zoom: std::sync::atomic::AtomicU64::new(1.0f64.to_bits()),
+        }
+    }
+
+    /// A fixed-size editor, `size` logical points.
+    pub fn new(
+        params: Arc<P>,
+        ui: Ui,
+        size: impl Into<Size>,
+        build: impl FnMut(&mut Ui, &mut Bridge<P>) -> El + Send + 'static,
+    ) -> Self {
+        let size = size.into();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let session = Self::make_session(&params, size, &wake_pending, Box::new(build));
+        let state = SharedState::Ready(Arc::new(Mutex::new(Shared { ui, view: session })));
+        Self::from_state(params, size, wake_pending, state)
+    }
+
+    /// Like [`Self::new`], but defers constructing the retained [`Ui`] until
+    /// the first [`Editor::open`] (or [`Editor::screenshot`]).
+    ///
+    /// Headless or never-opened plugin instances pay zero `Ui` allocation cost.
+    /// Builder hooks (`.resizable`, `.changed`, `.on_close`, etc.) configure
+    /// the editor without invoking `make_ui`.
+    pub fn new_lazy(
+        params: Arc<P>,
+        size: impl Into<Size>,
+        make_ui: impl FnOnce() -> Ui + Send + 'static,
+        build: impl FnMut(&mut Ui, &mut Bridge<P>) -> El + Send + 'static,
+    ) -> Self {
+        let size = size.into();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let session = Self::make_session(&params, size, &wake_pending, Box::new(build));
+        let state = SharedState::Lazy(Some(Box::new(LazyInit {
+            make_ui: Box::new(make_ui),
+            session,
+        })));
+        Self::from_state(params, size, wake_pending, state)
+    }
+
+    /// Whether the retained [`Ui`] has been constructed yet. Always `true` for
+    /// [`Self::new`]; `false` for [`Self::new_lazy`] until the first
+    /// [`Editor::open`] or [`Editor::screenshot`].
+    #[must_use]
+    pub fn is_ui_initialized(&self) -> bool {
+        matches!(self.state, SharedState::Ready(_))
+    }
+
+    fn ensure_shared(&mut self) -> Arc<Mutex<Shared<Session<P>>>> {
+        match &mut self.state {
+            SharedState::Ready(shared) => Arc::clone(shared),
+            SharedState::Lazy(slot) => {
+                let init = slot
+                    .take()
+                    .expect("lazy MorfEditor state is populated until materialized");
+                let ui = (init.make_ui)();
+                let shared = Arc::new(Mutex::new(Shared {
+                    ui,
+                    view: init.session,
+                }));
+                self.state = SharedState::Ready(Arc::clone(&shared));
+                shared
+            }
+        }
+    }
+
+    fn ready_shared(&self) -> Option<&Arc<Mutex<Shared<Session<P>>>>> {
+        match &self.state {
+            SharedState::Ready(shared) => Some(shared),
+            SharedState::Lazy(_) => None,
+        }
+    }
+
+    fn with_session_mut<R>(&mut self, f: impl FnOnce(&mut Session<P>) -> R) -> R {
+        match &mut self.state {
+            SharedState::Lazy(slot) => f(&mut slot
+                .as_mut()
+                .expect("lazy MorfEditor state is populated until materialized")
+                .session),
+            SharedState::Ready(shared) => f(&mut lock(shared).view),
+        }
+    }
+
     /// Let the host resize the window, down to `min` logical points.
     #[must_use]
     pub fn resizable(mut self, min: impl Into<Size>) -> Self {
@@ -289,32 +429,32 @@ impl<P: Params> MorfEditor<P> {
     /// Poll `f` every display tick alongside the parameters: `true` means
     /// the model moved (a meter, a status) and the tree rebuilds.
     #[must_use]
-    pub fn changed(self, f: impl FnMut() -> bool + Send + 'static) -> Self {
-        lock(&self.shared).view.changed = Some(Box::new(f));
+    pub fn changed(mut self, f: impl FnMut() -> bool + Send + 'static) -> Self {
+        self.with_session_mut(|s| s.changed = Some(Box::new(f)));
         self
     }
 
     /// Receive window and renderer diagnostics.
     #[must_use]
-    pub fn on_log(self, f: impl FnMut(&str) + Send + 'static) -> Self {
-        lock(&self.shared).view.log = Some(Box::new(f));
+    pub fn on_log(mut self, f: impl FnMut(&str) + Send + 'static) -> Self {
+        self.with_session_mut(|s| s.log = Some(Box::new(f)));
         self
     }
 
     /// Accept file drags and handle their release at a position in scene units.
     #[must_use]
     pub fn on_files(
-        self,
+        mut self,
         f: impl FnMut(&Ui, morf::prelude::Point, &[std::path::PathBuf], bool) -> bool + Send + 'static,
     ) -> Self {
-        lock(&self.shared).view.file_drop = Some(Box::new(f));
+        self.with_session_mut(|s| s.file_drop = Some(Box::new(f)));
         self
     }
 
     /// Release app-owned gestures when the native host cancels input.
     #[must_use]
-    pub fn on_cancel(self, f: impl FnMut(&Ui) + Send + 'static) -> Self {
-        lock(&self.shared).view.cancel = Some(Box::new(f));
+    pub fn on_cancel(mut self, f: impl FnMut(&Ui) + Send + 'static) -> Self {
+        self.with_session_mut(|s| s.cancel = Some(Box::new(f)));
         self
     }
 
@@ -365,15 +505,15 @@ impl<P: Params> MorfEditor<P> {
 
     /// Finish app-owned persistence on close and drop.
     #[must_use]
-    pub fn on_close(self, f: impl FnMut() + Send + 'static) -> Self {
-        lock(&self.shared).view.closed = Some(Box::new(f));
+    pub fn on_close(mut self, f: impl FnMut() + Send + 'static) -> Self {
+        self.with_session_mut(|s| s.closed = Some(Box::new(f)));
         self
     }
 
     /// Multiply fit zoom by an app-controlled factor based on logical window size.
     #[must_use]
-    pub fn user_zoom(self, f: impl Fn(Size) -> f64 + Send + 'static) -> Self {
-        lock(&self.shared).view.user_zoom = Some(Box::new(f));
+    pub fn user_zoom(mut self, f: impl Fn(Size) -> f64 + Send + 'static) -> Self {
+        self.with_session_mut(|s| s.user_zoom = Some(Box::new(f)));
         self
     }
 
@@ -418,15 +558,17 @@ impl<P: Params> MorfEditor<P> {
             *self
                 .x11_requests
                 .lock()
-                .expect("X11 request generation lock poisoned") = requests.clone();
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = requests.clone();
             let current = Arc::clone(&self.x11_requests);
             self.requests.on_x11_window(Arc::new(Mutex::new(move |id| {
-                let mut callback = hook.lock().expect("X11 callback lock poisoned");
+                let mut callback = hook
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if std::sync::Weak::ptr_eq(
                     &requests,
                     &current
                         .lock()
-                        .expect("X11 request generation lock poisoned"),
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
                 ) {
                     callback(id);
                 }
@@ -437,8 +579,8 @@ impl<P: Params> MorfEditor<P> {
     /// Keep the zoom at 1.0 when the window resizes: the tree lays out into
     /// the new size instead of scaling to fit its design size.
     #[must_use]
-    pub fn fixed_zoom(self) -> Self {
-        lock(&self.shared).view.design = None;
+    pub fn fixed_zoom(mut self) -> Self {
+        self.with_session_mut(|s| s.design = None);
         self
     }
 
@@ -457,9 +599,19 @@ impl<P: Params> MorfEditor<P> {
     /// Install a coalesced 0 Hz wakeup callback on the attached host context
     /// so host automation, modulation, and `param-indication` updates nudge
     /// [`Requests::redraw`] without polling.
-    fn install_host_waker(&self, context: &PluginContext) {
+    fn install_host_waker(&mut self, context: &PluginContext) {
+        let wake_epoch = Arc::clone(&self.host_wake_epoch);
         let waker = self.waker();
-        context.set_editor_waker(Some(Arc::new(move || waker.wake())));
+        if let Some(shared) = self.ready_shared() {
+            lock(shared)
+                .view
+                .bridge
+                .set_host_wake_epoch(Some(Arc::clone(&wake_epoch)));
+        }
+        context.set_editor_waker(Some(Arc::new(move || {
+            wake_epoch.fetch_add(1, Ordering::Release);
+            waker.wake();
+        })));
     }
 
     fn has_window(&self) -> bool {
@@ -482,16 +634,17 @@ impl<P: Params> MorfEditor<P> {
     /// `open` with a host's Wayland surface: a subsurface the host's loop pumps.
     #[cfg(target_os = "linux")]
     fn embed(&mut self, display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void) {
+        let shared = self.ensure_shared();
         let (Some(display), Some(surface)) = (
             std::ptr::NonNull::new(display),
             std::ptr::NonNull::new(surface),
         ) else {
-            lock(&self.shared)
+            lock(&shared)
                 .view
                 .log("Wayland: the host gave a null display or surface");
             return;
         };
-        lock(&self.shared)
+        lock(&shared)
             .view
             .bridge
             .set_native_requests(Arc::downgrade(&self.requests));
@@ -503,7 +656,7 @@ impl<P: Params> MorfEditor<P> {
                 display,
                 surface,
                 self.size,
-                Arc::clone(&self.shared),
+                shared,
                 Arc::clone(&self.requests),
             )
         };
@@ -514,6 +667,7 @@ impl<P: Params> MorfEditor<P> {
     #[cfg(target_os = "linux")]
     fn embed_nested(&mut self, socket: i32, token: *const std::ffi::c_char) {
         use std::os::fd::FromRawFd;
+        let shared = self.ensure_shared();
         // SAFETY: `RawWindowHandle::WaylandNested`'s contract: `open` owns
         // `socket` (closed on every path below), and `token` is a C string
         // that is live for this call.
@@ -525,12 +679,12 @@ impl<P: Params> MorfEditor<P> {
             )
         };
         let (Some(socket), Some(token)) = (socket, token) else {
-            lock(&self.shared)
+            lock(&shared)
                 .view
                 .log("Wayland: the host gave no socket or token");
             return;
         };
-        lock(&self.shared)
+        lock(&shared)
             .view
             .bridge
             .set_native_requests(Arc::downgrade(&self.requests));
@@ -538,7 +692,7 @@ impl<P: Params> MorfEditor<P> {
             socket,
             &token,
             self.size,
-            Arc::clone(&self.shared),
+            shared,
             Arc::clone(&self.requests),
         );
         self.adopt_embedded(opened);
@@ -548,7 +702,7 @@ impl<P: Params> MorfEditor<P> {
     fn adopt_embedded(&mut self, opened: Result<window::wayland::EmbeddedWindow, String>) {
         match opened {
             Ok(window) => self.embedded = Some(embedded::Embedded::adopt(window)),
-            Err(error) => lock(&self.shared).view.log(&format!("Wayland: {error}")),
+            Err(error) => self.with_session_mut(|s| s.log(&format!("Wayland: {error}"))),
         }
     }
 
@@ -565,24 +719,37 @@ impl<P: Params> MorfEditor<P> {
         if let Err(error) = result {
             // A Wayland error is fatal to the window; the next timer would only repeat it.
             self.embedded = None;
-            lock(&self.shared).view.log(&format!("Wayland: {error}"));
+            self.with_session_mut(|s| s.log(&format!("Wayland: {error}")));
         }
     }
 
-    fn close_window(&mut self) {
+    fn clear_waker(&self) {
         *self
             .active_requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Weak::new();
         self.wake_pending.store(false, Ordering::Release);
+    }
+
+    fn close_window(&mut self) {
+        self.clear_waker();
         #[cfg(target_os = "linux")]
         {
             if self.floating.is_some() || self.embedded.is_some() {
-                self.size = self.size();
+                let (w, h) = self.size();
+                if w > 0 && h > 0 {
+                    self.size = (w, h);
+                }
             }
             drop(self.floating.take());
             drop(self.embedded.take());
             embedded::reap_retired();
+        }
+        if self.window.is_some() && self.min.is_some() {
+            let (w, h) = self.size();
+            if w > 0 && h > 0 {
+                self.size = (w, h);
+            }
         }
         if let Some(Handle(window)) = self.window.take() {
             #[cfg(target_os = "linux")]
@@ -598,8 +765,16 @@ impl<P: Params> MorfEditor<P> {
 impl<P: Params> Editor for MorfEditor<P> {
     fn size(&self) -> (u32, u32) {
         #[cfg(target_os = "linux")]
-        if let Some(((w, h), scale)) = self.native_wayland_size() {
-            return points(Size::new(f64::from(w) / scale, f64::from(h) / scale));
+        if let Some(((w, h), scale)) = self.native_wayland_size()
+            && scale.is_finite()
+            && scale > 0.0
+            && w > 0
+            && h > 0
+        {
+            let logical = points(Size::new(f64::from(w) / scale, f64::from(h) / scale));
+            if logical.0 > 0 && logical.1 > 0 {
+                return logical;
+            }
         }
         // The open window, not the last `set_size`: on X11 the window follows
         // its parent without the host calling `set_size`, and a stale answer
@@ -611,7 +786,12 @@ impl<P: Params> Editor for MorfEditor<P> {
         {
             Some(open) => {
                 let l = open.0.size().logical;
-                points(Size::new(l.width, l.height))
+                let logical = points(Size::new(l.width, l.height));
+                if logical.0 > 0 && logical.1 > 0 {
+                    logical
+                } else {
+                    self.size
+                }
             }
             None => self.size,
         }
@@ -631,7 +811,8 @@ impl<P: Params> Editor for MorfEditor<P> {
         }
         // A request made while closed was for the last window.
         self.reset_requests();
-        lock(&self.shared)
+        let shared = self.ensure_shared();
+        lock(&shared)
             .view
             .bridge
             .attach(context.with_params(Arc::clone(&self.params)));
@@ -662,7 +843,7 @@ impl<P: Params> Editor for MorfEditor<P> {
                 "MORF",
                 self.size,
                 self.scale.policy(),
-                Arc::clone(&self.shared),
+                shared,
                 Arc::clone(&self.requests),
             )
         } else {
@@ -671,7 +852,7 @@ impl<P: Params> Editor for MorfEditor<P> {
                 "MORF",
                 self.size,
                 self.scale.policy(),
-                Arc::clone(&self.shared),
+                shared,
                 Arc::clone(&self.requests),
             )
         };
@@ -681,7 +862,7 @@ impl<P: Params> Editor for MorfEditor<P> {
             "MORF",
             self.size,
             self.scale.policy(),
-            Arc::clone(&self.shared),
+            shared,
             Arc::clone(&self.requests),
         );
         self.window = opened.map(Handle);
@@ -710,7 +891,8 @@ impl<P: Params> Editor for MorfEditor<P> {
     ) -> bool {
         self.close();
         self.reset_requests();
-        lock(&self.shared)
+        let shared = self.ensure_shared();
+        lock(&shared)
             .view
             .bridge
             .attach(context.with_params(Arc::clone(&self.params)));
@@ -719,7 +901,7 @@ impl<P: Params> Editor for MorfEditor<P> {
             title,
             self.size,
             self.scale.policy(),
-            Arc::clone(&self.shared),
+            shared,
             Arc::clone(&self.requests),
         )
         .map(Handle);
@@ -746,7 +928,8 @@ impl<P: Params> Editor for MorfEditor<P> {
     ) -> bool {
         self.close();
         self.reset_requests();
-        lock(&self.shared)
+        let shared = self.ensure_shared();
+        lock(&shared)
             .view
             .bridge
             .attach(context.with_params(Arc::clone(&self.params)));
@@ -755,7 +938,7 @@ impl<P: Params> Editor for MorfEditor<P> {
         let unhandled = context.clone();
         self.requests
             .on_unhandled_key(Arc::new(move |key| unhandled.unhandled_key(key)));
-        lock(&self.shared)
+        lock(&shared)
             .view
             .bridge
             .set_native_requests(Arc::downgrade(&self.requests));
@@ -763,7 +946,7 @@ impl<P: Params> Editor for MorfEditor<P> {
             title,
             self.size,
             self.min_size(),
-            Arc::clone(&self.shared),
+            shared,
             Arc::clone(&self.requests),
             closed,
         ) {
@@ -773,7 +956,7 @@ impl<P: Params> Editor for MorfEditor<P> {
                 true
             }
             Err(error) => {
-                lock(&self.shared).view.log(&format!("Wayland: {error}"));
+                self.with_session_mut(|s| s.log(&format!("Wayland: {error}")));
                 self.close();
                 false
             }
@@ -808,19 +991,35 @@ impl<P: Params> Editor for MorfEditor<P> {
     }
 
     fn close(&mut self) {
+        // Disarm cross-thread wakers before touching shared state or running
+        // `on_close` so a background thread cannot poke the closing window
+        // during teardown.
+        self.clear_waker();
         self.publish_win32_parent(None);
-        {
-            // Released before the window closes: on macOS and Windows
-            // baseview tears the handler down on this thread, inside
-            // `close`, and its last event would wait on this lock.
-            let mut s = lock(&self.shared);
-            s.view.bridge.close();
-            // The bridge ended the host's gestures; these are the same edges.
-            s.ui.close();
-            let s = &mut *s;
-            s.view.cancel(&s.ui);
-            if let Some(f) = &mut s.view.closed {
-                f();
+        match &mut self.state {
+            SharedState::Lazy(slot) => {
+                if let Some(init) = slot.as_mut() {
+                    init.session.bridge.close();
+                    if let Some(f) = &mut init.session.closed {
+                        f();
+                    }
+                }
+            }
+            SharedState::Ready(shared) => {
+                // Released before the window closes: on macOS and Windows
+                // baseview tears the handler down on this thread, inside
+                // `close`, and its last event would wait on this lock.
+                let mut s = lock(shared);
+                s.view.bridge.close();
+                // The bridge ended the host's gestures; these are the same edges.
+                s.ui.close();
+                s.ui.clear_weld_cache();
+                s.ui.release_thread_memos();
+                let s = &mut *s;
+                s.view.cancel(&s.ui);
+                if let Some(f) = &mut s.view.closed {
+                    f();
+                }
             }
         }
         self.close_window();
@@ -828,7 +1027,7 @@ impl<P: Params> Editor for MorfEditor<P> {
 
     fn set_size(&mut self, width: u32, height: u32) -> bool {
         match self.min {
-            Some((w, h)) if width >= w && height >= h => {
+            Some((w, h)) if width > 0 && height > 0 && width >= w && height >= h => {
                 self.size = (width, height);
                 self.requests.resize(width, height);
                 true
@@ -838,33 +1037,49 @@ impl<P: Params> Editor for MorfEditor<P> {
     }
 
     fn set_scale_factor(&mut self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         self.scale.set(factor);
-        self.requests.scale(factor);
+        if let Some(scale) = self.scale.policy() {
+            self.requests.scale(scale);
+        }
     }
 
     fn window_scale(&self) -> Option<f64> {
         #[cfg(target_os = "linux")]
         if let Some((_, scale)) = self.native_wayland_size() {
-            return Some(scale);
+            return (scale.is_finite() && scale > 0.0).then_some(scale);
         }
         let open = self.window.as_ref().filter(|w| w.0.is_open())?;
-        (!cfg!(target_os = "macos")).then(|| open.0.size().scale_factor)
+        (!cfg!(target_os = "macos"))
+            .then(|| open.0.size().scale_factor)
+            .filter(|s| s.is_finite() && *s > 0.0)
     }
 
     fn state_changed(&mut self) {
         // A preset replaced what a gesture in flight was editing: end it,
         // and stop the drag so it cannot keep writing the old value.
-        let mut s = lock(&self.shared);
-        s.ui.cancel();
-        s.view.bridge.end_all();
-        self.requests.redraw();
+        match &mut self.state {
+            SharedState::Lazy(slot) => {
+                if let Some(init) = slot.as_mut() {
+                    init.session.bridge.end_all();
+                }
+            }
+            SharedState::Ready(shared) => {
+                let mut s = lock(shared);
+                s.ui.cancel();
+                s.view.bridge.end_all();
+                self.requests.redraw();
+            }
+        }
     }
 
     fn param_at(&self, x: i32, y: i32) -> Option<u32> {
-        let s = lock(&self.shared);
-        let zoom = s
-            .view
-            .zoom(Size::new(f64::from(self.size.0), f64::from(self.size.1)));
+        let shared = self.ready_shared()?;
+        let (width, height) = self.size();
+        let s = lock(shared);
+        let zoom = s.view.zoom(Size::new(f64::from(width), f64::from(height)));
         let zoom = if zoom.is_finite() && zoom > 0.0 {
             zoom
         } else {
@@ -911,15 +1126,23 @@ impl<P: Params> Editor for MorfEditor<P> {
         reason = "screenshot dimensions are bounded positive pixel counts"
     )]
     fn screenshot(&mut self, _params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
-        let scale = moose_core::screenshot::override_scale().unwrap_or(1.0);
+        let scale = moose_core::screenshot::override_scale()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
         let (lw, lh) = self.size;
         if lw == 0 || lh == 0 {
             return None;
         }
-        let pw = (f64::from(lw) * scale).round().max(1.0) as u32;
-        let ph = (f64::from(lh) * scale).round().max(1.0) as u32;
+        let pixel_w = f64::from(lw) * scale;
+        let pixel_h = f64::from(lh) * scale;
+        if !pixel_w.is_finite() || !pixel_h.is_finite() {
+            return None;
+        }
+        let pw = pixel_w.round().clamp(1.0, f64::from(u32::MAX)) as u32;
+        let ph = pixel_h.round().clamp(1.0, f64::from(u32::MAX)) as u32;
         let window = Size::new(f64::from(lw), f64::from(lh));
-        let mut s = lock(&self.shared);
+        let shared = self.ensure_shared();
+        let mut s = lock(&shared);
         let zoom = s.view.zoom(window);
         let zoom = if zoom.is_finite() && zoom > 0.0 {
             zoom
@@ -941,13 +1164,27 @@ impl<P: Params> Editor for MorfEditor<P> {
 
 impl<P: Params> Drop for MorfEditor<P> {
     fn drop(&mut self) {
+        self.clear_waker();
         self.publish_win32_parent(None);
         // The host may have torn its side down already: no callbacks here.
-        {
-            let mut s = lock(&self.shared);
-            s.view.bridge.detach();
-            if let Some(f) = &mut s.view.closed {
-                f();
+        match &mut self.state {
+            SharedState::Lazy(slot) => {
+                if let Some(init) = slot.as_mut() {
+                    init.session.bridge.detach();
+                    if let Some(f) = &mut init.session.closed {
+                        f();
+                    }
+                }
+            }
+            SharedState::Ready(shared) => {
+                let mut s = lock(shared);
+                s.view.bridge.detach();
+                s.ui.close();
+                s.ui.clear_weld_cache();
+                s.ui.release_thread_memos();
+                if let Some(f) = &mut s.view.closed {
+                    f();
+                }
             }
         }
         self.close_window();

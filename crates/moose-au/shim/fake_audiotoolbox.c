@@ -64,6 +64,8 @@ struct FakeCFURL {
     char *path;
 };
 
+__thread uint64_t fake_os_unfair_lock_acquisitions = 0;
+
 const CFArrayCallBacks kCFTypeArrayCallBacks = { 0 };
 const CFDictionaryKeyCallBacks kCFTypeDictionaryKeyCallBacks = { 0 };
 const CFDictionaryValueCallBacks kCFTypeDictionaryValueCallBacks = { 0 };

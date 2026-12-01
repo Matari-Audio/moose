@@ -142,11 +142,18 @@ unsafe extern "C" fn factory_get_descriptor<P: PluginExport>(
     _factory: *const clap_preset_discovery_factory,
     index: u32,
 ) -> *const clap_preset_discovery_provider_descriptor {
-    if index == 0 {
-        &raw const provider_descriptor::<P>().desc
-    } else {
-        ptr::null()
-    }
+    run_extern_callback_with::<P, *const clap_preset_discovery_provider_descriptor>(
+        "CLAP",
+        "preset_factory_get_descriptor",
+        ptr::null(),
+        || {
+            if index == 0 {
+                &raw const provider_descriptor::<P>().desc
+            } else {
+                ptr::null()
+            }
+        },
+    )
 }
 
 /// Provider instance handed to the host. `provider` must stay the
@@ -162,34 +169,41 @@ unsafe extern "C" fn factory_create<P: PluginExport>(
     indexer: *const clap_preset_discovery_indexer,
     provider_id: *const c_char,
 ) -> *const clap_preset_discovery_provider {
-    if indexer.is_null() || provider_id.is_null() {
-        return ptr::null();
-    }
-    // SAFETY: `provider_id` is non-null (checked above) and NUL-terminated per CLAP.
-    let requested = unsafe { CStr::from_ptr(provider_id) };
-    let ours = provider_descriptor::<P>();
-    // SAFETY: `desc.id` points into the holder's owned CString.
-    if requested != unsafe { CStr::from_ptr(ours.desc.id) } {
-        return ptr::null();
-    }
+    run_extern_callback_with::<P, *const clap_preset_discovery_provider>(
+        "CLAP",
+        "preset_factory_create",
+        ptr::null(),
+        || {
+            if indexer.is_null() || provider_id.is_null() {
+                return ptr::null();
+            }
+            // SAFETY: `provider_id` is non-null (checked above) and NUL-terminated per CLAP.
+            let requested = unsafe { CStr::from_ptr(provider_id) };
+            let ours = provider_descriptor::<P>();
+            // SAFETY: `desc.id` points into the holder's owned CString.
+            if requested != unsafe { CStr::from_ptr(ours.desc.id) } {
+                return ptr::null();
+            }
 
-    let handle = Box::new(ProviderHandle {
-        provider: clap_preset_discovery_provider {
-            desc: &raw const ours.desc,
-            provider_data: ptr::null_mut(),
-            init: Some(provider_init::<P>),
-            destroy: Some(provider_destroy),
-            get_metadata: Some(provider_get_metadata::<P>),
-            get_extension: Some(provider_get_extension),
+            let handle = Box::new(ProviderHandle {
+                provider: clap_preset_discovery_provider {
+                    desc: &raw const ours.desc,
+                    provider_data: ptr::null_mut(),
+                    init: Some(provider_init::<P>),
+                    destroy: Some(provider_destroy),
+                    get_metadata: Some(provider_get_metadata::<P>),
+                    get_extension: Some(provider_get_extension),
+                },
+                indexer,
+            });
+            let raw = Box::into_raw(handle);
+            // SAFETY: `raw` is the freshly leaked allocation above.
+            unsafe {
+                (*raw).provider.provider_data = raw.cast::<c_void>();
+            }
+            raw.cast::<clap_preset_discovery_provider>()
         },
-        indexer,
-    });
-    let raw = Box::into_raw(handle);
-    // SAFETY: `raw` is the freshly leaked allocation above.
-    unsafe {
-        (*raw).provider.provider_data = raw.cast::<c_void>();
-    }
-    raw.cast::<clap_preset_discovery_provider>()
+    )
 }
 
 unsafe extern "C" fn provider_init<P: PluginExport>(
@@ -298,9 +312,11 @@ fn declare_dir(
 
 unsafe extern "C" fn provider_destroy(provider: *const clap_preset_discovery_provider) {
     if !provider.is_null() {
-        // SAFETY: `provider` is the `Box<ProviderHandle>` leaked in
-        // `factory_create` (provider is the first, repr(C) field).
-        drop(unsafe { Box::from_raw(provider.cast_mut().cast::<ProviderHandle>()) });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `provider` is the `Box<ProviderHandle>` leaked in
+            // `factory_create` (provider is the first, repr(C) field).
+            drop(unsafe { Box::from_raw(provider.cast_mut().cast::<ProviderHandle>()) });
+        }));
     }
 }
 

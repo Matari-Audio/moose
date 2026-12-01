@@ -8,12 +8,11 @@ rust-version.workspace = true
 description = "Test utilities for moose plugins (render, state, params, GUI snapshots)"
 
 [dependencies]
-moose-core = { workspace = true }
+moose-core = { workspace = true, features = ["screenshot"] }
 moose-params = { workspace = true }
 moose-plugin = { workspace = true }
 moose-driver = { workspace = true }
 moose-build = { workspace = true }
-png = "0.18"
 toml = { workspace = true }
 
 [lints]

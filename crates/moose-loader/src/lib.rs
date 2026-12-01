@@ -91,42 +91,73 @@ pub use loader::NativeLoader;
 #[macro_export]
 macro_rules! export_plugin {
     ($logic:ty, $params:ty $(, tasks: [$($task:ty),+])?) => {
+        static __MOOSE_DYLIB_PANICKED: ::core::sync::atomic::AtomicBool =
+            ::core::sync::atomic::AtomicBool::new(false);
+
+        /// Optional versioned export: returns and clears whether a panic was
+        /// caught inside this logic dylib since the last check. Catching
+        /// panics inside the dylib prevents `SIGABRT` from unwinding foreign
+        /// exceptions across the `cdylib` boundary, while letting `HotShell`
+        /// trip its `PanicLatch`.
+        #[unsafe(no_mangle)]
+        pub fn moose_take_panic_flag_v1() -> bool {
+            __MOOSE_DYLIB_PANICKED.swap(false, ::core::sync::atomic::Ordering::AcqRel)
+        }
+
         /// Start this logic generation's own task pool before any DSP call
         /// can schedule onto it. The shell calls this export on its loader
         /// thread before activation and rejects the generation if no worker
         /// can be created.
         #[unsafe(no_mangle)]
         pub fn moose_warm_tasks() -> bool {
-            #[allow(unused_mut)]
-            let mut ready = true;
-            $(
-                let _ = ::core::marker::PhantomData::<($($task,)+)>;
-                ready = $crate::__macro_deps::moose_core::tasks::warm_hot_reload_pool();
-            )?
-            ready
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                #[allow(unused_mut)]
+                let mut ready = true;
+                $(
+                    let _ = ::core::marker::PhantomData::<($($task,)+)>;
+                    ready = $crate::__macro_deps::moose_core::tasks::warm_hot_reload_pool();
+                )?
+                ready
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                false
+            })
         }
 
         /// Pause this generation at a worker-entry boundary. A timeout is
         /// reversible: the pool resumes without losing its queued work.
         #[unsafe(no_mangle)]
         pub fn moose_quiesce_tasks(timeout: ::std::time::Duration) -> bool {
-            #[allow(unused_mut)]
-            let mut quiescent = true;
-            $(
-                let _ = ::core::marker::PhantomData::<($($task,)+)>;
-                quiescent = $crate::__macro_deps::moose_core::tasks::quiesce_hot_reload_pool(timeout);
-            )?
-            quiescent
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                #[allow(unused_mut)]
+                let mut quiescent = true;
+                $(
+                    let _ = ::core::marker::PhantomData::<($($task,)+)>;
+                    quiescent = $crate::__macro_deps::moose_core::tasks::quiesce_hot_reload_pool(timeout);
+                )?
+                quiescent
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                false
+            })
         }
 
         /// Stop and join this generation's worker pool. The loader closes all
         /// task lanes before calling this off-thread.
         #[unsafe(no_mangle)]
         pub fn moose_shutdown_tasks() {
-            $(
-                let _ = ::core::marker::PhantomData::<($($task,)+)>;
-                $crate::__macro_deps::moose_core::tasks::shutdown_hot_reload_pool();
-            )?
+            if ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                $(
+                    let _ = ::core::marker::PhantomData::<($($task,)+)>;
+                    $crate::__macro_deps::moose_core::tasks::shutdown_hot_reload_pool();
+                )?
+            }))
+            .is_err()
+            {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+            }
         }
 
         /// Build this logic generation's typed managed-task lanes. The
@@ -138,37 +169,47 @@ macro_rules! export_plugin {
         ) -> ::core::option::Option<
             $crate::__macro_deps::moose_core::tasks::AnyTaskSpawner,
         > {
-            #[allow(unused_mut)]
-            let mut bundle =
-                $crate::__macro_deps::moose_core::tasks::TaskSpawnerBundle::new();
-            $(
-                // SAFETY: the shell passes `Arc::as_ptr(&params)` and owns
-                // that Arc for the complete loader/task-generation lifetime.
-                let params: Arc<$params> = unsafe {
-                    Arc::increment_strong_count(params_ptr.cast::<$params>());
-                    Arc::from_raw(params_ptr.cast::<$params>())
-                };
+            if params_ptr.is_null() {
+                return ::core::option::Option::None;
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                #[allow(unused_mut)]
+                let mut bundle =
+                    $crate::__macro_deps::moose_core::tasks::TaskSpawnerBundle::new();
                 $(
-                    let run = {
-                        let params = Arc::clone(&params);
-                        move |task| {
-                            <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::run_once(
-                                task,
-                                &params,
-                            )
-                        }
+                    // SAFETY: `params_ptr` was checked non-null above; the shell
+                    // passes `Arc::as_ptr(&params)` and owns that Arc for the
+                    // complete loader/task-generation lifetime.
+                    let params: Arc<$params> = unsafe {
+                        Arc::increment_strong_count(params_ptr.cast::<$params>());
+                        Arc::from_raw(params_ptr.cast::<$params>())
                     };
-                    let spawner = if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::WAKE_ON_SCHEDULE {
-                        $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_waking(run, <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED)
-                    } else if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED {
-                        $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_serialized(run)
-                    } else {
-                        $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed(run)
-                    };
-                    bundle.push(spawner);
-                )+
-            )?
-            bundle.into_any()
+                    $(
+                        let run = {
+                            let params = Arc::clone(&params);
+                            move |task| {
+                                <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::run_once(
+                                    task,
+                                    &params,
+                                )
+                            }
+                        };
+                        let spawner = if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::WAKE_ON_SCHEDULE {
+                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_waking(run, <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED)
+                        } else if <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::SERIALIZED {
+                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed_serialized(run)
+                        } else {
+                            $crate::__macro_deps::moose_core::tasks::TaskSpawner::<$task>::new_managed(run)
+                        };
+                        bundle.push(spawner);
+                    )+
+                )?
+                bundle.into_any()
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                ::core::option::Option::None
+            })
         }
 
         /// Build the initial DSP state; returns an erased `Box<State>`.
@@ -182,11 +223,22 @@ macro_rules! export_plugin {
                 $crate::__macro_deps::moose_core::tasks::InstanceContext,
             >,
         ) -> *mut () {
-            let params: &$params = unsafe { &*(params_ptr as *const $params) };
-            let cx = $crate::__macro_deps::moose_core::tasks::InitContext::new(tasks)
-                .with_instance(instance);
-            let state = <$logic as $crate::PluginLogicCore<Sample>>::init(params, &cx);
-            Box::into_raw(Box::new(state)).cast::<()>()
+            if params_ptr.is_null() {
+                return ::core::ptr::null_mut();
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `params_ptr` was checked non-null and points to the
+                // shell's live `Arc<$params>` for the duration of this call.
+                let params: &$params = unsafe { &*(params_ptr as *const $params) };
+                let cx = $crate::__macro_deps::moose_core::tasks::InitContext::new(tasks)
+                    .with_instance(instance);
+                let state = <$logic as $crate::PluginLogicCore<Sample>>::init_boxed(params, &cx);
+                Box::into_raw(state).cast::<()>()
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                ::core::ptr::null_mut()
+            })
         }
 
         /// Drop a state allocated by *this* dylib's `moose_init_state`.
@@ -195,9 +247,22 @@ macro_rules! export_plugin {
         /// with the code that produced it.
         #[unsafe(no_mangle)]
         pub fn moose_drop_state(state: *mut ()) {
-            drop(unsafe {
-                Box::from_raw(state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>())
-            });
+            if state.is_null() {
+                return;
+            }
+            if ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` was checked non-null and was allocated by this
+                // exact dylib's `moose_init_state` via `Box::into_raw`.
+                drop(unsafe {
+                    Box::from_raw(
+                        state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>(),
+                    )
+                });
+            }))
+            .is_err()
+            {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+            }
         }
 
         /// Whether the shell should carry live DSP state across a reload
@@ -207,7 +272,13 @@ macro_rules! export_plugin {
         /// the `State` layout changed between builds.
         #[unsafe(no_mangle)]
         pub fn moose_preserve_dsp_state() -> bool {
-            <$logic as $crate::PluginLogicCore<Sample>>::PRESERVE_DSP_STATE
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                <$logic as $crate::PluginLogicCore<Sample>>::PRESERVE_DSP_STATE
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                false
+            })
         }
 
         /// Independently versioned scalar classification, no state pointer and
@@ -216,7 +287,13 @@ macro_rules! export_plugin {
         /// hot loading before any task/state symbol can be invoked.
         #[unsafe(no_mangle)]
         pub fn moose_preparation_class_v1()->u32 {
-            u32::from(<$logic as $crate::PluginLogicCore<Sample>>::requires_fallible_preparation())
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                u32::from(<$logic as $crate::PluginLogicCore<Sample>>::requires_fallible_preparation())
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                u32::MAX
+            })
         }
 
         #[unsafe(no_mangle)]
@@ -225,11 +302,23 @@ macro_rules! export_plugin {
             params_ptr: *const (),
             config: &$crate::__macro_deps::moose_core::plugin::PreparationConfig,
         ) -> bool {
-            let state = unsafe {
-                &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
-            };
-            let params: &$params = unsafe { &*(params_ptr as *const $params) };
-            <$logic as $crate::PluginLogicCore<Sample>>::prepare(state, params, config).is_ok()
+            if state.is_null() || params_ptr.is_null() {
+                return false;
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` and `params_ptr` were checked non-null; the
+                // shell holds exclusive access to this generation's `DspState` and
+                // keeps `Arc<$params>` alive for the call.
+                let state = unsafe {
+                    &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
+                };
+                let params: &$params = unsafe { &*(params_ptr as *const $params) };
+                <$logic as $crate::PluginLogicCore<Sample>>::prepare(state, params, config).is_ok()
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                false
+            })
         }
 
         #[unsafe(no_mangle)]
@@ -238,11 +327,23 @@ macro_rules! export_plugin {
             params_ptr: *const (),
             config: &$crate::__macro_deps::moose_core::config::AudioConfig,
         ) {
-            let state = unsafe {
-                &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
-            };
-            let params: &$params = unsafe { &*(params_ptr as *const $params) };
-            <$logic as $crate::PluginLogicCore<Sample>>::reset(state, params, config);
+            if state.is_null() || params_ptr.is_null() {
+                return;
+            }
+            if ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` and `params_ptr` were checked non-null; the
+                // shell holds exclusive access to this generation's `DspState` and
+                // keeps `Arc<$params>` alive for the call.
+                let state = unsafe {
+                    &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
+                };
+                let params: &$params = unsafe { &*(params_ptr as *const $params) };
+                <$logic as $crate::PluginLogicCore<Sample>>::reset(state, params, config);
+            }))
+            .is_err()
+            {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+            }
         }
 
         #[unsafe(no_mangle)]
@@ -253,32 +354,83 @@ macro_rules! export_plugin {
             events: &$crate::__macro_deps::moose_core::events::EventList,
             ctx: &mut $crate::__macro_deps::moose_core::process::ProcessContext,
         ) -> $crate::__macro_deps::moose_core::process::ProcessStatus {
-            let state = unsafe {
-                &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
-            };
-            let params: &$params = unsafe { &*(params_ptr as *const $params) };
-            <$logic as $crate::PluginLogicCore<Sample>>::process(state, params, buffer, events, ctx)
+            if state.is_null() || params_ptr.is_null() {
+                return $crate::__macro_deps::moose_core::process::ProcessStatus::Normal;
+            }
+            let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` and `params_ptr` were checked non-null; the
+                // shell holds exclusive access to this generation's `DspState` and
+                // keeps `Arc<$params>` alive for the call.
+                let state = unsafe {
+                    &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
+                };
+                let params: &$params = unsafe { &*(params_ptr as *const $params) };
+                <$logic as $crate::PluginLogicCore<Sample>>::process(state, params, buffer, events, ctx)
+            }));
+            match result {
+                Ok(status) => status,
+                Err(_) => {
+                    for ch in 0..buffer.num_output_channels() {
+                        buffer.output(ch).fill(<Sample as ::core::default::Default>::default());
+                    }
+                    __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                    $crate::__macro_deps::moose_core::process::ProcessStatus::Normal
+                }
+            }
         }
 
         #[unsafe(no_mangle)]
         pub fn moose_latency(state: *const ()) -> u32 {
-            let state =
-                unsafe { &*state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>() };
-            <$logic as $crate::PluginLogicCore<Sample>>::latency(state)
+            if state.is_null() {
+                return 0;
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` was checked non-null and points to this
+                // generation's live `DspState`.
+                let state =
+                    unsafe { &*state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>() };
+                <$logic as $crate::PluginLogicCore<Sample>>::latency(state)
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                0
+            })
         }
 
         #[unsafe(no_mangle)]
         pub fn moose_tail(state: *const ()) -> u32 {
-            let state =
-                unsafe { &*state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>() };
-            <$logic as $crate::PluginLogicCore<Sample>>::tail(state)
+            if state.is_null() {
+                return 0;
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` was checked non-null and points to this
+                // generation's live `DspState`.
+                let state =
+                    unsafe { &*state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>() };
+                <$logic as $crate::PluginLogicCore<Sample>>::tail(state)
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                0
+            })
         }
 
         #[unsafe(no_mangle)]
         pub fn moose_save_state(state: *const ()) -> Vec<u8> {
-            let state =
-                unsafe { &*state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>() };
-            <$logic as $crate::PluginLogicCore<Sample>>::save_state(state)
+            if state.is_null() {
+                return Vec::new();
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` was checked non-null and points to this
+                // generation's live `DspState`.
+                let state =
+                    unsafe { &*state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>() };
+                <$logic as $crate::PluginLogicCore<Sample>>::save_state(state)
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                Vec::new()
+            })
         }
 
         #[unsafe(no_mangle)]
@@ -286,19 +438,50 @@ macro_rules! export_plugin {
             state: *mut (),
             data: &[u8],
         ) -> Result<(), $crate::__macro_deps::moose_core::state::StateLoadError> {
-            let state = unsafe {
-                &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
-            };
-            <$logic as $crate::PluginLogicCore<Sample>>::load_state(state, data)
+            if state.is_null() {
+                return Err(
+                    $crate::__macro_deps::moose_core::state::StateLoadError::Malformed(
+                        "null plugin state pointer",
+                    ),
+                );
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` was checked non-null and points to this
+                // generation's live `DspState` with exclusive access.
+                let state = unsafe {
+                    &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
+                };
+                <$logic as $crate::PluginLogicCore<Sample>>::load_state(state, data)
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                Err(
+                    $crate::__macro_deps::moose_core::state::StateLoadError::Other(
+                        "plugin panicked in load_state".into(),
+                    ),
+                )
+            })
         }
 
         #[unsafe(no_mangle)]
         pub fn moose_state_changed(state: *mut (), params_ptr: *const ()) {
-            let state = unsafe {
-                &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
-            };
-            let params: &$params = unsafe { &*(params_ptr as *const $params) };
-            <$logic as $crate::PluginLogicCore<Sample>>::state_changed(state, params);
+            if state.is_null() || params_ptr.is_null() {
+                return;
+            }
+            if ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `state` and `params_ptr` were checked non-null; the
+                // shell holds exclusive access to this generation's `DspState` and
+                // keeps `Arc<$params>` alive for the call.
+                let state = unsafe {
+                    &mut *state.cast::<<$logic as $crate::PluginLogicCore<Sample>>::DspState>()
+                };
+                let params: &$params = unsafe { &*(params_ptr as *const $params) };
+                <$logic as $crate::PluginLogicCore<Sample>>::state_changed(state, params);
+            }))
+            .is_err()
+            {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+            }
         }
 
         // Editor construction lives in its own symbol: it is
@@ -310,11 +493,23 @@ macro_rules! export_plugin {
         pub fn moose_build_editor(
             params_ptr: *const (),
         ) -> Box<dyn $crate::__macro_deps::moose_core::editor::Editor> {
-            let params: Arc<$params> = unsafe {
-                Arc::increment_strong_count(params_ptr as *const $params);
-                Arc::from_raw(params_ptr as *const $params)
-            };
-            <$logic as $crate::__macro_deps::moose_plugin::PluginEditor<Sample>>::editor(params)
+            if params_ptr.is_null() {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                return Box::new($crate::__macro_deps::moose_core::editor::NoEditor);
+            }
+            ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `params_ptr` was checked non-null and points to the
+                // shell's live `Arc<$params>`.
+                let params: Arc<$params> = unsafe {
+                    Arc::increment_strong_count(params_ptr as *const $params);
+                    Arc::from_raw(params_ptr as *const $params)
+                };
+                <$logic as $crate::__macro_deps::moose_plugin::PluginEditor<Sample>>::editor(params)
+            }))
+            .unwrap_or_else(|_| {
+                __MOOSE_DYLIB_PANICKED.store(true, ::core::sync::atomic::Ordering::Release);
+                Box::new($crate::__macro_deps::moose_core::editor::NoEditor)
+            })
         }
 
         // `_v3` because `AbiCanary` crosses this boundary *by value*
