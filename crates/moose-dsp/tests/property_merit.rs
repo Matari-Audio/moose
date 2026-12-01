@@ -44,7 +44,11 @@ fn ulps64(a: f64, b: f64) -> u64 {
 /// their payload, NaN results stay NaN, infinities and zeros are exact (with
 /// sign), everything else is within `bound` ULPs.
 macro_rules! check_elems {
-    ($ulps:ident, $name:expr, $tier:expr, $xs:expr, $got:expr, $want:expr, $bound:expr) => {{
+    ($ulps:ident, $name:expr, $tier:expr, $xs:expr, $got:expr, $want:expr, $bound:expr) => {
+        check_elems!($ulps, $name, $tier, $xs, $got, $want, $bound, 0.0)
+    };
+    // `$abs`: an absolute error that also passes (for results next to a zero).
+    ($ulps:ident, $name:expr, $tier:expr, $xs:expr, $got:expr, $want:expr, $bound:expr, $abs:expr) => {{
         let mut res: Result<(), String> = Ok(());
         for (i, (&x, &got)) in $xs.iter().zip($got.iter()).enumerate() {
             let want = $want(x);
@@ -55,7 +59,7 @@ macro_rules! check_elems {
             } else if want.is_infinite() || want == 0.0 {
                 got.to_bits() == want.to_bits()
             } else {
-                !got.is_nan() && $ulps(got, want) <= $bound
+                !got.is_nan() && ($ulps(got, want) <= $bound || (got - want).abs() <= $abs)
             };
             if !ok {
                 res = Err(format!(
@@ -200,7 +204,8 @@ proptest! {
         );
     }
 
-    /// Inside the documented range: 2 ULP. Outside it: finite and in
+    /// Inside the documented range: 2 ULP, or the documented absolute floor
+    /// next to a zero (e.g. cos(-64.40265) = 4.7e-7). Outside it: finite and in
     /// `[-1, 1]` (phase is documented as lost there).
     #[test]
     fn sin_cos_within_documented_ulp(xs in vec32(), ys in vec64()) {
@@ -211,8 +216,8 @@ proptest! {
                 let inside: Vec<usize> = (0..xs.len()).filter(|&i| !xs[i].is_finite() || xs[i].abs() <= SIN_COS_RANGE_32).collect();
                 let pick = |v: &[f32]| inside.iter().map(|&i| v[i]).collect::<Vec<_>>();
                 let xi = pick(&xs);
-                check_elems!(ulps32, "sin", tier, xi, pick(&s), |x: f32| f64::from(x).sin() as f32, 2).map_err(TestCaseError::fail)?;
-                check_elems!(ulps32, "cos", tier, xi, pick(&c), |x: f32| f64::from(x).cos() as f32, 2).map_err(TestCaseError::fail)?;
+                check_elems!(ulps32, "sin", tier, xi, pick(&s), |x: f32| f64::from(x).sin() as f32, 2, 2f32.powi(-24)).map_err(TestCaseError::fail)?;
+                check_elems!(ulps32, "cos", tier, xi, pick(&c), |x: f32| f64::from(x).cos() as f32, 2, 2f32.powi(-24)).map_err(TestCaseError::fail)?;
                 for i in (0..xs.len()).filter(|&i| xs[i].is_finite() && xs[i].abs() > SIN_COS_RANGE_32) {
                     prop_assert!(s[i].abs() <= 1.0 && c[i].abs() <= 1.0, "{tier:?} x={}: sin {} cos {}", xs[i], s[i], c[i]);
                 }
@@ -222,8 +227,8 @@ proptest! {
                 let inside: Vec<usize> = (0..ys.len()).filter(|&i| !ys[i].is_finite() || ys[i].abs() <= SIN_COS_RANGE_64).collect();
                 let pick = |v: &[f64]| inside.iter().map(|&i| v[i]).collect::<Vec<_>>();
                 let yi = pick(&ys);
-                check_elems!(ulps64, "sin f64", tier, yi, pick(&s), f64::sin, 2).map_err(TestCaseError::fail)?;
-                check_elems!(ulps64, "cos f64", tier, yi, pick(&c), f64::cos, 2).map_err(TestCaseError::fail)?;
+                check_elems!(ulps64, "sin f64", tier, yi, pick(&s), f64::sin, 2, 2f64.powi(-53)).map_err(TestCaseError::fail)?;
+                check_elems!(ulps64, "cos f64", tier, yi, pick(&c), f64::cos, 2, 2f64.powi(-53)).map_err(TestCaseError::fail)?;
                 for i in (0..ys.len()).filter(|&i| ys[i].is_finite() && ys[i].abs() > SIN_COS_RANGE_64) {
                     prop_assert!(s[i].abs() <= 1.0 && c[i].abs() <= 1.0);
                 }

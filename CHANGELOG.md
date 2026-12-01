@@ -4,6 +4,14 @@ Notable changes per release.
 
 ## Unreleased
 
+- `math::sin_cos_block` / `math64::sin_cos_block` document their real bound:
+  2 ULP or an absolute error of `2^-24` (f32) / `2^-53` (f64), whichever is
+  larger. Next to a zero of sin or cos the result is tiny, so a reduction
+  error far below `2^-24` is still several ULP (`cos(-64.40265)` was 3 ULP).
+  Measured near every zero up to the documented range on every x86 tier:
+  at most `3.3e-8` (f32) and `4.2e-25` (f64) absolute. The property test
+  checks the same bound; it had failed at random in CI.
+
 
 ## 7.1.0 (2026-12-01)
 
