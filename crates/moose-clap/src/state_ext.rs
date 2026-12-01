@@ -1,7 +1,7 @@
 //! Extensions: `clap.state` and `clap.preset-load`.
 
 use crate::data::ClapPluginData;
-use crate::data_from_plugin;
+use crate::{run_latched_main_callback, try_data_from_plugin};
 
 use clap_sys::ext::preset_load::clap_plugin_preset_load;
 use clap_sys::ext::state::clap_plugin_state;
@@ -53,26 +53,32 @@ unsafe fn state_save_with_context<P: PluginExport>(
     stream: *const clap_ostream,
     context: StateContext,
 ) -> bool {
-    // Guard the user's `save_state()` against panics so a stray
-    // `unwrap` in custom-state code degrades to "save failed" instead
-    // of aborting the host across this `extern "C"` boundary.
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires `stream` to be a live
-    // `clap_ostream` for this call.
-    run_extern_callback_with::<P, bool>("CLAP", "save_state", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        let Some(write_fn) = (*stream).write else {
+    if stream.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // Guard the user's `save_state()` against panics without short-circuiting on
+    // `panic_latch`: a prior `process()` panic must never prevent the host from
+    // saving the user's project state.
+    run_extern_callback_with::<P, bool>("CLAP", "state_save", false, || {
+        // SAFETY: `stream` is non-null (checked above) and live per CLAP.
+        let Some(write_fn) = (unsafe { (*stream).write }) else {
             return false;
         };
         #[cfg(feature = "clap-draft")]
         if let Some(snapshot) = {
-            let main = moose_core::thread::MainThread::assume();
+            // SAFETY: `state.save` during an undo `change_made` runs on `[main-thread]`.
+            let main = unsafe { moose_core::thread::MainThread::assume() };
             data.undo_save_state_override.borrow(&main).clone()
         } {
             let Ok(snapshot) = snapshot else { return false };
             let mut rest = snapshot.as_slice();
             while !rest.is_empty() {
-                let count = write_fn(stream, rest.as_ptr().cast(), rest.len() as u64);
+                // SAFETY: `stream` is live and `rest` is readable for `rest.len()` bytes.
+                let count = unsafe { write_fn(stream, rest.as_ptr().cast(), rest.len() as u64) };
                 let Ok(n) = usize::try_from(count) else {
                     return false;
                 };
@@ -91,7 +97,8 @@ unsafe fn state_save_with_context<P: PluginExport>(
             context,
         );
         write_snapshot::<P>(data.plugin_id_hash, &data.params_arc, &extra, |bytes| {
-            write_fn(stream, bytes.as_ptr().cast::<c_void>(), bytes.len() as u64)
+            // SAFETY: `stream` is live and `bytes` is readable for `bytes.len()` bytes.
+            unsafe { write_fn(stream, bytes.as_ptr().cast::<c_void>(), bytes.len() as u64) }
         })
     })
 }
@@ -158,23 +165,29 @@ unsafe fn state_load_with_context<P: PluginExport>(
     stream: *const clap_istream,
     context: StateContext,
 ) -> bool {
+    if stream.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
     // Guard the user's `load_state()` / custom deserialize against
-    // panics so a malformed blob degrades to "load failed" instead of
-    // aborting the host across this `extern "C"` boundary.
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires `stream` to be a live
-    // `clap_istream` for this call.
-    run_extern_callback_with::<P, bool>("CLAP", "load_state", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
-
-        let Some(read_fn) = (*stream).read else {
+    // panics and trip `panic_latch` so a panicking load cannot leave
+    // subsequent calls running on half-mutated state.
+    run_latched_main_callback::<P, bool>(data, "state_load", false, || {
+        // SAFETY: `stream` is non-null (checked above) and live per CLAP.
+        let Some(read_fn) = (unsafe { (*stream).read }) else {
             return false;
         };
 
         let backup = state::ParamsBackup::capture(&*data.params_arc);
         let rollback = state::ParamsRollbackGuard::new(&backup, &*data.params_arc);
         let Some(deserialized) = state::read_and_apply_params::<P>(
-            |buf| read_fn(stream, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u64),
+            |buf| {
+                // SAFETY: `stream` is live and `buf` is writable for `buf.len()` bytes.
+                unsafe { read_fn(stream, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u64) }
+            },
             data.plugin_id_hash,
             state::PluginFormat::Clap,
             None,
@@ -198,7 +211,8 @@ unsafe fn state_load_with_context<P: PluginExport>(
         if let Some(ref mut editor) = data.gui.enter().editor {
             editor.state_changed();
         }
-        request_value_rescan(data);
+        // SAFETY: `data` is live for this call.
+        unsafe { request_value_rescan(data) };
 
         true
     })
@@ -327,22 +341,22 @@ pub(crate) unsafe extern "C" fn preset_load_from_location<P: PluginExport>(
     location: *const c_char,
     load_key: *const c_char,
 ) -> bool {
+    if location_kind != CLAP_PRESET_DISCOVERY_LOCATION_FILE || location.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
     // Runs author `migrate_state`, and (on the inactive branch) a
-    // synchronous `load_state` + `editor.state_changed()`. Firewall it like
-    // `state_load` so a panic degrades to "load failed" instead of
-    // unwinding across this `extern "C"` boundary and aborting the host
-    // mid-preset-browse.
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `location` is null-checked and
-    // NUL-terminated per CLAP.
-    run_extern_callback_with::<P, bool>("CLAP", "preset_load", false, || unsafe {
-        if location_kind != CLAP_PRESET_DISCOVERY_LOCATION_FILE || location.is_null() {
-            return false;
-        }
-        let Ok(path) = CStr::from_ptr(location).to_str() else {
+    // synchronous `load_state` + `editor.state_changed()`. Firewall and
+    // latch it like `state_load` so a panic degrades to "load failed"
+    // and trips `panic_latch`.
+    run_latched_main_callback::<P, bool>(data, "preset_load", false, || {
+        // SAFETY: `location` is non-null (checked above) and NUL-terminated per CLAP.
+        let Ok(path) = unsafe { CStr::from_ptr(location) }.to_str() else {
             return false;
         };
-        let data = data_from_plugin::<P>(plugin);
 
         // Same classification as a session load: an envelope under a
         // different plugin id (a pre-identity-change save) is offered
@@ -377,15 +391,19 @@ pub(crate) unsafe extern "C" fn preset_load_from_location<P: PluginExport>(
         if let Some(ref mut editor) = data.gui.enter().editor {
             editor.state_changed();
         }
-        request_value_rescan(data);
+        // SAFETY: `data` is live for this call.
+        unsafe { request_value_rescan(data) };
 
         // Tell the host the preset landed so it can update its
         // preset chrome (Bitwig's preset name display reads this).
         // SAFETY: `preset_load.from_location` is `[main-thread]`.
-        let main = moose_core::thread::MainThread::assume();
-        data.host
-            .on_main_thread(&main)
-            .preset_loaded(location_kind, location, load_key);
+        let main = unsafe { moose_core::thread::MainThread::assume() };
+        // SAFETY: `data.host` is live; `location`/`load_key` are valid for this call.
+        unsafe {
+            data.host
+                .on_main_thread(&main)
+                .preset_loaded(location_kind, location, load_key);
+        }
         true
     })
 }

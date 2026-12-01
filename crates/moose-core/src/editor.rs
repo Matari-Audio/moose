@@ -890,6 +890,11 @@ impl EditorFeedback {
     /// Read the current polyphonic modulation range `(min, max)` for `id`.
     #[must_use]
     pub fn poly_range(&self, id: u32) -> Option<(f64, f64)> {
+        // Fast path: no voice modulates anything (the common case), so skip
+        // the binary search and the slot read entirely.
+        if !self.any_poly_active.load(Ordering::Acquire) {
+            return None;
+        }
         self.poly_slots
             .binary_search_by_key(&id, |s| s.id)
             .ok()
@@ -966,6 +971,19 @@ pub trait HostContext: EditorBridge {
     /// CLAP `clap.undo/4`).
     fn group_edits(&self, _edge: EditGroup) {}
 
+    /// Open a named group of edits (the host's undo-history label, e.g.
+    /// "Load preset"). Formats without labels ignore the name; the default
+    /// forwards to [`Self::group_edits`].
+    fn begin_group_named(&self, _label: &str) {
+        self.group_edits(EditGroup::Begin);
+    }
+
+    /// Close a group opened by [`Self::begin_group_named`], naming the
+    /// action. The default forwards to [`Self::group_edits`].
+    fn end_group_named(&self, _label: &str) {
+        self.group_edits(EditGroup::End);
+    }
+
     /// Inform the host which parameter control is currently hovered by the
     /// pointer (`None` when no control is hovered; CLAP `clap.param-hovered/1`).
     fn param_hovered(&self, _id: Option<u32>) {}
@@ -1000,6 +1018,7 @@ pub trait HostContext: EditorBridge {
 
     /// A key the editor's own top-level window didn't use; `true` when the
     /// host took it. See [`PluginContext::unhandled_key`].
+    #[cfg(feature = "keyboard")]
     fn unhandled_key(&self, _key: &keyboard_types::KeyboardEvent) -> bool {
         false
     }
@@ -1176,6 +1195,7 @@ impl<P: ?Sized> PluginContext<P> {
     /// Offer the host a key the editor's top-level window didn't use;
     /// true when the host took it. Embedded editors never call it: their
     /// host's window gets unused keys by itself. Any thread.
+    #[cfg(feature = "keyboard")]
     #[must_use]
     pub fn unhandled_key(&self, key: &keyboard_types::KeyboardEvent) -> bool {
         self.host.unhandled_key(key)
@@ -1208,6 +1228,16 @@ impl<P: ?Sized> PluginContext<P> {
     /// Close the group started by [`Self::begin_group`].
     pub fn end_group(&self) {
         self.host.group_edits(EditGroup::End);
+    }
+
+    /// [`Self::begin_group`] with an action label for the host's undo history.
+    pub fn begin_group_named(&self, label: &str) {
+        self.host.begin_group_named(label);
+    }
+
+    /// [`Self::end_group`] with an action label for the host's undo history.
+    pub fn end_group_named(&self, label: &str) {
+        self.host.end_group_named(label);
     }
 
     /// Report the parameter control currently under the pointer (`None` when

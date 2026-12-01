@@ -79,11 +79,35 @@ fn legacy_preparation_class(class: Option<u32>) -> bool {
     matches!(class, None | Some(0))
 }
 
+/// Run a dylib-exported function under a panic firewall while its library is
+/// still mapped. Any panic payload (which may contain `&'static str` or vtables
+/// pointing into the dylib's `.rodata` / `.text`) is copied to an owned message
+/// and explicitly dropped BEFORE this function returns, so callers may safely
+/// `dlclose` a rejected candidate afterwards without use-after-unmap.
+fn call_dylib_guarded<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            // Drop the payload while the dylib is still mapped: its vtable /
+            // drop glue may live in the candidate dylib's code segment.
+            drop(payload);
+            log::error!("moose-hot: dylib panicked in {what}: {msg}");
+            None
+        }
+    }
+}
+
 /// The flat function-pointer table resolved from a loaded dylib. Every
 /// entry operates on an opaque `*mut ()` / `*const ()` state pointer
 /// (an erased `Box<State>`) plus a `*const ()` params pointer (the
 /// shell's `Arc<Params>`). The loader keeps every activated generation
 /// mapped for the rest of the process.
+#[derive(Clone, Copy)]
 struct LogicSymbols<S: Sample> {
     warm_tasks: fn() -> bool,
     quiesce_tasks: fn(Duration) -> bool,
@@ -99,6 +123,10 @@ struct LogicSymbols<S: Sample> {
     save_state: fn(*const ()) -> Vec<u8>,
     load_state: fn(*mut (), &[u8]) -> Result<(), StateLoadError>,
     state_changed: fn(*mut (), *const ()),
+    /// Optional export: returns and clears whether a panic was caught inside
+    /// the logic dylib since the last check (prevents foreign-exception abort
+    /// across `cdylib` boundaries while still letting `HotShell` latch).
+    take_panic_flag: Option<fn() -> bool>,
     /// Whether the plugin opts into DSP-state carry-over across a reload
     /// (`PRESERVE_DSP_STATE`). When false the shell re-inits on every
     /// reload instead of round-tripping the state through save / load.
@@ -120,6 +148,9 @@ impl<S: Sample> LogicSymbols<S> {
         // which the loader guarantees for every bound/retired generation.
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
+                // SAFETY: caller verified `lib`'s `AbiCanary` matches this shell,
+                // guaranteeing every exported flat-ABI symbol has the exact
+                // Rust signature named here while `lib` remains mapped.
                 let s: Symbol<$ty> = match unsafe { lib.get($name) } {
                     Ok(s) => s,
                     Err(e) => {
@@ -134,6 +165,13 @@ impl<S: Sample> LogicSymbols<S> {
             }};
         }
         let preserve_fn: fn() -> bool = sym!(b"moose_preserve_dsp_state", fn() -> bool);
+        let preserve = call_dylib_guarded("moose_preserve_dsp_state", preserve_fn)?;
+        // SAFETY: `moose_take_panic_flag_v1` is a versioned optional export
+        // emitted by `export_plugin!` with signature `fn() -> bool`; `lib`'s
+        // canary already matched this shell.
+        let take_panic_flag = unsafe { lib.get::<fn() -> bool>(b"moose_take_panic_flag_v1") }
+            .ok()
+            .map(|s| *s);
         Some(Self {
             warm_tasks: sym!(b"moose_warm_tasks", fn() -> bool),
             quiesce_tasks: sym!(b"moose_quiesce_tasks", fn(Duration) -> bool),
@@ -161,23 +199,69 @@ impl<S: Sample> LogicSymbols<S> {
                 fn(*mut (), &[u8]) -> Result<(), StateLoadError>
             ),
             state_changed: sym!(b"moose_state_changed", fn(*mut (), *const ())),
-            preserve: preserve_fn(),
+            take_panic_flag,
+            preserve,
         })
     }
 }
 
 /// Verified candidate dylib + resolved symbol table, ready to swap in.
+///
+/// Implements `Drop` as a RAII cleanup guard: any rejected or unwound
+/// candidate shuts down its warmed task pool (under a panic firewall), drops
+/// its task handles while code is still mapped, unloads the library, and
+/// deletes its temp copy. Only [`Self::activate`] disarms cleanup.
 struct Candidate<S: Sample> {
     tasks: Option<AnyTaskSpawner>,
     symbols: LogicSymbols<S>,
     /// Declared after `tasks` so automatic field drop keeps the code mapped
     /// until every task queue/handler from this rejected candidate is gone.
-    library: Library,
+    library: Option<Library>,
     hash: u32,
     mtime: SystemTime,
     /// Path of the versioned copy in the system temp dir. Rejected candidates
     /// remove it; activated generations retain it with their permanent map.
     temp_path: PathBuf,
+    warmed: bool,
+    activated: bool,
+}
+
+impl<S: Sample> Candidate<S> {
+    fn activate(
+        mut self,
+    ) -> (
+        Option<AnyTaskSpawner>,
+        LogicSymbols<S>,
+        Library,
+        u32,
+        SystemTime,
+    ) {
+        self.activated = true;
+        let tasks = self.tasks.take();
+        let library = self
+            .library
+            .take()
+            .expect("candidate activated without library");
+        let symbols = LogicSymbols { ..self.symbols };
+        (tasks, symbols, library, self.hash, self.mtime)
+    }
+}
+
+impl<S: Sample> Drop for Candidate<S> {
+    fn drop(&mut self) {
+        if self.activated {
+            return;
+        }
+        // The candidate was never activated, so no producer can reach its
+        // lanes. Stop any pool warmed during validation BEFORE unloading code.
+        if self.warmed {
+            let shutdown = self.symbols.shutdown_tasks;
+            let _ = call_dylib_guarded("moose_shutdown_tasks (candidate)", shutdown);
+        }
+        drop(self.tasks.take());
+        drop(self.library.take());
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
 }
 
 struct RetiredGeneration {
@@ -227,6 +311,12 @@ pub struct NativeLoader<S: Sample = f32> {
     swap_generation: u64,
     /// Unique ID for this loader instance (used in temp file names).
     instance_id: u64,
+    /// Optional strong owner for the allocation `params_ptr` points to
+    /// (populated by `HotShell`). Keeps `params_ptr` valid for the entire
+    /// lifetime of this loader — including while the watcher thread or an
+    /// `EditorBuilder` clone outlives `HotShell`. Declared last so it drops
+    /// after `library`, `tasks`, and `retired_generations`.
+    _params_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 // SAFETY: NativeLoader is only accessed from one thread at a time.
@@ -255,6 +345,20 @@ impl<S: Sample> NativeLoader<S> {
         task_route: Option<AnyTaskSpawner>,
         instance: Option<InstanceContext>,
     ) -> Self {
+        Self::new_with_params_owner(dylib_path, params_ptr, None, task_route, instance)
+    }
+
+    /// Internal constructor used by `HotShell` to tie the `Arc<Params>` owner
+    /// directly to this loader so `params_ptr` can never dangle during drop or
+    /// if an `EditorBuilder` closure outlives the shell.
+    #[must_use]
+    pub(crate) fn new_with_params_owner(
+        dylib_path: PathBuf,
+        params_ptr: *const (),
+        params_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        task_route: Option<AnyTaskSpawner>,
+        instance: Option<InstanceContext>,
+    ) -> Self {
         let mut loader = Self {
             instance,
             dylib_path,
@@ -263,6 +367,7 @@ impl<S: Sample> NativeLoader<S> {
             tasks: None,
             task_route,
             params_ptr,
+            _params_owner: params_owner,
             last_modified: SystemTime::UNIX_EPOCH,
             last_hash: 0,
             watcher_stop: Arc::new(AtomicBool::new(false)),
@@ -273,6 +378,76 @@ impl<S: Sample> NativeLoader<S> {
         };
         loader.load();
         loader
+    }
+
+    /// Signal the file-watcher thread to stop promptly (test-only helper for
+    /// deterministic `HotShell` unit tests with synthetic symbol tables).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_test_symbols(
+        params_ptr: *const (),
+        params_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        init_state: fn(*const (), Option<AnyTaskSpawner>, Option<InstanceContext>) -> *mut (),
+        drop_state: StateDropFn,
+        prepare: fn(*mut (), *const (), &PreparationConfig) -> bool,
+        reset: fn(*mut (), *const (), &AudioConfig),
+        process: ProcessFn<S>,
+        save_state: fn(*const ()) -> Vec<u8>,
+        load_state: fn(*mut (), &[u8]) -> Result<(), StateLoadError>,
+    ) -> Self {
+        Self {
+            instance: None,
+            dylib_path: PathBuf::new(),
+            library: None,
+            symbols: Some(LogicSymbols {
+                warm_tasks: || true,
+                quiesce_tasks: |_| true,
+                shutdown_tasks: || {},
+                build_tasks: |_| None,
+                init_state,
+                drop_state,
+                reset,
+                prepare,
+                process,
+                latency: |_| 0,
+                tail: |_| 0,
+                save_state,
+                load_state,
+                state_changed: |_, _| {},
+                take_panic_flag: None,
+                preserve: true,
+            }),
+            tasks: None,
+            task_route: None,
+            params_ptr,
+            last_modified: SystemTime::UNIX_EPOCH,
+            last_hash: 0,
+            watcher_stop: Arc::new(AtomicBool::new(true)),
+            retired_generations: Vec::new(),
+            load_counter: 0,
+            swap_generation: 0,
+            instance_id: 0,
+            _params_owner: params_owner,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_panic_flag(mut self, flag: fn() -> bool) -> Self {
+        if let Some(symbols) = self.symbols.as_mut() {
+            symbols.take_panic_flag = Some(flag);
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_test_swap_generation(&mut self) {
+        self.swap_generation += 1;
+    }
+
+    /// Shared stop flag for the file-watcher thread so `HotShell::drop` can
+    /// signal shutdown without acquiring the loader mutex.
+    pub(crate) fn watcher_stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.watcher_stop)
     }
 
     /// Spawn the file-mtime watcher thread.
@@ -338,6 +513,8 @@ impl<S: Sample> NativeLoader<S> {
             );
         }
 
+        // SAFETY: `temp` is an isolated versioned copy of the watched plugin
+        // dylib; `Library::new` loads it via `dlopen` and runs its initializers.
         let lib = match unsafe { Library::new(&temp) } {
             Ok(l) => l,
             Err(e) => {
@@ -359,9 +536,20 @@ impl<S: Sample> NativeLoader<S> {
         // This scalar export has its own versioned name and no erased state.
         // Missing means an existing synchronous exporter. Required or unknown
         // classes are refused BEFORE canary/LogicSymbols/tasks/state/swap.
-        let preparation_class = unsafe { lib.get::<fn() -> u32>(b"moose_preparation_class_v1") }
-            .ok()
-            .map(|class| class());
+        // SAFETY: `moose_preparation_class_v1` is a versioned scalar export
+        // with signature `fn() -> u32`.
+        let preparation_class =
+            match unsafe { lib.get::<fn() -> u32>(b"moose_preparation_class_v1") } {
+                Ok(class_fn) => {
+                    let Some(class) = call_dylib_guarded("moose_preparation_class_v1", *class_fn)
+                    else {
+                        cleanup_temp(lib, &temp);
+                        return None;
+                    };
+                    Some(class)
+                }
+                Err(_) => None,
+            };
         if !legacy_preparation_class(preparation_class) {
             log::warn!(
                 "hot logic requires unsupported fallible preparation or has unknown preparation class"
@@ -374,6 +562,8 @@ impl<S: Sample> NativeLoader<S> {
         // struct returns by value, so a shell must never call a canary
         // of a different shape. A dylib exporting only an older
         // `moose_abi_canary*` fails the lookup and is refused here.
+        // SAFETY: `moose_abi_canary_v3` is versioned to the exact `#[repr(C)]`
+        // `AbiCanary` layout in this shell.
         let canary_fn: Symbol<fn() -> AbiCanary> = match unsafe { lib.get(b"moose_abi_canary_v3") }
         {
             Ok(f) => f,
@@ -383,7 +573,10 @@ impl<S: Sample> NativeLoader<S> {
                 return None;
             }
         };
-        let dylib_canary = canary_fn();
+        let Some(dylib_canary) = call_dylib_guarded("moose_abi_canary_v3", *canary_fn) else {
+            cleanup_temp(lib, &temp);
+            return None;
+        };
         let shell_canary = AbiCanary::current::<S>();
         if !shell_canary.matches(&dylib_canary) {
             log::error!(
@@ -404,14 +597,27 @@ impl<S: Sample> NativeLoader<S> {
             return None;
         };
 
-        let tasks = (symbols.build_tasks)(self.params_ptr);
+        if self.params_ptr.is_null() {
+            log::warn!("refusing hot-reload candidate: params pointer is null");
+            cleanup_temp(lib, &temp);
+            return None;
+        }
+
+        let Some(tasks) = call_dylib_guarded("moose_build_tasks", || {
+            (symbols.build_tasks)(self.params_ptr)
+        }) else {
+            cleanup_temp(lib, &temp);
+            return None;
+        };
         Some(Candidate {
             tasks,
             symbols,
-            library: lib,
+            library: Some(lib),
             hash: new_hash,
             mtime: file_mtime(&self.dylib_path),
             temp_path: temp,
+            warmed: false,
+            activated: false,
         })
     }
 
@@ -429,21 +635,23 @@ impl<S: Sample> NativeLoader<S> {
             return true;
         }
         match self.build_candidate(new_hash) {
-            Some(cand) => {
+            Some(mut cand) => {
                 // Host/main thread: warm the pool compiled into this exact
                 // logic dylib before `init` or `process` can schedule work.
                 // Warming the shell's separate moose-core copy would leave
                 // this generation's first audio-thread schedule cold.
-                if !(cand.symbols.warm_tasks)() {
+                let warm_fn = cand.symbols.warm_tasks;
+                if call_dylib_guarded("moose_warm_tasks", warm_fn) != Some(true) {
                     log::warn!("hot-reload task-pool startup failed; refusing logic generation");
-                    discard_candidate(cand);
                     return false;
                 }
-                self.install_tasks(cand.tasks);
-                self.library = Some(cand.library);
-                self.symbols = Some(cand.symbols);
-                self.last_hash = cand.hash;
-                self.last_modified = cand.mtime;
+                cand.warmed = true;
+                let (tasks, symbols, library, hash, mtime) = cand.activate();
+                self.install_tasks(tasks);
+                self.library = Some(library);
+                self.symbols = Some(symbols);
+                self.last_hash = hash;
+                self.last_modified = mtime;
                 log::info!("loaded plugin dylib: {}", self.dylib_path.display());
                 true
             }
@@ -474,7 +682,7 @@ impl<S: Sample> NativeLoader<S> {
         }
 
         // Build + verify the candidate while the old code is still live.
-        let Some(candidate) = self.build_candidate(new_hash) else {
+        let Some(mut candidate) = self.build_candidate(new_hash) else {
             log::warn!("hot-reload failed; keeping previous code loaded");
             return false;
         };
@@ -482,11 +690,12 @@ impl<S: Sample> NativeLoader<S> {
         // Warm the candidate's own module-local pool before touching the live
         // generation. A failed spawn can then reject the candidate without a
         // gap in old task service or any audio-thread startup work.
-        if !(candidate.symbols.warm_tasks)() {
+        let warm_fn = candidate.symbols.warm_tasks;
+        if call_dylib_guarded("moose_warm_tasks", warm_fn) != Some(true) {
             log::warn!("hot-reload task-pool startup failed; keeping previous code loaded");
-            discard_candidate(candidate);
             return false;
         }
+        candidate.warmed = true;
 
         // Close old admission before changing the route or symbols. The lane
         // gate and pool execution gate are separate linearization points: the
@@ -499,29 +708,30 @@ impl<S: Sample> NativeLoader<S> {
                 "hot-reload task retirement exceeded {TASK_RETIRE_WAIT:?}; \
                  keeping the previous logic generation active"
             );
-            discard_candidate(candidate);
             return false;
         }
 
-        if let Some(symbols) = &self.symbols
-            && !(symbols.quiesce_tasks)(TASK_RETIRE_WAIT)
-        {
-            if let Some(tasks) = &self.tasks {
-                tasks.resume();
+        if let Some(symbols) = &self.symbols {
+            let quiesce = symbols.quiesce_tasks;
+            if call_dylib_guarded("moose_quiesce_tasks", || quiesce(TASK_RETIRE_WAIT)) != Some(true)
+            {
+                if let Some(tasks) = &self.tasks {
+                    tasks.resume();
+                }
+                log::warn!(
+                    "hot-reload task handler exceeded {TASK_RETIRE_WAIT:?} or panicked; \
+                     keeping the previous logic generation active"
+                );
+                return false;
             }
-            log::warn!(
-                "hot-reload task handler exceeded {TASK_RETIRE_WAIT:?}; \
-                 keeping the previous logic generation active"
-            );
-            discard_candidate(candidate);
-            return false;
         }
 
         // No old producer can inject and no old handler can enter. Join its
         // workers before switching generations, then discard queued work
         // while the old code is still mapped.
         if let Some(symbols) = &self.symbols {
-            (symbols.shutdown_tasks)();
+            let shutdown = symbols.shutdown_tasks;
+            let _ = call_dylib_guarded("moose_shutdown_tasks", shutdown);
         }
         if let Some(tasks) = &self.tasks {
             tasks.close();
@@ -538,11 +748,12 @@ impl<S: Sample> NativeLoader<S> {
             });
         }
 
-        self.install_tasks(candidate.tasks);
-        self.library = Some(candidate.library);
-        self.symbols = Some(candidate.symbols);
-        self.last_hash = candidate.hash;
-        self.last_modified = candidate.mtime;
+        let (tasks, symbols, library, hash, mtime) = candidate.activate();
+        self.install_tasks(tasks);
+        self.library = Some(library);
+        self.symbols = Some(symbols);
+        self.last_hash = hash;
+        self.last_modified = mtime;
         self.swap_generation += 1;
 
         log::info!(
@@ -566,9 +777,16 @@ impl<S: Sample> NativeLoader<S> {
     /// allocation, since they live in this dylib's code.
     #[must_use]
     pub fn init_state(&self) -> Option<(*mut (), StateOrigin)> {
+        if self.params_ptr.is_null() {
+            return None;
+        }
         let s = self.symbols.as_ref()?;
+        let state = (s.init_state)(self.params_ptr, self.tasks.clone(), self.instance.clone());
+        if state.is_null() {
+            return None;
+        }
         Some((
-            (s.init_state)(self.params_ptr, self.tasks.clone(), self.instance.clone()),
+            state,
             StateOrigin {
                 drop: s.drop_state,
                 save: s.save_state,
@@ -600,6 +818,9 @@ impl<S: Sample> NativeLoader<S> {
         events: &EventList,
         ctx: &mut ProcessContext,
     ) -> ProcessStatus {
+        if state.is_null() || self.params_ptr.is_null() {
+            return ProcessStatus::Normal;
+        }
         match self.symbols.as_ref() {
             Some(s) => (s.process)(state, self.params_ptr, buffer, events, ctx),
             None => ProcessStatus::Normal,
@@ -610,6 +831,9 @@ impl<S: Sample> NativeLoader<S> {
     /// audio thread). `false` when the logic refused the config.
     #[must_use]
     pub fn prepare(&self, state: *mut (), config: &PreparationConfig) -> bool {
+        if state.is_null() || self.params_ptr.is_null() {
+            return false;
+        }
         self.symbols
             .as_ref()
             .is_none_or(|s| (s.prepare)(state, self.params_ptr, config))
@@ -623,6 +847,9 @@ impl<S: Sample> NativeLoader<S> {
 
     /// Run the current dylib's `reset` on `state`.
     pub fn reset(&self, state: *mut (), config: &AudioConfig) {
+        if state.is_null() || self.params_ptr.is_null() {
+            return;
+        }
         if let Some(s) = self.symbols.as_ref() {
             (s.reset)(state, self.params_ptr, config);
         }
@@ -630,16 +857,25 @@ impl<S: Sample> NativeLoader<S> {
 
     #[must_use]
     pub fn latency(&self, state: *const ()) -> u32 {
+        if state.is_null() {
+            return 0;
+        }
         self.symbols.as_ref().map_or(0, |s| (s.latency)(state))
     }
 
     #[must_use]
     pub fn tail(&self, state: *const ()) -> u32 {
+        if state.is_null() {
+            return 0;
+        }
         self.symbols.as_ref().map_or(0, |s| (s.tail)(state))
     }
 
     #[must_use]
     pub fn save_state(&self, state: *const ()) -> Vec<u8> {
+        if state.is_null() {
+            return Vec::new();
+        }
         self.symbols
             .as_ref()
             .map_or_else(Vec::new, |s| (s.save_state)(state))
@@ -651,6 +887,9 @@ impl<S: Sample> NativeLoader<S> {
     /// # Errors
     /// Forwards the dylib's `load_state` failure (malformed / stale blob).
     pub fn load_state(&self, state: *mut (), data: &[u8]) -> Result<(), StateLoadError> {
+        if state.is_null() || self.params_ptr.is_null() {
+            return Err(StateLoadError::Malformed("null plugin state pointer"));
+        }
         match self.symbols.as_ref() {
             Some(s) => {
                 let r = (s.load_state)(state, data);
@@ -666,19 +905,38 @@ impl<S: Sample> NativeLoader<S> {
     /// caller's lock, so the editor can never be paired with a route that a
     /// concurrent reload already advanced. Receiverless by design: this does
     /// not borrow the logic instance whose `&mut` the audio thread owns.
-    /// `None` when no library is loaded or the editor symbol is missing.
+    /// `None` when no library is loaded, `params_ptr` is null, or the editor
+    /// symbol is missing or panics.
     #[must_use]
     pub fn build_editor(
         &self,
         params_ptr: *const (),
     ) -> Option<(Box<dyn moose_core::editor::Editor>, Option<AnyTaskSpawner>)> {
         type BuildEditorFn = fn(*const ()) -> Box<dyn moose_core::editor::Editor>;
+        if params_ptr.is_null() {
+            return None;
+        }
         let library = self.library.as_ref()?;
         // SAFETY: `export_plugin!` fixes this symbol's signature, and the
         // ABI canary already verified this dylib matches the shell
         // before the library was bound.
         let build: Symbol<BuildEditorFn> = unsafe { library.get(b"moose_build_editor").ok()? };
-        Some((build(params_ptr), self.tasks.clone()))
+        let editor = call_dylib_guarded("moose_build_editor", || build(params_ptr))?;
+        if self.take_dylib_panic() {
+            return None;
+        }
+        Some((editor, self.tasks.clone()))
+    }
+
+    /// Returns and clears whether a panic was caught inside the loaded dylib
+    /// since the last check (via its optional `moose_take_panic_flag_v1`
+    /// export). Always `false` for older dylibs without that export.
+    #[must_use]
+    pub fn take_dylib_panic(&self) -> bool {
+        self.symbols
+            .as_ref()
+            .and_then(|s| s.take_panic_flag)
+            .is_some_and(|f| f())
     }
 
     /// Whether a dylib is currently loaded (symbols resolved).
@@ -753,7 +1011,7 @@ mod temp_name_tests {
 
 impl<S: Sample> Drop for NativeLoader<S> {
     fn drop(&mut self) {
-        self.watcher_stop.store(true, Ordering::Relaxed);
+        self.watcher_stop.store(true, Ordering::Release);
         if let Some(route) = &self.task_route {
             let _ = route.clear_route();
         }
@@ -761,7 +1019,12 @@ impl<S: Sample> Drop for NativeLoader<S> {
             tasks.close();
         }
         if let Some(symbols) = &self.symbols {
-            (symbols.shutdown_tasks)();
+            // Contain any panic here so `retain_generation_mapping` below
+            // ALWAYS runs: unwinding out of `Drop` would drop `self.library`
+            // and `self.retired_generations`, calling `dlclose` while editors
+            // or state-origin pointers may still reference those mappings.
+            let shutdown = symbols.shutdown_tasks;
+            let _ = call_dylib_guarded("moose_shutdown_tasks (drop)", shutdown);
         }
         // The loader owns only the resolved symbol table (bare fn
         // pointers, nothing to drop); the DSP state is owned and freed
@@ -788,23 +1051,6 @@ fn retain_generation_mapping(generation: RetiredGeneration) {
     // handle below keeps their closures/vtables valid for process lifetime.
     drop(tasks);
     std::mem::forget(library);
-}
-
-fn discard_candidate<S: Sample>(candidate: Candidate<S>) {
-    let Candidate {
-        tasks,
-        symbols,
-        library,
-        hash: _,
-        mtime: _,
-        temp_path,
-    } = candidate;
-    // The candidate was never activated, so no producer can reach its lanes.
-    // Stop any pool warmed during candidate validation before unloading code.
-    (symbols.shutdown_tasks)();
-    drop(tasks);
-    drop(library);
-    let _ = std::fs::remove_file(temp_path);
 }
 
 /// File watcher loop. Polls mtime ~every 500ms, but checks the stop
@@ -837,10 +1083,10 @@ fn watch_loop<S: Sample>(
     let settle_chunks = (SETTLE.as_millis() / STOP_CHECK.as_millis()) as u32;
 
     let mut last_mtime = file_mtime(path);
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         for _ in 0..chunks {
             std::thread::sleep(STOP_CHECK);
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return;
             }
         }
@@ -853,20 +1099,22 @@ fn watch_loop<S: Sample>(
         // window doesn't block for the full SETTLE duration.
         for _ in 0..settle_chunks {
             std::thread::sleep(STOP_CHECK);
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return;
             }
         }
-        last_mtime = file_mtime(path);
+        let settled_mtime = file_mtime(path);
 
         let Some(loader) = loader.upgrade() else {
             return;
         };
         let Some(mut guard) = loader.try_lock_for(LOCK_WAIT) else {
-            // Audio thread holds the lock; try again on the next poll.
+            // Audio thread holds the lock; keep `last_mtime` unchanged so the
+            // next poll actually retries instead of dropping this reload.
             continue;
         };
-        guard.reload();
+        last_mtime = settled_mtime;
+        let _ = call_dylib_guarded("watch_loop reload", || guard.reload());
     }
 }
 
@@ -914,5 +1162,404 @@ mod preparation_class172_tests {
         for value in [1, 2, u32::MAX] {
             assert!(!super::legacy_preparation_class(Some(value)));
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_CDYLIB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn compile_hostile_cdylib(name: &str, source: &str) -> (PathBuf, PathBuf) {
+        let seq = TEST_CDYLIB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-loader-hardening-{}-{seq}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir for hostile cdylib");
+        let src_path = dir.join(format!("{name}.rs"));
+        let lib_path = dir.join(format!(
+            "{}{name}{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        std::fs::write(&src_path, source).expect("write hostile cdylib source");
+        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args([
+                "--edition=2024",
+                "--crate-type=cdylib",
+                "--crate-name",
+                name,
+            ])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&lib_path)
+            .output()
+            .expect("invoke rustc for hostile cdylib");
+        assert!(
+            output.status.success(),
+            "compiling hostile cdylib {name} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (dir, lib_path)
+    }
+
+    fn abi_canary_struct_src(canary: &AbiCanary, epoch_override: Option<u32>) -> String {
+        let epoch = epoch_override.unwrap_or(canary.abi_epoch);
+        format!(
+            r"
+#[repr(C)]
+pub struct AbiCanary {{
+    pub abi_epoch: u32,
+    pub audio_buffer_size: usize,
+    pub process_context_size: usize,
+    pub process_status_size: usize,
+    pub event_size: usize,
+    pub event_body_size: usize,
+    pub transport_size: usize,
+    pub vec_u8_size: usize,
+    pub option_usize_size: usize,
+    pub audio_buffer_align: usize,
+    pub process_status_align: usize,
+    pub result_normal_disc: u8,
+    pub result_tail_disc: u8,
+    pub result_keepalive_disc: u8,
+    pub rustc_version_hash: u64,
+    pub sample_precision: u8,
+}}
+
+#[unsafe(no_mangle)]
+pub fn moose_abi_canary_v3() -> AbiCanary {{
+    AbiCanary {{
+        abi_epoch: {epoch},
+        audio_buffer_size: {},
+        process_context_size: {},
+        process_status_size: {},
+        event_size: {},
+        event_body_size: {},
+        transport_size: {},
+        vec_u8_size: {},
+        option_usize_size: {},
+        audio_buffer_align: {},
+        process_status_align: {},
+        result_normal_disc: {},
+        result_tail_disc: {},
+        result_keepalive_disc: {},
+        rustc_version_hash: {},
+        sample_precision: {},
+    }}
+}}
+",
+            canary.audio_buffer_size,
+            canary.process_context_size,
+            canary.process_status_size,
+            canary.event_size,
+            canary.event_body_size,
+            canary.transport_size,
+            canary.vec_u8_size,
+            canary.option_usize_size,
+            canary.audio_buffer_align,
+            canary.process_status_align,
+            canary.result_normal_disc,
+            canary.result_tail_disc,
+            canary.result_keepalive_disc,
+            canary.rustc_version_hash,
+            canary.sample_precision,
+        )
+    }
+
+    fn count_temp_copies(stem: &str, instance_id: u64) -> usize {
+        let prefix = format!("moose-hot-{stem}-{}-{instance_id}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .count()
+    }
+
+    #[test]
+    fn bad_preparation_class_is_rejected_and_cleans_temp() {
+        let (dir, lib_path) = compile_hostile_cdylib(
+            "bad_prep_class",
+            r"
+#[unsafe(no_mangle)]
+pub fn moose_preparation_class_v1() -> u32 {
+    u32::MAX
+}
+",
+        );
+        let dummy_params = 42u64;
+        let loader: NativeLoader<f32> =
+            NativeLoader::new(lib_path.clone(), (&raw const dummy_params).cast());
+        assert!(!loader.is_loaded());
+        assert_eq!(
+            count_temp_copies(
+                lib_path.file_stem().unwrap().to_str().unwrap(),
+                loader.instance_id
+            ),
+            0,
+            "rejected candidate must remove its temp copy"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_canary_and_missing_symbols_are_rejected_and_clean_temp() {
+        // 1. Dylib with no `moose_abi_canary_v3` export.
+        let (dir_no_canary, lib_no_canary) = compile_hostile_cdylib(
+            "no_canary",
+            r"
+#[unsafe(no_mangle)]
+pub fn unrelated_symbol() -> u32 { 7 }
+",
+        );
+        let dummy_params = 42u64;
+        let loader: NativeLoader<f32> =
+            NativeLoader::new(lib_no_canary.clone(), (&raw const dummy_params).cast());
+        assert!(!loader.is_loaded());
+        assert_eq!(
+            count_temp_copies(
+                lib_no_canary.file_stem().unwrap().to_str().unwrap(),
+                loader.instance_id
+            ),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir_no_canary);
+
+        // 2. Valid canary, missing flat-ABI exports.
+        let current = AbiCanary::current::<f32>();
+        let (dir_partial, lib_partial) =
+            compile_hostile_cdylib("partial_exports", &abi_canary_struct_src(&current, None));
+        let loader_partial: NativeLoader<f32> =
+            NativeLoader::new(lib_partial.clone(), (&raw const dummy_params).cast());
+        assert!(!loader_partial.is_loaded());
+        assert_eq!(
+            count_temp_copies(
+                lib_partial.file_stem().unwrap().to_str().unwrap(),
+                loader_partial.instance_id
+            ),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir_partial);
+    }
+
+    #[test]
+    fn bad_canary_epoch_and_precision_mismatch_are_rejected_cleanly() {
+        let current = AbiCanary::current::<f32>();
+
+        // 1. Mismatched ABI epoch
+        let (dir_bad, lib_bad) = compile_hostile_cdylib(
+            "bad_epoch_canary",
+            &abi_canary_struct_src(&current, Some(current.abi_epoch.wrapping_sub(1))),
+        );
+        let dummy_params = 42u64;
+        let loader_bad: NativeLoader<f32> =
+            NativeLoader::new(lib_bad.clone(), (&raw const dummy_params).cast());
+        assert!(!loader_bad.is_loaded());
+        assert_eq!(
+            count_temp_copies(
+                lib_bad.file_stem().unwrap().to_str().unwrap(),
+                loader_bad.instance_id
+            ),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir_bad);
+
+        // 2. Mismatched sample precision (f64 dylib loaded into f32 shell)
+        let f64_canary = AbiCanary::current::<f64>();
+        let (dir_prec, lib_prec) = compile_hostile_cdylib(
+            "bad_precision_canary",
+            &abi_canary_struct_src(&f64_canary, None),
+        );
+        let loader_prec: NativeLoader<f32> =
+            NativeLoader::new(lib_prec.clone(), (&raw const dummy_params).cast());
+        assert!(!loader_prec.is_loaded());
+        assert_eq!(
+            count_temp_copies(
+                lib_prec.file_stem().unwrap().to_str().unwrap(),
+                loader_prec.instance_id
+            ),
+            0
+        );
+        let _ = std::fs::remove_dir_all(dir_prec);
+    }
+
+    #[test]
+    fn call_dylib_guarded_forwards_ok_and_contains_panic_payload_kinds() {
+        assert_eq!(call_dylib_guarded("ok_case", || 42u32), Some(42));
+        let str_res: Option<u32> = call_dylib_guarded("str_panic", || {
+            panic!("static str panic");
+        });
+        assert!(str_res.is_none());
+        let owned_res: Option<u32> = call_dylib_guarded("string_panic", || {
+            panic!("owned panic {}", 7);
+        });
+        assert!(owned_res.is_none());
+        let non_str_res: Option<u32> = call_dylib_guarded("non_string_panic", || {
+            std::panic::panic_any(12345u64);
+        });
+        assert!(non_str_res.is_none());
+    }
+
+    #[test]
+    fn candidate_drop_shuts_down_warmed_tasks_and_removes_temp_file() {
+        static SHUTDOWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn warm() -> bool {
+            true
+        }
+        fn quiesce(_: Duration) -> bool {
+            true
+        }
+        fn shutdown() {
+            SHUTDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn build_tasks(_: *const ()) -> Option<AnyTaskSpawner> {
+            None
+        }
+        fn init_state(
+            _: *const (),
+            _: Option<AnyTaskSpawner>,
+            _: Option<InstanceContext>,
+        ) -> *mut () {
+            std::ptr::null_mut()
+        }
+        fn drop_state(_: *mut ()) {}
+        fn reset(_: *mut (), _: *const (), _: &AudioConfig) {}
+        fn prepare(_: *mut (), _: *const (), _: &PreparationConfig) -> bool {
+            true
+        }
+        fn process(
+            _: *mut (),
+            _: *const (),
+            _: &mut AudioBuffer<f32>,
+            _: &EventList,
+            _: &mut ProcessContext,
+        ) -> ProcessStatus {
+            ProcessStatus::Normal
+        }
+        fn latency(_: *const ()) -> u32 {
+            0
+        }
+        fn tail(_: *const ()) -> u32 {
+            0
+        }
+        fn save_state(_: *const ()) -> Vec<u8> {
+            Vec::new()
+        }
+        #[allow(clippy::unnecessary_wraps)]
+        fn load_state(_: *mut (), _: &[u8]) -> Result<(), StateLoadError> {
+            Ok(())
+        }
+        fn state_changed(_: *mut (), _: *const ()) {}
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "moose-candidate-drop-test-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, b"marker").expect("write temp marker");
+        assert!(Path::new(&temp_path).exists());
+
+        SHUTDOWN_CALLS.store(0, Ordering::SeqCst);
+        let candidate = Candidate::<f32> {
+            tasks: None,
+            symbols: LogicSymbols {
+                warm_tasks: warm,
+                quiesce_tasks: quiesce,
+                shutdown_tasks: shutdown,
+                build_tasks,
+                init_state,
+                drop_state,
+                reset,
+                prepare,
+                process,
+                latency,
+                tail,
+                save_state,
+                load_state,
+                state_changed,
+                take_panic_flag: None,
+                preserve: false,
+            },
+            library: None,
+            hash: 1,
+            mtime: SystemTime::UNIX_EPOCH,
+            temp_path: temp_path.clone(),
+            warmed: true,
+            activated: false,
+        };
+        drop(candidate);
+
+        assert_eq!(
+            SHUTDOWN_CALLS.load(Ordering::SeqCst),
+            1,
+            "dropping a warmed unactivated candidate must run shutdown_tasks before dlclose"
+        );
+        assert!(
+            !temp_path.exists(),
+            "dropping an unactivated candidate must remove its temp file"
+        );
+    }
+
+    #[test]
+    fn null_state_and_null_params_are_safely_rejected_by_loader_methods() {
+        let loader: NativeLoader<f32> = NativeLoader {
+            instance: None,
+            dylib_path: PathBuf::new(),
+            library: None,
+            symbols: Some(LogicSymbols {
+                warm_tasks: || true,
+                quiesce_tasks: |_| true,
+                shutdown_tasks: || {},
+                build_tasks: |_| None,
+                init_state: |_, _, _| panic!("init_state must not run with null params_ptr"),
+                drop_state: |_| {},
+                reset: |_, _, _| panic!("reset must not run with null state"),
+                prepare: |_, _, _| panic!("prepare must not run with null state"),
+                process: |_, _, _, _, _| panic!("process must not run with null state"),
+                latency: |_| panic!("latency must not run with null state"),
+                tail: |_| panic!("tail must not run with null state"),
+                save_state: |_| panic!("save_state must not run with null state"),
+                load_state: |_, _| panic!("load_state must not run with null state"),
+                state_changed: |_, _| panic!("state_changed must not run with null state"),
+                take_panic_flag: None,
+                preserve: false,
+            }),
+            tasks: None,
+            task_route: None,
+            params_ptr: std::ptr::null(),
+            last_modified: SystemTime::UNIX_EPOCH,
+            last_hash: 0,
+            watcher_stop: Arc::new(AtomicBool::new(true)),
+            retired_generations: Vec::new(),
+            load_counter: 0,
+            swap_generation: 0,
+            instance_id: 0,
+            _params_owner: None,
+        };
+
+        assert!(loader.init_state().is_none());
+        assert_eq!(loader.latency(std::ptr::null()), 0);
+        assert_eq!(loader.tail(std::ptr::null()), 0);
+        assert_eq!(loader.save_state(std::ptr::null()), [] as [u8; 0]);
+        assert!(loader.load_state(std::ptr::null_mut(), &[1, 2]).is_err());
+        assert!(!loader.prepare(
+            std::ptr::null_mut(),
+            &PreparationConfig::new(
+                AudioConfig::new(48_000.0, 64),
+                moose_core::plugin::PreparationFrameBound::ExplicitDriver
+            )
+        ));
+        loader.reset(std::ptr::null_mut(), &AudioConfig::new(48_000.0, 64));
+        assert!(loader.build_editor(std::ptr::null()).is_none());
     }
 }

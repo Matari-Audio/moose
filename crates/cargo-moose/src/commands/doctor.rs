@@ -401,8 +401,9 @@ fn check_which_with_env(name: &str, env_var: Option<&str>) {
     if let Some(path) = find_on_path(name) {
         eprintln!("    {} {name}: {}", tag_ok(), path.display());
     } else {
-        let hint = env_var
-            .map_or_default(|v| format!(" (or set ${v} in shell or .cargo/config.toml [env])"));
+        let hint = env_var.map_or_else(Default::default, |v| {
+            format!(" (or set ${v} in shell or .cargo/config.toml [env])")
+        });
         eprintln!("    {} {name}: not found{hint}", tag_warn());
     }
 }

@@ -36,7 +36,7 @@ members = [
 ]
 
 [workspace.package]
-version = "7.0.0"
+version = "7.1.0"
 edition = "2024"
 # The Truce License: the dual Apache-2.0 / MIT permissive grant (texts
 # in LICENSE-APACHE, LICENSE-MIT) plus a permission-gated rider for
@@ -45,11 +45,7 @@ edition = "2024"
 # (the rider is not captured by `Apache-2.0 OR MIT` alone).
 license = "LicenseRef-TruceLicense-1.0"
 rust-version = "1.92"
-description = "Build audio plugins in Rust. One codebase, every format."
 repository = "https://github.com/Matari-Audio/moose"
-categories = ["multimedia::audio", "development-tools::cargo-plugins"]
-keywords = ["audio", "plugin", "vst3", "clap", "daw"]
-readme = "README.md"
 
 # Workspace-wide lint config. Crates opt in with `lints.workspace = true`.
 [workspace.lints.clippy]
@@ -76,26 +72,27 @@ large_types_passed_by_value = "warn"
 # can override per-format gating. The examples each
 # explicitly enable `moose/<format>` in their own `[features]` block
 # (`clap = ["…", "moose/clap"]`).
-moose = { version = "7.0.0", path = "crates/moose", default-features = false }
-moose-core = { version = "7.0.0", path = "crates/moose-core" }
-moose-params = { version = "7.0.0", path = "crates/moose-params" }
-moose-clap = { version = "7.0.0", path = "crates/moose-clap" }
-moose-vst3 = { version = "7.0.0", path = "crates/moose-vst3" }
-moose-au = { version = "7.0.0", path = "crates/moose-au" }
-moose-aax = { version = "7.0.0", path = "crates/moose-aax" }
-moose-standalone = { version = "7.0.0", path = "crates/moose-standalone" }
-moose-driver = { version = "7.0.0", path = "crates/moose-driver" }
-moose-plugin = { version = "7.0.0", path = "crates/moose-plugin" }
-moose-test = { version = "7.0.0", path = "crates/moose-test" }
+moose = { version = "7.1.0", path = "crates/moose", default-features = false }
+moose-core = { version = "7.1.0", path = "crates/moose-core" }
+moose-params = { version = "7.1.0", path = "crates/moose-params" }
+moose-clap = { version = "7.1.0", path = "crates/moose-clap" }
+moose-vst3 = { version = "7.1.0", path = "crates/moose-vst3" }
+moose-au = { version = "7.1.0", path = "crates/moose-au" }
+moose-aax = { version = "7.1.0", path = "crates/moose-aax" }
+moose-standalone = { version = "7.1.0", path = "crates/moose-standalone" }
+moose-driver = { version = "7.1.0", path = "crates/moose-driver" }
+moose-plugin = { version = "7.1.0", path = "crates/moose-plugin" }
+moose-test = { version = "7.1.0", path = "crates/moose-test" }
 moose-test-fixtures = { path = "test-support" }
-moose-loader = { version = "7.0.0", path = "crates/moose-loader" }
-moose-derive = { version = "7.0.0", path = "crates/moose-derive" }
-moose-morf = { version = "7.0.0", path = "crates/moose-morf" }
-moose-font = { version = "7.0.0", path = "crates/moose-font" }
-moose-build = { version = "7.0.0", path = "crates/moose-build" }
-moose-dsp = { version = "7.0.0", path = "crates/moose-dsp" }
-moose-shim-types = { version = "7.0.0", path = "crates/moose-shim-types" }
-moose-utils = { version = "7.0.0", path = "crates/moose-utils" }
+moose-loader = { version = "7.1.0", path = "crates/moose-loader" }
+moose-derive = { version = "7.1.0", path = "crates/moose-derive" }
+moose-morf = { version = "7.1.0", path = "crates/moose-morf" }
+moose-font = { version = "7.1.0", path = "crates/moose-font" }
+moose-build = { version = "7.1.0", path = "crates/moose-build" }
+moose-dsp = { version = "7.1.0", path = "crates/moose-dsp" }
+moose-simd = { version = "7.1.0", path = "crates/moose-simd" }
+moose-shim-types = { version = "7.1.0", path = "crates/moose-shim-types" }
+moose-utils = { version = "7.1.0", path = "crates/moose-utils" }
 
 # Common third-party deps consumed by multiple workspace crates.
 # Hoisted here so version bumps are a one-line change.
@@ -108,6 +105,9 @@ base64 = "0.22"
 # The one windows-sys version for Win32 imports in workspace crates;
 # members add the `Win32_*` features they call.
 windows-sys = "0.61"
+# Test-only property/fuzz engines (dev-dependencies only; never shipped).
+bolero = "0.13"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 # Native windowing and MORF UI stack.
 baseview = { package = "moose-baseview", git = "https://github.com/Matari-Audio/MORF" }

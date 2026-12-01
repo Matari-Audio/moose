@@ -195,6 +195,36 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  msrv:
+    name: msrv (1.92.0)
+    needs: changes
+    if: needs.changes.outputs.oses != '[]'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.92.0
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Linux system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libasound2-dev libjack-jackd2-dev
+      - name: check workspace (MSRV 1.92.0)
+        # Library crates that promise rust-version 1.92. The MORF stack
+        # (1.98) and drag-and-drop (1.95) declare newer MSRVs, so the
+        # workspace-wide check cannot pass on 1.92 by construction.
+        run: >-
+          cargo check --lib -p moose-utils -p moose-params -p moose-simd
+          -p moose-dsp -p moose-core -p moose-plugin -p moose-derive
+          -p moose-loader -p moose-clap -p moose-vst3 -p moose-au -p moose-aax
+          -p moose-driver -p moose-test -p moose-build -p cargo-moose
+
   cargo-moose-windows:
     # cargo-moose's own tests on Windows, split out of `test (windows)` to
     # run in parallel: scaffold_e2e scaffolds and builds real projects.
@@ -250,7 +280,7 @@ jobs:
   # The one check to watch: green when every selected job passed (skipped
   # jobs are fine), red if any failed or was cancelled.
   ci-ok:
-    needs: [changes, test, cargo-moose-windows, gui-window, cli-e2e, rt-paranoid]
+    needs: [changes, test, msrv, cargo-moose-windows, gui-window, cli-e2e, rt-paranoid]
     if: always()
     runs-on: ubuntu-24.04
     steps:

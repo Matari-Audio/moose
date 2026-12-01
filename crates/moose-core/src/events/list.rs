@@ -225,12 +225,22 @@ impl EventList {
     /// regardless of `capacity` - `capacity` controls both event lanes.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_and_pool(capacity, SYSEX_POOL_PREALLOC)
+    }
+
+    /// [`Self::with_capacity`] with an explicit `SysEx` pool size in bytes.
+    /// A plugin that declares no MIDI/`SysEx` passes `0` and saves the
+    /// 128 KiB pool per list; `SysEx` pushes then fail with
+    /// [`PushError::PoolFull`]. Capped at `u32::MAX` (pool offsets are `u32`).
+    #[must_use]
+    pub fn with_capacity_and_pool(capacity: usize, sysex_cap: usize) -> Self {
+        let sysex_cap = sysex_cap.min(u32::MAX as usize);
         Self {
             typed: Vec::with_capacity(capacity),
             typed_order: Vec::with_capacity(capacity),
             exact_events: Vec::with_capacity(capacity),
             exact_order: Vec::with_capacity(capacity),
-            sysex_pool: Vec::with_capacity(SYSEX_POOL_PREALLOC),
+            sysex_pool: Vec::with_capacity(sysex_cap),
             overflow: None,
             output_status: OutputEventStatus::Success,
             token_owner: allocate_event_list_owner(),
@@ -1132,6 +1142,17 @@ impl EventList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_sysex_pool_rejects_sysex_and_keeps_events() {
+        let mut list = EventList::with_capacity_and_pool(4, 0);
+        assert_eq!(
+            list.push_sysex(0, &[0xF0, 0x7E, 0xF7]),
+            Err(PushError::PoolFull)
+        );
+        let mut big = EventList::with_capacity_and_pool(4, 8);
+        assert!(big.push_sysex(0, &[0xF0, 0x7E, 0xF7]).is_ok());
+    }
 
     #[test]
     fn push_sysex_round_trip() {

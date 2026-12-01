@@ -43,6 +43,11 @@ fn as_u32(counter: u64) -> u32 {
 
 pub struct CounterLogic;
 
+/// Sentinel state payload that causes [`CounterLogic::load_state`] to panic
+/// intentionally so integration tests can verify dylib-side panic containment
+/// (`moose_take_panic_flag_v1`) across a real `cdylib` boundary.
+pub const TEST_PANIC_SENTINEL: &[u8] = b"__MOOSE_TEST_PANIC__";
+
 impl PluginLogicCore<f32> for CounterLogic {
     type Params = FxParams;
     type DspState = CounterState;
@@ -74,6 +79,10 @@ impl PluginLogicCore<f32> for CounterLogic {
     }
 
     fn load_state(state: &mut CounterState, data: &[u8]) -> Result<(), StateLoadError> {
+        assert!(
+            data != TEST_PANIC_SENTINEL,
+            "intentional fixture panic for dylib containment test"
+        );
         let bytes: [u8; 8] = data
             .try_into()
             .map_err(|_| StateLoadError::Malformed("CounterState expects 8 bytes"))?;

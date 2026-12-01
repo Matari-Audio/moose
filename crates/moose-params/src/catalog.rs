@@ -1,7 +1,10 @@
 //! Immutable metadata and ID lookup shared by format adapters, and the
 //! change notices a runtime parameter set sends them.
 use crate::ParamInfo;
-use std::{collections::HashMap, ops::Deref};
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Wakes a wrapper after a parameter-set change. Its wake must only
 /// schedule a host main-thread callback (CLAP `request_callback`, the VST3
@@ -15,13 +18,23 @@ bitflags::bitflags! {
     pub struct CatalogChange: u8 {
         /// Values changed outside host automation (CLAP `RESCAN_VALUES`,
         /// VST3 `kParamValuesChanged`).
-        const VALUES = 0b001;
-        /// Names, groups or display text changed (CLAP `RESCAN_INFO |
+        const VALUES = 0b0000_0001;
+        /// Names, visibility or display text changed (CLAP `RESCAN_INFO |
         /// RESCAN_TEXT`, VST3 `kParamTitlesChanged`).
-        const INFO = 0b010;
-        /// Parameters appeared, disappeared or changed range, kind or
-        /// function (CLAP restart + `RESCAN_ALL`, VST3 `kReloadComponent`).
-        const STRUCTURE = 0b100;
+        const INFO = 0b0000_0010;
+        /// Parameters appeared, disappeared or were destructively retyped
+        /// (CLAP restart + `RESCAN_ALL`, VST3 `kReloadComponent`).
+        const STRUCTURE = 0b0000_0100;
+        /// Group or module path changed for existing parameter IDs without
+        /// removing or retyping them (non-destructive).
+        const GROUPS = 0b0000_1000;
+        /// Display/enumeration order changed for existing parameter IDs
+        /// without removing or retyping them (non-destructive).
+        const ORDER = 0b0001_0000;
+        /// Bounds or `Choice` labels were resized in-place for existing
+        /// parameter IDs without removing or retyping them (non-destructive;
+        /// never populates [`CatalogChanges::removed`]).
+        const RANGE_IN_PLACE = 0b0010_0000;
     }
 }
 
@@ -344,6 +357,193 @@ impl Deref for ParamCatalog {
     }
 }
 
+/// Wait-free, zero-allocation catalog mailbox from a control/main thread to
+/// the audio thread.
+///
+/// The control thread publishes immutable [`Arc<ParamCatalog>`] snapshots via
+/// [`Self::publish`]. At block start the exclusive audio thread calls
+/// [`Self::adopt_if_updated`] to swap in the latest snapshot and park the
+/// previous one in `retired` without allocating or deallocating. The control
+/// thread frees any retired catalog off-audio via [`Self::reclaim_retired`].
+///
+/// Shared by AU, AAX, and VST3 adapters so every format uses one proven
+/// ownership-transfer protocol.
+#[derive(Debug, Default)]
+pub struct RenderCatalog {
+    pending: AtomicPtr<ParamCatalog>,
+    retired: AtomicPtr<ParamCatalog>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ParamCatalog>();
+    assert_send_sync::<RenderCatalog>();
+};
+
+impl RenderCatalog {
+    /// Construct an empty mailbox with no pending or retired catalog.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: AtomicPtr::new(std::ptr::null_mut()),
+            retired: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// Publish a fresh catalog snapshot from the control/main thread.
+    ///
+    /// If an earlier published snapshot was never adopted by the audio thread,
+    /// it is replaced and dropped immediately on this (control) thread.
+    #[expect(
+        unsafe_code,
+        reason = "wait-free AtomicPtr<ParamCatalog> ownership handoff via Arc::into_raw/from_raw"
+    )]
+    pub fn publish(&self, catalog: Arc<ParamCatalog>) {
+        let previous = self
+            .pending
+            .swap(Arc::into_raw(catalog).cast_mut(), Ordering::AcqRel);
+        if !previous.is_null() {
+            // SAFETY: `previous` was created by `Arc::into_raw` in an earlier `publish`,
+            // and this atomic `swap` transferred exclusive ownership of that strong ref.
+            drop(unsafe { Arc::from_raw(previous.cast_const()) });
+        }
+    }
+
+    /// Adopt a newly published catalog on the audio thread without allocating
+    /// or dropping.
+    ///
+    /// Returns `true` when `*current` was replaced with a fresh snapshot and
+    /// the previous snapshot was parked in `retired` for control-thread
+    /// reclamation. Returns `false` if nothing is pending or a previously
+    /// retired snapshot has not yet been reclaimed by [`Self::reclaim_retired`].
+    #[expect(
+        unsafe_code,
+        reason = "wait-free AtomicPtr<ParamCatalog> ownership handoff via Arc::into_raw/from_raw"
+    )]
+    pub fn adopt_if_updated(&self, current: &mut Arc<ParamCatalog>) -> bool {
+        if self.pending.load(Ordering::Relaxed).is_null()
+            || !self.retired.load(Ordering::Acquire).is_null()
+        {
+            return false;
+        }
+        let pending = self.pending.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if pending.is_null() {
+            return false;
+        }
+        // SAFETY: `pending` was stored by `Arc::into_raw` in `publish`, and this atomic
+        // `swap` transferred exclusive ownership of that strong ref to this thread.
+        let next = unsafe { Arc::from_raw(pending.cast_const()) };
+        let old = std::mem::replace(current, next);
+        let displaced = self
+            .retired
+            .swap(Arc::into_raw(old).cast_mut(), Ordering::AcqRel);
+        if !displaced.is_null() {
+            // Only reachable if two consumers call `adopt_if_updated` concurrently in
+            // violation of the single-audio-consumer contract; drop cleanly rather than
+            // leaking. Single audio-thread callers always observe `displaced.is_null()`.
+            // SAFETY: `displaced` came from `Arc::into_raw` and `swap` took exclusive ownership.
+            drop(unsafe { Arc::from_raw(displaced.cast_const()) });
+        }
+        true
+    }
+
+    /// Reclaim and drop any retired catalog on the control/main thread.
+    ///
+    /// Returns `true` if a retired catalog was reclaimed.
+    #[expect(
+        unsafe_code,
+        reason = "wait-free AtomicPtr<ParamCatalog> ownership handoff via Arc::from_raw"
+    )]
+    pub fn reclaim_retired(&self) -> bool {
+        let retired = self.retired.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if retired.is_null() {
+            return false;
+        }
+        // SAFETY: `retired` came from `Arc::into_raw` in `adopt_if_updated`, and this
+        // atomic `swap` transferred exclusive ownership of that strong ref.
+        drop(unsafe { Arc::from_raw(retired.cast_const()) });
+        true
+    }
+
+    /// Whether a published catalog is waiting to be adopted.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.pending.load(Ordering::Acquire).is_null()
+    }
+
+    /// Whether a retired catalog is waiting to be reclaimed off-audio.
+    #[must_use]
+    pub fn has_retired(&self) -> bool {
+        !self.retired.load(Ordering::Acquire).is_null()
+    }
+}
+
+impl Drop for RenderCatalog {
+    #[expect(
+        unsafe_code,
+        reason = "release owned Arc<ParamCatalog> references stored in raw mailbox slots"
+    )]
+    fn drop(&mut self) {
+        let _ = self.reclaim_retired();
+        let pending = *self.pending.get_mut();
+        if !pending.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access to the mailbox, owning the
+            // strong ref stored by `Arc::into_raw` in `publish`.
+            drop(unsafe { Arc::from_raw(pending.cast_const()) });
+        }
+    }
+}
+
+/// One-time lazy cache for an immutable [`ParamCatalog`] built from a static
+/// parameter tree.
+///
+/// Store in a `static` so repeated [`crate::Params::param_catalog`] calls on a
+/// static parameter tree return a cheap [`Arc::clone`] of one process-shared
+/// catalog instead of rebuilding metadata and hash tables on every call.
+#[derive(Default)]
+pub struct StaticCatalogCache {
+    cell: OnceLock<Arc<ParamCatalog>>,
+}
+
+impl std::fmt::Debug for StaticCatalogCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticCatalogCache")
+            .field("initialized", &self.cell.get().is_some())
+            .finish()
+    }
+}
+
+impl StaticCatalogCache {
+    /// Construct an uninitialized cache. Const-constructible for `static` items.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cell: OnceLock::new(),
+        }
+    }
+
+    /// Return the cached catalog, initializing it once via `build` on first access.
+    #[must_use]
+    pub fn get_or_init(&self, build: impl FnOnce() -> ParamCatalog) -> Arc<ParamCatalog> {
+        Arc::clone(self.cell.get_or_init(|| Arc::new(build())))
+    }
+
+    /// Return the cached catalog, initializing it once from `params` via
+    /// [`ParamCatalog::with_string_ids_lossy`] on first access.
+    #[must_use]
+    pub fn get_or_init_for<P: crate::Params + ?Sized>(&self, params: &P) -> Arc<ParamCatalog> {
+        self.get_or_init(|| {
+            ParamCatalog::with_string_ids_lossy(params.param_infos(), params.param_string_ids())
+        })
+    }
+
+    /// Return the cached catalog if already initialized, without building it.
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<ParamCatalog>> {
+        self.cell.get().map(Arc::clone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +722,139 @@ mod tests {
             catalog.sorted_id_indices(),
             vec![(3, 2), (97, 0), (0x0100_0000, 1)]
         );
+    }
+
+    #[test]
+    fn render_catalog_lifecycle_parks_old_off_audio_and_drop_frees_both() {
+        let mailbox = RenderCatalog::new();
+        let mut audio_cat = Arc::new(ParamCatalog::new(vec![info(1)]));
+        let weak_v1 = Arc::downgrade(&audio_cat);
+
+        // Idle mailbox does nothing.
+        assert!(!mailbox.adopt_if_updated(&mut audio_cat));
+        assert!(!mailbox.has_pending());
+        assert!(!mailbox.has_retired());
+        assert!(!mailbox.reclaim_retired());
+
+        // Publish v2; audio adopts v2 without dropping v1.
+        let v2 = Arc::new(ParamCatalog::new(vec![info(1), info(2)]));
+        let weak_v2 = Arc::downgrade(&v2);
+        mailbox.publish(v2);
+        assert!(mailbox.has_pending());
+        assert!(mailbox.adopt_if_updated(&mut audio_cat));
+        assert_eq!(audio_cat.len(), 2);
+        assert!(!mailbox.has_pending());
+        assert!(mailbox.has_retired());
+        assert_eq!(
+            weak_v1.strong_count(),
+            1,
+            "v1 must remain parked in retired, never dropped on audio thread"
+        );
+
+        // Publishing v3 while v1 is still retired blocks audio adoption until reclaimed.
+        let v3 = Arc::new(ParamCatalog::new(vec![info(1), info(2), info(3)]));
+        let weak_v3 = Arc::downgrade(&v3);
+        mailbox.publish(v3);
+        assert!(!mailbox.adopt_if_updated(&mut audio_cat));
+        assert_eq!(audio_cat.len(), 2);
+
+        // Control reclaims v1 -> v1 is freed now; audio can then adopt v3.
+        assert!(mailbox.reclaim_retired());
+        assert_eq!(weak_v1.strong_count(), 0, "v1 freed on control thread");
+        assert!(mailbox.adopt_if_updated(&mut audio_cat));
+        assert_eq!(audio_cat.len(), 3);
+        assert_eq!(weak_v2.strong_count(), 1, "v2 now parked in retired");
+
+        // Publish v4 and drop the mailbox with BOTH pending (v4) and retired (v2) occupied.
+        let v4 = Arc::new(ParamCatalog::new(vec![info(1), info(2), info(3), info(4)]));
+        let weak_v4 = Arc::downgrade(&v4);
+        mailbox.publish(v4);
+        assert!(mailbox.has_pending());
+        assert!(mailbox.has_retired());
+        drop(mailbox);
+        assert_eq!(weak_v2.strong_count(), 0, "Drop freed retired catalog");
+        assert_eq!(weak_v4.strong_count(), 0, "Drop freed pending catalog");
+        assert_eq!(weak_v3.strong_count(), 1, "audio still owns v3");
+        drop(audio_cat);
+        assert_eq!(weak_v3.strong_count(), 0);
+    }
+
+    #[test]
+    fn render_catalog_concurrent_publish_adopt_reclaim_stress() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let iters: u32 = if cfg!(miri) { 64 } else { 4_000 };
+        let mailbox = Arc::new(RenderCatalog::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let adopted = Arc::new(AtomicUsize::new(0));
+        let mut weaks = Vec::new();
+
+        let audio = {
+            let mailbox = Arc::clone(&mailbox);
+            let done = Arc::clone(&done);
+            let adopted = Arc::clone(&adopted);
+            std::thread::spawn(move || {
+                let mut current = Arc::new(ParamCatalog::new(vec![info(0)]));
+                let mut last_id = 0u32;
+                while !done.load(Ordering::Acquire) || mailbox.has_pending() {
+                    if mailbox.adopt_if_updated(&mut current) {
+                        let id = current[0].id;
+                        assert!(id >= last_id, "adopted stale catalog {id} < {last_id}");
+                        last_id = id;
+                        adopted.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                last_id
+            })
+        };
+
+        for step in 1..=iters {
+            let cat = Arc::new(ParamCatalog::new(vec![info(step)]));
+            if step % 64 == 0 || step == iters {
+                weaks.push(Arc::downgrade(&cat));
+            }
+            mailbox.publish(cat);
+            mailbox.reclaim_retired();
+        }
+        // Keep reclaiming until audio drains the final pending catalog.
+        while mailbox.has_pending() || mailbox.has_retired() {
+            mailbox.reclaim_retired();
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
+        let final_id = audio.join().expect("audio thread");
+        mailbox.reclaim_retired();
+        assert_eq!(
+            final_id, iters,
+            "audio observed the final published catalog"
+        );
+        assert!(adopted.load(Ordering::Relaxed) >= 1);
+        drop(mailbox);
+        for weak in weaks {
+            assert_eq!(weak.strong_count(), 0, "no leaked ParamCatalog Arc");
+        }
+    }
+
+    #[test]
+    fn static_catalog_cache_initializes_once_and_reuses_arc() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CACHE: StaticCatalogCache = StaticCatalogCache::new();
+        assert!(CACHE.get().is_none());
+        let builds = AtomicUsize::new(0);
+        let first = CACHE.get_or_init(|| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            ParamCatalog::new(vec![info(7), info(9)])
+        });
+        let second = CACHE.get_or_init(|| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            ParamCatalog::new(vec![info(99)])
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &CACHE.get().expect("initialized")));
+        assert_eq!(first.len(), 2);
     }
 }

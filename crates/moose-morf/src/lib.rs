@@ -14,7 +14,7 @@ mod editor;
 mod platform;
 
 pub use bridge::{Bridge, widget_id};
-pub use editor::{EditorWaker, MorfEditor};
+pub use editor::{EditorWaker, MorfEditor, shared_font};
 /// The MORF toolkit itself, so a plugin can `use moose_morf::morf::prelude::*`
 /// without naming the git dependency.
 pub use morf;

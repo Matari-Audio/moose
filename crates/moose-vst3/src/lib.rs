@@ -65,12 +65,16 @@ macro_rules! export_vst3 {
 
             #[unsafe(no_mangle)]
             #[allow(non_snake_case)]
-            pub unsafe extern "C" fn GetPluginFactory() -> *mut ::std::ffi::c_void {
-                static INIT: ::std::sync::Once = ::std::sync::Once::new();
-                INIT.call_once(|| {
-                    ::moose_vst3::register_vst3::<$plugin_type>();
-                });
-                ::moose_vst3::ffi::moose_vst3_get_factory()
+            pub unsafe extern "system" fn GetPluginFactory() -> *mut ::std::ffi::c_void {
+                // A panic must not unwind into the host: no factory instead.
+                ::std::panic::catch_unwind(|| {
+                    static INIT: ::std::sync::Once = ::std::sync::Once::new();
+                    INIT.call_once(|| {
+                        ::moose_vst3::register_vst3::<$plugin_type>();
+                    });
+                    ::moose_vst3::ffi::moose_vst3_get_factory()
+                })
+                .unwrap_or(::std::ptr::null_mut())
             }
 
             #[cfg(target_os = "macos")]
@@ -758,7 +762,6 @@ mod state_tests {
                 let bus_channels = [2u32];
                 let mut notified = false;
                 while !stop.load(Ordering::Acquire) {
-                    inst.begin_input_events_impl(64);
                     let mut args = crate::ProcessArgs {
                         inputs: &in_ptrs,
                         outputs: &mut out_ptrs,
@@ -770,8 +773,10 @@ mod state_tests {
                         transport: None,
                         process_mode: 0,
                     };
-                    // SAFETY: `in_ptrs` and `out_ptrs` point to valid 64-sample `f32` buffers.
-                    let _ = unsafe { inst.process_block::<f32>(&mut args) };
+                    let _ = inst.audio_block_impl(64, |b| {
+                        // SAFETY: `in_ptrs` and `out_ptrs` point to valid 64-sample `f32` buffers.
+                        unsafe { b.inst.process_block::<f32>(b.audio, &mut args) }
+                    });
                     if !notified {
                         let _ = tx_started.try_send(());
                         notified = true;
@@ -946,9 +951,13 @@ mod main_thread_tests {
                 transport: None,
                 process_mode: 0,
             };
-            // SAFETY: `in_ptrs`/`out_ptrs` point at local 16-sample `f32` arrays that outlive the
-            // call.
-            unsafe { worker_inst.process_block::<f32>(&mut args) };
+            worker_inst
+                .audio_block_impl(16, |b| {
+                    // SAFETY: `in_ptrs`/`out_ptrs` point at local 16-sample `f32` arrays that
+                    // outlive the call.
+                    unsafe { b.inst.process_block::<f32>(b.audio, &mut args) }
+                })
+                .expect("audio state is free");
             (out_l, out_r)
         })
         .join()

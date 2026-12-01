@@ -480,6 +480,12 @@ fn start_pool(pin_module: bool) -> bool {
 /// never wake into unmapped code after host teardown. Hot logic generations
 /// do not use this: their loader closes every lane, stops and joins their
 /// workers, and separately retains the mapping for editor/vtable safety.
+/// Pin this module for a process-lifetime shared worker set (the global
+/// [`crate::rt_pool::RtWorkerPool`]).
+pub(crate) fn pin_module_for_shared_workers() {
+    pin_current_module();
+}
+
 #[cfg(all(unix, not(miri)))]
 fn pin_current_module() {
     let _ = try_pin_current_module();

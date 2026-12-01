@@ -14,8 +14,9 @@
 //! check before the vtable is touched.
 
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use moose_core::buffer::AudioBuffer;
@@ -25,12 +26,20 @@ use moose_core::events::{EventBody, EventList};
 use moose_core::info::{HostIdentity, PluginInfo};
 use moose_core::plugin::{PluginRuntime, PreparationConfig, PreparationFrameBound};
 use moose_core::process::{ProcessContext, ProcessStatus};
+use moose_core::state::StateLoadError;
 use moose_core::tasks::{AnyTaskSpawner, InstanceContext};
+use moose_core::wrapper::{PanicLatch, run_audio_block_latched};
 use moose_params::Params;
 use moose_params::sample::Sample;
 use parking_lot::Mutex;
 
 use crate::loader::{NativeLoader, StateOrigin};
+
+fn silence_outputs<S: Sample>(buffer: &mut AudioBuffer<S>) {
+    for ch in 0..buffer.num_output_channels() {
+        buffer.output(ch).fill(S::default());
+    }
+}
 
 /// How long a GUI / main-thread call into the loader (editor open,
 /// state save / load) waits before giving up and returning the
@@ -40,6 +49,62 @@ use crate::loader::{NativeLoader, StateOrigin};
 /// MB dylib). Matches the watcher's own `LOCK_WAIT` so the two
 /// sides of the mutex have the same patience.
 const GUI_LOCK_WAIT: Duration = Duration::from_millis(50);
+
+// ---------------------------------------------------------------------------
+// ErasedDspState - RAII owner for a dylib-allocated opaque DSP state
+// ---------------------------------------------------------------------------
+
+/// RAII handle to a heap-allocated `Box<L::DspState>` produced by a loaded
+/// logic dylib, paired with that dylib's `drop` / `save` entry points.
+///
+/// Encodes the *"non-null iff origin present"* invariant in the type system:
+/// `Option<ErasedDspState>` is either `None` (no live allocation) or
+/// `Some(ErasedDspState { ptr, origin })` with a guaranteed non-null pointer
+/// that frees itself through `origin.drop` on [`Drop`].
+struct ErasedDspState {
+    ptr: NonNull<()>,
+    origin: StateOrigin,
+}
+
+// SAFETY: `ptr` is an erased `Box<L::DspState>` exclusively owned by this
+// handle, and `PluginLogicCore::DspState: Send`, so transferring ownership
+// across threads is sound. `origin` holds bare `fn` pointers into an activated
+// dylib generation that remains mapped for process lifetime.
+unsafe impl Send for ErasedDspState {}
+
+impl ErasedDspState {
+    /// Wrap a raw state pointer and its originating dylib table. Returns `None`
+    /// if `ptr` is null.
+    ///
+    /// # Safety
+    /// If non-null, `ptr` must be an exclusively owned allocation produced by
+    /// the same dylib generation as `origin` (via `moose_init_state`) and not
+    /// aliased or previously freed.
+    unsafe fn from_raw(ptr: *mut (), origin: StateOrigin) -> Option<Self> {
+        NonNull::new(ptr).map(|ptr| Self { ptr, origin })
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const () {
+        self.ptr.as_ptr().cast_const()
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut () {
+        self.ptr.as_ptr()
+    }
+
+    /// Serialize this state through the dylib generation that allocated it.
+    fn save_via_origin(&self) -> Vec<u8> {
+        (self.origin.save)(self.as_ptr())
+    }
+}
+
+impl Drop for ErasedDspState {
+    fn drop(&mut self) {
+        (self.origin.drop)(self.ptr.as_ptr());
+    }
+}
 
 // ---------------------------------------------------------------------------
 // HotShell - the Plugin implementation that delegates to the dylib
@@ -57,24 +122,25 @@ const GUI_LOCK_WAIT: Duration = Duration::from_millis(50);
 ///
 /// All plugin logic (DSP, GUI rendering, layout) is delegated to the
 /// flat exported functions in the loaded dylib, called over the
-/// shell-owned opaque `state` pointer.
+/// shell-owned opaque `state` allocation.
 pub struct HotShell<P: Params, S: Sample = f32> {
-    pub params: Arc<P>,
+    /// Declared before `params` so field drop tears down the loader before the
+    /// shell's `Arc<P>` handle (the loader also keeps its own `Arc` clone).
     loader: Arc<Mutex<NativeLoader<S>>>,
+    /// Shared watcher stop flag so `Drop` stops the watcher without taking the
+    /// loader mutex.
+    watcher_stop: Arc<AtomicBool>,
+    pub params: Arc<P>,
     /// Stable wrapper/editor route. The loader swaps its active fixed lane
     /// set off-thread; the DSP path reads the fixed set directly.
     tasks: Option<AnyTaskSpawner>,
-    /// The plugin's DSP state, owned by the shell as an erased
-    /// `Box<State>` so it can outlive a hot-reload. Null before the
-    /// first successful load. Only ever touched while the loader lock is
-    /// held (audio thread) or under the wrapper's serialize (state
-    /// save / load), never concurrently.
-    state: *mut (),
-    /// `drop` / `save` functions from the dylib that produced `state` -
-    /// kept so the state is freed, and serialized for carry-over, by the
-    /// exact code that made it, even after a reload swaps in a different
-    /// dylib. `None` while `state` is null.
-    state_origin: Option<StateOrigin>,
+    /// The plugin's DSP state, owned by the shell as an RAII erased
+    /// `Box<State>` paired with the origin dylib's `drop` / `save` pointers
+    /// so it can outlive a hot-reload and is always freed/serialized by the
+    /// exact code that made it. `None` before the first successful load.
+    /// Only ever touched while the loader lock is held (audio thread) or
+    /// under the wrapper's serialize (state save / load), never concurrently.
+    state: Option<ErasedDspState>,
     /// Meter values written by DSP, read by GUI.
     meters: Arc<moose_core::meters::MeterStore>,
     /// Lock-free publish slot for off-thread `SnapshotPublisher` and on-demand saves.
@@ -108,58 +174,118 @@ pub struct HotShell<P: Params, S: Sample = f32> {
     /// the host's main-thread queries don't block on the loader mutex.
     latency_cache: AtomicU32,
     tail_cache: AtomicU32,
+    /// Latched on any panic caught across the hot-reload dylib boundary. Once
+    /// failed, audio outputs silence and state mutations are refused until a
+    /// subsequent `prepare()` drops the poisoned state and re-initializes.
+    panic_latch: PanicLatch,
 }
 
-// SAFETY: the load-bearing field is `state: *mut ()` - a raw pointer,
-// so the compiler won't infer `Send` and this manual impl is required.
-// It is an erased `Box<L::DspState>`, and `PluginLogicCore::DspState:
-// Send`, so the pointee is `Send` and safe to move to another thread; the
-// shell exclusively owns that allocation (it alone frees it, through
-// the origin dylib's `state_origin.drop`). The pointer is only
-// dereferenced while the shell holds `&mut self` / `&self`, and the
-// format wrapper serializes `process` / `reset` / `save_state` /
-// `load_state` behind its plugin lock, so no two threads ever touch
-// `state` at once. `state_origin` holds bare `fn` pointers (`Send`).
-// The remaining fields are `Send` on their own: `Arc<P>` (`P: Sync` by
-// the `Params` contract), `Arc<Mutex<NativeLoader<S>>>` (`Send + Sync`),
-// the atomics, and the atomic-slot `MeterStore`.
-unsafe impl<P: Params, S: Sample> Send for HotShell<P, S> {}
+// Pin that `HotShell<P, S>` stays automatically `Send` via `ErasedDspState: Send`
+// without any manual `unsafe impl Send` on `HotShell`.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_hot_shell_send<P: Params, S: Sample>() {
+        assert_send::<HotShell<P, S>>();
+    }
+    assert_hot_shell_send::<moose_params::DynamicParams<0>, f32>();
+    assert_hot_shell_send::<moose_params::DynamicParams<0>, f64>();
+};
+
+impl<P: Params, S: Sample> HotShell<P, S> {
+    /// Whether a hot-reloaded dylib panicked since the last successful `prepare`.
+    #[must_use]
+    pub fn is_panicked(&self) -> bool {
+        self.panic_latch.is_failed()
+    }
+
+    /// Trip `self.panic_latch` inside the shell's own Rust runtime when the
+    /// logic dylib caught a panic locally (via `moose_take_panic_flag_v1`).
+    fn sync_dylib_panic(&self, loader: &NativeLoader<S>, action: &'static str) -> bool {
+        if loader.take_dylib_panic() {
+            let _ = run_audio_block_latched::<P, ()>(&self.panic_latch, "hot-reload", || {
+                panic!("panic caught inside hot-reload dylib during {action}");
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Free the current state through the dylib that made it, if any.
+    ///
+    /// Moves `self.state` out BEFORE dropping it inside the panic firewall so a
+    /// panic inside `Drop` can never leave a dangling handle behind.
+    fn drop_state(&mut self) {
+        if let Some(state) = self.state.take() {
+            let _ = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                drop(state);
+            });
+        }
+    }
+}
 
 impl<P: Params + 'static, S: Sample> HotShell<P, S> {
-    pub fn new(params: P, dylib_path: PathBuf) -> Self {
+    pub fn new(params: Arc<P>, dylib_path: PathBuf) -> Self {
         Self::new_with_tasks(params, dylib_path, None, None)
     }
 
     /// `instance` is the format wrapper's context; every loaded generation's
     /// `init` and `prepare` see it.
+    ///
+    /// Takes `params: Arc<P>` (matching [`crate::static_shell::StaticShell`])
+    /// so large `#[params(heap_init)]` stores never materialize by value on the
+    /// caller's stack.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the logic dylib itself panics during initial `init_state`
+    /// while loading the plugin.
     pub fn new_with_tasks(
-        params: P,
+        params: Arc<P>,
         dylib_path: PathBuf,
         tasks: Option<AnyTaskSpawner>,
         instance: Option<InstanceContext>,
     ) -> Self {
-        let params = Arc::new(params);
         let params_ptr = Arc::as_ptr(&params).cast::<()>();
+        let params_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::<P>::clone(&params);
         let host = instance.as_ref().map(|i| i.host().clone());
-        let loader = NativeLoader::new_with_tasks(dylib_path, params_ptr, tasks.clone(), instance);
+        let loader = NativeLoader::new_with_params_owner(
+            dylib_path,
+            params_ptr,
+            Some(params_owner),
+            tasks.clone(),
+            instance,
+        );
+        let watcher_stop = loader.watcher_stop_flag();
         let initial_swap = loader.swap_generation();
+        let panic_latch = PanicLatch::new();
         // Allocate the initial DSP state from the freshly loaded dylib
         // (before wrapping the loader in the mutex - no contention yet).
-        let (state, state_origin) = loader
-            .init_state()
-            .map_or((std::ptr::null_mut(), None), |(st, origin)| {
-                (st, Some(origin))
+        let mut state =
+            run_audio_block_latched::<P, _>(&panic_latch, "hot-reload", || loader.init_state())
+                .flatten()
+                .and_then(|(st, origin)| {
+                    // SAFETY: `loader.init_state()` returned an exclusively owned
+                    // allocation paired with its originating dylib's `StateOrigin`.
+                    unsafe { ErasedDspState::from_raw(st, origin) }
+                });
+        if loader.take_dylib_panic() {
+            if let Some(st) = state.take() {
+                let _ = run_audio_block_latched::<P, _>(&panic_latch, "hot-reload", || drop(st));
+            }
+            let _ = run_audio_block_latched::<P, ()>(&panic_latch, "hot-reload", || {
+                panic!("panic caught inside hot-reload dylib during init_state");
             });
+        }
         let loader = Arc::new(Mutex::new(loader));
         // Drive reloads off the audio thread. The watcher polls the
         // dylib path and runs `reload()` itself when mtime advances.
         NativeLoader::spawn_watcher(&loader);
         Self {
-            params,
             loader,
+            watcher_stop,
+            params,
             tasks,
             state,
-            state_origin,
             meters: moose_core::meters::MeterStore::new(),
             snapshots: moose_core::snapshot::SnapshotSlot::new(),
             sample_rate: 44100.0,
@@ -171,6 +297,7 @@ impl<P: Params + 'static, S: Sample> HotShell<P, S> {
             reset_pending: false,
             latency_cache: AtomicU32::new(0),
             tail_cache: AtomicU32::new(0),
+            panic_latch,
         }
     }
 
@@ -189,27 +316,38 @@ impl<P: Params + 'static, S: Sample> HotShell<P, S> {
 
     /// Ensure `self.state` is a live allocation from the current dylib,
     /// allocating it if the shell came up before any dylib was loaded.
-    /// Returns `false` if nothing is loaded (nothing to run).
+    /// Returns `false` if nothing is loaded or `init_state` panicked.
     fn ensure_state(&mut self, loader: &NativeLoader<S>) -> bool {
-        if !self.state.is_null() {
+        if self.panic_latch.is_failed() {
+            return false;
+        }
+        if self.state.is_some() {
             return true;
         }
-        if let Some((st, origin)) = loader.init_state() {
-            self.state = st;
-            self.state_origin = Some(origin);
+        let init_result = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+            loader.init_state()
+        })
+        .flatten()
+        .and_then(|(st, origin)| {
+            // SAFETY: `loader.init_state()` returned an exclusively owned
+            // allocation paired with its originating dylib's `StateOrigin`.
+            unsafe { ErasedDspState::from_raw(st, origin) }
+        });
+        if self.sync_dylib_panic(loader, "init_state") {
+            if let Some(owned) = init_result {
+                let _ = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                    drop(owned);
+                });
+            }
+            return false;
+        }
+        if let Some(owned) = init_result {
+            self.state = Some(owned);
             self.state_generation = loader.swap_generation();
             true
         } else {
             false
         }
-    }
-
-    /// Free the current state through the dylib that made it, if any.
-    fn drop_state(&mut self) {
-        if let (false, Some(origin)) = (self.state.is_null(), self.state_origin.take()) {
-            (origin.drop)(self.state);
-        }
-        self.state = std::ptr::null_mut();
     }
 
     /// Bring `self.state` into agreement with the currently loaded dylib,
@@ -222,37 +360,75 @@ impl<P: Params + 'static, S: Sample> HotShell<P, S> {
     /// layout changed. On a generation mismatch the live state is
     /// serialized through its origin dylib and restored into
     /// freshly-init'd state under the new code (a `None` / empty /
-    /// rejected blob just starts fresh), then reset to the current config.
+    /// rejected blob just starts fresh), then prepared for the current config.
     /// A no-op when no swap happened since `self.state` was born.
     ///
-    /// Returns whether live state is available (false only when nothing
-    /// is loaded).
+    /// Returns whether live state is available (false when nothing is loaded,
+    /// the latch is failed, or reloaded `prepare` failed/panicked).
     fn reconcile_state(&mut self, loader: &NativeLoader<S>) -> bool {
+        if self.panic_latch.is_failed() {
+            return false;
+        }
         let swap = loader.swap_generation();
         if swap != self.state_generation {
-            let carried = if loader.preserve_dsp_state() && !self.state.is_null() {
-                self.state_origin.map(|o| (o.save)(self.state.cast_const()))
+            let carried = if loader.preserve_dsp_state() {
+                self.state.as_ref().and_then(|st| {
+                    run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                        st.save_via_origin()
+                    })
+                })
             } else {
                 None
             };
+            let save_panicked =
+                self.sync_dylib_panic(loader, "save_state") || self.panic_latch.is_failed();
             self.drop_state();
+            // Mark the swap observed even if nothing is loaded or a step below
+            // fails/panics, so a dead reload doesn't re-trigger every call.
+            self.state_generation = swap;
+            if save_panicked {
+                return false;
+            }
             if self.ensure_state(loader) {
-                if let Some(bytes) = carried.filter(|b| !b.is_empty())
-                    && let Err(e) = loader.load_state(self.state, &bytes)
-                {
-                    log::warn!(
-                        "moose-hot: reloaded dylib rejected carried state, \
-                         starting fresh: {e}"
-                    );
+                if let Some(bytes) = carried.filter(|b| !b.is_empty()) {
+                    let Some(state) = self.state.as_mut().map(ErasedDspState::as_mut_ptr) else {
+                        return false;
+                    };
+                    let restore_outcome =
+                        run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                            loader.load_state(state, &bytes)
+                        });
+                    if self.sync_dylib_panic(loader, "load_state") || restore_outcome.is_none() {
+                        self.drop_state();
+                        return false;
+                    }
+                    if let Some(Err(e)) = restore_outcome {
+                        log::warn!(
+                            "moose-hot: reloaded dylib rejected carried state, \
+                             starting fresh: {e}"
+                        );
+                    }
                 }
-                let _ = loader.prepare(self.state, &self.preparation_config());
+                let prep_config = self.preparation_config();
+                let Some(state) = self.state.as_mut().map(ErasedDspState::as_mut_ptr) else {
+                    return false;
+                };
+                let prepared =
+                    run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                        loader.prepare(state, &prep_config)
+                    });
+                if prepared != Some(true) || self.sync_dylib_panic(loader, "prepare") {
+                    log::warn!(
+                        "moose-hot: reloaded dylib refused or panicked in prepare; \
+                         dropping unprepared state"
+                    );
+                    self.drop_state();
+                    return false;
+                }
                 // The fresh state is prepared for the current config, so a
                 // reset missed under lock contention is satisfied.
                 self.reset_pending = false;
             }
-            // Mark the swap observed even if nothing is loaded, so a
-            // dead reload doesn't re-trigger every call.
-            self.state_generation = swap;
         }
         self.ensure_state(loader)
     }
@@ -330,28 +506,53 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         if !loader.is_loaded() {
             return Err(PreparationError::NotReady);
         }
-        if !self.reconcile_state(&loader) || self.state.is_null() {
+        // If a prior call panicked, discard the potentially half-mutated DSP
+        // state and reset the latch so this fresh activation rebuilds cleanly.
+        if self.panic_latch.is_failed() {
+            self.drop_state();
+            self.panic_latch.clear();
+        }
+        if !self.reconcile_state(&loader) {
             return Err(PreparationError::NotReady);
         }
+        let Some(state) = self.state.as_mut().map(ErasedDspState::as_mut_ptr) else {
+            return Err(PreparationError::NotReady);
+        };
+        let prev_sr = self.sample_rate;
         self.params.set_sample_rate(config.audio.sample_rate);
         self.params.snap_smoothers();
-        self.frame_bound = config.frame_bound;
-        if let Some(host) = &config.host {
-            self.host = Some(host.clone());
-        }
-        let mut config = PreparationConfig::new(config.audio, config.frame_bound);
-        config.host.clone_from(&self.host);
-        if !loader.prepare(self.state, &config) {
+        let next_host = config.host.clone().or_else(|| self.host.clone());
+        let mut prep_config = PreparationConfig::new(config.audio, config.frame_bound);
+        prep_config.host.clone_from(&next_host);
+        let ok = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+            loader.prepare(state, &prep_config)
+        });
+        if ok != Some(true) || self.sync_dylib_panic(&loader, "prepare") {
+            self.params.set_sample_rate(prev_sr);
+            self.params.snap_smoothers();
+            if ok.is_none() || self.panic_latch.is_failed() {
+                self.drop_state();
+            }
             return Err(PreparationError::NotReady);
         }
+        self.frame_bound = config.frame_bound;
+        self.host = next_host;
         self.sample_rate = config.audio.sample_rate;
         self.max_block_size = config.audio.max_block_size;
         self.process_mode = config.audio.process_mode;
         self.reset_pending = false;
-        self.latency_cache
-            .store(loader.latency(self.state), Ordering::Relaxed);
-        self.tail_cache
-            .store(loader.tail(self.state), Ordering::Relaxed);
+        if let Some((lat, tail)) =
+            run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                (
+                    loader.latency(state.cast_const()),
+                    loader.tail(state.cast_const()),
+                )
+            })
+        {
+            self.latency_cache.store(lat, Ordering::Relaxed);
+            self.tail_cache.store(tail, Ordering::Relaxed);
+        }
+        self.panic_latch.clear();
         Ok(())
     }
 
@@ -365,6 +566,10 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // lock below is contended - params live host-side.
         self.params.set_sample_rate(config.sample_rate);
         self.params.snap_smoothers();
+
+        if self.panic_latch.is_failed() {
+            return;
+        }
 
         // CLAP / VST3 may call `reset` on the audio thread; same
         // priority-inversion concern as `process`. If anything holds the
@@ -384,13 +589,23 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // Reconcile first: a watcher swap since the last block can leave
         // `self.state` a previous dylib's allocation, which `loader.reset`
         // would run new code over.
-        if self.reconcile_state(&loader) {
-            loader.reset(self.state, config);
-            self.latency_cache
-                .store(loader.latency(self.state), Ordering::Relaxed);
-            self.tail_cache
-                .store(loader.tail(self.state), Ordering::Relaxed);
-            self.reset_pending = false;
+        if self.reconcile_state(&loader)
+            && let Some(state) = self.state.as_mut().map(ErasedDspState::as_mut_ptr)
+        {
+            let res = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+                loader.reset(state, config);
+                (
+                    loader.latency(state.cast_const()),
+                    loader.tail(state.cast_const()),
+                )
+            });
+            if !self.sync_dylib_panic(&loader, "reset")
+                && let Some((lat, tail)) = res
+            {
+                self.latency_cache.store(lat, Ordering::Relaxed);
+                self.tail_cache.store(tail, Ordering::Relaxed);
+                self.reset_pending = false;
+            }
         }
     }
 
@@ -400,12 +615,16 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         events: &EventList,
         context: &mut ProcessContext,
     ) -> ProcessStatus {
+        if self.panic_latch.is_failed() {
+            silence_outputs(buffer);
+            return ProcessStatus::Normal;
+        }
+
         // Lock-free on the audio thread: if the watcher thread holds
         // the loader (reload in flight - codesign + dlopen + canary
         // probe takes 100s of ms on a 5–20 MB dylib), skip this block
         // rather than block. A skipped block is silent for one buffer
-        // (`Normal` returns the host's already-zeroed output) - better
-        // than parking the audio thread under priority inversion. The
+        // - better than parking the audio thread under priority inversion. The
         // watcher takes the lock briefly per reload (mtime poll loop's
         // `try_lock_for(50ms)`), so contention is bounded to the
         // reload window itself.
@@ -413,6 +632,7 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // borrows the local, not `self` - the state fields stay mutable.
         let loader_arc = Arc::clone(&self.loader);
         let Some(loader) = loader_arc.try_lock() else {
+            silence_outputs(buffer);
             return ProcessStatus::Normal;
         };
 
@@ -422,19 +642,8 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // new one), so the old allocation's bytes are never reinterpreted
         // under a changed `State` layout.
         if !self.reconcile_state(&loader) {
+            silence_outputs(buffer);
             return ProcessStatus::Normal;
-        }
-
-        // A `reset` that lost the loader lock left `reset_pending` set.
-        // `reconcile_state` above clears it when a swap reset the fresh
-        // state; if no swap was observed (lock held by a GUI editor build
-        // or state save / load), replay it here so the sample-rate /
-        // block-size change still reaches the dylib's coefficients.
-        if self.reset_pending {
-            let config = AudioConfig::new(self.sample_rate, self.max_block_size)
-                .with_process_mode(self.process_mode);
-            loader.reset(self.state, &config);
-            self.reset_pending = false;
         }
 
         // Apply parameter change events to our atomic params.
@@ -451,52 +660,81 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // No sync needed - the dylib reads from the same Arc<Params>
         // via the shell's params pointer.
 
-        // Build a ProcessContext with param/meter callbacks for the logic.
-        let latency_change_request = context.deferred_latency_change_request();
+        // Reborrow the host context so every field (thread pool, tasks,
+        // process mode, bus routing, latency request) carries over; only
+        // the param/meter callbacks and the block size are shell-local.
         let params = &self.params;
         let meters = &self.meters;
         let param_fn = |id: u32| -> f64 { params.get_plain(id).unwrap_or(0.0) };
         let meter_fn = |id: u32, v: f32| meters.write(id, v);
-        let mut ctx = ProcessContext::new(
-            context.transport,
-            context.sample_rate,
-            buffer.num_samples(),
-            &mut *context.output_events,
-        )
-        .with_process_mode(context.process_mode)
-        .with_bus_routing(context.bus_routing)
-        .with_params(&param_fn)
-        .with_meters(&meter_fn);
-        if let Some(request) = latency_change_request {
-            ctx = ctx.with_deferred_latency_changes(request);
-        }
+        let mut ctx = context
+            .reborrow()
+            .with_params(&param_fn)
+            .with_meters(&meter_fn);
+        ctx.block_size = buffer.num_samples();
         if let Some(tasks) = loader.task_spawner() {
             ctx = ctx.with_tasks(tasks);
         }
 
-        let status = loader.process(self.state, buffer, events, &mut ctx);
+        let Some(state_mut) = self.state.as_mut().map(ErasedDspState::as_mut_ptr) else {
+            silence_outputs(buffer);
+            return ProcessStatus::Normal;
+        };
+        let state = state_mut.cast_const();
+        let reset_pending = self.reset_pending;
+        let reset_config = AudioConfig::new(self.sample_rate, self.max_block_size)
+            .with_process_mode(self.process_mode);
+        let snapshots = &self.snapshots;
+        let latency_cache = &self.latency_cache;
+        let tail_cache = &self.tail_cache;
 
-        let state = self.state.cast_const();
-        if let Some(ticket) = self.snapshots.pending_request() {
-            // On-demand save request; see `StaticShell::process`.
-            moose_core::rt::allow_alloc(|| {
-                self.snapshots.serve(ticket, |buf| {
-                    buf.clear();
-                    buf.extend_from_slice(&loader.save_state(state));
+        let outcome = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+            // A `reset` that lost the loader lock left `reset_pending` set.
+            // `reconcile_state` above clears it when a swap prepared the fresh
+            // state; if no swap was observed, replay it here so the sample-rate
+            // / block-size change still reaches the dylib's coefficients.
+            if reset_pending {
+                loader.reset(state_mut, &reset_config);
+            }
+
+            let status = loader.process(state_mut, buffer, events, &mut ctx);
+
+            if let Some(ticket) = snapshots.pending_request() {
+                // On-demand save request; see `StaticShell::process`.
+                moose_core::rt::allow_alloc(|| {
+                    snapshots.serve(ticket, |buf| {
+                        buf.clear();
+                        buf.extend_from_slice(&loader.save_state(state));
+                    });
                 });
-            });
+            }
+
+            // Refresh latency / tail caches so host-thread queries don't
+            // have to take the loader lock.
+            latency_cache.store(loader.latency(state), Ordering::Relaxed);
+            tail_cache.store(loader.tail(state), Ordering::Relaxed);
+
+            status
+        });
+
+        if self.sync_dylib_panic(&loader, "process") {
+            silence_outputs(buffer);
+            return ProcessStatus::Normal;
         }
 
-        // Refresh latency / tail caches so host-thread queries don't
-        // have to take the loader lock.
-        self.latency_cache
-            .store(loader.latency(state), Ordering::Relaxed);
-        self.tail_cache.store(loader.tail(state), Ordering::Relaxed);
-
-        status
+        if let Some(status) = outcome {
+            self.reset_pending = false;
+            status
+        } else {
+            silence_outputs(buffer);
+            ProcessStatus::Normal
+        }
     }
 
     fn save_state(&self) -> Vec<u8> {
+        if self.panic_latch.is_failed() {
+            return Vec::new();
+        }
         // Hosts call this on the main / UI thread (e.g. project save,
         // preset capture). Bounded `try_lock_for` keeps a concurrent
         // hot-reload from hanging the host for the full reload window;
@@ -511,16 +749,26 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // `save_state` over it would read the old bytes under the new
         // layout (UB). The origin fn is always correct for `self.state`,
         // and in the common no-swap case it *is* the current dylib's.
-        let Some(_loader) = self.loader.try_lock_for(GUI_LOCK_WAIT) else {
+        let Some(loader) = self.loader.try_lock_for(GUI_LOCK_WAIT) else {
             return Vec::new();
         };
-        match self.state_origin {
-            Some(origin) if !self.state.is_null() => (origin.save)(self.state.cast_const()),
-            _ => Vec::new(),
+        let Some(state) = self.state.as_ref() else {
+            return Vec::new();
+        };
+        let res = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+            state.save_via_origin()
+        });
+        if self.sync_dylib_panic(&loader, "save_state") {
+            Vec::new()
+        } else {
+            res.unwrap_or_default()
         }
     }
 
     fn republish_snapshot(&mut self) {
+        if self.panic_latch.is_failed() {
+            return;
+        }
         let loader_arc = Arc::clone(&self.loader);
         let Some(loader) = loader_arc.try_lock_for(GUI_LOCK_WAIT) else {
             return;
@@ -531,14 +779,28 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
             return;
         }
         // Host thread, plugin owned: serialize live.
-        let state = self.state.cast_const();
-        self.snapshots.store_inline(|buf| {
-            buf.clear();
-            buf.extend_from_slice(&loader.save_state(state));
+        let Some(state) = self.state.as_ref().map(ErasedDspState::as_ptr) else {
+            return;
+        };
+        let bytes = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+            loader.save_state(state)
         });
+        if !self.sync_dylib_panic(&loader, "republish_snapshot")
+            && let Some(bytes) = bytes
+        {
+            self.snapshots.store_inline(|buf| {
+                buf.clear();
+                buf.extend_from_slice(&bytes);
+            });
+        }
     }
 
-    fn load_state(&mut self, data: &[u8]) -> Result<(), moose_core::state::StateLoadError> {
+    fn load_state(&mut self, data: &[u8]) -> Result<(), StateLoadError> {
+        if self.panic_latch.is_failed() {
+            return Err(StateLoadError::Malformed(
+                "plugin panicked; re-prepare required",
+            ));
+        }
         // Same trade-off as `save_state`: bounded wait keeps the UI
         // thread from blocking through a reload. On timeout we report
         // success-with-no-op so the host doesn't surface a load
@@ -558,9 +820,18 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
         // The loader restores into `state` and fires `state_changed` in
         // the same window (so the next `process` sees refreshed caches),
         // matching the static shell's policy.
-        let result = loader.load_state(self.state, data);
+        let Some(state) = self.state.as_mut().map(ErasedDspState::as_mut_ptr) else {
+            return Ok(());
+        };
+        let result = run_audio_block_latched::<P, _>(&self.panic_latch, "hot-reload", || {
+            loader.load_state(state, data)
+        });
+        let dylib_panicked = self.sync_dylib_panic(&loader, "load_state");
         drop(loader);
-        result
+        if dylib_panicked {
+            return Err(StateLoadError::Other("dylib panicked in load_state".into()));
+        }
+        result.unwrap_or_else(|| Err(StateLoadError::Other("dylib panicked in load_state".into())))
     }
 
     fn migrate_state(
@@ -600,6 +871,9 @@ impl<P: Params + 'static, S: Sample> PluginRuntime for HotShell<P, S> {
 
 impl<P: Params, S: Sample> Drop for HotShell<P, S> {
     fn drop(&mut self) {
+        // Signal the watcher to stop immediately (even if an `EditorBuilder`
+        // closure still holds a clone of `self.loader`).
+        self.watcher_stop.store(true, Ordering::Release);
         if let Some(tasks) = &self.tasks {
             tasks.close();
         }
@@ -618,3 +892,583 @@ impl<P: Params, S: Sample> Drop for HotShell<P, S> {
 // watcher / hot-swap is mediated by moose-loader. Editor-side
 // reload (swap-on-dylib-change while the window is open) is no
 // longer supported; reopening the editor picks up the new build.
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use moose_core::events::TransportInfo;
+    use moose_params::DynamicParams;
+    use std::sync::atomic::AtomicUsize;
+
+    type TestParams = DynamicParams<0>;
+
+    fn make_shell(loader: NativeLoader<f32>, params: Arc<TestParams>) -> HotShell<TestParams, f32> {
+        let watcher_stop = loader.watcher_stop_flag();
+        let initial_swap = loader.swap_generation();
+        let panic_latch = PanicLatch::new();
+        let state = run_audio_block_latched::<TestParams, _>(&panic_latch, "hot-reload", || {
+            loader.init_state()
+        })
+        .flatten()
+        .and_then(|(st, origin)| {
+            // SAFETY: `loader.init_state()` returned an owned allocation paired with `origin`.
+            unsafe { ErasedDspState::from_raw(st, origin) }
+        });
+        HotShell {
+            loader: Arc::new(Mutex::new(loader)),
+            watcher_stop,
+            params,
+            tasks: None,
+            state,
+            meters: moose_core::meters::MeterStore::new(),
+            snapshots: moose_core::snapshot::SnapshotSlot::new(),
+            sample_rate: 44100.0,
+            max_block_size: 1024,
+            frame_bound: PreparationFrameBound::NegotiatedHost,
+            host: None,
+            process_mode: ProcessMode::Realtime,
+            state_generation: initial_swap,
+            reset_pending: false,
+            latency_cache: AtomicU32::new(0),
+            tail_cache: AtomicU32::new(0),
+            panic_latch,
+        }
+    }
+
+    #[test]
+    fn drop_state_clears_handle_before_invoking_panicking_drop() {
+        fn init_box(
+            _: *const (),
+            _: Option<AnyTaskSpawner>,
+            _: Option<InstanceContext>,
+        ) -> *mut () {
+            Box::into_raw(Box::new(123u64)).cast()
+        }
+        fn panicking_drop(ptr: *mut ()) {
+            // SAFETY: `ptr` was allocated by `init_box` as `Box<u64>`.
+            drop(unsafe { Box::from_raw(ptr.cast::<u64>()) });
+            panic!("drop panicked after freeing");
+        }
+        let params = Arc::new(TestParams::default());
+        let ptr = Arc::as_ptr(&params).cast::<()>();
+        let loader = NativeLoader::<f32>::from_test_symbols(
+            ptr,
+            Some(Arc::clone(&params) as Arc<dyn std::any::Any + Send + Sync>),
+            init_box,
+            panicking_drop,
+            |_, _, _| true,
+            |_, _, _| {},
+            |_, _, _, _, _| ProcessStatus::Normal,
+            |_| Vec::new(),
+            |_, _| Ok(()),
+        );
+        let mut shell = make_shell(loader, params);
+        assert!(shell.state.is_some());
+
+        shell.drop_state();
+        assert!(
+            shell.state.is_none(),
+            "self.state must be cleared before origin.drop so a panic cannot leave a dangling handle"
+        );
+        assert!(
+            shell.is_panicked(),
+            "panic in drop_state must trip PanicLatch"
+        );
+    }
+
+    #[test]
+    fn process_panic_trips_latch_silences_outputs_and_recovers_only_after_prepare() {
+        static PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SHOULD_PANIC: AtomicBool = AtomicBool::new(true);
+        fn init_box(
+            _: *const (),
+            _: Option<AnyTaskSpawner>,
+            _: Option<InstanceContext>,
+        ) -> *mut () {
+            Box::into_raw(Box::new(0u64)).cast()
+        }
+        fn drop_box(ptr: *mut ()) {
+            // SAFETY: `ptr` was allocated by `init_box` as `Box<u64>`.
+            drop(unsafe { Box::from_raw(ptr.cast::<u64>()) });
+        }
+        fn process_fn(
+            _: *mut (),
+            _: *const (),
+            buffer: &mut AudioBuffer<f32>,
+            _: &EventList,
+            _: &mut ProcessContext,
+        ) -> ProcessStatus {
+            PROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
+            if SHOULD_PANIC.load(Ordering::SeqCst) {
+                buffer.output(0).fill(0.99);
+                panic!("hostile dylib process panic");
+            }
+            buffer.output(0).fill(0.25);
+            ProcessStatus::Normal
+        }
+
+        PROCESS_CALLS.store(0, Ordering::SeqCst);
+        SHOULD_PANIC.store(true, Ordering::SeqCst);
+
+        let params = Arc::new(TestParams::default());
+        let ptr = Arc::as_ptr(&params).cast::<()>();
+        let loader = NativeLoader::<f32>::from_test_symbols(
+            ptr,
+            Some(Arc::clone(&params) as Arc<dyn std::any::Any + Send + Sync>),
+            init_box,
+            drop_box,
+            |_, _, _| true,
+            |_, _, _| {},
+            process_fn,
+            |_| b"saved".to_vec(),
+            |_, _| Ok(()),
+        );
+        let mut shell = make_shell(loader, params);
+
+        let input = vec![0.5f32; 16];
+        let mut output = vec![0.75f32; 16];
+        let inputs: Vec<&[f32]> = vec![&input];
+        let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+        // SAFETY: `inputs` and `outputs` are valid slices of length 16.
+        let mut buf = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 16) };
+        let events = EventList::default();
+        let transport = TransportInfo::default();
+        let mut out_events = EventList::default();
+        let mut ctx = ProcessContext::new(&transport, 48_000.0, 16, &mut out_events);
+
+        // First call panics -> caught, latched, outputs silenced.
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert!(shell.is_panicked());
+        assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 1);
+        assert!(buf.output(0).iter().all(|&s| s == 0.0));
+
+        // Second call must NOT invoke dylib process while latched, and must silence output.
+        buf.output(0).fill(0.8);
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 1);
+        assert!(buf.output(0).iter().all(|&s| s == 0.0));
+
+        // save_state / load_state must refuse to run while latched.
+        assert_eq!(shell.save_state(), [] as [u8; 0]);
+        assert!(shell.load_state(&[1, 2, 3]).is_err());
+
+        // Recovery after a fresh prepare clears the latch and rebuilds state.
+        SHOULD_PANIC.store(false, Ordering::SeqCst);
+        let prep = PreparationConfig::new(
+            AudioConfig::new(48_000.0, 16),
+            PreparationFrameBound::ExplicitDriver,
+        );
+        assert_eq!(shell.prepare(&prep), Ok(()));
+        assert!(!shell.is_panicked());
+
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 2);
+        assert!(
+            buf.output(0)
+                .iter()
+                .all(|&s| (s - 0.25).abs() < f32::EPSILON)
+        );
+    }
+
+    #[test]
+    fn reconcile_state_drops_unprepared_state_when_reloaded_prepare_fails() {
+        static PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn init_box(
+            _: *const (),
+            _: Option<AnyTaskSpawner>,
+            _: Option<InstanceContext>,
+        ) -> *mut () {
+            Box::into_raw(Box::new(0u64)).cast()
+        }
+        fn drop_box(ptr: *mut ()) {
+            // SAFETY: `ptr` was allocated by `init_box` as `Box<u64>`.
+            drop(unsafe { Box::from_raw(ptr.cast::<u64>()) });
+        }
+        fn process_fn(
+            _: *mut (),
+            _: *const (),
+            _: &mut AudioBuffer<f32>,
+            _: &EventList,
+            _: &mut ProcessContext,
+        ) -> ProcessStatus {
+            PROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
+            ProcessStatus::Normal
+        }
+
+        PROCESS_CALLS.store(0, Ordering::SeqCst);
+
+        let params = Arc::new(TestParams::default());
+        let ptr = Arc::as_ptr(&params).cast::<()>();
+        let loader = NativeLoader::<f32>::from_test_symbols(
+            ptr,
+            Some(Arc::clone(&params) as Arc<dyn std::any::Any + Send + Sync>),
+            init_box,
+            drop_box,
+            |_, _, _| false, // prepare always refuses
+            |_, _, _| {},
+            process_fn,
+            |_| Vec::new(),
+            |_, _| Ok(()),
+        );
+        let mut shell = make_shell(loader, params);
+        shell.loader.lock().bump_test_swap_generation();
+
+        let input = vec![0.5f32; 8];
+        let mut output = vec![0.5f32; 8];
+        let inputs: Vec<&[f32]> = vec![&input];
+        let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+        // SAFETY: `inputs` and `outputs` are valid slices of length 8.
+        let mut buf = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 8) };
+        let events = EventList::default();
+        let transport = TransportInfo::default();
+        let mut out_events = EventList::default();
+        let mut ctx = ProcessContext::new(&transport, 48_000.0, 8, &mut out_events);
+
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert!(
+            shell.state.is_none(),
+            "reconcile_state must drop state when reloaded prepare refuses"
+        );
+        assert_eq!(
+            PROCESS_CALLS.load(Ordering::SeqCst),
+            0,
+            "process must never run on unprepared reloaded state"
+        );
+        assert!(buf.output(0).iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn editor_builder_keeps_params_alive_after_hot_shell_drop() {
+        let shell = HotShell::<TestParams, f32>::new(
+            Arc::new(TestParams::default()),
+            PathBuf::from("/nonexistent/moose_params_lifetime_test.so"),
+        );
+        let weak_params = Arc::downgrade(&shell.params);
+        let builder = shell.editor_builder();
+        let watcher_stop = Arc::clone(&shell.watcher_stop);
+        drop(shell);
+
+        assert!(
+            watcher_stop.load(Ordering::Acquire),
+            "dropping HotShell must stop the watcher even if editor_builder outlives it"
+        );
+        assert!(
+            weak_params.upgrade().is_some(),
+            "NativeLoader must keep params alive while editor_builder holds the loader"
+        );
+        drop(builder);
+        assert!(
+            weak_params.upgrade().is_none(),
+            "params must release once both HotShell and editor_builder drop"
+        );
+    }
+
+    #[test]
+    fn erased_dsp_state_rejects_null_and_drops_once_on_unwind() {
+        static UNWIND_DROPS: AtomicUsize = AtomicUsize::new(0);
+        fn drop_tracked(ptr: *mut ()) {
+            UNWIND_DROPS.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: `ptr` was allocated below as `Box<u64>`.
+            drop(unsafe { Box::from_raw(ptr.cast::<u64>()) });
+        }
+        let origin = StateOrigin {
+            drop: drop_tracked,
+            save: |_| Vec::new(),
+        };
+
+        UNWIND_DROPS.store(0, Ordering::SeqCst);
+        // SAFETY: null pointer is safely rejected by `NonNull::new`.
+        let null_handle = unsafe { ErasedDspState::from_raw(std::ptr::null_mut(), origin) };
+        assert!(null_handle.is_none());
+        assert_eq!(UNWIND_DROPS.load(Ordering::SeqCst), 0);
+
+        let raw = Box::into_raw(Box::new(77u64)).cast::<()>();
+        // SAFETY: `raw` is a fresh exclusively owned `Box<u64>` paired with `origin`.
+        let handle = unsafe { ErasedDspState::from_raw(raw, origin) }.expect("non-null state");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _owned = handle;
+            panic!("simulated unwind while holding ErasedDspState");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            UNWIND_DROPS.load(Ordering::SeqCst),
+            1,
+            "ErasedDspState must drop its allocation exactly once during stack unwind"
+        );
+    }
+
+    #[test]
+    fn erased_dsp_state_drops_exactly_once_across_normal_drop_reload_and_reload_panics() {
+        use std::sync::Mutex as StdMutex;
+
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        static DROPPED_IDS: StdMutex<Vec<usize>> = StdMutex::new(Vec::new());
+        static PANIC_IN_SAVE: AtomicBool = AtomicBool::new(false);
+        static PANIC_IN_LOAD: AtomicBool = AtomicBool::new(false);
+        static PANIC_IN_PREPARE: AtomicBool = AtomicBool::new(false);
+
+        fn reset_trackers() {
+            NEXT_ID.store(1, Ordering::SeqCst);
+            DROPPED_IDS.lock().unwrap().clear();
+            PANIC_IN_SAVE.store(false, Ordering::SeqCst);
+            PANIC_IN_LOAD.store(false, Ordering::SeqCst);
+            PANIC_IN_PREPARE.store(false, Ordering::SeqCst);
+        }
+
+        fn init_id(_: *const (), _: Option<AnyTaskSpawner>, _: Option<InstanceContext>) -> *mut () {
+            let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+            Box::into_raw(Box::new(id)).cast()
+        }
+        fn drop_id(ptr: *mut ()) {
+            // SAFETY: `ptr` was allocated by `init_id` as `Box<usize>`.
+            let id = *unsafe { Box::from_raw(ptr.cast::<usize>()) };
+            DROPPED_IDS.lock().unwrap().push(id);
+        }
+        fn save_id(ptr: *const ()) -> Vec<u8> {
+            assert!(!PANIC_IN_SAVE.load(Ordering::SeqCst), "reload save panic");
+            // SAFETY: `ptr` points to a live `usize` created by `init_id`.
+            let id = unsafe { *ptr.cast::<usize>() };
+            id.to_le_bytes().to_vec()
+        }
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "must match the dylib load_state function-pointer signature"
+        )]
+        fn load_id(_: *mut (), _: &[u8]) -> Result<(), StateLoadError> {
+            assert!(!PANIC_IN_LOAD.load(Ordering::SeqCst), "reload load panic");
+            Ok(())
+        }
+        fn prepare_id(_: *mut (), _: *const (), _: &PreparationConfig) -> bool {
+            assert!(
+                !PANIC_IN_PREPARE.load(Ordering::SeqCst),
+                "reload prepare panic"
+            );
+            true
+        }
+
+        let make_tracked_shell = || {
+            let params = Arc::new(TestParams::default());
+            let ptr = Arc::as_ptr(&params).cast::<()>();
+            let loader = NativeLoader::<f32>::from_test_symbols(
+                ptr,
+                Some(Arc::clone(&params) as Arc<dyn std::any::Any + Send + Sync>),
+                init_id,
+                drop_id,
+                prepare_id,
+                |_, _, _| {},
+                |_, _, _, _, _| ProcessStatus::Normal,
+                save_id,
+                load_id,
+            );
+            make_shell(loader, params)
+        };
+
+        let run_block = |shell: &mut HotShell<TestParams, f32>| {
+            let input = vec![0.0f32; 8];
+            let mut output = vec![0.0f32; 8];
+            let inputs: Vec<&[f32]> = vec![&input];
+            let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+            // SAFETY: `inputs` and `outputs` are valid slices of length 8.
+            let mut buf = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 8) };
+            let events = EventList::default();
+            let transport = TransportInfo::default();
+            let mut out_events = EventList::default();
+            let mut ctx = ProcessContext::new(&transport, 48_000.0, 8, &mut out_events);
+            let _ = shell.process(&mut buf, &events, &mut ctx);
+        };
+
+        // 1. Normal drop: state #1 allocated and dropped exactly once.
+        reset_trackers();
+        {
+            let _shell = make_tracked_shell();
+            assert_eq!(*DROPPED_IDS.lock().unwrap(), [] as [usize; 0]);
+        }
+        assert_eq!(*DROPPED_IDS.lock().unwrap(), vec![1]);
+
+        // 2. Reload replacement: state #1 dropped on swap, state #2 dropped on shell drop.
+        reset_trackers();
+        {
+            let mut shell = make_tracked_shell();
+            shell.loader.lock().bump_test_swap_generation();
+            run_block(&mut shell);
+            assert_eq!(
+                *DROPPED_IDS.lock().unwrap(),
+                vec![1],
+                "old state must drop once on reload replacement"
+            );
+            assert!(shell.state.is_some());
+        }
+        assert_eq!(
+            *DROPPED_IDS.lock().unwrap(),
+            vec![1, 2],
+            "reloaded state must drop once when shell drops"
+        );
+
+        // 3a. Panic in origin `save` during reload: state #1 still drops once, shell latches.
+        reset_trackers();
+        {
+            let mut shell = make_tracked_shell();
+            PANIC_IN_SAVE.store(true, Ordering::SeqCst);
+            shell.loader.lock().bump_test_swap_generation();
+            run_block(&mut shell);
+            assert!(shell.is_panicked());
+            assert!(shell.state.is_none());
+            assert_eq!(
+                *DROPPED_IDS.lock().unwrap(),
+                vec![1],
+                "old state must drop once even when reload save panics"
+            );
+        }
+        assert_eq!(
+            *DROPPED_IDS.lock().unwrap(),
+            vec![1],
+            "dropping latched shell must not double-drop state #1"
+        );
+
+        // 3b. Panic in `load_state` during reload: old #1 and newly init'd #2 both drop once.
+        reset_trackers();
+        {
+            let mut shell = make_tracked_shell();
+            PANIC_IN_LOAD.store(true, Ordering::SeqCst);
+            shell.loader.lock().bump_test_swap_generation();
+            run_block(&mut shell);
+            assert!(shell.is_panicked());
+            assert!(shell.state.is_none());
+            assert_eq!(
+                *DROPPED_IDS.lock().unwrap(),
+                vec![1, 2],
+                "both old and newly allocated state must drop once when reload load_state panics"
+            );
+        }
+        assert_eq!(*DROPPED_IDS.lock().unwrap(), vec![1, 2]);
+
+        // 3c. Panic in `prepare` during reload: old #1 and newly init'd #2 both drop once.
+        reset_trackers();
+        {
+            let mut shell = make_tracked_shell();
+            PANIC_IN_PREPARE.store(true, Ordering::SeqCst);
+            shell.loader.lock().bump_test_swap_generation();
+            run_block(&mut shell);
+            assert!(shell.is_panicked());
+            assert!(shell.state.is_none());
+            assert_eq!(
+                *DROPPED_IDS.lock().unwrap(),
+                vec![1, 2],
+                "both old and newly allocated state must drop once when reload prepare panics"
+            );
+        }
+        assert_eq!(*DROPPED_IDS.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn dylib_caught_panic_flag_trips_hot_shell_latch_and_recovers_on_prepare() {
+        static DYLIB_PANICKED: AtomicBool = AtomicBool::new(false);
+        static TRIGGER_PANIC: AtomicBool = AtomicBool::new(true);
+        static PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn take_panic_flag() -> bool {
+            DYLIB_PANICKED.swap(false, Ordering::AcqRel)
+        }
+        fn init_box(
+            _: *const (),
+            _: Option<AnyTaskSpawner>,
+            _: Option<InstanceContext>,
+        ) -> *mut () {
+            Box::into_raw(Box::new(0u64)).cast()
+        }
+        fn drop_box(ptr: *mut ()) {
+            // SAFETY: `ptr` was allocated by `init_box` as `Box<u64>`.
+            drop(unsafe { Box::from_raw(ptr.cast::<u64>()) });
+        }
+        // Mirrors `export_plugin!`'s dylib-local panic firewall: catches the
+        // panic inside the dylib (no unwind across FFI) and sets the atomic flag.
+        fn contained_process(
+            _: *mut (),
+            _: *const (),
+            buffer: &mut AudioBuffer<f32>,
+            _: &EventList,
+            _: &mut ProcessContext,
+        ) -> ProcessStatus {
+            PROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if TRIGGER_PANIC.load(Ordering::SeqCst) {
+                    buffer.output(0).fill(0.9);
+                    panic!("dylib-internal panic");
+                }
+                buffer.output(0).fill(0.35);
+                ProcessStatus::Normal
+            }));
+            res.unwrap_or_else(|_| {
+                buffer.output(0).fill(0.0);
+                DYLIB_PANICKED.store(true, Ordering::Release);
+                ProcessStatus::Normal
+            })
+        }
+
+        DYLIB_PANICKED.store(false, Ordering::SeqCst);
+        TRIGGER_PANIC.store(true, Ordering::SeqCst);
+        PROCESS_CALLS.store(0, Ordering::SeqCst);
+
+        let params = Arc::new(TestParams::default());
+        let ptr = Arc::as_ptr(&params).cast::<()>();
+        let loader = NativeLoader::<f32>::from_test_symbols(
+            ptr,
+            Some(Arc::clone(&params) as Arc<dyn std::any::Any + Send + Sync>),
+            init_box,
+            drop_box,
+            |_, _, _| true,
+            |_, _, _| {},
+            contained_process,
+            |_| Vec::new(),
+            |_, _| Ok(()),
+        )
+        .with_test_panic_flag(take_panic_flag);
+        let mut shell = make_shell(loader, params);
+
+        let input = vec![0.5f32; 8];
+        let mut output = vec![0.75f32; 8];
+        let inputs: Vec<&[f32]> = vec![&input];
+        let mut outputs: Vec<&mut [f32]> = vec![&mut output];
+        // SAFETY: `inputs` and `outputs` are valid slices of length 8.
+        let mut buf = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, 8) };
+        let events = EventList::default();
+        let transport = TransportInfo::default();
+        let mut out_events = EventList::default();
+        let mut ctx = ProcessContext::new(&transport, 48_000.0, 8, &mut out_events);
+
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert!(
+            shell.is_panicked(),
+            "HotShell must latch when moose_take_panic_flag_v1 reports a dylib-caught panic"
+        );
+        assert!(
+            !DYLIB_PANICKED.load(Ordering::Acquire),
+            "HotShell must consume/clear the dylib panic flag"
+        );
+        assert!(buf.output(0).iter().all(|&s| s == 0.0));
+        assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 1);
+
+        // Latched shell must not invoke process again.
+        buf.output(0).fill(0.8);
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 1);
+        assert!(buf.output(0).iter().all(|&s| s == 0.0));
+
+        // Fresh prepare clears the latch and resumes audio.
+        TRIGGER_PANIC.store(false, Ordering::SeqCst);
+        let prep = PreparationConfig::new(
+            AudioConfig::new(48_000.0, 8),
+            PreparationFrameBound::ExplicitDriver,
+        );
+        assert_eq!(shell.prepare(&prep), Ok(()));
+        assert!(!shell.is_panicked());
+
+        let _ = shell.process(&mut buf, &events, &mut ctx);
+        assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 2);
+        assert!(
+            buf.output(0)
+                .iter()
+                .all(|&s| (s - 0.35).abs() < f32::EPSILON)
+        );
+    }
+}

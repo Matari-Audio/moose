@@ -2,7 +2,6 @@
 
 use crate::context_menu;
 use crate::data::GuiMode;
-use crate::data_from_plugin;
 use crate::note_name;
 use crate::param_indication;
 use crate::params_ext::make_params_extension;
@@ -27,6 +26,7 @@ use crate::track_info;
 use crate::voice_info;
 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
 use crate::wayland_nested;
+use crate::{run_latched_main_callback, try_data_from_plugin};
 
 pub(crate) use crate::host_context::editor_context;
 use clap_sys::ext::ambisonic::{
@@ -77,7 +77,7 @@ use moose_core::config::ProcessMode;
 use moose_core::editor::{Editor, RawWindowHandle, fit_logical_size};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
-use moose_core::wrapper::run_extern_callback_with;
+use moose_core::wrapper::{run_extern_callback_latched, run_extern_callback_with};
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr;
@@ -103,22 +103,23 @@ pub(crate) unsafe extern "C" fn gui_is_api_supported<P: PluginExport>(
     api: *const c_char,
     is_floating: bool,
 ) -> bool {
-    #[cfg(not(target_os = "linux"))]
-    let _ = plugin;
     if api.is_null() {
         return false;
     }
-    // SAFETY: `api` is non-null (checked above) and, per CLAP, a NUL-terminated string. The host
-    // calls this with the live `clap_plugin` from `create_plugin_instance`, so `data_from_plugin`
-    // yields its `ClapPluginData<P>`.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_is_api_supported", false, || unsafe {
-        let api = CStr::from_ptr(api);
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "gui_is_api_supported", false, || {
+        // SAFETY: `api` is non-null (checked above) and NUL-terminated per CLAP.
+        let api = unsafe { CStr::from_ptr(api) };
+        #[cfg(not(target_os = "linux"))]
+        let _ = data;
         #[cfg(target_os = "linux")]
         if api == CLAP_WINDOW_API_WAYLAND {
             if !is_floating {
                 return false;
             }
-            let data = data_from_plugin::<P>(plugin);
             let mut gui = data.gui.enter();
             if gui.editor.is_none() {
                 gui.editor = (data.editor_builder)(data.params_arc.clone());
@@ -130,7 +131,6 @@ pub(crate) unsafe extern "C" fn gui_is_api_supported<P: PluginExport>(
         }
         #[cfg(target_os = "linux")]
         if api == CLAP_WINDOW_API_X11 && is_floating {
-            let data = data_from_plugin::<P>(plugin);
             let mut gui = data.gui.enter();
             if gui.editor.is_none() {
                 gui.editor = (data.editor_builder)(data.params_arc.clone());
@@ -142,8 +142,9 @@ pub(crate) unsafe extern "C" fn gui_is_api_supported<P: PluginExport>(
         }
         #[cfg(all(target_os = "linux", feature = "clap-draft"))]
         if api == wayland_nested::API {
-            let data = data_from_plugin::<P>(plugin);
-            if is_floating || !wayland_nested::host_supports(data.host.as_ptr()) {
+            // SAFETY: `data.host` is live for the instance's lifetime.
+            let supported = unsafe { wayland_nested::host_supports(data.host.as_ptr()) };
+            if is_floating || !supported {
                 return false;
             }
             let mut gui = data.gui.enter();
@@ -179,25 +180,30 @@ pub(crate) unsafe extern "C" fn gui_get_preferred_api<P: PluginExport>(
     api: *mut *const c_char,
     is_floating: *mut bool,
 ) -> bool {
-    #[cfg(not(target_os = "linux"))]
-    let _ = plugin;
     if api.is_null() || is_floating.is_null() {
         return false;
     }
-    // SAFETY: `api`/`is_floating` are non-null (checked above) and valid for writes. The host calls
-    // this with the live `clap_plugin` from `create_plugin_instance`, so `data_from_plugin` yields
-    // its `ClapPluginData<P>`.
-    unsafe {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "gui_get_preferred_api", false, || {
         #[cfg(target_os = "macos")]
         {
-            *api = CLAP_WINDOW_API_COCOA.as_ptr();
-            *is_floating = false;
+            // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
+            unsafe {
+                *api = CLAP_WINDOW_API_COCOA.as_ptr();
+                *is_floating = false;
+            }
             return true;
         }
         #[cfg(target_os = "windows")]
         {
-            *api = CLAP_WINDOW_API_WIN32.as_ptr();
-            *is_floating = false;
+            // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
+            unsafe {
+                *api = CLAP_WINDOW_API_WIN32.as_ptr();
+                *is_floating = false;
+            }
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -207,21 +213,29 @@ pub(crate) unsafe extern "C" fn gui_get_preferred_api<P: PluginExport>(
             // show a floating window. Floating Wayland stays available to
             // hosts that request it, and is preferred only when no X11 server
             // is reachable.
-            if wayland_display_present()
-                && cached_x11_reachability() == Some(false)
-                && gui_is_api_supported::<P>(plugin, CLAP_WINDOW_API_WAYLAND.as_ptr(), true)
-            {
-                *api = CLAP_WINDOW_API_WAYLAND.as_ptr();
-                *is_floating = true;
-                return true;
+            if wayland_display_present() && cached_x11_reachability() == Some(false) {
+                // SAFETY: `plugin` is live and `CLAP_WINDOW_API_WAYLAND` is a static CStr.
+                if unsafe {
+                    gui_is_api_supported::<P>(plugin, CLAP_WINDOW_API_WAYLAND.as_ptr(), true)
+                } {
+                    // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
+                    unsafe {
+                        *api = CLAP_WINDOW_API_WAYLAND.as_ptr();
+                        *is_floating = true;
+                    }
+                    return true;
+                }
             }
-            *api = CLAP_WINDOW_API_X11.as_ptr();
-            *is_floating = false;
+            // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
+            unsafe {
+                *api = CLAP_WINDOW_API_X11.as_ptr();
+                *is_floating = false;
+            }
             return true;
         }
         #[allow(unreachable_code)]
         false
-    }
+    })
 }
 
 /// Resolve the window API for `gui_create`. CLAP allows a null or empty
@@ -244,8 +258,8 @@ unsafe fn resolve_create_api<P: PluginExport>(
     }
     #[cfg(target_os = "linux")]
     // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`; `api` is null here, and each candidate is
-    // a static C string.
+    // `try_data_from_plugin` yields its `ClapPluginData<P>`; `api` is null here, and each
+    // candidate is a static C string.
     unsafe {
         let candidates = if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
             [
@@ -274,25 +288,29 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
     api: *const c_char,
     is_floating: bool,
 ) -> bool {
-    // The editor builder is author code; firewall its construction so a
-    // panic can't unwind across the C ABI (false = "no editor created").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `api` is null or NUL-terminated, per CLAP.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_create", false, || unsafe {
-        let Some(api) = resolve_create_api::<P>(plugin, api, is_floating) else {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // The editor builder is author code; firewall and latch its construction so
+    // a panic can't unwind across the C ABI (false = "no editor created").
+    run_latched_main_callback::<P, bool>(data, "gui_create", false, || {
+        // SAFETY: `plugin` is live and `api` is null or NUL-terminated per CLAP.
+        let Some(api) = (unsafe { resolve_create_api::<P>(plugin, api, is_floating) }) else {
             return false;
         };
-        let data = data_from_plugin::<P>(plugin);
         let mut gui = data.gui.enter();
+        // SAFETY: `resolve_create_api` only returns a non-null NUL-terminated API string.
+        let api_cstr = unsafe { CStr::from_ptr(api) };
         #[cfg(all(target_os = "linux", feature = "clap-draft"))]
-        let nested = CStr::from_ptr(api) == wayland_nested::API;
+        let nested = api_cstr == wayland_nested::API;
         #[cfg(not(all(target_os = "linux", feature = "clap-draft")))]
         let nested = false;
         let mode = if nested {
             GuiMode::WaylandNested
         } else if !is_floating {
             GuiMode::Embedded
-        } else if CStr::from_ptr(api).to_bytes() == b"x11" {
+        } else if api_cstr.to_bytes() == b"x11" {
             GuiMode::FloatingX11
         } else {
             GuiMode::FloatingWayland
@@ -322,17 +340,22 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
             editor.set_scale_factor(scale);
         }
         gui.gui_created = gui.editor.is_some();
-        crate::context_menu::refresh_capability(data, &moose_core::thread::MainThread::assume());
+        // SAFETY: `clap_plugin_gui.create` is `[main-thread]`.
+        let main = unsafe { moose_core::thread::MainThread::assume() };
+        crate::context_menu::refresh_capability(data, &main);
         gui.gui_created
     })
 }
 
 pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap_plugin) {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. The host destroys the GUI on the main
-    // thread.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return;
+    };
+    // Teardown always runs even when `panic_latch` is already set so editor
+    // windows and host registrations are released cleanly; any panic during
+    // teardown is caught, latches `panic_latch`, and is reported.
+    if run_extern_callback_latched::<P, ()>(&data.panic_latch, "CLAP", "gui_destroy", || {
         // Take the editor out under the cell guard, then release the guard
         // before tearing it down so author teardown code can't re-enter the
         // cell (e.g. a stray `request_resize`).
@@ -343,18 +366,20 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             gui.visible = false;
             gui.gui_created = false;
             #[cfg(all(target_os = "linux", feature = "clap-draft"))]
-            wayland_nested::unregister(data.host.as_ptr(), &mut gui.nested);
+            // SAFETY: `data.host` is live for the instance's lifetime on the main thread.
+            unsafe {
+                wayland_nested::unregister(data.host.as_ptr(), &mut gui.nested);
+            }
             gui.editor.take()
         };
-        // Both `editor.close()` and the `Box<dyn Editor>` drop run author
-        // teardown (wgpu surface drop, NSView teardown, baseview window
-        // close). Firewall the whole teardown - a panic in either would
-        // otherwise become an unhandled Obj-C exception and abort the host.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            if let Some(mut editor) = editor {
-                editor.close();
-            }
-        }));
+        if let Some(mut editor) = editor {
+            editor.close();
+        }
+    })
+    .is_none()
+    {
+        // SAFETY: `data` belongs to a live instance on the main thread.
+        unsafe { crate::plugin::report_latched_panic(data) };
     }
 }
 
@@ -362,24 +387,27 @@ pub(crate) unsafe extern "C" fn gui_set_scale<P: PluginExport>(
     plugin: *const clap_plugin,
     scale: f64,
 ) -> bool {
-    // `Editor::set_scale_factor` is author code; firewall it so a panic
-    // can't unwind across the C ABI (false = "scale not applied").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_set_scale", false, || unsafe {
-        // macOS: the Cocoa GUI API is in logical points and AppKit applies
-        // the backing scale, so refuse (the spec's answer for "the OS
-        // handles scaling"). Accepting would divide host sizes by it.
-        if cfg!(target_os = "macos") || !scale.is_finite() || scale <= 0.0 {
+    // macOS: the Cocoa GUI API is in logical points and AppKit applies
+    // the backing scale, so refuse (the spec's answer for "the OS
+    // handles scaling"). Accepting would divide host sizes by it.
+    if cfg!(target_os = "macos") || !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `Editor::set_scale_factor` is author code; firewall and latch it so a
+    // panic can't unwind across the C ABI (false = "scale not applied").
+    run_latched_main_callback::<P, bool>(data, "gui_set_scale", false, || {
+        let Some(mut gui) = data.gui.try_enter() else {
             return false;
-        }
-        let data = data_from_plugin::<P>(plugin);
-        if data.gui.enter().mode != GuiMode::Embedded {
+        };
+        if gui.mode != GuiMode::Embedded {
             return false;
         }
         let changed = data.reported_host_scale() != Some(scale);
         data.set_host_scale(scale);
-        let mut gui = data.gui.enter();
         let Some(editor) = gui.editor.as_mut() else {
             return true;
         };
@@ -390,7 +418,8 @@ pub(crate) unsafe extern "C" fn gui_set_scale<P: PluginExport>(
         let open = editor.is_open() && gui.gui_created;
         drop(gui);
         if changed && open && lw > 0 && lh > 0 {
-            request_host_resize(data.host, scale, lw, lh);
+            // SAFETY: `data.host` is live for the instance's lifetime.
+            unsafe { request_host_resize(data.host, scale, lw, lh) };
         }
         true
     })
@@ -401,13 +430,16 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
     width: *mut u32,
     height: *mut u32,
 ) -> bool {
-    // `Editor::size` is author code; firewall it so a panic can't unwind
-    // across the C ABI (false = "size unavailable").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires `width`/`height` to be valid
-    // out-pointers.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_get_size", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    if width.is_null() || height.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `Editor::size` is author code; firewall and latch it so a panic can't
+    // unwind across the C ABI (false = "size unavailable").
+    run_latched_main_callback::<P, bool>(data, "gui_get_size", false, || {
         // Re-entered while an outer GUI callback holds the cell (mid-resize):
         // report the size the plugin just requested through `request_resize`,
         // leaving the host's value when there is none - never re-enter the cell.
@@ -417,7 +449,8 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
                 return false;
             }
             #[allow(clippy::cast_possible_truncation)]
-            {
+            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+            unsafe {
                 *width = (packed >> 32) as u32;
                 *height = packed as u32;
             }
@@ -445,7 +478,8 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
             // Windows/Linux we multiply by the host-reported scale (default
             // 1.0 if the host never called `gui.set_scale`).
             #[cfg(target_os = "macos")]
-            {
+            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+            unsafe {
                 *width = w;
                 *height = h;
             }
@@ -459,7 +493,8 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
                 // practice no editor exceeds 16384 logical pixels, so
                 // the `f64 → u32` truncation/sign casts are safe.
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
+                // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+                unsafe {
                     let host_scale = data.host_scale();
                     *width = (f64::from(w) * host_scale).round() as u32;
                     *height = (f64::from(h) * host_scale).round() as u32;
@@ -474,11 +509,12 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
 pub(crate) unsafe extern "C" fn gui_can_resize<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> bool {
-    // `Editor::can_resize` is author code; firewall it (false = "not resizable").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_can_resize", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `Editor::can_resize` is author code; firewall and latch it (false = "not resizable").
+    run_latched_main_callback::<P, bool>(data, "gui_can_resize", false, || {
         data.gui
             .enter()
             .editor
@@ -491,28 +527,32 @@ pub(crate) unsafe extern "C" fn gui_set_parent<P: PluginExport>(
     plugin: *const clap_plugin,
     window: *const clap_window,
 ) -> bool {
-    // `editor.open` is author GUI-construction code; firewall it so a panic
-    // can't unwind across the C ABI (false = "parenting failed").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `window` is null-checked by
-    // `gui_set_parent_inner`.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_set_parent", false, || unsafe {
-        gui_set_parent_inner::<P>(plugin, window)
+    if window.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `editor.open` is author GUI-construction code; firewall and latch it so a
+    // panic can't unwind across the C ABI (false = "parenting failed").
+    run_latched_main_callback::<P, bool>(data, "gui_set_parent", false, || {
+        // SAFETY: `plugin` is live and `window` is non-null (checked above).
+        unsafe { gui_set_parent_inner::<P>(plugin, data, window) }
     })
 }
 
 pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
     plugin: *const clap_plugin,
+    data: &crate::data::ClapPluginData<P>,
     window: *const clap_window,
 ) -> bool {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `window` is null-checked before
+    // SAFETY: `data` is the live `ClapPluginData<P>` for `plugin`. `window` is null-checked before
     // `(*window).api` is read, and the host keeps the parent window alive until `gui_destroy`.
     unsafe {
         if window.is_null() || !gui_is_api_supported::<P>(plugin, (*window).api, false) {
             return false;
         }
-        let data = data_from_plugin::<P>(plugin);
         let mut gui = data.gui.enter();
         if !gui.gui_created || gui.mode != GuiMode::Embedded {
             return false;
@@ -663,11 +703,14 @@ pub(crate) unsafe fn anchor_child_to_top(parent: *mut c_void) {
 }
 
 pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_plugin) -> bool {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_show", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        let mut gui = data.gui.enter();
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "gui_show", false, || {
+        let Some(mut gui) = data.gui.try_enter() else {
+            return false;
+        };
         if !gui.gui_created {
             return false;
         }
@@ -693,10 +736,14 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
         });
         let opened = match mode {
             GuiMode::FloatingX11 => {
-                editor.open_floating_x11(editor_context::<P>(plugin), &title, on_close)
+                // SAFETY: `plugin` is live for the instance's lifetime.
+                let ctx = unsafe { editor_context::<P>(plugin) };
+                editor.open_floating_x11(ctx, &title, on_close)
             }
             GuiMode::FloatingWayland => {
-                editor.open_floating_wayland(editor_context::<P>(plugin), &title, on_close)
+                // SAFETY: `plugin` is live for the instance's lifetime.
+                let ctx = unsafe { editor_context::<P>(plugin) };
+                editor.open_floating_wayland(ctx, &title, on_close)
             }
             GuiMode::Embedded | GuiMode::WaylandNested => false,
         };
@@ -708,11 +755,14 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
 }
 
 pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_plugin) -> bool {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_hide", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        let mut gui = data.gui.enter();
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "gui_hide", false, || {
+        let Some(mut gui) = data.gui.try_enter() else {
+            return false;
+        };
         if !gui.gui_created {
             return false;
         }
@@ -734,32 +784,36 @@ pub(crate) unsafe extern "C" fn gui_get_resize_hints<P: PluginExport>(
     plugin: *const clap_plugin,
     hints: *mut clap_gui_resize_hints,
 ) -> bool {
-    // `Editor::can_resize` / `aspect_ratio` are author code; firewall them
-    // (false = "no hints").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires `hints` to be a valid
-    // out-pointer.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_get_resize_hints", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        let gui = data.gui.enter();
+    if hints.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `Editor::can_resize` / `aspect_ratio` are author code; firewall and latch
+    // them (false = "no hints").
+    run_latched_main_callback::<P, bool>(data, "gui_get_resize_hints", false, || {
+        let Some(gui) = data.gui.try_enter() else {
+            return false;
+        };
         let Some(editor) = gui.editor.as_ref() else {
             return false;
         };
         if !editor.can_resize() {
             return false;
         }
-        if hints.is_null() {
-            return false;
-        }
         let (aw, ah) = editor.aspect_ratio().unwrap_or((0, 0));
         let (min, max) = (editor.min_size(), editor.max_size());
-        *hints = clap_gui_resize_hints {
+        let out = clap_gui_resize_hints {
             can_resize_horizontally: min.0 < max.0,
             can_resize_vertically: min.1 < max.1,
             preserve_aspect_ratio: editor.aspect_ratio().is_some(),
             aspect_ratio_width: aw,
             aspect_ratio_height: ah,
         };
+        // SAFETY: `hints` is non-null (checked on entry) and writable per CLAP.
+        unsafe { ptr::write(hints, out) };
         true
     })
 }
@@ -782,13 +836,18 @@ pub(crate) unsafe extern "C" fn gui_suggest_title<P: PluginExport>(
     if title.is_null() {
         return;
     }
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. `title` is non-null (checked above) and
-    // NUL-terminated per CLAP.
-    run_extern_callback_with::<P, ()>("CLAP", "gui_suggest_title", (), || unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        let mut gui = data.gui.enter();
-        gui.title = CStr::from_ptr(title).to_string_lossy().into_owned();
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return;
+    };
+    run_latched_main_callback::<P, ()>(data, "gui_suggest_title", (), || {
+        let Some(mut gui) = data.gui.try_enter() else {
+            return;
+        };
+        // SAFETY: `title` is non-null (checked on entry) and NUL-terminated per CLAP.
+        gui.title = unsafe { CStr::from_ptr(title) }
+            .to_string_lossy()
+            .into_owned();
         let title = gui.title.clone();
         if gui.mode != GuiMode::Embedded
             && let Some(editor) = gui.editor.as_mut()
@@ -831,13 +890,13 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
     width: u32,
     height: u32,
 ) -> bool {
-    // `Editor::set_size` / `can_resize` / `size` are author code; firewall
-    // them (false = "size rejected").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. The width/height out-pointers are valid
-    // per CLAP.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_set_size", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `Editor::set_size` / `can_resize` / `size` are author code; firewall and
+    // latch them (false = "size rejected").
+    run_latched_main_callback::<P, bool>(data, "gui_set_size", false, || {
         // A host answering a plugin `request_resize` (`request_host_resize`)
         // synchronously calls `set_size` back here while an outer GUI callback
         // (open / set_scale / a re-entrant set_size) still holds the cell.
@@ -874,7 +933,8 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
             let adopted = editor.size();
             drop(gui);
             if accepted && adopted != req {
-                request_host_resize(data.host, host_scale, adopted.0, adopted.1);
+                // SAFETY: `data.host` is live for the instance's lifetime.
+                unsafe { request_host_resize(data.host, host_scale, adopted.0, adopted.1) };
             }
             accepted
         } else {
@@ -882,7 +942,8 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
             drop(gui);
             let mut current_w: u32 = 0;
             let mut current_h: u32 = 0;
-            if !gui_get_size::<P>(plugin, &raw mut current_w, &raw mut current_h) {
+            // SAFETY: `plugin` is live and `current_w`/`current_h` are local out slots.
+            if !unsafe { gui_get_size::<P>(plugin, &raw mut current_w, &raw mut current_h) } {
                 return false;
             }
             width == current_w && height == current_h
@@ -899,13 +960,16 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
     width: *mut u32,
     height: *mut u32,
 ) -> bool {
-    // `Editor::can_resize` / `size` are author code; firewall them
+    if width.is_null() || height.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    // `Editor::can_resize` / `size` are author code; firewall and latch them
     // (false = "no adjustment").
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`. CLAP requires `width`/`height` to be valid
-    // in/out pointers.
-    run_extern_callback_with::<P, bool>("CLAP", "gui_adjust_size", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    run_latched_main_callback::<P, bool>(data, "gui_adjust_size", false, || {
         // `try_enter`, not `enter`: a host may query the nearest valid size
         // while an outer GUI callback holds the cell mid resize round-trip
         // (same hazard the `gui_set_size` / `gui_get_size` siblings guard).
@@ -920,23 +984,32 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
         data.note_window_scale(editor.as_ref());
         let host_scale = data.host_scale();
         if editor.can_resize() {
-            let req = scale_physical_to_logical(*width, *height, host_scale);
+            // SAFETY: `width` and `height` are non-null readable/writable in/out pointers.
+            let (in_w, in_h) = unsafe { (*width, *height) };
+            let req = scale_physical_to_logical(in_w, in_h, host_scale);
             let (lw, lh) = fit_logical_size(req.0, req.1, editor.as_ref());
             // Convert clamped logical back to physical for the host.
             let (pw, ph) = scale_logical_to_physical(lw, lh, host_scale);
-            *width = pw;
-            *height = ph;
+            // SAFETY: `width` and `height` are non-null writable out-pointers.
+            unsafe {
+                *width = pw;
+                *height = ph;
+            }
             true
         } else {
             // Drop the editor borrow before `gui_get_size` re-enters the cell.
             drop(gui);
             let mut current_w: u32 = 0;
             let mut current_h: u32 = 0;
-            if !gui_get_size::<P>(plugin, &raw mut current_w, &raw mut current_h) {
+            // SAFETY: `plugin` is live and `current_w`/`current_h` are local out slots.
+            if !unsafe { gui_get_size::<P>(plugin, &raw mut current_w, &raw mut current_h) } {
                 return false;
             }
-            *width = current_w;
-            *height = current_h;
+            // SAFETY: `width` and `height` are non-null writable out-pointers.
+            unsafe {
+                *width = current_w;
+                *height = current_h;
+            }
             true
         }
     })
@@ -1033,25 +1106,25 @@ pub(crate) struct Extensions<P: PluginExport> {
     pub(crate) params_origin: crate::draft::clap_plugin_params_origin,
     #[cfg(feature = "clap-draft")]
     pub(crate) undo_context: crate::draft::clap_plugin_undo_context,
+    #[cfg(feature = "clap-draft")]
+    pub(crate) gain_adjustment_metering: crate::draft::clap_plugin_gain_adjustment_metering,
     pub(crate) _phantom: PhantomData<P>,
 }
 
 pub(crate) unsafe extern "C" fn latency_get<P: PluginExport>(plugin: *const clap_plugin) -> u32 {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        data.delay.latency()
-    }
+    // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return 0;
+    };
+    data.delay.latency()
 }
 
 pub(crate) unsafe extern "C" fn tail_get<P: PluginExport>(plugin: *const clap_plugin) -> u32 {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
-        data.delay.tail()
-    }
+    // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return 0;
+    };
+    data.delay.tail()
 }
 
 /// `clap.render`: we have no hard realtime requirement - the plugin can
@@ -1069,10 +1142,11 @@ pub(crate) unsafe extern "C" fn render_set<P: PluginExport>(
     plugin: *const clap_plugin,
     mode: clap_plugin_render_mode,
 ) -> bool {
-    // SAFETY: The host calls this with the live `clap_plugin` from `create_plugin_instance`, so
-    // `data_from_plugin` yields its `ClapPluginData<P>`.
-    unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "render_set", false, || {
         let pm = if mode == CLAP_RENDER_OFFLINE {
             ProcessMode::Offline
         } else {
@@ -1080,7 +1154,7 @@ pub(crate) unsafe extern "C" fn render_set<P: PluginExport>(
         };
         data.render_mode.store(pm.as_u8(), Ordering::Relaxed);
         true
-    }
+    })
 }
 
 impl<P: PluginExport> Extensions<P> {
@@ -1136,6 +1210,9 @@ impl<P: PluginExport> Extensions<P> {
             params_origin: crate::draft_ext::make_params_origin_extension::<P>(),
             #[cfg(feature = "clap-draft")]
             undo_context: crate::draft_ext::make_undo_context_extension::<P>(),
+            #[cfg(feature = "clap-draft")]
+            gain_adjustment_metering: crate::draft_ext::make_gain_adjustment_metering_extension::<P>(
+            ),
             _phantom: PhantomData,
         }
     }
@@ -1145,15 +1222,16 @@ pub(crate) unsafe extern "C" fn clap_plugin_get_extension<P: PluginExport>(
     plugin: *const clap_plugin,
     id: *const c_char,
 ) -> *const c_void {
-    // SAFETY: Both pointers are null-checked; otherwise `plugin` is our live instance and `id` is a
-    // NUL-terminated extension id.
-    unsafe {
-        if id.is_null() || plugin.is_null() {
-            return ptr::null();
-        }
-        let ext_id = CStr::from_ptr(id);
-
-        let data = data_from_plugin::<P>(plugin);
+    if id.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return ptr::null();
+    };
+    run_extern_callback_with::<P, *const c_void>("CLAP", "get_extension", ptr::null(), || {
+        // SAFETY: `id` is non-null (checked above) and NUL-terminated per CLAP.
+        let ext_id = unsafe { CStr::from_ptr(id) };
         let extensions = &data.extensions;
 
         if ext_id == CLAP_EXT_PARAMS {
@@ -1258,6 +1336,12 @@ pub(crate) unsafe extern "C" fn clap_plugin_get_extension<P: PluginExport>(
         if ext_id == crate::draft::CLAP_EXT_UNDO_CONTEXT {
             return (&raw const extensions.undo_context).cast::<c_void>();
         }
+        #[cfg(feature = "clap-draft")]
+        if ext_id == crate::draft::CLAP_EXT_GAIN_ADJUSTMENT_METERING
+            && data.gain_reduction_param.load(Ordering::Acquire) != 0
+        {
+            return (&raw const extensions.gain_adjustment_metering).cast::<c_void>();
+        }
         #[cfg(all(target_os = "linux", feature = "clap-draft"))]
         if let Some(ext) = wayland_nested::extension::<P>(ext_id) {
             return ext;
@@ -1271,7 +1355,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_get_extension<P: PluginExport>(
                     .map_or(ptr::null(), moose_core::export::CustomClapExtension::as_ptr)
             },
         )
-    }
+    })
 }
 
 /// Read an instance's shared parameter store without taking the DSP cell.
@@ -1286,15 +1370,12 @@ pub unsafe fn try_with_params<P: PluginExport, R>(
     plugin: *const clap_plugin,
     callback: impl FnOnce(&P::Params) -> R,
 ) -> Option<R> {
-    if plugin.is_null() {
+    // SAFETY: The caller guarantees the pointer and its lifetime.
+    let data = unsafe { try_data_from_plugin::<P>(plugin)? };
+    if data.panic_latch.is_failed() {
         return None;
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: The caller guarantees the pointer and its lifetime.
-        let data = unsafe { data_from_plugin::<P>(plugin) };
-        callback(&data.params_arc)
-    }))
-    .ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&data.params_arc))).ok()
 }
 
 /// Access an inactive instance's concrete DSP state without blocking.
@@ -1342,12 +1423,12 @@ pub(crate) unsafe fn access_dsp_state<P: PluginExport, T: 'static, R>(
     access: DspAccess,
     callback: impl FnOnce(&mut T) -> R,
 ) -> Option<R> {
-    if plugin.is_null() {
+    // SAFETY: The caller guarantees `plugin` is null or a live instance on the main thread.
+    let data = unsafe { try_data_from_plugin::<P>(plugin)? };
+    if data.panic_latch.is_failed() {
         return None;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: The caller guarantees the pointer and host lifecycle contract.
-        let data = unsafe { data_from_plugin::<P>(plugin) };
         let unavailable = match access {
             DspAccess::Inactive => data.active.load(Ordering::Acquire),
             DspAccess::Stopped => data.processing.load(Ordering::Acquire),

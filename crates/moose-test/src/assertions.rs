@@ -57,7 +57,15 @@ fn peak_in_range<P: PluginExport>(result: &DriverResult<P>, start: usize, end: u
             ch[s..e].iter()
         })
         .map(|s| s.abs())
-        .fold(0.0f32, f32::max)
+        // NaN-propagating: `f32::max` drops NaN, which would let a plugin
+        // emitting NaN pass `assert_silence`. A NaN peak fails every check.
+        .fold(0.0f32, |m, s| {
+            if m.is_nan() || s.is_nan() {
+                f32::NAN
+            } else {
+                m.max(s)
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------

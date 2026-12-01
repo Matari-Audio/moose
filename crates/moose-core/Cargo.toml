@@ -8,6 +8,14 @@ rust-version.workspace = true
 description = "Core types for the moose audio plugin framework"
 
 [features]
+default = ["keyboard"]
+# `keyboard-types::KeyboardEvent` forwarding on `HostContext` / `PluginContext`.
+# Enabled by default for `moose-morf` and `moose-standalone`; disable with
+# `default-features = false` for headless audio-only consumers.
+keyboard = ["dep:keyboard-types"]
+# Headless PNG encode/decode helpers (`moose_core::screenshot::{load_png, save_png}`).
+# Opt-in so shipping plugin builds do not pull `png` / `flate2` / `miniz_oxide`.
+screenshot = ["dep:png"]
 # Paranoid real-time allocation checking: a wrapping global allocator
 # flags any allocation the audio thread makes inside `process`. Dev/test
 # only - off by default, zero-cost when off.
@@ -25,14 +33,14 @@ moose-params = { workspace = true }
 backtrace = { version = "0.3", optional = true }
 # `cast` + `slugify` live in `moose-utils` (dependency-free) so
 # `cargo-moose` and other build-time consumers can use them without
-# inheriting `moose-core`'s `moose-params` + `png` publish chain.
+# inheriting `moose-core`'s `moose-params` and runtime concurrency chain.
 # `moose-core` re-exports both at the crate root for backwards-compat
 # with existing `moose_core::cast::*` and `moose_core::slugify` callers.
 moose-utils = { workspace = true }
-png = "0.18"
+png = { version = "0.18", optional = true }
 # `HostNotice` (main_thread): independent host-notice flags.
 bitflags = "2"
-keyboard-types = { version = "0.8", default-features = false }
+keyboard-types = { version = "0.8", default-features = false, optional = true }
 # `AtomicCell<T>` backs the lock-free `#[persist]` path for `Copy`
 # config fields (re-exported from the prelude). Small types stay
 # genuinely atomic; larger ones fall back to a private lock.
@@ -49,6 +57,10 @@ loom = { version = "0.7", optional = true }
 # `pin_current_module` (tasks) pins the plugin DLL via GetModuleHandleExW.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+bolero = { workspace = true }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

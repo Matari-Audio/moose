@@ -36,7 +36,7 @@ pub(crate) struct AuExposedParams {
     catalog: Arc<ParamCatalog>,
     entries: Vec<ExposedEntry>,
     by_id: HashMap<u32, usize>,
-    clump_names: Vec<String>,
+    clump_names: HashMap<u32, String>,
     automation: Automation,
     presentation_revision: u64,
 }
@@ -73,7 +73,7 @@ impl AuExposedParams {
         let mut entries = Vec::with_capacity(catalog.len());
         let mut by_id = HashMap::with_capacity(catalog.len());
         let mut clump_by_name: HashMap<String, u32> = HashMap::new();
-        let mut clump_names: Vec<String> = Vec::new();
+        let mut clump_names: HashMap<u32, String> = HashMap::new();
 
         for (catalog_index, info) in catalog.iter().enumerate() {
             let pres = params.parameter_presentation(info.id);
@@ -94,8 +94,8 @@ impl AuExposedParams {
             } else if let Some(&id) = clump_by_name.get(&group) {
                 id
             } else {
-                let id = len_u32(clump_names.len() + 1);
-                clump_names.push(group.clone());
+                let id = clump_id_for(&group, &clump_names);
+                clump_names.insert(id, group.clone());
                 clump_by_name.insert(group.clone(), id);
                 id
             };
@@ -144,9 +144,15 @@ impl AuExposedParams {
     pub(crate) fn sync(&self, params: &dyn Params) -> (bool, Option<Arc<Self>>, bool) {
         let changes = params.take_catalog_changes();
         let revised = params.parameter_presentation_revision() != self.presentation_revision;
-        let refresh = changes
-            .flags
-            .intersects(CatalogChange::STRUCTURE | CatalogChange::INFO);
+        // Groups (clumps), order and in-place ranges all live in the
+        // captured snapshot, so every non-value change recaptures it.
+        let refresh = changes.flags.intersects(
+            CatalogChange::STRUCTURE
+                | CatalogChange::INFO
+                | CatalogChange::GROUPS
+                | CatalogChange::ORDER
+                | CatalogChange::RANGE_IN_PLACE,
+        );
         let (fresh, retry) = if refresh || revised {
             match Self::try_capture(params, self.automation) {
                 Some(snapshot) => (Some(Arc::new(snapshot)), false),
@@ -259,13 +265,26 @@ impl AuExposedParams {
         if clump_id == 0 || out.is_null() || out_len == 0 {
             return 0;
         }
-        let Some(name) = self.clump_names.get((clump_id - 1) as usize) else {
+        let Some(name) = self.clump_names.get(&clump_id) else {
             return 0;
         };
         // SAFETY: `out` is non-null with `out_len > 0` (checked above), and
         // the caller guarantees it holds `out_len` writable bytes.
         len_u32(unsafe { copy_c_str(out, out_len as usize, name) })
     }
+}
+
+/// Stable AU clump ID for `group`: FNV-1a-32 of the name, folded to a
+/// non-zero 31-bit value, linear-probed past IDs already taken in this
+/// snapshot. Depends on the name, not on first-seen order, so moving or
+/// adding a group never renumbers the others (hosts key clump UI state on
+/// the ID).
+fn clump_id_for(group: &str, taken: &HashMap<u32, String>) -> u32 {
+    let mut id = moose_params::stable_group_id(group);
+    while taken.contains_key(&id) {
+        id = ((id + 1) & 0x7fff_ffff).max(1);
+    }
+    id
 }
 
 struct ControlSnapshot {
@@ -378,6 +397,27 @@ impl Drop for RenderCatalog {
 mod tests {
     use super::*;
     use moose_params::{DynamicParams, SlotDef, SlotRange};
+
+    /// Clump IDs used to be handed out 1, 2, 3 in first-seen order, so
+    /// reordering or inserting a group renumbered every clump after it.
+    #[test]
+    fn clump_ids_follow_the_group_name_not_its_position() {
+        let none = HashMap::new();
+        let osc = clump_id_for("Osc", &none);
+        let filter = clump_id_for("Filter", &none);
+        assert_ne!(osc, 0);
+        assert!(osc <= 0x7fff_ffff && filter <= 0x7fff_ffff);
+        assert_ne!(osc, filter);
+        // Order and neighbours do not change a group's ID.
+        let mut taken = HashMap::from([(filter, "Filter".to_owned())]);
+        assert_eq!(clump_id_for("Osc", &taken), osc);
+        // A collision probes to the next free non-zero ID.
+        taken.insert(osc, "Other".to_owned());
+        let probed = clump_id_for("Osc", &taken);
+        assert!(probed != osc && probed != 0 && !taken.contains_key(&probed));
+        // FNV-1a-32 reference value, folded to 31 bits.
+        assert_eq!(clump_id_for("a", &none), 0xe40c_292c & 0x7fff_ffff);
+    }
 
     #[test]
     fn an_enumeration_pins_info_and_choice_labels_across_a_catalog_update() {

@@ -2113,6 +2113,9 @@ fn au_state_rejection_after_timeout_restores_params_and_persist() {
             h.stop();
         } else {
             h.process(64, 0.0, &[]);
+            // The rollback runs on the host's main-thread drain, which a
+            // rejected render-side load wakes.
+            unsafe { moose_au::drain_host_queue_for_test::<Contract>(h.ctx) };
         }
         assert_eq!(snapshot(&h), before);
         if !on_stop {

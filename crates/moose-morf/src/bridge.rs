@@ -1,7 +1,8 @@
 //! Widget ids bound to moose parameters: a `Ui` gesture becomes the host's
 //! begin/perform/end, and whatever the host did to a parameter is the value
 //! the next tree reads.
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use moose_core::editor::{ParamModulation, PluginContext};
 use moose_core::main_thread::{MenuTarget, ParamIndicationState};
@@ -11,6 +12,131 @@ use morf::layout::Id;
 use morf::prelude::Point;
 use morf::scene::{El, IntoEl};
 use morf::{Edit, Ui};
+
+/// Sentinel index for empty slots in [`ParamIndex::Dense`].
+const DENSE_INDEX_ABSENT: u32 = u32::MAX;
+/// Upper bound on dense direct-index span (256 KiB worst-case only at 16K+ params).
+const MAX_DENSE_SPAN: u64 = 65_536;
+/// Sentinel bit pattern when `Params::get_normalized` returns `None`.
+const MISSING_VALUE_BITS: u64 = u64::MAX - 1;
+/// Sentinel bit pattern when a parameter has no active polyphonic modulation.
+const NO_POLY_BITS: u64 = u64::MAX - 2;
+
+/// Compact lookup table mapping a parameter's `u32` ID to its dense index in
+/// `Bridge::infos`. Uses an O(1) direct array for contiguous/small-span IDs
+/// and falls back to a sorted binary-search table for sparse/hashed IDs.
+enum ParamIndex {
+    Empty,
+    Dense { base: u32, slots: Box<[u32]> },
+    Sparse(Box<[(u32, u32)]>),
+}
+
+impl ParamIndex {
+    fn build(infos: &[ParamInfo]) -> Self {
+        if infos.is_empty() {
+            return Self::Empty;
+        }
+        let mut min_id = u32::MAX;
+        let mut max_id = 0u32;
+        for info in infos {
+            min_id = min_id.min(info.id);
+            max_id = max_id.max(info.id);
+        }
+        let span = u64::from(max_id) - u64::from(min_id) + 1;
+        let max_allowed_span = (infos.len() as u64)
+            .saturating_mul(4)
+            .clamp(64, MAX_DENSE_SPAN);
+        if infos.len() < DENSE_INDEX_ABSENT as usize
+            && span <= max_allowed_span
+            && let Ok(slot_count) = usize::try_from(span)
+        {
+            let mut slots = vec![DENSE_INDEX_ABSENT; slot_count].into_boxed_slice();
+            for (idx, info) in infos.iter().enumerate() {
+                let offset = (info.id - min_id) as usize;
+                // Preserve first-match semantics matching `infos.iter().find(...)`.
+                if slots[offset] == DENSE_INDEX_ABSENT {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "guarded by infos.len() < u32::MAX above"
+                    )]
+                    {
+                        slots[offset] = idx as u32;
+                    }
+                }
+            }
+            Self::Dense {
+                base: min_id,
+                slots,
+            }
+        } else {
+            let mut pairs: Vec<(u32, u32)> = infos
+                .iter()
+                .enumerate()
+                .map(|(idx, info)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "parameter count never exceeds u32::MAX"
+                    )]
+                    (info.id, idx as u32)
+                })
+                .collect();
+            // Stable sort so duplicate IDs keep their lowest info index.
+            pairs.sort_by_key(|&(id, _)| id);
+            pairs.dedup_by_key(|&mut (id, _)| id);
+            Self::Sparse(pairs.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::Dense { base, slots } => {
+                let offset = id.checked_sub(*base)? as usize;
+                let idx = *slots.get(offset)?;
+                (idx != DENSE_INDEX_ABSENT).then_some(idx as usize)
+            }
+            Self::Sparse(pairs) => pairs
+                .binary_search_by_key(&id, |&(k, _)| k)
+                .ok()
+                .map(|pos| pairs[pos].1 as usize),
+        }
+    }
+}
+
+/// Reusable cached display string for one parameter slot, keyed by
+/// `(normalized_value.to_bits(), presentation_revision)`.
+#[derive(Clone, Debug, Default)]
+struct TextCacheSlot {
+    key: Option<(u64, u64)>,
+    text: String,
+}
+
+fn format_cached_slot<'a, P: Params + ?Sized>(
+    params: &P,
+    infos: &[ParamInfo],
+    idx: usize,
+    id: u32,
+    val: f64,
+    cache: &'a mut Vec<TextCacheSlot>,
+) -> &'a str {
+    if cache.len() != infos.len() {
+        cache.resize_with(infos.len(), TextCacheSlot::default);
+    }
+    let val_bits = val.to_bits();
+    let pres_rev = params.parameter_presentation_revision();
+    let slot = &mut cache[idx];
+    if slot.key != Some((val_bits, pres_rev)) {
+        let range = params.live_param_range(id).unwrap_or(infos[idx].range);
+        let plain = range.denormalize(val);
+        match params.format_value_by_index(idx, id, plain) {
+            Some(formatted) => slot.text = formatted,
+            None => slot.text.clear(),
+        }
+        slot.key = Some((val_bits, pres_rev));
+    }
+    slot.text.as_str()
+}
 
 /// The widget id [`Bridge::bind`] gives parameter `param`: `param/<id>`.
 /// Derived, never typed, so the gesture a widget reports is always the one
@@ -26,6 +152,7 @@ pub struct Bridge<P: ?Sized = dyn Params> {
     params: Arc<P>,
     context: Option<PluginContext<P>>,
     infos: Box<[ParamInfo]>,
+    param_index: ParamIndex,
     meters: Box<[u32]>,
     /// Open gestures: the id, the value the control holds, and the value
     /// last sent. The control reads its own value back, not the store, so a
@@ -44,12 +171,42 @@ pub struct Bridge<P: ?Sized = dyn Params> {
     /// Explicit widget-id to context-menu-target overrides registered during
     /// the current build via [`Self::context_menu_target`].
     building_context_targets: Vec<(Id, MenuTarget)>,
-    /// Every parameter (value, mono mod, poly min, poly max) and meter as last
-    /// seen, bit for bit: `changed` compares against it without hashing or
-    /// allocating.
-    seen: Box<[u64]>,
+    /// Reusable per-parameter formatted value strings, lazily allocated on
+    /// first text query and released on [`Self::close`] / [`Self::detach`].
+    text_cache: Mutex<Vec<TextCacheSlot>>,
+    /// Per-parameter last observed normalized value bits.
+    value_bits: Box<[u64]>,
+    /// Per-parameter last observed modulation bits: `[mono, poly_min, poly_max]`.
+    mod_bits: Box<[[u64; 3]]>,
+    /// Per-parameter monotonic revision counter incremented whenever that
+    /// parameter's value, modulation, or presentation changes.
+    param_rev: Box<[u64]>,
+    /// Bitset marking parameters that changed during the most recent
+    /// [`Self::changed`] call (`1` bit per index in `self.infos`).
+    dirty_bitset: Box<[u64]>,
+    /// Parameter IDs that changed during the most recent [`Self::changed`] call.
+    dirty_ids: Vec<u32>,
+    /// Last observed meter values as `f32::to_bits()`.
+    meter_bits: Box<[u32]>,
+    /// Whether the initial snapshot has been seeded by at least one
+    /// [`Self::changed`] call since construction or [`Self::attach`].
+    snapshot_seeded: bool,
+    /// Whether any parameter had non-zero mono or active poly modulation on
+    /// the previous scan (keeps modulation tracking active until it clears).
+    any_mod_active: bool,
+    /// Last observed [`Params::parameter_edit_epoch`].
+    seen_edit_epoch: u64,
+    /// Last observed [`Params::parameter_presentation_revision`].
+    seen_presentation_rev: u64,
     /// Last observed [`PluginContext::param_indication_revision`].
     seen_indication_rev: u64,
+    /// Optional host wakeup epoch bumped by `MorfEditor`'s installed host
+    /// editor waker so idle ticks with no host wakes short-circuit in O(1).
+    host_wake_epoch: Option<Arc<AtomicU64>>,
+    /// Last observed value of `host_wake_epoch`.
+    seen_host_wake_epoch: Option<u64>,
+    #[cfg(test)]
+    changed_scan_count: u64,
     /// Parameter hovered during the build currently in progress.
     building_hovered: Option<u32>,
     /// Last hovered parameter reported to [`PluginContext::param_hovered`].
@@ -71,9 +228,6 @@ pub struct Bridge<P: ?Sized = dyn Params> {
     native_requests: std::sync::Weak<crate::window::Requests>,
 }
 
-/// Number of `u64` snapshot slots per parameter in `Bridge::seen`:
-/// normalized value, mono modulation, poly min, poly max.
-const PARAM_SEEN_STRIDE: usize = 4;
 /// Maximum scene-unit travel for a background secondary click to still open
 /// the host's global context menu (avoids triggering on secondary drags).
 const CONTEXT_MENU_CLICK_SLOP: f64 = 6.0;
@@ -82,13 +236,19 @@ impl<P: Params + ?Sized> Bridge<P> {
     /// Reads the parameter table once; no host until [`Bridge::attach`].
     pub fn new(params: Arc<P>) -> Self {
         let infos = params.param_infos().into_boxed_slice();
+        let param_index = ParamIndex::build(&infos);
         let meters = params.meter_ids().into_boxed_slice();
-        let seen =
-            vec![u64::MAX; infos.len() * PARAM_SEEN_STRIDE + meters.len()].into_boxed_slice();
+        let n = infos.len();
+        let value_bits = vec![u64::MAX; n].into_boxed_slice();
+        let mod_bits = vec![[u64::MAX, NO_POLY_BITS, NO_POLY_BITS]; n].into_boxed_slice();
+        let param_rev = vec![0u64; n].into_boxed_slice();
+        let dirty_bitset = vec![0u64; n.div_ceil(64)].into_boxed_slice();
+        let meter_bits = vec![u32::MAX; meters.len()].into_boxed_slice();
         Self {
             params,
             context: None,
             infos,
+            param_index,
             meters,
             open: Vec::new(),
             held: Vec::new(),
@@ -96,8 +256,22 @@ impl<P: Params + ?Sized> Bridge<P> {
             building_widgets: Vec::new(),
             bound_widgets: Vec::new(),
             building_context_targets: Vec::new(),
-            seen,
+            text_cache: Mutex::new(Vec::new()),
+            value_bits,
+            mod_bits,
+            param_rev,
+            dirty_bitset,
+            dirty_ids: Vec::new(),
+            meter_bits,
+            snapshot_seeded: false,
+            any_mod_active: false,
+            seen_edit_epoch: u64::MAX,
+            seen_presentation_rev: u64::MAX,
             seen_indication_rev: u64::MAX,
+            host_wake_epoch: None,
+            seen_host_wake_epoch: None,
+            #[cfg(test)]
+            changed_scan_count: 0,
             building_hovered: None,
             last_hovered: None,
             building_context_menu: None,
@@ -131,6 +305,14 @@ impl<P: Params + ?Sized> Bridge<P> {
         self.native_requests = requests;
     }
 
+    /// Attach a host wakeup epoch bumped whenever the installed host editor
+    /// waker fires, allowing [`Self::changed`] to short-circuit in O(1) while
+    /// idle without missing host-delivered modulation updates.
+    pub(crate) fn set_host_wake_epoch(&mut self, epoch: Option<Arc<AtomicU64>>) {
+        self.host_wake_epoch = epoch;
+        self.seen_host_wake_epoch = None;
+    }
+
     /// Ask the host (or native Wayland window on Linux) to resize the editor
     /// to `(width, height)` logical points.
     #[must_use]
@@ -147,16 +329,71 @@ impl<P: Params + ?Sized> Bridge<P> {
             .is_some_and(|c| c.request_resize(width, height))
     }
 
+    fn reset_snapshot(&mut self) {
+        self.snapshot_seeded = false;
+        self.any_mod_active = false;
+        self.seen_edit_epoch = u64::MAX;
+        self.seen_presentation_rev = u64::MAX;
+        self.seen_indication_rev = u64::MAX;
+        self.seen_host_wake_epoch = None;
+        self.value_bits.fill(u64::MAX);
+        self.mod_bits.fill([u64::MAX, NO_POLY_BITS, NO_POLY_BITS]);
+        self.meter_bits.fill(u32::MAX);
+        self.dirty_bitset.fill(0);
+        self.dirty_ids.clear();
+    }
+
+    fn clear_transient_state(&mut self) {
+        self.open.clear();
+        self.open.shrink_to_fit();
+        self.held.clear();
+        self.held.shrink_to_fit();
+        self.bound.clear();
+        self.bound.shrink_to_fit();
+        self.building_widgets.clear();
+        self.building_widgets.shrink_to_fit();
+        self.bound_widgets.clear();
+        self.bound_widgets.shrink_to_fit();
+        self.building_context_targets.clear();
+        self.building_context_targets.shrink_to_fit();
+        self.dirty_ids.clear();
+        self.dirty_ids.shrink_to_fit();
+        self.dirty_bitset.fill(0);
+        {
+            let cache = self
+                .text_cache
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+        self.host_wake_epoch = None;
+        self.seen_host_wake_epoch = None;
+        self.snapshot_seeded = false;
+        self.any_mod_active = false;
+        self.building_hovered = None;
+        self.last_hovered = None;
+        self.building_context_menu = None;
+        self.prev_secondary_down = false;
+        self.secondary_press_pos = None;
+        self.secondary_press_target = None;
+        self.pointer = PointerInput::default();
+        #[cfg(target_os = "linux")]
+        {
+            self.native_requests = std::sync::Weak::new();
+        }
+    }
+
     /// Start talking to a host. Replacing a context ends the gestures the
     /// old one was owed.
     pub fn attach(&mut self, context: PluginContext<P>) {
         self.close();
         self.context = Some(context);
-        self.seen.fill(u64::MAX);
-        self.seen_indication_rev = u64::MAX;
+        self.reset_snapshot();
     }
 
-    /// End every open gesture and let the host go. Safe to call twice.
+    /// End every open gesture, release transient caches, and let the host go.
+    /// Safe to call twice.
     pub fn close(&mut self) {
         if let Some(context) = self.context.take() {
             for (id, ..) in self.open.drain(..) {
@@ -167,41 +404,18 @@ impl<P: Params + ?Sized> Bridge<P> {
             }
             context.set_editor_waker(None);
         }
-        self.open.clear();
-        self.held.clear();
-        self.building_context_targets.clear();
-        self.building_hovered = None;
-        self.last_hovered = None;
-        self.building_context_menu = None;
-        self.prev_secondary_down = false;
-        self.secondary_press_pos = None;
-        self.secondary_press_target = None;
-        #[cfg(target_os = "linux")]
-        {
-            self.native_requests = std::sync::Weak::new();
-        }
+        self.clear_transient_state();
     }
 
     /// Drop the host without calling host C APIs: for `Drop`, when the host
     /// may have torn its side down already. Still clears the wrapper-internal
-    /// Rust editor waker so dropped editor state is never retained or signalled.
+    /// Rust editor waker and releases transient caches so dropped editor state
+    /// is never retained or signalled.
     pub fn detach(&mut self) {
         if let Some(context) = self.context.take() {
             context.set_editor_waker(None);
         }
-        self.open.clear();
-        self.held.clear();
-        self.building_context_targets.clear();
-        self.building_hovered = None;
-        self.last_hovered = None;
-        self.building_context_menu = None;
-        self.prev_secondary_down = false;
-        self.secondary_press_pos = None;
-        self.secondary_press_target = None;
-        #[cfg(target_os = "linux")]
-        {
-            self.native_requests = std::sync::Weak::new();
-        }
+        self.clear_transient_state();
     }
 
     /// End every open gesture but stay attached: a state load replaced the
@@ -226,8 +440,14 @@ impl<P: Params + ?Sized> Bridge<P> {
             .map(|&(_, id)| id)
     }
 
+    #[inline]
+    fn index_of(&self, id: u32) -> Option<usize> {
+        self.param_index.get(id)
+    }
+
+    #[inline]
     fn info(&self, id: u32) -> Option<&ParamInfo> {
-        self.infos.iter().find(|info| info.id == id)
+        self.index_of(id).map(|idx| &self.infos[idx])
     }
 
     /// The normalized value the tree should show: the gesture's own while
@@ -242,17 +462,96 @@ impl<P: Params + ?Sized> Bridge<P> {
             .unwrap_or(0.0)
     }
 
-    /// The value as the plugin formats it, unit included.
+    /// The value as the plugin formats it, unit included. Cached per parameter
+    /// keyed by `(value.to_bits(), presentation_revision)` so repeated calls
+    /// for unchanged values skip formatting.
+    ///
+    /// For zero-allocation steady-frame readouts, prefer [`Self::text_str`] or
+    /// [`Self::text_into`].
     pub fn text(&self, id: impl Into<u32>) -> String {
         let id = id.into();
-        // ponytail: one String per call; cache per id when a label-heavy
-        // editor shows it in a profile.
-        self.info(id)
-            .and_then(|info| {
-                self.params
-                    .format_value(id, info.range.denormalize(self.value(id)))
-            })
-            .unwrap_or_default()
+        let Some(idx) = self.index_of(id) else {
+            return String::new();
+        };
+        let val = self.value(id);
+        let mut cache = self
+            .text_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        format_cached_slot(&*self.params, &self.infos, idx, id, val, &mut cache).to_owned()
+    }
+
+    /// Zero-allocation cached readout of the formatted parameter value, unit
+    /// included. Steady frames whose value and presentation revision have not
+    /// moved borrow the cached slot directly with zero heap allocations.
+    /// Returns `""` for unknown parameter IDs.
+    #[must_use]
+    pub fn text_str(&mut self, id: impl Into<u32>) -> &str {
+        let id = id.into();
+        let Some(idx) = self.index_of(id) else {
+            return "";
+        };
+        let val = self.value(id);
+        let cache = self
+            .text_cache
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        format_cached_slot(&*self.params, &self.infos, idx, id, val, cache)
+    }
+
+    /// Copy the cached formatted value for `id` into caller-owned `out`
+    /// (clearing `out` first). Reuses `out`'s allocation so steady frames
+    /// allocate zero bytes. Clears `out` for unknown parameter IDs.
+    pub fn text_into(&self, id: impl Into<u32>, out: &mut String) {
+        out.clear();
+        let id = id.into();
+        let Some(idx) = self.index_of(id) else {
+            return;
+        };
+        let val = self.value(id);
+        let mut cache = self
+            .text_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = format_cached_slot(&*self.params, &self.infos, idx, id, val, &mut cache);
+        out.push_str(text);
+    }
+
+    /// Monotonic per-parameter revision counter incremented by [`Self::changed`]
+    /// whenever `id`'s value, modulation, or presentation changes. Returns `0`
+    /// for unknown parameter IDs or before the first [`Self::changed`] seed.
+    ///
+    /// Plugin UIs can pass `bridge.param_rev(id)` as a `Ui::memo` key to
+    /// rebuild only the controls whose parameter actually moved.
+    #[must_use]
+    pub fn param_rev(&self, id: impl Into<u32>) -> u64 {
+        self.index_of(id.into())
+            .map_or(0, |idx| self.param_rev[idx])
+    }
+
+    /// Parameter IDs that changed during the most recent [`Self::changed`] call.
+    /// Empty when nothing changed on the latest tick.
+    #[must_use]
+    pub fn changed_params(&self) -> &[u32] {
+        &self.dirty_ids
+    }
+
+    /// O(1) bitset check for whether `id` changed during the most recent
+    /// [`Self::changed`] call.
+    #[must_use]
+    pub fn is_param_dirty(&self, id: impl Into<u32>) -> bool {
+        self.index_of(id.into())
+            .is_some_and(|idx| (self.dirty_bitset[idx / 64] & (1u64 << (idx % 64))) != 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transient_cache_capacities(&self) -> (usize, usize) {
+        let text_cap = self
+            .text_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity();
+        (self.bound_widgets.capacity(), text_cap)
     }
 
     /// A meter the audio thread published, `0` while closed.
@@ -316,7 +615,12 @@ impl<P: Params + ?Sized> Bridge<P> {
             return base;
         };
         let plain = info.range.denormalize(base) + offset;
-        info.range.normalize(plain).clamp(0.0, 1.0)
+        let norm = info.range.normalize(plain);
+        if norm.is_finite() {
+            norm.clamp(0.0, 1.0)
+        } else {
+            base
+        }
     }
 
     /// Signed normalized modulation delta (`modulated_value - value`) for
@@ -355,43 +659,128 @@ impl<P: Params + ?Sized> Bridge<P> {
     /// Whether any parameter, modulation offset, host indication, or meter
     /// moved since the last call. The window polls this on wake to decide
     /// whether a frame has anything to draw.
+    ///
+    /// Short-circuits in O(1) when parameter edit epoch, presentation revision,
+    /// host indication revision, active modulation, and meters have not moved.
+    /// When a parameter does move, only the changed parameters advance their
+    /// [`Self::param_rev`] and appear in [`Self::changed_params`].
     pub fn changed(&mut self) -> bool {
-        let mut changed = false;
+        if !self.dirty_ids.is_empty() {
+            self.dirty_ids.clear();
+            self.dirty_bitset.fill(0);
+        }
+
         let indication_rev = self
             .context
             .as_ref()
             .map_or(0, PluginContext::param_indication_revision);
-        if self.seen_indication_rev != indication_rev {
+        let presentation_rev = self.params.parameter_presentation_revision();
+        let edit_epoch = self.params.parameter_edit_epoch();
+        let host_wake_epoch = self
+            .host_wake_epoch
+            .as_ref()
+            .map(|epoch| epoch.load(Ordering::Acquire));
+
+        let seeding = !self.snapshot_seeded;
+        let mut changed = false;
+
+        if !self.meters.is_empty() {
+            for (i, &id) in self.meters.iter().enumerate() {
+                let now = self
+                    .context
+                    .as_ref()
+                    .map_or(0u32, |c| c.get_meter(id).to_bits());
+                if seeding || self.meter_bits[i] != now {
+                    self.meter_bits[i] = now;
+                    changed = true;
+                }
+            }
+        }
+
+        let indication_changed = seeding || self.seen_indication_rev != indication_rev;
+        if indication_changed {
             self.seen_indication_rev = indication_rev;
             changed = true;
         }
-        let mut idx = 0;
-        for info in &self.infos {
-            let val_bits = self
-                .params
-                .get_normalized(info.id)
-                .map_or(u64::MAX - 1, f64::to_bits);
-            let mod_state = self.modulation_state(info.id);
-            let mono_bits = mod_state.mono.to_bits();
-            let (poly_min_bits, poly_max_bits) = match mod_state.poly_range {
-                Some((lo, hi)) => (lo.to_bits(), hi.to_bits()),
-                None => (u64::MAX - 2, u64::MAX - 2),
-            };
-            for now in [val_bits, mono_bits, poly_min_bits, poly_max_bits] {
-                changed |= self.seen[idx] != now;
-                self.seen[idx] = now;
-                idx += 1;
+
+        let presentation_changed = seeding || self.seen_presentation_rev != presentation_rev;
+        if presentation_changed {
+            self.seen_presentation_rev = presentation_rev;
+            changed = true;
+        }
+
+        let values_may_have_changed =
+            seeding || self.seen_edit_epoch != edit_epoch || presentation_changed;
+        let host_woke = match (host_wake_epoch, self.seen_host_wake_epoch) {
+            (Some(now), Some(prev)) => now != prev,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let mods_may_have_changed = seeding
+            || self.any_mod_active
+            || host_woke
+            || (self.context.is_some() && self.host_wake_epoch.is_none());
+
+        if !values_may_have_changed && !mods_may_have_changed {
+            return changed;
+        }
+
+        #[cfg(test)]
+        {
+            self.changed_scan_count += 1;
+        }
+        self.seen_edit_epoch = edit_epoch;
+        self.seen_host_wake_epoch = host_wake_epoch;
+        self.snapshot_seeded = true;
+
+        let mut any_mod_now = if mods_may_have_changed {
+            false
+        } else {
+            self.any_mod_active
+        };
+
+        for (idx, info) in self.infos.iter().enumerate() {
+            let mut dirty = presentation_changed;
+
+            if values_may_have_changed {
+                let val_bits = self
+                    .params
+                    .get_normalized(info.id)
+                    .map_or(MISSING_VALUE_BITS, f64::to_bits);
+                if seeding || self.value_bits[idx] != val_bits {
+                    self.value_bits[idx] = val_bits;
+                    dirty = true;
+                }
+            }
+
+            if mods_may_have_changed {
+                let mod_state = self.modulation_state(info.id);
+                let mono_bits = mod_state.mono.to_bits();
+                let (poly_min_bits, poly_max_bits) = match mod_state.poly_range {
+                    Some((lo, hi)) => (lo.to_bits(), hi.to_bits()),
+                    None => (NO_POLY_BITS, NO_POLY_BITS),
+                };
+                if mod_state.mono != 0.0 || mod_state.poly_range.is_some() {
+                    any_mod_now = true;
+                }
+                let next_mod = [mono_bits, poly_min_bits, poly_max_bits];
+                if seeding || self.mod_bits[idx] != next_mod {
+                    self.mod_bits[idx] = next_mod;
+                    dirty = true;
+                }
+            }
+
+            if dirty {
+                let word = idx / 64;
+                let bit = 1u64 << (idx % 64);
+                self.dirty_bitset[word] |= bit;
+                self.param_rev[idx] = self.param_rev[idx].wrapping_add(1);
+                self.dirty_ids.push(info.id);
+                changed = true;
             }
         }
-        for &id in &self.meters {
-            let now = self
-                .context
-                .as_ref()
-                .map_or(0, |c| u64::from(c.get_meter(id).to_bits()));
-            changed |= self.seen[idx] != now;
-            self.seen[idx] = now;
-            idx += 1;
-        }
+
+        self.any_mod_active = any_mod_now;
         changed
     }
 
@@ -1079,5 +1468,365 @@ mod tests {
         // Detach must still clear the wrapper-internal Rust waker.
         bridge.detach();
         assert!(!host.feedback.has_waker());
+    }
+
+    #[test]
+    fn modulated_value_handles_overflowing_modulation_offset_without_nan() {
+        let params = Arc::new(DynamicParams::<1>::new());
+        let s0 = params.slot(0).unwrap();
+        params.edit(|e| {
+            e.bind(
+                s0,
+                SlotDef::new(
+                    "Freq",
+                    SlotRange::Log {
+                        min: 20.0,
+                        max: 20_000.0,
+                    },
+                )
+                .with_default(1_000.0),
+            );
+        });
+        let bridge = Bridge::new(Arc::clone(&params));
+        let base = bridge.value(0u32);
+        // Huge negative offset drives `plain` below zero; log-normalization
+        // yields NaN which previously survived `.clamp(0.0, 1.0)`.
+        params.set_modulation(0, -f64::MAX);
+        let modulated = bridge.modulated_value(0u32);
+        assert!(modulated.is_finite(), "modulated_value must never be NaN");
+        assert!((0.0..=1.0).contains(&modulated));
+        assert!((modulated - base).abs() <= f64::EPSILON || modulated == 0.0);
+    }
+
+    #[test]
+    fn param_index_and_bridge_info_match_linear_scan_for_arbitrary_ids() {
+        use moose::prelude::{BoolParam, FloatParam, IntParam, Params as DeriveParams};
+
+        #[derive(DeriveParams)]
+        struct SparseParams {
+            #[param(id = 0, name = "Zero", range = "linear(0, 1)", default = 0.25)]
+            zero: FloatParam,
+            #[param(id = 7, name = "Seven", range = "discrete(1, 8)", default = 3)]
+            seven: IntParam,
+            #[param(id = 1_000_000, name = "Million", default = false)]
+            million: BoolParam,
+            #[param(
+                id = 0x711c_9dc5,
+                name = "Hashed",
+                range = "linear(-12, 12)",
+                default = 0.0
+            )]
+            hashed: FloatParam,
+            #[param(
+                id = 2_147_483_646,
+                name = "NearMax",
+                range = "linear(0, 100)",
+                default = 50.0
+            )]
+            near_max: FloatParam,
+        }
+
+        #[derive(DeriveParams)]
+        struct OffsetDenseParams {
+            #[param(id = 5000, name = "A", range = "linear(0, 1)", default = 0.1)]
+            a: FloatParam,
+            #[param(id = 5001, name = "B", range = "linear(0, 1)", default = 0.2)]
+            b: FloatParam,
+            #[param(id = 5010, name = "C", range = "linear(0, 1)", default = 0.3)]
+            c: FloatParam,
+        }
+
+        let sparse = Arc::new(SparseParams::default());
+        let bridge = Bridge::new(Arc::clone(&sparse));
+        assert!(matches!(bridge.param_index, ParamIndex::Sparse(_)));
+
+        let infos = sparse.param_infos();
+        let probe_ids = [
+            0u32,
+            1,
+            7,
+            8,
+            999_999,
+            1_000_000,
+            1_000_001,
+            0x711c_9dc5,
+            2_147_483_646,
+            u32::MAX,
+        ];
+        for id in probe_ids {
+            let expected = infos.iter().find(|i| i.id == id).map(|i| i.name);
+            let actual = bridge.info(id).map(|i| i.name);
+            assert_eq!(actual, expected, "sparse lookup parity failed for id={id}");
+        }
+
+        // Offset-contiguous IDs use O(1) dense lookup with identical parity.
+        let dense = Arc::new(OffsetDenseParams::default());
+        let dense_bridge = Bridge::new(Arc::clone(&dense));
+        assert!(matches!(
+            dense_bridge.param_index,
+            ParamIndex::Dense { base: 5000, .. }
+        ));
+        for id in [0u32, 4999, 5000, 5001, 5002, 5010, 5011, u32::MAX] {
+            let expected = dense
+                .param_infos()
+                .into_iter()
+                .find(|i| i.id == id)
+                .map(|i| i.name);
+            let actual = dense_bridge.info(id).map(|i| i.name);
+            assert_eq!(actual, expected, "dense lookup parity failed for id={id}");
+        }
+    }
+
+    struct MockHost256 {
+        params: Arc<DynamicParams<256>>,
+        feedback: Arc<EditorFeedback>,
+    }
+
+    impl EditorBridge for MockHost256 {
+        fn begin_edit(&self, _id: u32) {}
+        fn set_param(&self, id: u32, normalized: f64) {
+            self.params.set_normalized(id, normalized);
+        }
+        fn end_edit(&self, _id: u32) {}
+        fn request_resize(&self, _w: u32, _h: u32) -> bool {
+            false
+        }
+        fn get_param(&self, id: u32) -> f64 {
+            self.params.get_normalized(id).unwrap_or(0.0)
+        }
+        fn get_param_plain(&self, id: u32) -> f64 {
+            self.params.get_plain(id).unwrap_or(0.0)
+        }
+        fn format_param(&self, _id: u32) -> String {
+            String::new()
+        }
+        fn get_meter(&self, _id: u32) -> f32 {
+            0.0
+        }
+        fn get_state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _data: Vec<u8>) {}
+        fn transport(&self) -> Option<TransportInfo> {
+            None
+        }
+    }
+
+    impl HostContext for MockHost256 {
+        fn param_indication(&self, id: u32) -> ParamIndicationState {
+            self.feedback.indication(id)
+        }
+        fn param_indication_revision(&self) -> u64 {
+            self.feedback.indication_revision()
+        }
+        fn param_modulation(&self, id: u32) -> ParamModulation {
+            self.feedback.modulation(id, self.params.get_modulation(id))
+        }
+        fn set_editor_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+            self.feedback.set_waker(waker);
+        }
+    }
+
+    #[test]
+    fn changed_short_circuits_idle_and_tracks_single_dirty_param_in_256_param_plugin() {
+        let params = Arc::new(DynamicParams::<256>::new());
+        params.edit(|e| {
+            for i in 0..256 {
+                let slot = params.slot(i).unwrap();
+                e.bind(
+                    slot,
+                    SlotDef::new(
+                        format!("P{i}"),
+                        SlotRange::Linear {
+                            min: 0.0,
+                            max: 100.0,
+                        },
+                    )
+                    .with_default(50.0),
+                );
+            }
+        });
+
+        let mut bridge = Bridge::new(Arc::clone(&params));
+        assert!(matches!(
+            bridge.param_index,
+            ParamIndex::Dense { base: 0, .. }
+        ));
+
+        // Before first seed, all param revisions start at 0.
+        for id in 0u32..256 {
+            assert_eq!(bridge.param_rev(id), 0);
+            assert!(!bridge.is_param_dirty(id));
+        }
+
+        // First call seeds all 256 parameters.
+        assert!(bridge.changed());
+        assert_eq!(bridge.changed_scan_count, 1);
+        assert_eq!(bridge.changed_params().len(), 256);
+        for id in 0u32..256 {
+            assert_eq!(bridge.param_rev(id), 1);
+            assert!(bridge.is_param_dirty(id));
+        }
+
+        // Second idle call MUST short-circuit in O(1) without scanning params.
+        assert!(!bridge.changed());
+        assert_eq!(
+            bridge.changed_scan_count, 1,
+            "idle Bridge::changed() must short-circuit in O(1)"
+        );
+        assert_eq!(bridge.changed_params(), &[] as &[u32]);
+        for id in 0u32..256 {
+            assert!(!bridge.is_param_dirty(id));
+            assert_eq!(bridge.param_rev(id), 1);
+        }
+
+        // Move exactly 1 parameter out of 256.
+        let moved_id = 137u32;
+        params.set_normalized(moved_id, 0.875);
+        assert!(bridge.changed());
+        assert_eq!(bridge.changed_scan_count, 2);
+        assert_eq!(bridge.changed_params(), &[moved_id]);
+        assert!(bridge.is_param_dirty(moved_id));
+        assert_eq!(bridge.param_rev(moved_id), 2);
+        for id in 0u32..256 {
+            if id != moved_id {
+                assert!(
+                    !bridge.is_param_dirty(id),
+                    "untouched param {id} must not be marked dirty"
+                );
+                assert_eq!(
+                    bridge.param_rev(id),
+                    1,
+                    "untouched param {id} must keep identical param_rev"
+                );
+            }
+        }
+
+        // Next idle call returns to O(1) short-circuit and preserves monotonic param_rev.
+        assert!(!bridge.changed());
+        assert_eq!(bridge.changed_scan_count, 2);
+        assert_eq!(bridge.changed_params(), &[] as &[u32]);
+        assert_eq!(bridge.param_rev(moved_id), 2);
+        assert_eq!(bridge.param_rev(0u32), 1);
+        assert_eq!(bridge.param_rev(255u32), 1);
+        assert_eq!(bridge.param_rev(9999u32), 0);
+
+        // With an attached host context + host waker epoch, idle ticks also short-circuit
+        // in O(1), while a host modulation wake updates only the modulated parameter and
+        // returns to O(1) once modulation clears.
+        let host = Arc::new(MockHost256 {
+            params: Arc::clone(&params),
+            feedback: Arc::new(EditorFeedback::new(0u32..256)),
+        });
+        let ctx = PluginContext::from_host(
+            Arc::clone(&host) as Arc<dyn HostContext>,
+            Arc::clone(&params),
+        );
+        let wake_epoch = Arc::new(AtomicU64::new(0));
+        let wake_clone = Arc::clone(&wake_epoch);
+        ctx.set_editor_waker(Some(Arc::new(move || {
+            wake_clone.fetch_add(1, Ordering::Release);
+        })));
+        bridge.attach(ctx);
+        bridge.set_host_wake_epoch(Some(Arc::clone(&wake_epoch)));
+
+        // Re-seed after attach; param_rev stays monotonic across re-attach.
+        assert!(bridge.changed());
+        let scans_after_seed = bridge.changed_scan_count;
+        let rev_42_before = bridge.param_rev(42u32);
+        let rev_43_before = bridge.param_rev(43u32);
+        assert!(rev_42_before >= 2);
+
+        // Idle with host attached + waker wired => O(1) short-circuit!
+        assert!(!bridge.changed());
+        assert_eq!(bridge.changed_scan_count, scans_after_seed);
+
+        // Host delivers mono modulation + wakes editor.
+        params.set_modulation(42, 5.0);
+        host.feedback.wake_editor();
+        assert!(bridge.changed());
+        assert_eq!(bridge.changed_params(), &[42]);
+        assert_eq!(bridge.param_rev(42u32), rev_42_before + 1);
+        assert_eq!(bridge.param_rev(43u32), rev_43_before);
+
+        // Clear modulation => detected while active, then returns to O(1) idle.
+        params.clear_modulations();
+        assert!(bridge.changed());
+        assert_eq!(bridge.changed_params(), &[42]);
+        let scans_after_clear = bridge.changed_scan_count;
+        assert!(!bridge.changed());
+        assert_eq!(bridge.changed_scan_count, scans_after_clear);
+    }
+
+    #[test]
+    fn text_cache_reuses_slots_and_invalidates_on_value_and_presentation_changes() {
+        let params = make_params();
+        let mut bridge = Bridge::new(Arc::clone(&params));
+
+        // First query populates cache slot 0.
+        let first = bridge.text_str(0u32).to_owned();
+        assert_ne!(first, "");
+        let cached_ptr = bridge.text_str(0u32).as_ptr();
+        let cached_len = bridge.text_str(0u32).len();
+
+        // Repeated steady-frame calls return the exact same cached buffer pointer (0 alloc).
+        let second_slice = bridge.text_str(0u32);
+        assert_eq!(second_slice, first);
+        assert_eq!(second_slice.as_ptr(), cached_ptr);
+        assert_eq!(second_slice.len(), cached_len);
+
+        // Backward-compatible `text()` and zero-alloc `text_into()` agree with cache.
+        assert_eq!(bridge.text(0u32), first);
+        let mut scratch = String::with_capacity(64);
+        let scratch_ptr = scratch.as_ptr();
+        bridge.text_into(0u32, &mut scratch);
+        assert_eq!(scratch, first);
+        assert_eq!(scratch.as_ptr(), scratch_ptr);
+
+        // Unknown ID yields empty string and clears `text_into` output.
+        assert_eq!(bridge.text_str(999u32), "");
+        assert_eq!(bridge.text(999u32), "");
+        bridge.text_into(999u32, &mut scratch);
+        assert_eq!(scratch, "");
+
+        // Value change invalidates the cached slot.
+        params.set_normalized(0, 0.8);
+        let after_value = bridge.text_str(0u32).to_owned();
+        assert_ne!(after_value, first);
+        assert_eq!(bridge.text(0u32), after_value);
+
+        // Presentation change invalidates the cached slot even when normalized value is unchanged.
+        let s0 = params.slot(0).unwrap();
+        let norm_before = params.get_normalized(0).unwrap();
+        params.edit(|e| {
+            e.bind(
+                s0,
+                SlotDef::new(
+                    "Drive",
+                    SlotRange::Linear {
+                        min: 0.0,
+                        max: 100.0,
+                    },
+                )
+                .with_default(norm_before * 100.0),
+            );
+        });
+        assert_eq!(
+            params.get_normalized(0).unwrap().to_bits(),
+            norm_before.to_bits(),
+            "normalized bits stayed identical across presentation rebind"
+        );
+        let after_pres = bridge.text_str(0u32).to_owned();
+        assert_ne!(after_pres, after_value);
+        assert!(
+            after_pres.contains("80"),
+            "expected updated range readout after presentation change, got {after_pres:?}"
+        );
+        assert_eq!(bridge.text(0u32), after_pres);
+
+        // `close()` drops and shrinks the cached text buffers; subsequent queries repopulate.
+        bridge.close();
+        assert_eq!(bridge.text_cache.get_mut().unwrap().capacity(), 0);
+        assert_eq!(bridge.text_str(0u32), after_pres);
     }
 }

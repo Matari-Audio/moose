@@ -477,10 +477,8 @@ pub(crate) struct AuAudio<P: PluginExport> {
 /// Main/UI-thread-owned editor state (see [`AuInstance::gui`]).
 pub(crate) struct AuGui {
     pub(crate) editor: Option<Box<dyn Editor>>,
-    /// The host-owned container view the editor last opened in (`0` = none).
-    #[cfg_attr(
-        not(target_os = "macos"),
-        expect(dead_code, reason = "only read by the macOS view detach and fit")
-    )]
-    pub(crate) view: usize,
+    /// The container view the editor last opened in. Retained from
+    /// `gui_open` until `finalize_destroy`, so it outlives a host that caches
+    /// and later re-shows it (Logic); see [`AuGui::attach_view`].
+    pub(crate) view: Option<crate::gui::RetainedView>,
 }

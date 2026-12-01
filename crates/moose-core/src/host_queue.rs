@@ -386,6 +386,57 @@ impl HostQueue {
     }
 }
 
+/// A pointer to wrapper instance state that is valid until the instance's
+/// [`HostQueue`] closes. [`Self::with`] runs a closure on the state while
+/// holding the queue open, so a retained handle (a `HostContext` clone, a
+/// late main-thread callback) can never touch freed state: once `close` has
+/// begun it returns `None`, and `close` waits for running calls.
+pub struct InstanceRef<T> {
+    ptr: std::ptr::NonNull<T>,
+    queue: std::sync::Arc<HostQueue>,
+}
+
+impl<T> InstanceRef<T> {
+    /// # Safety
+    ///
+    /// `ptr` must stay valid for shared access until `queue.close()` has
+    /// returned, and `close` must be called before the state is freed.
+    #[must_use]
+    pub unsafe fn new(ptr: std::ptr::NonNull<T>, queue: std::sync::Arc<HostQueue>) -> Self {
+        Self { ptr, queue }
+    }
+
+    /// Run `f` on the instance, or `None` once the queue is closing.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.queue.with_open(|| {
+            // SAFETY: `with_open` holds the queue open, and `new`'s contract
+            // keeps `ptr` valid until `close` returns, which waits for us.
+            f(unsafe { self.ptr.as_ref() })
+        })
+    }
+
+    /// The queue guarding this instance.
+    #[must_use]
+    pub fn queue(&self) -> &std::sync::Arc<HostQueue> {
+        &self.queue
+    }
+}
+
+impl<T> Clone for InstanceRef<T> {
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            queue: std::sync::Arc::clone(&self.queue),
+        }
+    }
+}
+
+// SAFETY: `InstanceRef` only hands out `&T` (inside `with`), so sharing or
+// sending it is sound exactly when `&T` may cross threads: `T: Sync`.
+unsafe impl<T: Sync> Send for InstanceRef<T> {}
+// SAFETY: as above.
+unsafe impl<T: Sync> Sync for InstanceRef<T> {}
+
 impl fmt::Debug for HostQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostQueue")
@@ -475,17 +526,20 @@ impl Drop for Drain<'_> {
 /// notifications (for example VST3's `restartComponent` bitmask or CLAP's
 /// single `request_restart`), and then delivers queued messages in FIFO order.
 ///
-/// All methods default to no-ops so wrappers that lack a concept (such as
-/// floating windows on VST3/AU) only implement what applies to them.
+/// Six core host-state notifications (`persist_changed`, `mark_dirty`,
+/// `param_values_changed`, `latency_changed`, `tail_changed`,
+/// `request_restart`) are required so every format wrapper makes an explicit,
+/// compiler-checked decision rather than silently dropping a signal.
+/// Format-specific hooks keep no-op defaults.
 pub trait HostSink {
     /// [`HostSignal::PERSIST`]: a `#[persist]` field changed off-host.
-    fn persist_changed(&mut self) {}
+    fn persist_changed(&mut self);
     /// [`HostSignal::MARK_DIRTY`]: project state changed outside parameters.
-    fn mark_dirty(&mut self) {}
+    fn mark_dirty(&mut self);
     /// [`HostSignal::FLOATING_CLOSED`]: user closed a floating editor window.
     fn floating_closed(&mut self) {}
     /// [`HostSignal::PARAM_RESCAN`]: parameter values changed internally.
-    fn param_values_changed(&mut self) {}
+    fn param_values_changed(&mut self);
     /// [`HostSignal::PRESENTATION`]: parameter metadata or catalog changed.
     fn presentation_changed(&mut self) {}
     /// [`HostSignal::NOTE_NAMES`]: note-name table changed.
@@ -497,11 +551,11 @@ pub trait HostSink {
     /// [`HostSignal::KEYSWITCHES`]: keyswitch table changed (VST3 `kKeyswitchChanged`).
     fn keyswitches_changed(&mut self) {}
     /// [`HostSignal::LATENCY`]: processor latency moved off the reported value.
-    fn latency_changed(&mut self) {}
+    fn latency_changed(&mut self);
     /// [`HostSignal::TAIL`]: processor tail moved off the reported value.
-    fn tail_changed(&mut self) {}
+    fn tail_changed(&mut self);
     /// [`HostSignal::RESTART`]: plugin requested host deactivate/reactivate.
-    fn request_restart(&mut self) {}
+    fn request_restart(&mut self);
     /// [`HostSignal::UNDO_GROUP`]: pending edit-group / undo transitions are ready.
     fn undo_groups_ready(&mut self) {}
     /// [`HostSignal::EDITOR_WAKE`]: coalesced wakeup for the open editor's UI loop.
@@ -594,6 +648,18 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn instance_ref_refuses_access_after_close() {
+        let state = Box::new(41u32);
+        let queue = Arc::new(HostQueue::new(|| {}));
+        // SAFETY: `state` outlives `queue.close()` below.
+        let r = unsafe { InstanceRef::new(std::ptr::NonNull::from(&*state), Arc::clone(&queue)) };
+        assert_eq!(r.clone().with(|v| v + 1), Some(42));
+        queue.close();
+        assert_eq!(r.with(|v| v + 1), None);
+        drop(state);
+    }
 
     fn counting() -> (HostQueue, Arc<AtomicUsize>) {
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -911,6 +977,124 @@ mod tests {
         assert_eq!(
             rec.menus,
             [(MenuTarget::Param(4), 10, 20), (MenuTarget::Global, 30, 40)]
+        );
+    }
+
+    #[test]
+    fn dispatch_delivers_all_six_core_host_sink_notifications_accurately_and_in_order() {
+        #[derive(Default)]
+        struct CoreSink {
+            events: Vec<&'static str>,
+        }
+
+        impl HostSink for CoreSink {
+            fn persist_changed(&mut self) {
+                self.events.push("persist_changed");
+            }
+            fn mark_dirty(&mut self) {
+                self.events.push("mark_dirty");
+            }
+            fn param_values_changed(&mut self) {
+                self.events.push("param_values_changed");
+            }
+            fn latency_changed(&mut self) {
+                self.events.push("latency_changed");
+            }
+            fn tail_changed(&mut self) {
+                self.events.push("tail_changed");
+            }
+            fn request_restart(&mut self) {
+                self.events.push("request_restart");
+            }
+            fn flush_signals(&mut self) {
+                self.events.push("flush_signals");
+            }
+            fn request_undo(&mut self) {
+                self.events.push("request_undo");
+            }
+            fn request_redo(&mut self) {
+                self.events.push("request_redo");
+            }
+        }
+
+        let core_cases = [
+            (HostSignal::PERSIST, "persist_changed"),
+            (HostSignal::MARK_DIRTY, "mark_dirty"),
+            (HostSignal::PARAM_RESCAN, "param_values_changed"),
+            (HostSignal::LATENCY, "latency_changed"),
+            (HostSignal::TAIL, "tail_changed"),
+            (HostSignal::RESTART, "request_restart"),
+        ];
+
+        // Each of the 6 core notifications dispatches accurately on its own
+        // and does not replay on a subsequent empty drain.
+        for (signal, expected) in core_cases {
+            let (queue, _) = counting();
+            queue.signal(signal);
+            let mut sink = CoreSink::default();
+            dispatch(queue.drain(&main()), &mut sink);
+            assert_eq!(
+                sink.events,
+                [expected, "flush_signals"],
+                "signal {signal:?} must dispatch {expected} then flush_signals"
+            );
+
+            let mut follow_up = CoreSink::default();
+            dispatch(queue.drain(&main()), &mut follow_up);
+            assert_eq!(
+                follow_up.events,
+                ["flush_signals"],
+                "drained signal {signal:?} must not replay"
+            );
+        }
+
+        // Raising all 6 core signals in reverse order (with duplicates) plus
+        // FIFO messages must coalesce duplicates and preserve canonical order:
+        // persist -> mark_dirty -> param_values -> latency -> tail -> restart
+        // -> flush_signals -> FIFO messages.
+        let (queue, wakes) = counting();
+        queue.signal(HostSignal::RESTART);
+        queue.signal(HostSignal::TAIL);
+        queue.signal(HostSignal::LATENCY);
+        queue.signal(HostSignal::PARAM_RESCAN);
+        queue.signal(HostSignal::MARK_DIRTY);
+        queue.signal(HostSignal::PERSIST);
+        queue.signal(HostSignal::LATENCY | HostSignal::MARK_DIRTY | HostSignal::RESTART);
+        queue.post(HostMessage::RequestUndo).expect("ring capacity");
+        queue.post(HostMessage::RequestRedo).expect("ring capacity");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        let mut sink = CoreSink::default();
+        dispatch(queue.drain(&main()), &mut sink);
+        assert_eq!(
+            sink.events,
+            [
+                "persist_changed",
+                "mark_dirty",
+                "param_values_changed",
+                "latency_changed",
+                "tail_changed",
+                "request_restart",
+                "flush_signals",
+                "request_undo",
+                "request_redo",
+            ]
+        );
+
+        // A partial subset raised out of order preserves canonical relative order.
+        queue.signal(HostSignal::TAIL);
+        queue.signal(HostSignal::PARAM_RESCAN);
+        queue.signal(HostSignal::PERSIST);
+        let mut subset = CoreSink::default();
+        dispatch(queue.drain(&main()), &mut subset);
+        assert_eq!(
+            subset.events,
+            [
+                "persist_changed",
+                "param_values_changed",
+                "tail_changed",
+                "flush_signals",
+            ]
         );
     }
 }

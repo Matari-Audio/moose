@@ -227,7 +227,7 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     }
     let target_cpu = target_cpu_arg
         .as_deref()
-        .map_or_default(parse_target_cpu_arg);
+        .map_or_else(Default::default, parse_target_cpu_arg);
     crate::set_target_cpu(target_cpu);
 
     let root = project_root();

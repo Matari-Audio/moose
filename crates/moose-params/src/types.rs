@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use crate::catalog::{CatalogChange, CatalogChanges, CatalogSignal};
@@ -6,6 +9,314 @@ use crate::info::ParamInfo;
 use crate::range::ParamRange;
 use crate::sample::Float;
 use crate::smooth::{SmoothState, Smoother, SmoothingStyle};
+
+/// Cache-line padded wrapper preventing false sharing between concurrent
+/// audio-thread and UI/control-thread atomic counters on both x86-64 (128B
+/// spatial prefetcher pairs) and Apple Silicon aarch64 (128B cache lines).
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct CachePadded<T>(T);
+
+/// Which writer lane bumps a split [`EditEpoch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditLane {
+    /// UI / host main-thread parameter edits and state restores.
+    #[default]
+    Ui,
+    /// Audio-thread automation writes.
+    Audio,
+}
+
+thread_local! {
+    static CURRENT_EDIT_LANE: Cell<EditLane> = const { Cell::new(EditLane::Ui) };
+}
+
+/// RAII guard restoring the previous thread-local [`EditLane`] on drop.
+///
+/// Zero-allocation and real-time safe (`const`-initialized TLS slot).
+#[derive(Debug)]
+pub struct AudioEditLaneGuard {
+    previous: EditLane,
+}
+
+impl Drop for AudioEditLaneGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_EDIT_LANE.with(|lane| lane.set(self.previous));
+    }
+}
+
+/// Enter the [`EditLane::Audio`] lane on the current thread until the returned
+/// guard drops. Audio callbacks can hold this guard across parameter automation
+/// writes so [`EditEpoch`] routes them to the dedicated audio cache line with
+/// zero contention against concurrent UI edits.
+#[must_use]
+#[inline]
+pub fn enter_audio_edit_lane() -> AudioEditLaneGuard {
+    let previous = CURRENT_EDIT_LANE.with(|lane| lane.replace(EditLane::Audio));
+    AudioEditLaneGuard { previous }
+}
+
+/// Execute `f` with the current thread routed to [`EditLane::Audio`],
+/// restoring the previous lane on return or unwind.
+#[inline]
+pub fn with_audio_edit_lane<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = enter_audio_edit_lane();
+    f()
+}
+
+/// Current thread's [`EditLane`]. Defaults to [`EditLane::Ui`].
+#[must_use]
+#[inline]
+pub fn current_edit_lane() -> EditLane {
+    CURRENT_EDIT_LANE.with(Cell::get)
+}
+
+/// Contention-free split edit epoch separating audio-thread automation writes
+/// from UI/control-thread edits onto distinct 128-byte cache lines.
+///
+/// [`Self::load`] sums both lanes (wrapping), preserving monotonic change
+/// detection for [`crate::Params::parameter_edit_epoch`] while eliminating
+/// cross-core MESI cache-line ping-pong during concurrent audio automation
+/// and UI drags.
+#[derive(Debug, Default)]
+pub struct EditEpoch {
+    audio: CachePadded<AtomicU64>,
+    ui: CachePadded<AtomicU64>,
+}
+
+impl EditEpoch {
+    /// Construct a zeroed split edit epoch.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            audio: CachePadded(AtomicU64::new(0)),
+            ui: CachePadded(AtomicU64::new(0)),
+        }
+    }
+
+    /// Record a changed write from the audio thread on its dedicated cache line.
+    #[inline]
+    pub fn bump_audio(&self) {
+        self.audio.0.fetch_add(1, Ordering::Release);
+    }
+
+    /// Record a changed write from the UI/control thread on its dedicated cache line.
+    #[inline]
+    pub fn bump_ui(&self) {
+        self.ui.0.fetch_add(1, Ordering::Release);
+    }
+
+    /// Record a changed write on the current thread's [`EditLane`].
+    #[inline]
+    pub fn bump(&self) {
+        match current_edit_lane() {
+            EditLane::Audio => self.bump_audio(),
+            EditLane::Ui => self.bump_ui(),
+        }
+    }
+
+    /// Audio-lane edit count.
+    #[must_use]
+    #[inline]
+    pub fn audio(&self) -> u64 {
+        self.audio.0.load(Ordering::Acquire)
+    }
+
+    /// UI/control-lane edit count.
+    #[must_use]
+    #[inline]
+    pub fn ui(&self) -> u64 {
+        self.ui.0.load(Ordering::Acquire)
+    }
+
+    /// Combined edit count (`audio + ui`, wrapping).
+    #[must_use]
+    #[inline]
+    pub fn load(&self) -> u64 {
+        self.audio().wrapping_add(self.ui())
+    }
+}
+
+/// Pointer-sized (8-byte) edit-epoch handle stored in every parameter field.
+///
+/// Eliminates the `N` throwaway `Arc<AtomicU64>` heap allocations previously
+/// performed when constructing `N` parameter fields before a derived `Params`
+/// struct attaches its shared counter via `set_edit_epoch`.
+///
+/// Encoding (strict-provenance clean via `AtomicPtr<u8>` + `map_addr`):
+/// - `null` (`0`): unattached standalone field with 0 edits (zero allocations).
+/// - `tag == 0b01`: unattached standalone inline edit counter in `addr >> 2`
+///   (zero allocations even when edited standalone).
+/// - `tag == 0b00` (non-null): attached `Arc<AtomicU64>` (legacy tree counter).
+/// - `tag == 0b10` (non-null): attached `Arc<EditEpoch>` (cache-padded split
+///   audio/UI tree counter).
+pub(crate) struct EpochSlot {
+    raw: AtomicPtr<u8>,
+}
+
+const EPOCH_TAG_MASK: usize = 0b11;
+const EPOCH_TAG_ATOMIC_U64: usize = 0b00;
+const EPOCH_TAG_INLINE: usize = 0b01;
+const EPOCH_TAG_SPLIT: usize = 0b10;
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert!(std::mem::align_of::<AtomicU64>() >= 4);
+    assert!(std::mem::align_of::<EditEpoch>() >= 4);
+    assert!(std::mem::size_of::<EpochSlot>() == std::mem::size_of::<usize>());
+    assert_send_sync::<EditEpoch>();
+    assert_send_sync::<EpochSlot>();
+};
+
+impl EpochSlot {
+    /// Zero-allocation unattached epoch slot starting at count 0.
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            raw: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "pointer originated from Arc::into_raw::<AtomicU64> with full AtomicU64 alignment"
+    )]
+    fn as_atomic_ptr(ptr: *mut u8) -> *const AtomicU64 {
+        ptr.cast::<AtomicU64>().cast_const()
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "untagged pointer originated from Arc::into_raw::<EditEpoch> with full 128B alignment"
+    )]
+    fn as_split_ptr(ptr: *mut u8) -> *const EditEpoch {
+        ptr.map_addr(|addr| addr & !EPOCH_TAG_MASK)
+            .cast::<EditEpoch>()
+            .cast_const()
+    }
+
+    /// Attach a shared `Arc<AtomicU64>` tree counter (replaces any prior counter).
+    pub(crate) fn set_atomic(&mut self, epoch: Arc<AtomicU64>) {
+        self.drop_attached();
+        let ptr = Arc::into_raw(epoch).cast::<u8>().cast_mut();
+        debug_assert!(!ptr.is_null() && (ptr.addr() & EPOCH_TAG_MASK) == EPOCH_TAG_ATOMIC_U64);
+        *self.raw.get_mut() = ptr;
+    }
+
+    /// Attach a shared cache-padded `Arc<EditEpoch>` tree counter.
+    pub(crate) fn set_split(&mut self, epoch: Arc<EditEpoch>) {
+        self.drop_attached();
+        let ptr = Arc::into_raw(epoch)
+            .cast::<u8>()
+            .cast_mut()
+            .map_addr(|addr| addr | EPOCH_TAG_SPLIT);
+        debug_assert!(!ptr.is_null() && (ptr.addr() & EPOCH_TAG_MASK) == EPOCH_TAG_SPLIT);
+        *self.raw.get_mut() = ptr;
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "reclaim owned Arc reference stored in tagged EpochSlot pointer"
+    )]
+    fn drop_attached(&mut self) {
+        let ptr = *self.raw.get_mut();
+        if ptr.is_null() {
+            return;
+        }
+        match ptr.addr() & EPOCH_TAG_MASK {
+            EPOCH_TAG_ATOMIC_U64 => {
+                // SAFETY: `ptr` came from `Arc::into_raw` in `set_atomic`, and `&mut self`
+                // guarantees exclusive ownership of this slot.
+                drop(unsafe { Arc::from_raw(Self::as_atomic_ptr(ptr)) });
+            }
+            EPOCH_TAG_SPLIT => {
+                // SAFETY: `as_split_ptr` preserves the original `Arc::into_raw` provenance from
+                // `set_split`, and `&mut self` guarantees exclusive ownership.
+                drop(unsafe { Arc::from_raw(Self::as_split_ptr(ptr)) });
+            }
+            _ => {}
+        }
+        *self.raw.get_mut() = std::ptr::null_mut();
+    }
+
+    /// Read the current edit epoch.
+    #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "dereference live Arc-backed AtomicU64 or EditEpoch stored in EpochSlot"
+    )]
+    pub(crate) fn load(&self) -> u64 {
+        let ptr = self.raw.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return 0;
+        }
+        match ptr.addr() & EPOCH_TAG_MASK {
+            EPOCH_TAG_INLINE => (ptr.addr() >> 2) as u64,
+            EPOCH_TAG_ATOMIC_U64 => {
+                // SAFETY: Non-null `TAG_ATOMIC_U64` is a live `Arc<AtomicU64>` kept alive
+                // until `set_*(&mut self)` or `Drop`.
+                unsafe { &*Self::as_atomic_ptr(ptr) }.load(Ordering::Acquire)
+            }
+            EPOCH_TAG_SPLIT => {
+                // SAFETY: Non-null `TAG_SPLIT` preserves `Arc<EditEpoch>` provenance and
+                // stays alive until `set_*(&mut self)` or `Drop`.
+                unsafe { &*Self::as_split_ptr(ptr) }.load()
+            }
+            _ => unreachable!("invalid EpochSlot tag"),
+        }
+    }
+
+    /// Increment the edit epoch by 1.
+    #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "dereference live Arc-backed AtomicU64 or EditEpoch stored in EpochSlot"
+    )]
+    pub(crate) fn bump(&self) {
+        let ptr = self.raw.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            match ptr.addr() & EPOCH_TAG_MASK {
+                EPOCH_TAG_ATOMIC_U64 => {
+                    // SAFETY: Non-null `TAG_ATOMIC_U64` points to a live `Arc<AtomicU64>`
+                    // owned by this slot while `&self` is borrowed.
+                    unsafe { &*Self::as_atomic_ptr(ptr) }.fetch_add(1, Ordering::Release);
+                    return;
+                }
+                EPOCH_TAG_SPLIT => {
+                    // SAFETY: Non-null `TAG_SPLIT` preserves `Arc<EditEpoch>` provenance
+                    // and stays live while `&self` is borrowed.
+                    unsafe { &*Self::as_split_ptr(ptr) }.bump();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Unattached standalone field: increment inline tagged count without allocating.
+        let mut cur = ptr;
+        loop {
+            debug_assert!(cur.is_null() || (cur.addr() & EPOCH_TAG_MASK) == EPOCH_TAG_INLINE);
+            let count = if cur.is_null() { 0 } else { cur.addr() >> 2 };
+            let next =
+                std::ptr::without_provenance_mut((count.wrapping_add(1) << 2) | EPOCH_TAG_INLINE);
+            match self
+                .raw
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
+impl Drop for EpochSlot {
+    fn drop(&mut self) {
+        self.drop_attached();
+    }
+}
 
 /// Metadata accessors shared by every parameter type.
 ///
@@ -18,12 +329,18 @@ macro_rules! shared_param_meta {
         /// derived tree's counter once attached, else the field's own.
         #[doc(hidden)]
         pub fn parameter_edit_epoch(&self) -> u64 {
-            self.edit_epoch.load(Ordering::Acquire)
+            self.edit_epoch.load()
         }
 
         #[doc(hidden)]
         pub fn set_edit_epoch(&mut self, epoch: Arc<AtomicU64>) {
-            self.edit_epoch = epoch;
+            self.edit_epoch.set_atomic(epoch);
+        }
+
+        /// Attach a contention-free split audio/UI [`EditEpoch`] counter.
+        #[doc(hidden)]
+        pub fn set_split_edit_epoch(&mut self, epoch: Arc<EditEpoch>) {
+            self.edit_epoch.set_split(epoch);
         }
 
         /// Count a changed value. The counter belongs to one instance, so
@@ -31,7 +348,7 @@ macro_rules! shared_param_meta {
         #[inline]
         fn note_edit(&self, changed: bool) {
             if changed {
-                self.edit_epoch.fetch_add(1, Ordering::Release);
+                self.edit_epoch.bump();
             }
         }
 
@@ -79,9 +396,11 @@ macro_rules! shared_param_meta {
 /// touch it.
 static CUSTOM_EDIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh per-field edit counter; a derived tree replaces it with its own.
-fn own_edit_epoch() -> Arc<AtomicU64> {
-    Arc::new(AtomicU64::new(0))
+/// Zero-allocation unattached edit-epoch slot; a derived tree attaches its
+/// shared counter via `set_edit_epoch` / `set_split_edit_epoch` without
+/// paying per-field heap allocations at construction.
+const fn own_edit_epoch() -> EpochSlot {
+    EpochSlot::new()
 }
 
 /// Process-wide custom-state edits.
@@ -166,7 +485,7 @@ pub struct FloatParam {
     /// the padding after `id`, so the offset costs no space; the sum with
     /// the `f64` base is formed in `f64`.
     modulation: AtomicU32,
-    edit_epoch: Arc<AtomicU64>,
+    edit_epoch: EpochSlot,
     value: AtomicF64,
     smoother: Option<Box<Smoother>>,
 }
@@ -945,7 +1264,7 @@ impl ParamSmoother {
 pub struct BoolParam {
     info: &'static ParamInfo,
     id: u32,
-    edit_epoch: Arc<AtomicU64>,
+    edit_epoch: EpochSlot,
     value: AtomicBool,
 }
 
@@ -990,7 +1309,7 @@ impl BoolParam {
 pub struct IntParam {
     info: &'static ParamInfo,
     id: u32,
-    edit_epoch: Arc<AtomicU64>,
+    edit_epoch: EpochSlot,
     value: AtomicI64,
 }
 
@@ -1119,7 +1438,7 @@ pub trait ParamEnum: crate::__private::Sealed + Clone + Copy + Send + Sync + 'st
 pub struct EnumParam<E: ParamEnum> {
     info: &'static ParamInfo,
     id: u32,
-    edit_epoch: Arc<AtomicU64>,
+    edit_epoch: EpochSlot,
     value: AtomicU32,
     _phantom: std::marker::PhantomData<E>,
 }
@@ -1241,21 +1560,39 @@ impl<E: ParamEnum> EnumParam<E> {
 // ValueListParam
 // ---------------------------------------------------------------------------
 
+/// Pack `(count, value)` into one atomic word: high 32 bits = `count` (>= 1),
+/// low 32 bits = `value` (`0..count`).
+#[inline]
+const fn pack_list_state(count: u32, value: u32) -> u64 {
+    ((count as u64) << 32) | (value as u64)
+}
+
+/// Unpack `(count, value)` from a [`ValueListParam`] atomic word.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn unpack_list_state(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
 /// A discrete parameter whose labelled value list can be populated or updated
 /// at runtime (e.g. a sample-bank selector, impulse-response picker, or
 /// dynamic routing target list).
 ///
 /// Audio-thread reads (`index`, `len`, `get_plain`, `get_normalized`) and
 /// writes (`set_index`, `set_plain`, `set_normalized`) are 100% lock-free.
+/// `(count, value)` are packed into a single `AtomicU64` so concurrent
+/// `set_index` and `set_labels` shrinks clamp atomically in one CAS and the
+/// raw stored index can never exceed `count - 1`.
 /// Label updates (`set_labels`) run off the audio thread and notify the
 /// wrapper via [`CatalogSignal`] (`CatalogChange::INFO` when only labels
 /// changed; `CatalogChange::STRUCTURE | INFO` when the item count changed).
 pub struct ValueListParam {
     info: &'static ParamInfo,
     id: u32,
-    edit_epoch: Arc<AtomicU64>,
-    value: AtomicU32,
-    count: AtomicU32,
+    edit_epoch: EpochSlot,
+    /// Packed `(count: u32, value: u32)` in one atomic word:
+    /// invariant `count >= 1` and `value < count` holds at every instant.
+    state: AtomicU64,
     labels: RwLock<Vec<String>>,
     catalog_signal: Mutex<Weak<CatalogSignal>>,
     pending_changes: AtomicU8,
@@ -1294,7 +1631,7 @@ impl ValueListParam {
         if items.is_empty() {
             items.push("Default".to_owned());
         }
-        let count_u32 = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        let count_u32 = u32::try_from(items.len()).unwrap_or(u32::MAX).max(1);
         let default = if info.default_plain.is_finite() && info.default_plain >= 0.0 {
             (info.default_plain.round() as u32).min(count_u32.saturating_sub(1))
         } else {
@@ -1304,8 +1641,7 @@ impl ValueListParam {
             info,
             id: info.id,
             edit_epoch: own_edit_epoch(),
-            value: AtomicU32::new(default),
-            count: AtomicU32::new(count_u32),
+            state: AtomicU64::new(pack_list_state(count_u32, default)),
             labels: RwLock::new(items),
             catalog_signal: Mutex::new(Weak::new()),
             pending_changes: AtomicU8::new(0),
@@ -1323,35 +1659,37 @@ impl ValueListParam {
         if items.is_empty() {
             return false;
         }
-        let new_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        let new_count = u32::try_from(items.len()).unwrap_or(u32::MAX).max(1);
+        let max_idx = new_count.saturating_sub(1);
         let mut guard = self.labels.write().unwrap_or_else(PoisonError::into_inner);
         if *guard == items {
             return true;
         }
-        let old_count = self.count.swap(new_count, Ordering::Release);
         *guard = items;
+        // Atomically update `count` and clamp `value` in one CAS while holding
+        // `labels` write lock so `state.count` stays serialized with `labels.len()`.
+        let mut cur = self.state.load(Ordering::Acquire);
+        let (old_count, value_changed) = loop {
+            let (old_count, old_val) = unpack_list_state(cur);
+            let new_val = old_val.min(max_idx);
+            let next = pack_list_state(new_count, new_val);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break (old_count, new_val != old_val),
+                Err(observed) => cur = observed,
+            }
+        };
         drop(guard);
 
         let mut flags = CatalogChange::INFO;
         if old_count != new_count {
             flags |= CatalogChange::STRUCTURE;
-            let max_idx = new_count.saturating_sub(1);
-            let mut cur = self.value.load(Ordering::Relaxed);
-            while cur > max_idx {
-                match self.value.compare_exchange_weak(
-                    cur,
-                    max_idx,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        self.note_edit(true);
-                        flags |= CatalogChange::VALUES;
-                        break;
-                    }
-                    Err(observed) => cur = observed,
-                }
-            }
+        }
+        if value_changed {
+            self.note_edit(true);
+            flags |= CatalogChange::VALUES;
         }
         self.pending_changes
             .fetch_or(flags.bits(), Ordering::Release);
@@ -1370,23 +1708,42 @@ impl ValueListParam {
     #[inline]
     #[must_use]
     pub fn index(&self) -> u32 {
-        let max = self.count.load(Ordering::Acquire).saturating_sub(1);
-        self.value.load(Ordering::Relaxed).min(max)
+        let (count, value) = unpack_list_state(self.state.load(Ordering::Acquire));
+        debug_assert!(value < count.max(1));
+        value
     }
 
-    /// Select a 0-based index, clamping to the current list length. Lock-free.
+    /// Select a 0-based index, atomically clamping to the current list length
+    /// in a single CAS against the packed `(count, value)` word. Lock-free.
     #[inline]
     pub fn set_index(&self, idx: u32) {
-        let max = self.count.load(Ordering::Acquire).saturating_sub(1);
-        let clamped = idx.min(max);
-        self.note_edit(self.value.swap(clamped, Ordering::Relaxed) != clamped);
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let (count, old_val) = unpack_list_state(cur);
+            let clamped = idx.min(count.saturating_sub(1));
+            if clamped == old_val {
+                return;
+            }
+            let next = pack_list_state(count, clamped);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.note_edit(true);
+                    return;
+                }
+                Err(observed) => cur = observed,
+            }
+        }
     }
 
     /// Number of entries currently in the list (always >= 1). Lock-free.
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.count.load(Ordering::Acquire) as usize
+        let (count, _) = unpack_list_state(self.state.load(Ordering::Acquire));
+        count as usize
     }
 
     /// Always `false` since a `ValueListParam` holds at least one entry.
@@ -1446,37 +1803,71 @@ impl ValueListParam {
         f64::from(self.index())
     }
 
-    /// Set plain value (rounded and clamped to `0..len`). Lock-free.
+    /// Set plain value (rounded and atomically clamped to `0..len`). Lock-free.
     #[inline]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn set_plain(&self, value: f64) {
         if !value.is_finite() {
             return;
         }
-        let max = self.count.load(Ordering::Acquire).saturating_sub(1);
         let idx = if value <= 0.0 {
             0
+        } else if value >= f64::from(u32::MAX) {
+            u32::MAX
         } else {
-            (value.round() as u32).min(max)
+            value.round() as u32
         };
-        self.note_edit(self.value.swap(idx, Ordering::Relaxed) != idx);
+        self.set_index(idx);
     }
 
-    /// Current normalized value in `0.0..=1.0`. Lock-free.
+    /// Current normalized value in `0.0..=1.0`, read from one atomic `(count, value)` snapshot. Lock-free.
     #[inline]
     #[must_use]
     pub fn get_normalized(&self) -> f64 {
-        self.current_range().normalize(self.get_plain())
+        let (count, value) = unpack_list_state(self.state.load(Ordering::Acquire));
+        ParamRange::Enum {
+            count: (count as usize).max(1),
+        }
+        .normalize(f64::from(value))
     }
 
-    /// Set from normalized value in `0.0..=1.0`. Lock-free.
+    /// Set from normalized value in `0.0..=1.0`, atomically denormalized and clamped against `count`. Lock-free.
     #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn set_normalized(&self, norm: f64) {
         if !norm.is_finite() {
             return;
         }
-        let plain = self.current_range().denormalize(norm);
-        self.set_plain(plain);
+        let clamped_norm = norm.clamp(0.0, 1.0);
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let (count, old_val) = unpack_list_state(cur);
+            let range = ParamRange::Enum {
+                count: (count as usize).max(1),
+            };
+            let idx = (range.denormalize(clamped_norm).round() as u32).min(count.saturating_sub(1));
+            if idx == old_val {
+                return;
+            }
+            let next = pack_list_state(count, idx);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.note_edit(true);
+                    return;
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Raw packed `(count, value)` snapshot for invariant verification in tests.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn raw_count_and_value(&self) -> (u32, u32) {
+        unpack_list_state(self.state.load(Ordering::Acquire))
     }
 
     /// Format a plain index into its label (main thread).
@@ -2018,5 +2409,123 @@ mod tests {
         assert_ne!(a, c);
         assert!(a <= crate::PARAM_ID_MAX);
         assert!(c <= crate::PARAM_ID_MAX);
+    }
+
+    #[test]
+    fn value_list_param_concurrent_set_index_vs_shrink_never_exceeds_count() {
+        use std::sync::atomic::AtomicBool;
+
+        let iters: usize = if cfg!(miri) { 64 } else { 4_000 };
+        let initial: Vec<String> = (0..16).map(|i| format!("Item {i}")).collect();
+        let param = Arc::new(ValueListParam::with_labels(
+            info("Bank", ParamRange::Enum { count: 16 }, 0.0),
+            initial,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let writer = {
+            let param = Arc::clone(&param);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut idx = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    param.set_index(idx % 32);
+                    param.set_plain(f64::from((idx + 7) % 32));
+                    param.set_normalized(1.0);
+                    idx = idx.wrapping_add(1);
+                }
+            })
+        };
+
+        let observer = {
+            let param = Arc::clone(&param);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let (count, raw_val) = param.raw_count_and_value();
+                    assert!(count >= 1, "count must always be >= 1");
+                    assert!(
+                        raw_val < count,
+                        "raw stored index {raw_val} exceeded count - 1 (count={count})"
+                    );
+                }
+            })
+        };
+
+        let sizes = [16usize, 1, 8, 2, 12, 3, 1, 5];
+        for i in 0..iters {
+            let n = sizes[i % sizes.len()];
+            let labels: Vec<String> = (0..n).map(|k| format!("L{i}_{k}")).collect();
+            assert!(param.set_labels(labels));
+            let (count, raw_val) = param.raw_count_and_value();
+            assert_eq!(count as usize, n);
+            assert!(raw_val < count, "post-shrink raw_val {raw_val} >= {count}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer");
+        observer.join().expect("observer");
+        let (count, raw_val) = param.raw_count_and_value();
+        assert!(raw_val < count);
+    }
+
+    #[test]
+    fn split_edit_epoch_separates_cache_lines_and_tracks_audio_and_ui_lanes() {
+        let epoch = Arc::new(EditEpoch::new());
+        // Verify distinct 128-byte cache lines between audio and UI lanes.
+        let audio_addr = std::ptr::from_ref(&epoch.audio.0).addr();
+        let ui_addr = std::ptr::from_ref(&epoch.ui.0).addr();
+        assert!(
+            ui_addr.abs_diff(audio_addr) >= 128,
+            "audio ({audio_addr:#x}) and ui ({ui_addr:#x}) must sit on separate 128B cache lines"
+        );
+
+        let mut p_audio = float(0.0, 1.0);
+        let mut p_ui = float(0.0, 1.0);
+        p_audio.set_split_edit_epoch(Arc::clone(&epoch));
+        p_ui.set_split_edit_epoch(Arc::clone(&epoch));
+
+        let iters: u32 = if cfg!(miri) { 32 } else { 2_000 };
+        let p_audio = Arc::new(p_audio);
+        let p_ui = Arc::new(p_ui);
+
+        let t_audio = {
+            let p_audio = Arc::clone(&p_audio);
+            std::thread::spawn(move || {
+                with_audio_edit_lane(|| {
+                    assert_eq!(current_edit_lane(), EditLane::Audio);
+                    for i in 1..=iters {
+                        p_audio.set_value(f64::from(i) / f64::from(iters + 1));
+                    }
+                });
+                assert_eq!(current_edit_lane(), EditLane::Ui);
+            })
+        };
+
+        let t_ui = {
+            let p_ui = Arc::clone(&p_ui);
+            std::thread::spawn(move || {
+                assert_eq!(current_edit_lane(), EditLane::Ui);
+                for i in 1..=iters {
+                    p_ui.set_value(f64::from(i) / f64::from(iters + 1));
+                }
+            })
+        };
+
+        t_audio.join().expect("audio thread");
+        t_ui.join().expect("ui thread");
+
+        assert_eq!(epoch.audio(), u64::from(iters));
+        assert_eq!(epoch.ui(), u64::from(iters));
+        assert_eq!(epoch.load(), u64::from(iters) * 2);
+        assert_eq!(p_audio.parameter_edit_epoch(), u64::from(iters) * 2);
+        assert_eq!(p_ui.parameter_edit_epoch(), u64::from(iters) * 2);
+
+        // Verify EpochSlot releases attached Arc references cleanly on drop.
+        let weak = Arc::downgrade(&epoch);
+        drop(p_audio);
+        drop(p_ui);
+        assert_eq!(weak.strong_count(), 1);
+        drop(epoch);
+        assert_eq!(weak.strong_count(), 0);
     }
 }

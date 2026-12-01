@@ -113,7 +113,13 @@ pub(crate) unsafe fn sync_parameters<P: PluginExport>(
     rescan_values: bool,
 ) {
     let changes = data.params_arc.take_catalog_changes();
-    if changes.flags.contains(CatalogChange::STRUCTURE) {
+    // Order and in-place range changes need a fresh catalog and RESCAN_ALL
+    // (inactive only), like a structure change, but remove nothing: the
+    // `removed` list stays empty, so no `params_clear` follows.
+    if changes
+        .flags
+        .intersects(CatalogChange::STRUCTURE | CatalogChange::ORDER | CatalogChange::RANGE_IN_PLACE)
+    {
         data.pending_structure
             .borrow_mut(main)
             .get_or_insert_with(Vec::new)
@@ -131,6 +137,11 @@ pub(crate) unsafe fn sync_parameters<P: PluginExport>(
         unsafe { refresh_remote_control_pages(data, main) };
     }
 
+    // Group (module) moves are info-only: swap the exposed catalog in place
+    // when the list is unchanged and rescan info, active or not.
+    let regrouped =
+        changes.flags.contains(CatalogChange::GROUPS) && !republished && refresh_groups(data);
+
     let mut flags = 0;
     if republished {
         flags |= CLAP_PARAM_RESCAN_ALL;
@@ -138,7 +149,7 @@ pub(crate) unsafe fn sync_parameters<P: PluginExport>(
     if rescan_values || changes.flags.contains(CatalogChange::VALUES) {
         flags |= CLAP_PARAM_RESCAN_VALUES;
     }
-    if revised || changes.flags.contains(CatalogChange::INFO) {
+    if revised || regrouped || changes.flags.contains(CatalogChange::INFO) {
         flags |= CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT;
     }
     if flags != 0 {
@@ -150,6 +161,19 @@ pub(crate) unsafe fn sync_parameters<P: PluginExport>(
                 .params_rescan(data.host_params, flags);
         }
     }
+}
+
+/// Swap in a fresh catalog for a group-only change. Returns whether the
+/// swap ran; a changed list is left to the restart path.
+fn refresh_groups<P: PluginExport>(data: &ClapPluginData<P>) -> bool {
+    let params = data.params_arc.as_ref() as &dyn Params;
+    let next = ExposedParams::new(params.param_catalog(), params);
+    let mut exposed = lock_exposed(&data.exposed);
+    if next.indices != exposed.indices {
+        return false;
+    }
+    *exposed = next;
+    true
 }
 
 /// Bring the exposed list up to date. Active: request one restart when the
@@ -193,6 +217,11 @@ unsafe fn publish_list<P: PluginExport>(data: &ClapPluginData<P>, main: &MainThr
             // instance), the same ownership `activate` relies on.
             data.audio.enter().catalog = Arc::clone(&next.catalog);
         }
+        #[cfg(feature = "clap-draft")]
+        data.gain_reduction_param.store(
+            crate::draft_ext::find_gain_reduction_param(&next.catalog, params),
+            Ordering::Release,
+        );
         *exposed = next;
     }
     // SAFETY: main thread, live instance.

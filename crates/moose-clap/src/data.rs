@@ -225,6 +225,11 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     /// Latest host-reported undo context (`clap.undo_context/4`).
     #[cfg(feature = "clap-draft")]
     pub(crate) undo_context: Mutex<crate::draft_ext::UndoContextState>,
+    /// Cached `ParamFunction::GainReduction` parameter target for
+    /// `clap.gain-adjustment-metering/0` (audio-thread lock-free lookup).
+    /// `0` = none; otherwise `(u64::from(id) + 1) | (negate_bit << 63)`.
+    #[cfg(feature = "clap-draft")]
+    pub(crate) gain_reduction_param: AtomicU64,
     /// A `HostNotice::AUDIO_PORTS` waits for the plugin to be inactive,
     /// where the host may rescan the port list.
     pub(crate) ports_rescan: AtomicBool,
@@ -494,7 +499,7 @@ pub(crate) unsafe fn input_overlaps_outputs(
     len: usize,
     process: &clap_process,
 ) -> bool {
-    if input.is_null() || len == 0 {
+    if input.is_null() || len == 0 || process.audio_outputs.is_null() {
         return false;
     }
     let start = input as usize;

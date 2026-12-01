@@ -108,6 +108,33 @@ impl<'a> ProcessContext<'a> {
         self
     }
 
+    /// The host RT thread-pool executor installed for this block, if any.
+    #[must_use]
+    pub fn thread_pool(&self) -> Option<ThreadPoolExec<'a>> {
+        self.thread_pool
+    }
+
+    /// Reborrow this context for a nested call (a sub-processor, a chunked
+    /// split) without moving it. Every field carries over, including the
+    /// host thread pool, task spawner, process mode, bus routing and the
+    /// latency-change request; only `output_events` is reborrowed.
+    #[must_use]
+    pub fn reborrow(&mut self) -> ProcessContext<'_> {
+        ProcessContext {
+            transport: self.transport,
+            process_mode: self.process_mode,
+            sample_rate: self.sample_rate,
+            block_size: self.block_size,
+            output_events: &mut *self.output_events,
+            bus_routing: self.bus_routing,
+            params_fn: self.params_fn,
+            meters_fn: self.meters_fn,
+            latency_change_request: self.latency_change_request,
+            thread_pool: self.thread_pool,
+            tasks: self.tasks,
+        }
+    }
+
     /// Execute `0..num_tasks` across the host's RT thread pool when available
     /// (CLAP `clap.thread-pool`), falling back to sequential execution on the
     /// calling audio thread when no pool is present or the host declines.
@@ -241,5 +268,34 @@ mod tests {
             sum3.fetch_add(i + 1, Ordering::Relaxed);
         });
         assert_eq!(sum3.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn reborrow_preserves_thread_pool_and_fields() {
+        let transport = TransportInfo::default();
+        let mut out = EventList::with_capacity(4);
+        let pool_calls = AtomicU32::new(0);
+        let pool = |n: u32, f: &(dyn Fn(u32) + Sync)| -> bool {
+            pool_calls.fetch_add(1, Ordering::Relaxed);
+            (0..n).for_each(f);
+            true
+        };
+        let latency = || {};
+        let params = |id: u32| f64::from(id) * 2.0;
+        let mut ctx = ProcessContext::new(&transport, 44_100.0, 32, &mut out)
+            .with_thread_pool(&pool)
+            .with_process_mode(ProcessMode::Offline)
+            .with_deferred_latency_changes(&latency)
+            .with_params(&params);
+        let inner = ctx.reborrow();
+        assert!(inner.thread_pool().is_some());
+        assert_eq!(inner.process_mode, ProcessMode::Offline);
+        assert!(inner.defers_latency_changes());
+        assert_eq!(inner.param(3), Some(6.0));
+        assert_eq!(inner.sample_rate, 44_100.0);
+        inner.parallel_for(3, |_| {});
+        assert_eq!(pool_calls.load(Ordering::Relaxed), 1);
+        // The outer context is usable again once the reborrow ends.
+        assert!(ctx.thread_pool().is_some());
     }
 }

@@ -8,8 +8,8 @@
 //! [`set_parent`] (ours, not `clap_plugin_gui.set_parent`) → `show`.
 
 use super::{
-    CStr, GuiMode, PluginExport, c_char, c_void, clap_host, clap_plugin, data_from_plugin, ptr,
-    run_extern_callback_with,
+    CStr, GuiMode, PluginExport, c_char, c_void, clap_host, clap_plugin, ptr,
+    run_latched_main_callback, try_data_from_plugin,
 };
 use crate::gui::editor_context;
 use clap_sys::ext::posix_fd_support::{
@@ -114,6 +114,10 @@ pub(super) fn extension<P: PluginExport>(id: &CStr) -> Option<*const c_void> {
 
 /// Forward an unhandled Wayland XKB key event to the host when it exposes
 /// `clap.gui-xkb-key-forwarding/1`. [main-thread]
+///
+/// # Safety
+/// `host` must be null or a live `clap_host` valid for the duration of this
+/// `[main-thread]` call.
 pub(super) unsafe fn forward_xkb_key(
     host: *const clap_host,
     keycode: u32,
@@ -121,6 +125,9 @@ pub(super) unsafe fn forward_xkb_key(
     modifiers: u32,
     pressed: bool,
 ) -> bool {
+    // SAFETY: `host` is null-checked inside `host_ext`; when non-null, the
+    // caller guarantees it is a live `clap_host` on the main thread, and
+    // `event` is a local struct alive for the synchronous `on_key` call.
     unsafe {
         let Some(on_key) =
             host_ext::<HostXkbKeyForwarding>(host, EXT_XKB_KEY_FORWARDING).and_then(|e| e.on_key)
@@ -144,6 +151,9 @@ pub(super) unsafe fn forward_xkb_key(
 
 /// Update `CLAP_POSIX_FD_WRITE` interest via `modify_fd` when the editor's
 /// buffered Wayland output state (`Editor::wants_write`) changes. [main-thread]
+///
+/// # Safety
+/// `host` must be null or a live `clap_host` on the host main thread.
 unsafe fn sync_write_interest(host: *const clap_host, session: &mut Session, wants_write: bool) {
     let Some(fd) = session.fd else {
         return;
@@ -156,6 +166,8 @@ unsafe fn sync_write_interest(host: *const clap_host, session: &mut Session, wan
     } else {
         CLAP_POSIX_FD_READ | CLAP_POSIX_FD_ERROR
     };
+    // SAFETY: `host` is null-checked inside `host_ext`; when non-null, `modify_fd`
+    // is a `[main-thread]` host callback and `fd` is currently registered.
     unsafe {
         if let Some(modify) =
             host_ext::<clap_host_posix_fd_support>(host, CLAP_EXT_POSIX_FD_SUPPORT)
@@ -168,7 +180,13 @@ unsafe fn sync_write_interest(host: *const clap_host, session: &mut Session, wan
 }
 
 /// The host extension `id` as `T`, if the host has it.
+///
+/// # Safety
+/// `host` must be null or a live `clap_host`; when non-null, the host's
+/// `get_extension(host, id)` must return null or a valid static `T` pointer.
 unsafe fn host_ext<T>(host: *const clap_host, id: &CStr) -> Option<&'static T> {
+    // SAFETY: `host.as_ref()` null-checks `host`; `get_extension` is `[thread-safe]`
+    // and returns null or a pointer to a host-owned `T` that outlives the plugin.
     unsafe {
         let get = host.as_ref()?.get_extension?;
         get(host, id.as_ptr()).cast::<T>().as_ref()
@@ -176,7 +194,11 @@ unsafe fn host_ext<T>(host: *const clap_host, id: &CStr) -> Option<&'static T> {
 }
 
 /// Whether the host can open a connection and pump the editor.
+///
+/// # Safety
+/// `host` must be null or a live `clap_host`.
 pub(super) unsafe fn host_supports(host: *const clap_host) -> bool {
+    // SAFETY: `host_ext` null-checks `host` and queries read-only host extension tables.
     unsafe {
         host_ext::<HostNestedCompositor>(host, EXT_NESTED_COMPOSITOR)
             .is_some_and(|ext| ext.open_connection.is_some())
@@ -188,7 +210,13 @@ pub(super) unsafe fn host_supports(host: *const clap_host) -> bool {
 }
 
 /// Unregisters what `session` registered. Call before closing the editor.
+///
+/// # Safety
+/// `host` must be null or a live `clap_host` on the host main thread.
 pub(super) unsafe fn unregister(host: *const clap_host, session: &mut Session) {
+    // SAFETY: `host` is null-checked inside `host_ext`; when non-null, `unregister_fd`
+    // and `unregister_timer` are `[main-thread]` callbacks called with handles previously
+    // registered in `session`.
     unsafe {
         if let Some(fd) = session.fd.take()
             && let Some(unregister) =
@@ -213,29 +241,41 @@ unsafe extern "C" fn set_parent<P: PluginExport>(
     plugin: *const clap_plugin,
     token: *const c_char,
 ) -> bool {
-    if plugin.is_null() || token.is_null() {
+    if token.is_null() {
         return false;
     }
-    run_extern_callback_with::<P, bool>("CLAP", "nested set_parent", false, || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "wayland_nested_set_parent", false, || {
         let host = data.host.as_ptr();
-        let mut gui = data.gui.enter();
-        if !gui.gui_created || gui.mode != GuiMode::WaylandNested || !host_supports(host) {
+        let Some(mut gui) = data.gui.try_enter() else {
+            return false;
+        };
+        // SAFETY: `host` is live for the instance's lifetime.
+        let supported = unsafe { host_supports(host) };
+        if !gui.gui_created || gui.mode != GuiMode::WaylandNested || !supported {
             return false;
         }
         // A second token moves the editor: the old window goes first.
-        unregister(host, &mut gui.nested);
-        let context = editor_context::<P>(plugin);
+        // SAFETY: `host` is live on the host main thread.
+        unsafe { unregister(host, &mut gui.nested) };
+        // SAFETY: `plugin` is our live instance.
+        let context = unsafe { editor_context::<P>(plugin) };
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
         editor.close();
-        let Some(open) = host_ext::<HostNestedCompositor>(host, EXT_NESTED_COMPOSITOR)
-            .and_then(|ext| ext.open_connection)
-        else {
+        // SAFETY: `host` is live on the host main thread.
+        let Some(open) = (unsafe {
+            host_ext::<HostNestedCompositor>(host, EXT_NESTED_COMPOSITOR)
+                .and_then(|ext| ext.open_connection)
+        }) else {
             return false;
         };
-        let socket = open(host);
+        // SAFETY: `host` is live and `open_connection` returns a new owned fd or `< 0`.
+        let socket = unsafe { open(host) };
         if socket < 0 {
             return false;
         }
@@ -252,24 +292,30 @@ unsafe extern "C" fn set_parent<P: PluginExport>(
         } else {
             CLAP_POSIX_FD_READ | CLAP_POSIX_FD_ERROR
         };
-        if let Some(fd_ext) =
-            host_ext::<clap_host_posix_fd_support>(host, CLAP_EXT_POSIX_FD_SUPPORT)
-            && let Some(register) = fd_ext.register_fd
-            && register(host, fd, initial_flags)
-        {
-            session.fd = Some(fd);
-            session.write_registered = wants_write;
+        // SAFETY: `host` is live on the main thread.
+        let fd_ext =
+            unsafe { host_ext::<clap_host_posix_fd_support>(host, CLAP_EXT_POSIX_FD_SUPPORT) };
+        if let Some(register) = fd_ext.and_then(|ext| ext.register_fd) {
+            // SAFETY: `host` is live on the main thread; `fd` belongs to the open editor.
+            if unsafe { register(host, fd, initial_flags) } {
+                session.fd = Some(fd);
+                session.write_registered = wants_write;
+            }
         }
         let mut id: clap_id = 0;
-        if let Some(timer_ext) = host_ext::<clap_host_timer_support>(host, CLAP_EXT_TIMER_SUPPORT)
-            && let Some(register) = timer_ext.register_timer
-            && register(host, TICK_MS, &raw mut id)
-        {
-            session.timer = Some(id);
+        // SAFETY: `host` is live on the main thread.
+        let timer_ext =
+            unsafe { host_ext::<clap_host_timer_support>(host, CLAP_EXT_TIMER_SUPPORT) };
+        if let Some(register) = timer_ext.and_then(|ext| ext.register_timer) {
+            // SAFETY: `host` is live on the main thread; `id` is a local writable out slot.
+            if unsafe { register(host, TICK_MS, &raw mut id) } {
+                session.timer = Some(id);
+            }
         }
         if session.fd.is_none() || session.timer.is_none() {
             // Nothing would pump the editor: refuse instead of showing a dead surface.
-            unregister(host, &mut session);
+            // SAFETY: `host` is live on the main thread.
+            unsafe { unregister(host, &mut session) };
             editor.close();
             return false;
         }
@@ -283,14 +329,21 @@ unsafe extern "C" fn xdg_foreign_set_transient<P: PluginExport>(
     plugin: *const clap_plugin,
     handle: *const c_char,
 ) -> bool {
-    if plugin.is_null() || handle.is_null() {
+    if handle.is_null() {
         return false;
     }
-    run_extern_callback_with::<P, bool>("CLAP", "xdg_foreign.set_transient", false, || unsafe {
-        let Ok(handle) = CStr::from_ptr(handle).to_str() else {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "xdg_foreign_set_transient", false, || {
+        // SAFETY: `handle` is non-null (checked on entry) and NUL-terminated per CLAP.
+        let Ok(handle) = unsafe { CStr::from_ptr(handle) }.to_str() else {
             return false;
         };
-        let mut gui = data_from_plugin::<P>(plugin).gui.enter();
+        let Some(mut gui) = data.gui.try_enter() else {
+            return false;
+        };
         gui.editor
             .as_mut()
             .is_some_and(|editor| editor.set_wayland_transient(handle))
@@ -302,14 +355,21 @@ unsafe extern "C" fn xdg_activation_activate<P: PluginExport>(
     plugin: *const clap_plugin,
     token: *const c_char,
 ) -> bool {
-    if plugin.is_null() || token.is_null() {
+    if token.is_null() {
         return false;
     }
-    run_extern_callback_with::<P, bool>("CLAP", "xdg_activation.activate", false, || unsafe {
-        let Ok(token) = CStr::from_ptr(token).to_str() else {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "xdg_activation_activate", false, || {
+        // SAFETY: `token` is non-null (checked on entry) and NUL-terminated per CLAP.
+        let Ok(token) = unsafe { CStr::from_ptr(token) }.to_str() else {
             return false;
         };
-        let mut gui = data_from_plugin::<P>(plugin).gui.enter();
+        let Some(mut gui) = data.gui.try_enter() else {
+            return false;
+        };
         gui.editor
             .as_mut()
             .is_some_and(|editor| editor.set_wayland_activation_token(token))
@@ -318,11 +378,11 @@ unsafe extern "C" fn xdg_activation_activate<P: PluginExport>(
 
 /// `clap_plugin_posix_fd_support.on_fd`. [main-thread]
 unsafe extern "C" fn on_fd<P: PluginExport>(plugin: *const clap_plugin, fd: i32, _: u32) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return;
-    }
-    run_extern_callback_with::<P, ()>("CLAP", "on_fd", (), || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    };
+    run_latched_main_callback::<P, ()>(data, "posix_fd_on_fd", (), || {
         // Busy means another GUI call is on the stack; the timer catches up.
         let Some(mut gui) = data.gui.try_enter() else {
             return;
@@ -334,18 +394,19 @@ unsafe extern "C" fn on_fd<P: PluginExport>(plugin: *const clap_plugin, fd: i32,
             } else {
                 false
             };
-            sync_write_interest(data.host.as_ptr(), &mut gui.nested, wants_write);
+            // SAFETY: `data.host` is live on the host main thread.
+            unsafe { sync_write_interest(data.host.as_ptr(), &mut gui.nested, wants_write) };
         }
     });
 }
 
 /// `clap_plugin_timer_support.on_timer`. [main-thread]
 unsafe extern "C" fn on_timer<P: PluginExport>(plugin: *const clap_plugin, id: clap_id) {
-    if plugin.is_null() {
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return;
-    }
-    run_extern_callback_with::<P, ()>("CLAP", "on_timer", (), || unsafe {
-        let data = data_from_plugin::<P>(plugin);
+    };
+    run_latched_main_callback::<P, ()>(data, "timer_on_timer", (), || {
         let Some(mut gui) = data.gui.try_enter() else {
             return;
         };
@@ -356,7 +417,8 @@ unsafe extern "C" fn on_timer<P: PluginExport>(plugin: *const clap_plugin, id: c
             } else {
                 false
             };
-            sync_write_interest(data.host.as_ptr(), &mut gui.nested, wants_write);
+            // SAFETY: `data.host` is live on the host main thread.
+            unsafe { sync_write_interest(data.host.as_ptr(), &mut gui.nested, wants_write) };
         }
     });
 }
@@ -399,10 +461,12 @@ mod tests {
     }
     unsafe extern "C" fn open_connection(host: *const clap_host) -> i32 {
         let (ours, theirs) = UnixStream::pair().unwrap();
+        // SAFETY: `host` points to the test's `Host`, alive past the plugin.
         unsafe { state(host) }.peers.lock().unwrap().push(theirs);
         ours.into_raw_fd()
     }
     unsafe extern "C" fn register_fd(host: *const clap_host, fd: i32, _: u32) -> bool {
+        // SAFETY: `host` points to the test's `Host`, alive past the plugin.
         unsafe { state(host) }
             .log
             .lock()
@@ -412,6 +476,7 @@ mod tests {
         true
     }
     unsafe extern "C" fn modify_fd(host: *const clap_host, fd: i32, flags: u32) -> bool {
+        // SAFETY: `host` points to the test's `Host`, alive past the plugin.
         unsafe { state(host) }
             .log
             .lock()
@@ -421,7 +486,9 @@ mod tests {
         true
     }
     unsafe extern "C" fn on_xkb_key(host: *const clap_host, ev: *const ClapXkbKeyEvent) {
+        // SAFETY: `forward_xkb_key` passes a stack-allocated `ClapXkbKeyEvent`.
         let ev = unsafe { &*ev };
+        // SAFETY: `host` points to the test's `Host`, alive past the plugin.
         unsafe { state(host) }
             .log
             .lock()
@@ -430,6 +497,7 @@ mod tests {
             .push((ev.keycode, ev.keysym, ev.modifiers, ev.state));
     }
     unsafe extern "C" fn unregister_fd(host: *const clap_host, fd: i32) -> bool {
+        // SAFETY: `host` points to the test's `Host`, alive past the plugin.
         unsafe { state(host) }
             .log
             .lock()
@@ -440,6 +508,7 @@ mod tests {
     }
     unsafe extern "C" fn register_timer(host: *const clap_host, ms: u32, id: *mut clap_id) -> bool {
         assert_eq!(ms, TICK_MS);
+        // SAFETY: `set_parent` passes a local writable `id` slot and our live `Host`.
         unsafe {
             *id = TIMER;
             state(host).log.lock().unwrap().timers.push(TIMER);
@@ -447,6 +516,7 @@ mod tests {
         true
     }
     unsafe extern "C" fn unregister_timer(host: *const clap_host, id: clap_id) -> bool {
+        // SAFETY: `host` points to the test's `Host`, alive past the plugin.
         unsafe { state(host) }.log.lock().unwrap().stopped.push(id);
         true
     }

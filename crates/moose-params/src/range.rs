@@ -245,9 +245,19 @@ impl ParamRange {
                 if *min <= 0.0 || *max <= 0.0 || min == max {
                     return *min;
                 }
+                // `exp(ln min)` can be an ulp off `min`: return the knob ends
+                // exactly and clamp the interior so it stays monotone.
+                if n == 0.0 {
+                    return *min;
+                }
+                if n == 1.0 {
+                    return *max;
+                }
                 let min_log = min.ln();
                 let max_log = max.ln();
-                (min_log + n * (max_log - min_log)).exp()
+                (min_log + n * (max_log - min_log))
+                    .exp()
+                    .clamp(min.min(*max), min.max(*max))
             }
             Self::OffsetLog { min, max, offset } => {
                 let (lo, hi) = (min + offset, max + offset);

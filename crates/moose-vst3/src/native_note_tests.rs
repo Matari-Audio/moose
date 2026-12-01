@@ -60,7 +60,8 @@ fn signed_note_lengths_survive_input_and_output_callbacks() {
         Vst3Instance::<Probe>::create(crate::lifecycle::vst3_test_host()).expect("create");
     for note_id in [-1, 73] {
         for length in [0, 512, -1, i32::MIN] {
-            instance.begin_input_events_impl(64);
+            let mut audio = instance.audio.enter();
+            Vst3Instance::<Probe>::begin_input_events_impl(&mut audio, 64);
             let event = Vst3NativeEvent {
                 kind: VST3_EVENT_NOTE_ON,
                 sample_offset: 3,
@@ -74,19 +75,16 @@ fn signed_note_lengths_survive_input_and_output_callbacks() {
                 ..Vst3NativeEvent::default()
             };
             assert_eq!(
-                instance.push_input_event_impl(&event, None),
+                Vst3Instance::<Probe>::push_input_event_impl(&mut audio, &event, None),
                 VST3_EVENT_EMITTED,
                 "input note_id={note_id}, length={length}"
             );
-            {
-                let mut audio = instance.audio.enter();
-                let events = audio.event_list.clone();
-                audio.output_events = events;
-            }
-            instance.begin_output_events_impl();
+            let events = audio.event_list.clone();
+            audio.output_events = events;
+            instance.begin_output_events_impl(&mut audio);
             let mut output = Vst3NativeEvent::default();
             assert_eq!(
-                instance.next_output_event_impl(&mut output),
+                Vst3Instance::<Probe>::next_output_event_impl(&mut audio, &mut output),
                 VST3_EVENT_EMITTED,
                 "output note_id={note_id}, length={length}"
             );
@@ -163,7 +161,6 @@ fn process_block_populates_bus_routing_for_inputs_and_outputs() {
     let in_buses = [2_u32, 1];
     let out_buses = [2_u32, 1];
 
-    inst.begin_input_events_impl(16);
     let mut args = ProcessArgs {
         inputs: &in_ptrs,
         outputs: &mut out_ptrs,
@@ -175,9 +172,14 @@ fn process_block_populates_bus_routing_for_inputs_and_outputs() {
         transport: None,
         process_mode: 0,
     };
-    // SAFETY: Every channel pointer in `args` points at a local `f32` buffer of `num_frames`
-    // samples that outlives the call.
-    assert!(unsafe { inst.process_block::<f32>(&mut args) });
+    assert!(
+        inst.audio_block_impl(16, |b| {
+            // SAFETY: Every channel pointer in `args` points at a local `f32` buffer of
+            // `num_frames` samples that outlives the call.
+            unsafe { b.inst.process_block::<f32>(b.audio, &mut args) }
+        })
+        .expect("audio state is free")
+    );
 
     let routing = SEEN_ROUTING
         .lock()
@@ -388,8 +390,10 @@ fn output_param_count_and_getter_filter_invalid_and_unknown_param_changes() {
         ));
     }
 
-    assert_eq!(inst.output_param_count_impl(), 1);
-    let (id, offset, value) = inst.output_param_impl(0).expect("valid output param");
+    let audio = inst.audio.enter();
+    let params: Vec<_> = inst.output_params_impl(&audio).collect();
+    assert_eq!(params.len(), 1);
+    let (id, offset, value) = params[0];
     let expected_norm = inst
         .param_infos
         .iter()
@@ -609,21 +613,22 @@ fn process_panic_clears_output_and_input_event_lists() {
         transport: None,
     };
 
+    let mut audio = instance.audio.enter();
     // SAFETY: Every channel pointer in `args` points at a local `f32` buffer of `num_frames`
     // samples that outlives the call.
-    let ok = unsafe { instance.process_block::<f32>(&mut args) };
+    let ok = unsafe { instance.process_block::<f32>(&mut audio, &mut args) };
     assert!(!ok, "panicking process must report failure");
     assert!(out_l.iter().all(|&s| s == 0.0));
     assert!(out_r.iter().all(|&s| s == 0.0));
 
-    instance.begin_output_events_impl();
+    instance.begin_output_events_impl(&mut audio);
     let mut out_ev = Vst3NativeEvent::default();
     assert_eq!(
-        instance.next_output_event_impl(&mut out_ev),
+        Vst3Instance::<PanicAfterEmitPlugin>::next_output_event_impl(&mut audio, &mut out_ev),
         VST3_EVENT_END,
         "events emitted before panic must not leak to the host"
     );
-    assert!(instance.audio.enter().event_list.is_empty());
+    assert!(audio.event_list.is_empty());
 }
 
 struct PanicStateChangedEditor;

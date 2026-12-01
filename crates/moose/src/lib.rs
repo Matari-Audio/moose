@@ -11,6 +11,8 @@ pub use moose_derive::{HeapInit, ParamEnum, Params, State};
 // `morf` feature (`moose::morf`) or implement `moose_core::Editor` directly.
 pub use moose_params as params;
 pub use moose_plugin::{Lifecycle, Plugin, ProcessorSlot};
+/// Unified runtime-dispatched SIMD primitives and block-rate audio ops.
+pub use moose_simd as simd;
 
 #[cfg(feature = "clap")]
 pub use moose_clap as clap_wrapper;
@@ -49,6 +51,29 @@ pub mod __reexport {
     #[must_use]
     pub fn shell_sidecar_path(crate_name: &str) -> Option<std::path::PathBuf> {
         moose_core::shell_sidecar::sidecar_path(crate_name)
+    }
+
+    /// Save headless screenshot RGBA pixels as a PNG. Routed through `moose`
+    /// so `moose::plugin!` does not require downstream plugin crates to
+    /// declare a `screenshot` feature; `cargo moose screenshot` enables
+    /// `moose/screenshot` on its build invocation.
+    #[cfg(feature = "screenshot")]
+    pub fn save_screenshot_png(path: &std::path::Path, pixels: &[u8], w: u32, h: u32) {
+        moose_core::screenshot::save_png(path, pixels, w, h);
+    }
+
+    /// Fallback when `moose/screenshot` is not enabled on this build.
+    ///
+    /// # Panics
+    ///
+    /// Always panics with instructions to enable `moose/screenshot` (caught
+    /// by `__moose_screenshot`'s panic firewall and returned as exit code 2).
+    #[cfg(not(feature = "screenshot"))]
+    pub fn save_screenshot_png(_path: &std::path::Path, _pixels: &[u8], _w: u32, _h: u32) {
+        panic!(
+            "moose screenshot PNG encoding requires the `moose/screenshot` feature \
+             (enable `--features moose/screenshot` or invoke via `cargo moose screenshot`)"
+        );
     }
 }
 

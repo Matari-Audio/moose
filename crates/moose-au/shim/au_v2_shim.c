@@ -14,6 +14,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include <os/lock.h>
+#include <os/workgroup.h>
 #include <Block.h>
 #endif
 #include <string.h>
@@ -24,6 +25,19 @@
 #include <math.h>
 
 #include "au_shim_types.h"
+
+// kAudioUnitProperty_RenderContextObserver hands the host a block, so it
+// exists only where blocks do (Apple clang). The Linux fake keeps the
+// workgroup bookkeeping and tests it directly.
+#if defined(__BLOCKS__) && !defined(MOOSE_AU_FAKE_AUDIOTOOLBOX)
+#define AU_HAS_RENDER_CONTEXT_OBSERVER 1
+#define AU_WORKGROUP_RETAIN(wg) ((wg) ? (void)os_retain((os_workgroup_t)(wg)) : (void)0)
+#define AU_WORKGROUP_RELEASE(wg) ((wg) ? (void)os_release((os_workgroup_t)(wg)) : (void)0)
+#else
+#define AU_HAS_RENDER_CONTEXT_OBSERVER 0
+#define AU_WORKGROUP_RETAIN(wg) ((void)(wg))
+#define AU_WORKGROUP_RELEASE(wg) ((void)(wg))
+#endif
 
 // Capacity of the per-instance host-automation event queue drained
 // each render block. One block's worth of automation - generous even
@@ -89,9 +103,23 @@ typedef struct {
     AUPreset *factoryPresets;
     uint32_t factoryPresetCount;
 
-    // Internal output buffers
+    // Internal output buffers. Render bounds every access by what
+    // Initialize actually allocated (frames x channels), never by the
+    // live maxFramesPerSlice / stream formats.
     float *outputBuffers[32];
-    UInt32 outputBufferSize; // in frames
+    UInt32 outputBufferSize;     // allocated frames per buffer
+    UInt32 outputBufferChannels; // allocated buffers in [0, n)
+
+    // kAudioUnitProperty_LastRenderError: last failing render status,
+    // cleared on read (AUBase parity). Written on the render thread.
+    OSStatus lastRenderError;
+    // kAudioUnitProperty_BypassEffect when the plugin has no IS_BYPASS
+    // param: the shim passes input through itself.
+    UInt32 shimBypass;
+    // kAudioUnitProperty_AudioChannelLayout tag per scope (0 = default
+    // for the current channel count).
+    UInt32 inputLayoutTag;
+    UInt32 outputLayoutTag;
 
     // Input callback (for effects)
     AURenderCallback inputCallback;
@@ -117,16 +145,32 @@ typedef struct {
     uint32_t midiCount;
     uint32_t midiOverflow;
 
-    // Off-render-thread MIDI SPSC/MPSC ring (CoreMIDI / UI virtual keyboard
-    // calls arriving off the audio thread). Producers serialize on
-    // `midiOffThreadLock` (never touched by the audio thread) and publish
-    // via release store to `midiAsyncWrite`; `au_v2_render` drains wait-free.
+    // Lock-free bounded MPSC ring for MIDI that does not arrive on the
+    // known render thread: CoreMIDI / UI threads, and the audio thread
+    // itself before the first render (audioThreadId == 0). No producer
+    // ever takes a lock, so audio-thread MIDI can never block. Producers
+    // reserve a contiguous range with a CAS on `midiAsyncWrite` (bounded
+    // by the consumer's `midiAsyncRead`), fill it, then publish each slot
+    // by storing `pos + 1` into `midiAsyncSeq`. The render thread is the
+    // only consumer: it pops published slots in order, wait-free.
 #define AU_MIDI_ASYNC_CAP 256u
 #define AU_MIDI_ASYNC_MASK (AU_MIDI_ASYNC_CAP - 1u)
-    os_unfair_lock midiOffThreadLock;
     AuNativeEvent midiAsyncRing[AU_MIDI_ASYNC_CAP];
-    uint32_t midiAsyncRead;
-    uint32_t midiAsyncWrite;
+    uint32_t midiAsyncSeq[AU_MIDI_ASYNC_CAP];
+    // The consumer index, the producer index and the reset flag each own a
+    // cache line: the render thread polls the first, CoreMIDI / UI threads
+    // CAS the second, and the third is hit from a control thread.
+    _Alignas(64) uint32_t midiAsyncRead;
+    _Alignas(64) uint32_t midiAsyncWrite;
+    // Set by an off-render-thread AudioUnitReset. The audio thread is the
+    // only one that clears the staging buffers / counters / ring, at its
+    // next entry (render, ScheduleParameters, MIDI), so reset never races
+    // the single consumer. `resetWatermark` is `midiAsyncWrite` at reset
+    // time: ring entries reserved after it arrived after the reset and
+    // survive the drain.
+    _Alignas(64) uint32_t resetPending;
+    uint32_t resetWatermark;
+    char resetPad[64 - 2 * sizeof(uint32_t)];
 
     // Host parameter-automation events (immediate and ramped), drained each
     // render block into `process_native_v13`. Touched only on the audio
@@ -155,7 +199,11 @@ typedef struct {
     AUMIDIEventListBlock midiOutputEventListBlock;
     SInt32 hostMIDIProtocol;
 
-    // Heap-allocated scratch for SysEx output packet lists. Sized
+    // Heap-allocated scratch for SysEx output packet lists, allocated only
+    // once the host installs a MIDI output receiver (an effect without one
+    // never pays the 260 KiB). Published with release ordering: render
+    // reads `sysexPacketBuf` with acquire, and `sysexFrameScratch` is stored
+    // first. Sized
     // to hold one MIDIPacketList of up to 256 SysEx events whose
     // total framed payload tops out at moose_core::SYSEX_POOL_PREALLOC
     // (128 KiB) + 2 framing bytes per event. Per-packet overhead is
@@ -197,6 +245,32 @@ typedef struct {
         void *userData;
     } listeners[32];
     uint32_t listenerCount;
+    // Recursion depth of notify_listeners under `listenerDispatch`. A host
+    // listener that re-notifies (directly or through a cycle) is cut at
+    // AU_NOTIFY_MAX_DEPTH; deeper notifications are coalesced here and
+    // replayed once when the outermost dispatch returns.
+    uint32_t notifyDepth;
+    uint32_t notifyPendingCount;
+    struct {
+        AudioUnitPropertyID prop;
+        AudioUnitScope scope;
+        AudioUnitElement elem;
+    } notifyPending[8];
+
+    // Shape of the last parameter list announced to the host (count and
+    // FNV-1a over the IDs in order). A presentation change that keeps it
+    // is a metadata edit and skips the ParameterList notification.
+    uint32_t paramListCount;
+    uint32_t paramListHash;
+
+    // kAudioUnitProperty_RenderContextObserver: the host's render
+    // workgroup (os_workgroup_t, retained) and a counter bumped on every
+    // change so RT worker pools can rejoin CoreAudio's workgroup.
+    void *renderWorkgroup;
+    uint32_t renderWorkgroupEpoch;
+#if AU_HAS_RENDER_CONTEXT_OBSERVER
+    AURenderContextObserver renderContextObserver;
+#endif
 
     // Render-notify callbacks (kAudioUnitAddRenderNotify). Invoked with
     // kAudioUnitRenderAction_PreRender before processing and _PostRender
@@ -301,16 +375,37 @@ static void release_instance(MooseAUv2 *inst) {
         free(inst->factoryPresets);
         inst->factoryPresets = NULL;
     }
+#if AU_HAS_RENDER_CONTEXT_OBSERVER
+    if (inst->renderContextObserver) {
+        Block_release(inst->renderContextObserver);
+        inst->renderContextObserver = NULL;
+    }
+#endif
+    AU_WORKGROUP_RELEASE(inst->renderWorkgroup);
+    inst->renderWorkgroup = NULL;
     pthread_mutex_destroy(&inst->listenerDispatch);
     free(inst);
+}
+
+/* The host's render context changed (render thread or the host's control
+ * thread). Keep a retain on the new workgroup and bump the epoch so RT
+ * worker threads notice and rejoin CoreAudio's workgroup. */
+static void au_v2_render_context_changed(MooseAUv2 *inst, void *workgroup) {
+    AU_WORKGROUP_RETAIN(workgroup);
+    void *old = __atomic_exchange_n(&inst->renderWorkgroup, workgroup, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&inst->renderWorkgroupEpoch, 1u, __ATOMIC_RELEASE);
+    AU_WORKGROUP_RELEASE(old);
 }
 
 static void au_v2_sink_release(void *ud) {
     release_instance((MooseAUv2 *)ud);
 }
 
-static bool notify_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
-                             AudioUnitScope scope, AudioUnitElement elem) {
+// Deepest notify_listeners recursion dispatched directly; see `notifyDepth`.
+#define AU_NOTIFY_MAX_DEPTH 8u
+
+static void dispatch_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
+                               AudioUnitScope scope, AudioUnitElement elem) {
     struct {
         uint64_t id;
         AudioUnitPropertyListenerProc proc;
@@ -318,7 +413,6 @@ static bool notify_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
     } local[32];
     uint32_t count = 0;
 
-    retain_instance(inst);
     os_unfair_lock_lock(&inst->listenerLock);
     for (uint32_t i = 0; i < inst->listenerCount && count < 32; i++) {
         if (inst->listeners[i].prop == prop) {
@@ -333,8 +427,7 @@ static bool notify_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
     for (uint32_t i = 0; i < count; i++) {
         // Re-check under `listenerLock` before invoking so a listener removed
         // by an earlier callback (or concurrently) is never called after its
-        // removal returned.
-        pthread_mutex_lock(&inst->listenerDispatch);
+        // removal returned. The caller holds `listenerDispatch`.
         bool still_registered = false;
         os_unfair_lock_lock(&inst->listenerLock);
         for (uint32_t j = 0; j < inst->listenerCount; j++) {
@@ -347,8 +440,55 @@ static bool notify_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
         if (still_registered && !au_v2_is_closing(inst)) {
             local[i].proc(local[i].userData, inst->componentInstance, prop, scope, elem);
         }
-        pthread_mutex_unlock(&inst->listenerDispatch);
     }
+}
+
+/* Queue a notification too deep to dispatch now (caller holds
+ * `listenerDispatch`). Duplicates coalesce. */
+static void defer_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
+                            AudioUnitScope scope, AudioUnitElement elem) {
+    for (uint32_t i = 0; i < inst->notifyPendingCount; i++) {
+        if (inst->notifyPending[i].prop == prop && inst->notifyPending[i].scope == scope &&
+            inst->notifyPending[i].elem == elem)
+            return;
+    }
+    // ponytail: 8 distinct deferred properties, more are dropped; a host
+    // that cycles through more than 8 properties is already broken.
+    if (inst->notifyPendingCount == 8) return;
+    inst->notifyPending[inst->notifyPendingCount].prop = prop;
+    inst->notifyPending[inst->notifyPendingCount].scope = scope;
+    inst->notifyPending[inst->notifyPendingCount].elem = elem;
+    inst->notifyPendingCount++;
+}
+
+static bool notify_listeners(MooseAUv2 *inst, AudioUnitPropertyID prop,
+                             AudioUnitScope scope, AudioUnitElement elem) {
+    retain_instance(inst);
+    // Serialize dispatch with removal; the mutex is recursive, so a listener
+    // may notify or remove re-entrantly.
+    pthread_mutex_lock(&inst->listenerDispatch);
+    if (inst->notifyDepth >= AU_NOTIFY_MAX_DEPTH) {
+        defer_listeners(inst, prop, scope, elem);
+    } else {
+        inst->notifyDepth++;
+        dispatch_listeners(inst, prop, scope, elem);
+        inst->notifyDepth--;
+        // Outermost dispatch: replay what was deferred, one round only, so a
+        // listener cycle ends instead of recursing until the stack is gone.
+        if (inst->notifyDepth == 0 && inst->notifyPendingCount > 0) {
+            uint32_t n = inst->notifyPendingCount;
+            __typeof__(inst->notifyPending) replay;
+            memcpy(replay, inst->notifyPending, sizeof(replay));
+            inst->notifyPendingCount = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                inst->notifyDepth++;
+                dispatch_listeners(inst, replay[i].prop, replay[i].scope, replay[i].elem);
+                inst->notifyDepth--;
+            }
+            inst->notifyPendingCount = 0;
+        }
+    }
+    pthread_mutex_unlock(&inst->listenerDispatch);
     bool open = !au_v2_is_closing(inst);
     release_instance(inst);
     return open;
@@ -443,10 +583,50 @@ static void au_v2_sink_audio_ports_changed(void *ud) {
     notify_property_change_scoped(inst, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output);
 }
 
+/* Count and FNV-1a-32 hash of the live parameter ID list, in order. */
+static void param_list_shape(MooseAUv2 *inst, uint32_t *outCount, uint32_t *outHash) {
+    *outCount = 0;
+    *outHash = 2166136261u;
+    if (!g_callbacks || !inst->rustCtx || !g_callbacks->param_ids) return;
+    uint32_t count = g_callbacks->param_ids(inst->rustCtx, NULL, 0);
+    uint32_t *ids = count ? (uint32_t *)malloc(count * sizeof(uint32_t)) : NULL;
+    if (count && !ids) {
+        *outCount = UINT32_MAX; // unknown shape: callers treat it as changed
+        return;
+    }
+    uint32_t actual = ids ? g_callbacks->param_ids(inst->rustCtx, ids, count) : 0;
+    if (actual > count) actual = count;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < actual; i++) {
+        for (int b = 0; b < 4; b++) {
+            h ^= (ids[i] >> (8 * b)) & 0xFFu;
+            h *= 16777619u;
+        }
+    }
+    free(ids);
+    *outCount = actual;
+    *outHash = h;
+}
+
+/* A presentation change that keeps the parameter list (same IDs, same
+ * order) is a metadata edit: names, units, groups, value strings. Hosts
+ * rebuild their whole parameter UI on ParameterList, so fire it only when
+ * the list itself changed, and the per-parameter properties otherwise. */
 static void au_v2_sink_param_presentation_changed(void *ud) {
     MooseAUv2 *inst = (MooseAUv2 *)ud;
-    notify_property_change_both(inst, kAudioUnitProperty_ParameterList);
+    if (!inst || au_v2_is_closing(inst)) return;
+    uint32_t count, hash;
+    param_list_shape(inst, &count, &hash);
+    if (count == UINT32_MAX || count != inst->paramListCount || hash != inst->paramListHash) {
+        inst->paramListCount = count;
+        inst->paramListHash = hash;
+        notify_property_change_both(inst, kAudioUnitProperty_ParameterList);
+        notify_property_change_both(inst, kAudioUnitProperty_ParameterInfo);
+        return;
+    }
     notify_property_change_both(inst, kAudioUnitProperty_ParameterInfo);
+    notify_property_change_both(inst, kAudioUnitProperty_ParameterClumpName);
+    notify_property_change_both(inst, kAudioUnitProperty_ParameterValueStrings);
 }
 
 /* Whether the host should hand this plugin MIDI input. Gated on the
@@ -456,6 +636,11 @@ static void au_v2_sink_param_presentation_changed(void *ud) {
  * `MusicDeviceMIDIEvent` handler, while a plain `aufx` effect doesn't. */
 static int accepts_midi_input(void) {
     return g_descriptor && g_descriptor->accepts_midi_in;
+}
+
+/* kAudioUnitProperty_SupportsMPE: the plugin takes MIDI 2.0 input. */
+static bool au_supports_mpe(void) {
+    return accepts_midi_input() && g_descriptor->midi2_input;
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +679,6 @@ static OSStatus au_v2_open(void *self_, AudioComponentInstance instance) {
     inst->listenerLock = OS_UNFAIR_LOCK_INIT;
     inst->contextNameLock = OS_UNFAIR_LOCK_INIT;
     inst->controlThreadId = au_current_tid();
-    inst->midiOffThreadLock = OS_UNFAIR_LOCK_INIT;
     inst->renderNotifyLock = OS_UNFAIR_LOCK_INIT;
 
     if (!g_callbacks || g_callbacks->abi_version != MOOSE_AU_ABI_VERSION)
@@ -522,6 +706,7 @@ static OSStatus au_v2_open(void *self_, AudioComponentInstance instance) {
     retain_instance(inst);
     inst->rustCtx = g_callbacks->create_with_sink(&sink);
     if (!inst->rustCtx) return kAudioUnitErr_FailedInitialization;
+    param_list_shape(inst, &inst->paramListCount, &inst->paramListHash);
 
     inst->sampleRate = 44100.0;
     inst->maxFramesPerSlice = 1024;
@@ -572,6 +757,9 @@ static OSStatus au_v2_close(void *self_) {
 
 static OSStatus au_v2_initialize(void *self_) {
     MooseAUv2 *inst = (MooseAUv2 *)self_;
+    // AUBase parity: a second Initialize is a no-op. Reallocating here
+    // would free buffers a concurrent render is still using.
+    if (inst->initialized) return noErr;
 
     if (inst->midiOutputEventListBlock &&
         inst->hostMIDIProtocol != kMIDIProtocol_1_0 &&
@@ -600,11 +788,21 @@ static OSStatus au_v2_initialize(void *self_) {
     // at [base, base + scCh), and size the allocation to match.
     uint32_t base = numIn > numOut ? numIn : numOut;
     uint32_t numBuf = base + g_descriptor->sidechain_in_channels;
-    for (uint32_t c = 0; c < numBuf && c < 32; c++) {
+    if (numBuf > 32) numBuf = 32;
+    // Render reads these two to bound every buffer access.
+    inst->outputBufferSize = 0;
+    inst->outputBufferChannels = 0;
+    // calloc(0) may return NULL; keep a 1-frame minimum so a buffer is
+    // always present for the channels we report as allocated.
+    size_t frames = inst->maxFramesPerSlice > 0 ? inst->maxFramesPerSlice : 1;
+    for (uint32_t c = 0; c < numBuf; c++) {
         free(inst->outputBuffers[c]);
-        inst->outputBuffers[c] = (float *)calloc(inst->maxFramesPerSlice, sizeof(float));
+        inst->outputBuffers[c] = (float *)calloc(frames, sizeof(float));
+        if (!inst->outputBuffers[c]) return kAudio_MemFullError;
     }
     inst->outputBufferSize = inst->maxFramesPerSlice;
+    inst->outputBufferChannels = numBuf;
+    __atomic_store_n(&inst->lastRenderError, noErr, __ATOMIC_RELAXED);
 
     inst->initialized = true;
     if (g_callbacks && g_callbacks->set_active && inst->rustCtx)
@@ -622,17 +820,53 @@ static OSStatus au_v2_uninitialize(void *self_) {
     return noErr;
 }
 
+/* Audio thread only: drop staged MIDI / automation and the ring entries
+ * reserved before `watermark` (the write index when the reset happened).
+ * Entries reserved later arrived after the reset and stay queued. Stops at
+ * the first reserved-but-unpublished slot: the read index must never pass a
+ * slot a producer is still writing. */
+static void au_v2_drain_for_reset(MooseAUv2 *inst, uint32_t watermark) {
+    inst->midiCount = 0;
+    inst->midiOverflow = 0;
+    inst->paramEventCount = 0;
+    inst->paramOverflow = 0;
+    uint32_t r = __atomic_load_n(&inst->midiAsyncRead, __ATOMIC_RELAXED);
+    // A watermark the reader already passed (a drain already ran past it)
+    // leaves nothing to drop.
+    if (watermark - r > AU_MIDI_ASYNC_CAP) return;
+    while (r != watermark &&
+           __atomic_load_n(&inst->midiAsyncSeq[r & AU_MIDI_ASYNC_MASK], __ATOMIC_ACQUIRE) == r + 1u)
+        r++;
+    __atomic_store_n(&inst->midiAsyncRead, r, __ATOMIC_RELEASE);
+}
+
+/* Audio thread only. Apply an off-thread AudioUnitReset before this entry
+ * point stages anything, so `Reset -> ScheduleParameters / MIDIEvent ->
+ * Render` keeps the downbeat events the host queued after the reset. */
+static void au_v2_take_pending_reset(MooseAUv2 *inst) {
+    if (__atomic_exchange_n(&inst->resetPending, 0u, __ATOMIC_ACQ_REL))
+        au_v2_drain_for_reset(inst, __atomic_load_n(&inst->resetWatermark, __ATOMIC_RELAXED));
+}
+
+static int au_on_audio_thread(const MooseAUv2 *inst);
+
 static OSStatus au_v2_reset(void *self_, AudioUnitScope scope, AudioUnitElement elem) {
     (void)scope; (void)elem;
     MooseAUv2 *inst = (MooseAUv2 *)self_;
     if (g_callbacks && inst->rustCtx)
         g_callbacks->reset(inst->rustCtx, inst->sampleRate, inst->maxFramesPerSlice);
-    inst->midiCount = 0;
-    inst->midiOverflow = 0;
-    uint32_t w = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&inst->midiAsyncRead, w, __ATOMIC_RELEASE);
-    inst->paramEventCount = 0;
-    inst->paramOverflow = 0;
+    // The staging buffers and the ring's read side belong to the render
+    // thread. On that thread, drain now; anywhere else, hand the drain to
+    // the next render block instead of racing the consumer.
+    uint32_t watermark = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_ACQUIRE);
+    if (au_on_audio_thread(inst)) {
+        __atomic_store_n(&inst->resetPending, 0u, __ATOMIC_RELAXED);
+        au_v2_drain_for_reset(inst, watermark);
+    } else {
+        // The flag's release publishes the watermark to the acquiring drain.
+        __atomic_store_n(&inst->resetWatermark, watermark, __ATOMIC_RELAXED);
+        __atomic_store_n(&inst->resetPending, 1u, __ATOMIC_RELEASE);
+    }
     return noErr;
 }
 
@@ -664,17 +898,84 @@ static uint32_t count_midi_mapped_params(MooseAUv2 *inst) {
     return n;
 }
 
+/* BypassEffect exists when the plugin declares an IS_BYPASS param, or when
+ * the shim can pass input through itself (any plugin with a main input).
+ * An instrument without a bypass param has nothing to bypass to. */
+static bool bypass_supported(void) {
+    return g_descriptor->bypass_param_id != UINT32_MAX || g_descriptor->num_inputs > 0;
+}
+
+/* Default AudioChannelLayout tag for `ch` channels. */
+static UInt32 au_default_layout_tag(UInt32 ch) {
+    if (ch == 1) return kAudioChannelLayoutTag_Mono;
+    if (ch == 2) return kAudioChannelLayoutTag_Stereo;
+    return kAudioChannelLayoutTag_DiscreteInOrder | ch;
+}
+
+/* The main bus (element 0) of `scope` for the channel-layout properties:
+ * its live channel count and stored layout tag slot. */
+static OSStatus au_layout_bus(MooseAUv2 *inst, AudioUnitScope scope, AudioUnitElement elem,
+                              UInt32 *outChannels, UInt32 **outTag) {
+    if (scope == kAudioUnitScope_Input) {
+        if (g_descriptor->num_inputs == 0 || elem != 0) return kAudioUnitErr_InvalidElement;
+        *outChannels = inst->inputFormat.mChannelsPerFrame;
+        *outTag = &inst->inputLayoutTag;
+    } else if (scope == kAudioUnitScope_Output) {
+        if (g_descriptor->num_outputs == 0 || elem != 0) return kAudioUnitErr_InvalidElement;
+        *outChannels = inst->outputFormat.mChannelsPerFrame;
+        *outTag = &inst->outputLayoutTag;
+    } else {
+        return kAudioUnitErr_InvalidScope;
+    }
+    return noErr;
+}
+
+/* Tags offered for `ch` channels: the named default, plus DiscreteInOrder
+ * when that differs. Returns the count written to `out` (capacity 2). */
+static UInt32 au_layout_tags(UInt32 ch, UInt32 out[2]) {
+    UInt32 n = 0;
+    out[n++] = au_default_layout_tag(ch);
+    if (out[0] != (kAudioChannelLayoutTag_DiscreteInOrder | ch))
+        out[n++] = kAudioChannelLayoutTag_DiscreteInOrder | ch;
+    return n;
+}
+
 static OSStatus au_v2_get_property_info_impl(void *self_, AudioUnitPropertyID prop,
                                          AudioUnitScope scope, AudioUnitElement elem,
                                          UInt32 *outSize, Boolean *outWritable) {
     MooseAUv2 *inst = (MooseAUv2 *)self_;
-    (void)elem;
     UInt32 size = 0;
     Boolean writable = false;
 
     switch (prop) {
         case kAudioUnitProperty_StreamFormat:
-            size = sizeof(AudioStreamBasicDescription); writable = true; break;
+            // AUBase: stream formats are writable only while uninitialized.
+            size = sizeof(AudioStreamBasicDescription); writable = !inst->initialized; break;
+        case kAudioUnitProperty_SupportedChannelLayoutTags: {
+            UInt32 ch = 0, *tag = NULL, tags[2];
+            OSStatus st = au_layout_bus(inst, scope, elem, &ch, &tag);
+            if (st != noErr) return st;
+            size = au_layout_tags(ch, tags) * sizeof(UInt32);
+            break;
+        }
+        case kAudioUnitProperty_AudioChannelLayout: {
+            UInt32 ch = 0, *tag = NULL;
+            OSStatus st = au_layout_bus(inst, scope, elem, &ch, &tag);
+            if (st != noErr) return st;
+            size = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions); writable = true;
+            break;
+        }
+        case kAudioUnitProperty_SupportsMPE:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            size = sizeof(UInt32); break;
+#if AU_HAS_RENDER_CONTEXT_OBSERVER
+        case kAudioUnitProperty_RenderContextObserver:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            size = sizeof(AURenderContextObserver); break;
+#endif
+        case kAudioUnitProperty_ClassInfoFromDocument:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            size = sizeof(CFPropertyListRef); writable = true; break;
         case kAudioUnitProperty_ElementCount:
             size = sizeof(UInt32); break;
         case kAudioUnitProperty_SampleRate:
@@ -698,10 +999,11 @@ static OSStatus au_v2_get_property_info_impl(void *self_, AudioUnitPropertyID pr
             break;
         case kAudioUnitProperty_ParameterInfo:
             size = sizeof(AudioUnitParameterInfo); break;
+        // In/out queries through GetProperty, not settable properties.
         case kAudioUnitProperty_ParameterStringFromValue:
-            size = sizeof(AudioUnitParameterStringFromValue); writable = true; break;
+            size = sizeof(AudioUnitParameterStringFromValue); writable = false; break;
         case kAudioUnitProperty_ParameterValueFromString:
-            size = sizeof(AudioUnitParameterValueFromString); writable = true; break;
+            size = sizeof(AudioUnitParameterValueFromString); writable = false; break;
         case kAudioUnitProperty_ParameterValueStrings:
             size = sizeof(CFArrayRef); writable = false; break;
         case kAudioUnitProperty_ParameterClumpName:
@@ -779,9 +1081,11 @@ static OSStatus au_v2_get_property_info_impl(void *self_, AudioUnitPropertyID pr
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             size = sizeof(Float64); break;
         case kAudioUnitProperty_BypassEffect:
+            if (!bypass_supported()) return kAudioUnitErr_InvalidProperty;
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             size = sizeof(UInt32); writable = true; break;
         case kAudioUnitProperty_LastRenderError:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             size = sizeof(OSStatus); break;
         case kAudioUnitProperty_InPlaceProcessing:
             size = sizeof(UInt32); break;
@@ -832,7 +1136,73 @@ static OSStatus au_v2_get_property_impl(void *self_, AudioUnitPropertyID prop,
                                     void *outData, UInt32 *ioSize) {
     MooseAUv2 *inst = (MooseAUv2 *)self_;
 
+    // AUPlugInDispatch parity: validate against the property's size before
+    // touching `outData`, and answer a NULL `outData` with the size only.
+    // Every case below may then write its fixed-size value unchecked.
+    if (!ioSize) return kAudio_ParamError;
+    UInt32 needed = 0;
+    Boolean writable = false;
+    OSStatus infoStatus = au_v2_get_property_info_impl(self_, prop, scope, elem,
+                                                       &needed, &writable);
+    if (infoStatus != noErr) return infoStatus;
+    if (!outData) {
+        *ioSize = needed;
+        return noErr;
+    }
+    if (*ioSize < needed) return kAudioUnitErr_InvalidPropertyValue;
+
     switch (prop) {
+        case kAudioUnitProperty_SupportedChannelLayoutTags: {
+            UInt32 ch = 0, *tag = NULL, tags[2];
+            OSStatus st = au_layout_bus(inst, scope, elem, &ch, &tag);
+            if (st != noErr) return st;
+            UInt32 n = au_layout_tags(ch, tags);
+            memcpy(outData, tags, n * sizeof(UInt32));
+            *ioSize = n * sizeof(UInt32);
+            return noErr;
+        }
+
+        case kAudioUnitProperty_AudioChannelLayout: {
+            UInt32 ch = 0, *tag = NULL;
+            OSStatus st = au_layout_bus(inst, scope, elem, &ch, &tag);
+            if (st != noErr) return st;
+            AudioChannelLayout *layout = (AudioChannelLayout *)outData;
+            layout->mChannelLayoutTag = *tag ? *tag : au_default_layout_tag(ch);
+            layout->mChannelBitmap = 0;
+            layout->mNumberChannelDescriptions = 0;
+            *ioSize = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
+            return noErr;
+        }
+
+        case kAudioUnitProperty_SupportsMPE: {
+            // MIDI 2.0 input carries per-note pitch bend / controllers, the
+            // per-note expression MPE hosts would otherwise spread across
+            // channels. A MIDI 1.0 plugin declares no per-note handling.
+            *(UInt32 *)outData = au_supports_mpe() ? 1u : 0u;
+            *ioSize = sizeof(UInt32);
+            return noErr;
+        }
+
+#if AU_HAS_RENDER_CONTEXT_OBSERVER
+        case kAudioUnitProperty_RenderContextObserver: {
+            // Main thread. The block stays owned by the instance until Close;
+            // the host copies it if it keeps it.
+            if (!inst->renderContextObserver) {
+                inst->renderContextObserver = Block_copy(^(const AudioUnitRenderContext *context) {
+                    au_v2_render_context_changed(inst, context ? (void *)context->workgroup : NULL);
+                });
+            }
+            *(AURenderContextObserver *)outData = inst->renderContextObserver;
+            *ioSize = sizeof(AURenderContextObserver);
+            return noErr;
+        }
+#endif
+
+        case kAudioUnitProperty_ClassInfoFromDocument:
+            // Same dictionary as ClassInfo; the document variant only differs on set.
+            return au_v2_get_property_impl(self_, kAudioUnitProperty_ClassInfo, scope, elem,
+                                           outData, ioSize);
+
         case kAudioUnitProperty_StreamFormat: {
             if (*ioSize < sizeof(AudioStreamBasicDescription))
                 return kAudioUnitErr_InvalidPropertyValue;
@@ -1110,9 +1480,9 @@ static OSStatus au_v2_get_property_impl(void *self_, AudioUnitPropertyID prop,
 
         case kAudioUnitProperty_BypassEffect: {
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
-            UInt32 bypassed = 0;
-            if (g_descriptor->bypass_param_id != UINT32_MAX
-                && g_callbacks && inst->rustCtx) {
+            UInt32 bypassed = __atomic_load_n(&inst->shimBypass, __ATOMIC_RELAXED);
+            if (g_descriptor->bypass_param_id != UINT32_MAX) {
+                if (!g_callbacks || !inst->rustCtx) return kAudioUnitErr_Uninitialized;
                 /* IS_BYPASS-flagged param: 0 = inactive, 1 = bypassed.
                  * Plain value is 0/1 for BoolParam (the common case). */
                 double v = g_callbacks->param_get_value(
@@ -1125,7 +1495,9 @@ static OSStatus au_v2_get_property_impl(void *self_, AudioUnitPropertyID prop,
         }
 
         case kAudioUnitProperty_LastRenderError: {
-            *(OSStatus *)outData = noErr;
+            // AUBase parity: report the last failing render, then clear it.
+            *(OSStatus *)outData = __atomic_exchange_n(&inst->lastRenderError, noErr,
+                                                       __ATOMIC_RELAXED);
             *ioSize = sizeof(OSStatus);
             return noErr;
         }
@@ -1234,7 +1606,7 @@ static OSStatus au_v2_get_property_impl(void *self_, AudioUnitPropertyID prop,
             if (dladdr((void*)au_v2_get_property_impl, &dlInfo)) {
                 // Walk up from the binary path to the .component bundle
                 char path[2048];
-                strncpy(path, dlInfo.dli_fname, sizeof(path));
+                snprintf(path, sizeof(path), "%s", dlInfo.dli_fname ? dlInfo.dli_fname : "");
                 // Go up 3 levels: MacOS → Contents → *.component
                 for (int i = 0; i < 3; i++) {
                     char *last = strrchr(path, '/');
@@ -1432,16 +1804,68 @@ static OSStatus au_v2_get_property(void *self_, AudioUnitPropertyID prop,
     return status;
 }
 
+/* Allocate the MIDI output packet buffers the first time the host installs
+ * a receiver; they live until Close. Only effects that emit MIDI to a host
+ * that listens pay for them. Returns false when allocation fails. */
+static bool ensure_midi_output_buffers(MooseAUv2 *inst) {
+    if (__atomic_load_n(&inst->sysexPacketBuf, __ATOMIC_ACQUIRE)) return true;
+    /* 132 KiB: matches moose_core::SYSEX_POOL_PREALLOC (128 KiB) plus
+     * headroom for per-packet headers (~14 B x <=256 events). */
+    const uint32_t packetSize = 132 * 1024;
+    const uint32_t scratchSize = 128 * 1024 + 2; /* SYSEX_POOL_PREALLOC + framing */
+    Byte *packet = (Byte *)malloc(packetSize);
+    Byte *scratch = (Byte *)malloc(scratchSize);
+    if (!packet || !scratch) {
+        free(packet);
+        free(scratch);
+        return false;
+    }
+    inst->sysexFrameScratchSize = scratchSize;
+    inst->sysexFrameScratch = scratch;
+    inst->sysexPacketBufSize = packetSize;
+    __atomic_store_n(&inst->sysexPacketBuf, packet, __ATOMIC_RELEASE);
+    return true;
+}
+
 static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                                     AudioUnitScope scope, AudioUnitElement elem,
                                     const void *inData, UInt32 inSize) {
     MooseAUv2 *inst = (MooseAUv2 *)self_;
+
+    // AUPlugInDispatch parity: (NULL, 0) asks to remove a value, which no
+    // property here supports; any other NULL / empty payload is a bad call.
+    if (!inData || inSize == 0)
+        return (!inData && inSize == 0) ? kAudioUnitErr_InvalidProperty : kAudio_ParamError;
 
     switch (prop) {
         case kAudioUnitProperty_StreamFormat: {
             if (inSize < sizeof(AudioStreamBasicDescription))
                 return kAudioUnitErr_InvalidPropertyValue;
             const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)inData;
+            // A zero, negative or non-finite rate would reach `sampleRate`
+            // and every latency / tail division and Rust `reset`.
+            if (!(asbd->mSampleRate > 0.0) || !isfinite(asbd->mSampleRate))
+                return kAudioUnitErr_FormatNotSupported;
+            // Render buffers were sized for the formats at Initialize; a
+            // live change would let render index past them. Re-setting the
+            // current format is a harmless no-op (AUBase parity). Only real
+            // elements compare: element 5 must not alias element 0.
+            if (inst->initialized) {
+                const AudioStreamBasicDescription *cur = NULL;
+                if (scope == kAudioUnitScope_Output && elem == 0)
+                    cur = &inst->outputFormat;
+                else if (scope == kAudioUnitScope_Input && elem == 0)
+                    cur = &inst->inputFormat;
+                else if (scope == kAudioUnitScope_Input && elem == 1 &&
+                         g_descriptor->sidechain_in_channels > 0)
+                    cur = &inst->sidechainFormat;
+                else if (scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output)
+                    return kAudioUnitErr_InvalidScope;
+                else
+                    return kAudioUnitErr_InvalidElement;
+                if (memcmp(cur, asbd, sizeof(*asbd)) == 0) return noErr;
+                return kAudioUnitErr_Initialized;
+            }
             // Validate: must be non-interleaved float32 PCM
             if (asbd->mFormatID != kAudioFormatLinearPCM) return kAudioUnitErr_FormatNotSupported;
             if (!(asbd->mFormatFlags & kAudioFormatFlagIsFloat)) return kAudioUnitErr_FormatNotSupported;
@@ -1449,10 +1873,12 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
 
             // Validate channel count matches our bus configuration
             if (scope == kAudioUnitScope_Output) {
-                if (g_descriptor->num_outputs == 0)
+                if (g_descriptor->num_outputs == 0 || elem != 0)
                     return kAudioUnitErr_InvalidElement;
                 if (!channel_count_supported(asbd->mChannelsPerFrame, scope))
                     return kAudioUnitErr_FormatNotSupported;
+                if (asbd->mChannelsPerFrame != inst->outputFormat.mChannelsPerFrame)
+                    inst->outputLayoutTag = 0;
                 inst->outputFormat = *asbd;
                 inst->sampleRate = asbd->mSampleRate;
             } else if (scope == kAudioUnitScope_Input) {
@@ -1468,6 +1894,8 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                 } else if (elem == 0) {
                     if (!channel_count_supported(asbd->mChannelsPerFrame, scope))
                         return kAudioUnitErr_FormatNotSupported;
+                    if (asbd->mChannelsPerFrame != inst->inputFormat.mChannelsPerFrame)
+                        inst->inputLayoutTag = 0;
                     inst->inputFormat = *asbd;
                 } else {
                     return kAudioUnitErr_InvalidElement;
@@ -1479,7 +1907,13 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
         }
 
         case kAudioUnitProperty_SampleRate: {
-            inst->sampleRate = *(const Float64 *)inData;
+            if (inSize < sizeof(Float64)) return kAudioUnitErr_InvalidPropertyValue;
+            Float64 rate = *(const Float64 *)inData;
+            if (!(rate > 0.0) || !isfinite(rate)) return kAudioUnitErr_InvalidPropertyValue;
+            // The plugin was prepared at Initialize's rate.
+            if (inst->initialized)
+                return rate == inst->sampleRate ? noErr : kAudioUnitErr_Initialized;
+            inst->sampleRate = rate;
             inst->outputFormat.mSampleRate = inst->sampleRate;
             inst->inputFormat.mSampleRate = inst->sampleRate;
             inst->sidechainFormat.mSampleRate = inst->sampleRate;
@@ -1487,7 +1921,13 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
         }
 
         case kAudioUnitProperty_MaximumFramesPerSlice: {
-            inst->maxFramesPerSlice = *(const UInt32 *)inData;
+            if (inSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+            UInt32 frames = *(const UInt32 *)inData;
+            // Render buffers hold Initialize's slice size; growing it live
+            // was a heap overflow.
+            if (inst->initialized)
+                return frames == inst->maxFramesPerSlice ? noErr : kAudioUnitErr_Initialized;
+            inst->maxFramesPerSlice = frames;
             notify_listeners(inst, kAudioUnitProperty_MaximumFramesPerSlice,
                            kAudioUnitScope_Global, 0);
             return noErr;
@@ -1547,6 +1987,7 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
 
         case kAudioUnitProperty_SetRenderCallback: {
             if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
+            if (inSize < sizeof(AURenderCallbackStruct)) return kAudioUnitErr_InvalidPropertyValue;
             const AURenderCallbackStruct *cb = (const AURenderCallbackStruct *)inData;
             if (elem == 1) {
                 if (g_descriptor->sidechain_in_channels == 0)
@@ -1564,6 +2005,7 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
 
         case kAudioUnitProperty_MakeConnection: {
             if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
+            if (inSize < sizeof(AudioUnitConnection)) return kAudioUnitErr_InvalidPropertyValue;
             const AudioUnitConnection *conn = (const AudioUnitConnection *)inData;
             if (elem == 1) {
                 if (g_descriptor->sidechain_in_channels == 0)
@@ -1608,6 +2050,8 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                 return kAudioUnitErr_InvalidPropertyValue;
             const AUMIDIOutputCallbackStruct *cb =
                 (const AUMIDIOutputCallbackStruct *)inData;
+            if (cb->midiOutputCallback && !ensure_midi_output_buffers(inst))
+                return kAudio_MemFullError;
             inst->midiOutputCallback = cb->midiOutputCallback;
             inst->midiOutputUserData = cb->userData;
             return noErr;
@@ -1621,6 +2065,7 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
             if (!inData || inSize != sizeof(AUMIDIEventListBlock))
                 return kAudioUnitErr_InvalidPropertyValue;
             AUMIDIEventListBlock next = *(const AUMIDIEventListBlock *)inData;
+            if (next && !ensure_midi_output_buffers(inst)) return kAudio_MemFullError;
             if (next) next = Block_copy(next);
             if (inst->midiOutputEventListBlock)
                 Block_release(inst->midiOutputEventListBlock);
@@ -1647,14 +2092,19 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
             if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
             if (!inData || inSize < sizeof(UInt32))
                 return kAudioUnitErr_InvalidPropertyValue;
-            UInt32 bypassed = *(const UInt32 *)inData;
-            if (g_descriptor->bypass_param_id != UINT32_MAX
-                && g_callbacks && inst->rustCtx) {
+            if (!bypass_supported()) return kAudioUnitErr_InvalidProperty;
+            UInt32 bypassed = *(const UInt32 *)inData ? 1u : 0u;
+            if (g_descriptor->bypass_param_id != UINT32_MAX) {
+                if (!g_callbacks || !inst->rustCtx) return kAudioUnitErr_Uninitialized;
                 g_callbacks->param_set_value(
                     inst->rustCtx,
                     g_descriptor->bypass_param_id,
                     bypassed ? 1.0 : 0.0);
+            } else {
+                // No IS_BYPASS param: render passes the input through.
+                __atomic_store_n(&inst->shimBypass, bypassed, __ATOMIC_RELAXED);
             }
+            notify_listeners(inst, kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
             return noErr;
         }
         case kAudioUnitProperty_PresentPreset: {
@@ -1693,6 +2143,30 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                              kAudioUnitScope_Global, 0);
             return noErr;
         }
+
+        case kAudioUnitProperty_AudioChannelLayout: {
+            UInt32 ch = 0, *tag = NULL, tags[2];
+            OSStatus st = au_layout_bus(inst, scope, elem, &ch, &tag);
+            if (st != noErr) return st;
+            if (inSize < offsetof(AudioChannelLayout, mChannelDescriptions))
+                return kAudioUnitErr_InvalidPropertyValue;
+            UInt32 want = ((const AudioChannelLayout *)inData)->mChannelLayoutTag;
+            UInt32 n = au_layout_tags(ch, tags);
+            for (UInt32 i = 0; i < n; i++) {
+                if (tags[i] == want) {
+                    *tag = want;
+                    return noErr;
+                }
+            }
+            // Only the tags SupportedChannelLayoutTags lists for the
+            // bus's current width are accepted.
+            return kAudioUnitErr_InvalidPropertyValue;
+        }
+
+        case kAudioUnitProperty_ClassInfoFromDocument:
+            if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+            return au_v2_set_property(self_, kAudioUnitProperty_ClassInfo, scope, elem,
+                                      inData, inSize);
 
         case kAudioUnitProperty_ClassInfo: {
             // State load
@@ -1773,6 +2247,7 @@ static OSStatus au_v2_get_parameter(void *self_, AudioUnitParameterID id,
                                      AudioUnitParameterValue *outValue) {
     (void)scope; (void)elem;
     MooseAUv2 *inst = (MooseAUv2 *)self_;
+    if (!outValue) return kAudio_ParamError;
     if (!g_callbacks || !inst->rustCtx) return kAudioUnitErr_Uninitialized;
     *outValue = (AudioUnitParameterValue)g_callbacks->param_get_value(inst->rustCtx, id);
     return noErr;
@@ -1838,6 +2313,7 @@ static OSStatus au_v2_set_parameter(void *self_, AudioUnitParameterID id,
     if (tid == __atomic_load_n(&inst->renderScopeThreadId, __ATOMIC_RELAXED) ||
         (bufferOffset != 0 && tid != inst->controlThreadId &&
          tid == __atomic_load_n(&inst->audioThreadId, __ATOMIC_RELAXED))) {
+        au_v2_take_pending_reset(inst);
         if (!enqueue_param_event_v2(inst, id, (int32_t)bufferOffset, 0, AU_PARAM_EVENT_EXACT_OFFSET,
                                     (float)value, (float)value)) {
             g_callbacks->param_set_value(inst->rustCtx, id, (double)value);
@@ -1852,12 +2328,14 @@ static OSStatus au_v2_schedule_parameters(void *self_,
                                            const AudioUnitParameterEvent *events,
                                            UInt32 numEvents) {
     MooseAUv2 *inst = (MooseAUv2 *)self_;
+    if (!events && numEvents > 0) return kAudio_ParamError;
     if (!g_callbacks || !inst->rustCtx) return kAudioUnitErr_Uninitialized;
     /* The host calls this on the audio thread as part of the render pull,
      * immediately before au_v2_render. Preserve exact immediate offsets and
      * ramp start/end/duration metadata for `process_native_v13` instead of
      * eagerly overwriting the param via `param_set_value`. */
     __atomic_store_n(&inst->audioThreadId, au_current_tid(), __ATOMIC_RELAXED);
+    au_v2_take_pending_reset(inst);
     for (UInt32 i = 0; i < numEvents; i++) {
         if (events[i].eventType == kParameterEvent_Immediate) {
             float v = (float)events[i].eventValues.immediate.value;
@@ -1961,34 +2439,110 @@ static void au_v2_fire_render_notifies(MooseAUv2 *inst,
                                        const AudioTimeStamp *ts, UInt32 bus,
                                        UInt32 frames, AudioBufferList *ioData);
 
+/* Take a pulled input buffer into our staging buffer when the source
+ * redirected `mData`, never reading past the bytes the source reports. */
+static void au_take_pulled(float *dst, const AudioBuffer *src, UInt32 frames) {
+    if (src->mData == dst) return;
+    size_t want = (size_t)frames * sizeof(float);
+    size_t have = src->mData ? src->mDataByteSize : 0;
+    if (have > want) have = want;
+    if (have) memcpy(dst, src->mData, have);
+    if (have < want) memset((char *)dst + have, 0, want - have);
+}
+
+/* Hand the processed block to the host: copy into its buffers, or point
+ * null host buffers at ours (the AU "provide buffers" convention). */
+static void au_copy_out(MooseAUv2 *inst, AudioBufferList *ioData, uint32_t numOut,
+                        UInt32 frames) {
+    for (uint32_t c = 0; c < numOut && c < ioData->mNumberBuffers; c++) {
+        void *host = ioData->mBuffers[c].mData;
+        if (host && host != inst->outputBuffers[c]) {
+            memcpy(host, inst->outputBuffers[c], frames * sizeof(float));
+        } else {
+            ioData->mBuffers[c].mData = inst->outputBuffers[c];
+        }
+        ioData->mBuffers[c].mDataByteSize = frames * sizeof(float);
+    }
+}
+
+static OSStatus au_v2_render_body(MooseAUv2 *inst,
+                                  const AudioTimeStamp *inTimeStamp,
+                                  UInt32 inFrameCount,
+                                  AudioBufferList *ioData);
+
+/* Record a render failure for kAudioUnitProperty_LastRenderError. */
+static OSStatus au_v2_render_failed(MooseAUv2 *inst, OSStatus status) {
+    __atomic_store_n(&inst->lastRenderError, status, __ATOMIC_RELAXED);
+    return status;
+}
+
 static OSStatus au_v2_render_impl(void *self_,
                               AudioUnitRenderActionFlags *ioFlags,
                               const AudioTimeStamp *inTimeStamp,
                               UInt32 inBusNumber,
                               UInt32 inFrameCount,
                               AudioBufferList *ioData) {
-    (void)inBusNumber;
     MooseAUv2 *inst = (MooseAUv2 *)self_;
     if (!inst->initialized || !g_callbacks || !inst->rustCtx)
-        return kAudioUnitErr_Uninitialized;
+        return au_v2_render_failed(inst, kAudioUnitErr_Uninitialized);
+    if (!ioData || !inTimeStamp) return au_v2_render_failed(inst, kAudio_ParamError);
 
     // Record the audio thread so au_v2_set_parameter can tell whether a
     // host param call is audio-thread automation (safe to queue) or a
     // main-thread set (must not touch paramEvents).
     __atomic_store_n(&inst->audioThreadId, au_current_tid(), __ATOMIC_RELAXED);
 
+    // Bound by what Initialize allocated, not the live properties: the
+    // buffers hold `outputBufferSize` frames x `outputBufferChannels`.
+    if (inFrameCount > inst->outputBufferSize)
+        return au_v2_render_failed(inst, kAudioUnitErr_TooManyFramesToProcess);
+    uint32_t numIn = g_descriptor->num_inputs > 0 ? inst->inputFormat.mChannelsPerFrame : 0;
+    uint32_t numOut = inst->outputFormat.mChannelsPerFrame;
+    if (numIn > inst->outputBufferChannels || numOut > inst->outputBufferChannels)
+        return au_v2_render_failed(inst, kAudioUnitErr_FormatNotSupported);
+    for (uint32_t c = 0; c < numOut && c < ioData->mNumberBuffers; c++) {
+        if (ioData->mBuffers[c].mData &&
+            ioData->mBuffers[c].mDataByteSize < inFrameCount * sizeof(float))
+            return au_v2_render_failed(inst, kAudio_ParamError);
+    }
+
+    // An off-thread AudioUnitReset asked for a drain; this thread is the
+    // only one allowed to touch the staging buffers and the ring's read side.
+    au_v2_take_pending_reset(inst);
+
     // Clear the output-is-silence flag - we produce audio
     if (ioFlags) *ioFlags &= ~kAudioUnitRenderAction_OutputIsSilence;
-
-    if (inFrameCount > inst->maxFramesPerSlice)
-        return kAudioUnitErr_TooManyFramesToProcess;
 
     // Pre-render notify (before the input pull), so a metering / offline
     // harness observing the graph sees the block start.
     au_v2_fire_render_notifies(inst, kAudioUnitRenderAction_PreRender,
                                ioFlags, inTimeStamp, inBusNumber, inFrameCount, ioData);
 
+    OSStatus status = au_v2_render_body(inst, inTimeStamp, inFrameCount, ioData);
 
+    // Every PreRender pairs with a PostRender, failed renders included
+    // (flagged PostRenderError, AUBase parity). `ioData` holds the output
+    // the host will consume, which is what a metering tap reads.
+    AudioUnitRenderActionFlags post = kAudioUnitRenderAction_PostRender;
+    if (status != noErr) post |= kAudioUnitRenderAction_PostRenderError;
+    au_v2_fire_render_notifies(inst, post, ioFlags, inTimeStamp, inBusNumber,
+                               inFrameCount, ioData);
+    if (status != noErr)
+        __atomic_store_n(&inst->lastRenderError, status, __ATOMIC_RELAXED);
+    return status;
+}
+
+/* Stack AudioBufferList with room for 32 buffers. The union gives it
+ * AudioBufferList's alignment; a plain char array would not. */
+typedef union {
+    AudioBufferList abl;
+    unsigned char raw[sizeof(AudioBufferList) + sizeof(AudioBuffer) * 31];
+} AuStackABL;
+
+static OSStatus au_v2_render_body(MooseAUv2 *inst,
+                                  const AudioTimeStamp *inTimeStamp,
+                                  UInt32 inFrameCount,
+                                  AudioBufferList *ioData) {
     // Pull input for effects. Channel counts come from the negotiated
     // per-instance stream format so a multi-layout plugin runs at the
     // width the host selected. Unlike AUv3, AUv2 does not need a dummy
@@ -2001,7 +2555,9 @@ static OSStatus au_v2_render_impl(void *self_,
     // sidechain data mid-block. Clamp so base + scCh fits the buffer array.
     uint32_t base = numIn > numOut ? numIn : numOut;
     uint32_t scCh = g_descriptor->sidechain_in_channels;
-    if (base + scCh > 32) scCh = base < 32 ? 32 - base : 0;
+    // Only stage the sidechain into buffers Initialize allocated.
+    if (base + scCh > inst->outputBufferChannels)
+        scCh = base < inst->outputBufferChannels ? inst->outputBufferChannels - base : 0;
     const bool mainInputActive = numIn > 0 &&
         (inst->inputCallback != NULL || inst->sourceUnit != NULL);
     const bool sidechainActive = scCh > 0 &&
@@ -2015,10 +2571,9 @@ static OSStatus au_v2_render_impl(void *self_,
         // channels and leave the rest stale/aliased. `outputBuffers` is
         // staged to base + scCh (base = max(numIn, numOut)), so there's
         // room for all numIn.
-        UInt32 pullBufCount = numIn < 32 ? numIn : 32;
-        // Use stack-allocated ABL
-        char ablStorage[sizeof(AudioBufferList) + sizeof(AudioBuffer) * 31];
-        AudioBufferList *pullABL = (AudioBufferList *)ablStorage;
+        UInt32 pullBufCount = numIn; // <= outputBufferChannels (checked by the caller)
+        AuStackABL ablStorage;
+        AudioBufferList *pullABL = &ablStorage.abl;
         pullABL->mNumberBuffers = pullBufCount;
         for (UInt32 c = 0; c < pullBufCount; c++) {
             pullABL->mBuffers[c].mNumberChannels = 1;
@@ -2032,23 +2587,15 @@ static OSStatus au_v2_render_impl(void *self_,
                 &pullFlags, inTimeStamp, 0, inFrameCount, pullABL);
             if (err != noErr) return err;
             // Copy back any pointer changes the callback may have made
-            for (UInt32 c = 0; c < pullBufCount; c++) {
-                if (pullABL->mBuffers[c].mData != inst->outputBuffers[c]) {
-                    memcpy(inst->outputBuffers[c], pullABL->mBuffers[c].mData,
-                           inFrameCount * sizeof(float));
-                }
-            }
+            for (UInt32 c = 0; c < pullBufCount; c++)
+                au_take_pulled(inst->outputBuffers[c], &pullABL->mBuffers[c], inFrameCount);
         } else if (inst->sourceUnit) {
             AudioUnitRenderActionFlags pullFlags = 0;
             OSStatus err = AudioUnitRender(inst->sourceUnit, &pullFlags,
                 inTimeStamp, inst->sourceOutputBus, inFrameCount, pullABL);
             if (err != noErr) return err;
-            for (UInt32 c = 0; c < pullBufCount; c++) {
-                if (pullABL->mBuffers[c].mData != inst->outputBuffers[c]) {
-                    memcpy(inst->outputBuffers[c], pullABL->mBuffers[c].mData,
-                           inFrameCount * sizeof(float));
-                }
-            }
+            for (UInt32 c = 0; c < pullBufCount; c++)
+                au_take_pulled(inst->outputBuffers[c], &pullABL->mBuffers[c], inFrameCount);
         } else {
             for (uint32_t c = 0; c < pullBufCount; c++)
                 memset(inst->outputBuffers[c], 0, inFrameCount * sizeof(float));
@@ -2060,8 +2607,8 @@ static OSStatus au_v2_render_impl(void *self_,
     // wider output never overwrites it mid-block. An unconnected sidechain
     // reads as silence.
     if (scCh > 0) {
-        char scAblStorage[sizeof(AudioBufferList) + sizeof(AudioBuffer) * 31];
-        AudioBufferList *scABL = (AudioBufferList *)scAblStorage;
+        AuStackABL scAblStorage;
+        AudioBufferList *scABL = &scAblStorage.abl;
         scABL->mNumberBuffers = scCh;
         for (UInt32 c = 0; c < scCh; c++) {
             scABL->mBuffers[c].mNumberChannels = 1;
@@ -2078,9 +2625,7 @@ static OSStatus au_v2_render_impl(void *self_,
                 inTimeStamp, inst->sidechainSourceOutputBus, inFrameCount, scABL);
         if (scErr == noErr) {
             for (UInt32 c = 0; c < scCh; c++)
-                if (scABL->mBuffers[c].mData != inst->outputBuffers[base + c])
-                    memcpy(inst->outputBuffers[base + c], scABL->mBuffers[c].mData,
-                           inFrameCount * sizeof(float));
+                au_take_pulled(inst->outputBuffers[base + c], &scABL->mBuffers[c], inFrameCount);
         } else {
             // No source connected (or the pull failed): feed silence.
             for (uint32_t c = 0; c < scCh; c++)
@@ -2088,10 +2633,21 @@ static OSStatus au_v2_render_impl(void *self_,
         }
     }
 
-    // Save host's original buffer pointers - we MUST write back to these
-    void *hostBufs[32] = {0};
-    for (uint32_t c = 0; c < ioData->mNumberBuffers && c < 32; c++)
-        hostBufs[c] = ioData->mBuffers[c].mData;
+    // Shim-level bypass (no IS_BYPASS param): main input c already sits in
+    // outputBuffers[c] (in-place aliasing), so outputs past the input width
+    // go silent and the plugin is not called. Automation still lands so the
+    // plugin resumes from the host's values; queued MIDI is dropped.
+    if (g_descriptor->bypass_param_id == UINT32_MAX &&
+        __atomic_load_n(&inst->shimBypass, __ATOMIC_RELAXED)) {
+        for (uint32_t i = 0; i < inst->paramEventCount; i++)
+            g_callbacks->param_set_value(inst->rustCtx, inst->paramEvents[i].param_id,
+                                         (double)inst->paramEvents[i].end_value);
+        au_v2_drain_for_reset(inst, __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_ACQUIRE));
+        for (uint32_t c = numIn; c < numOut; c++)
+            memset(inst->outputBuffers[c], 0, inFrameCount * sizeof(float));
+        au_copy_out(inst, ioData, numOut, inFrameCount);
+        return noErr;
+    }
 
     // Build channel pointers - process into our internal buffers
     const float *inPtrs[32];
@@ -2149,7 +2705,8 @@ static OSStatus au_v2_render_impl(void *self_,
     if (inFrameCount != 0u) {
         uint32_t r = __atomic_load_n(&inst->midiAsyncRead, __ATOMIC_RELAXED);
         uint32_t w = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_ACQUIRE);
-        while (r != w && inst->midiCount < 256u) {
+        while (r != w && inst->midiCount < 256u &&
+               __atomic_load_n(&inst->midiAsyncSeq[r & AU_MIDI_ASYNC_MASK], __ATOMIC_ACQUIRE) == r + 1u) {
             AuNativeEvent ev = inst->midiAsyncRing[r & AU_MIDI_ASYNC_MASK];
             if (ev.sample_offset >= inFrameCount) {
                 ev.sample_offset = inFrameCount - 1u;
@@ -2196,7 +2753,8 @@ static OSStatus au_v2_render_impl(void *self_,
         inTimeStamp->mSampleTime >= (double)INT64_MIN &&
         inTimeStamp->mSampleTime < (double)INT64_MAX &&
         trunc(inTimeStamp->mSampleTime) == inTimeStamp->mSampleTime;
-    if (inst->midiOutputCallback || inst->midiOutputEventListBlock) {
+    if ((inst->midiOutputCallback || inst->midiOutputEventListBlock) &&
+        __atomic_load_n(&inst->sysexPacketBuf, __ATOMIC_ACQUIRE)) {
         uint32_t carriers = 0;
         if (inst->midiOutputCallback) carriers |= AU_NATIVE_CARRIER_BYTES;
         if (inst->midiOutputEventListBlock) carriers |= AU_NATIVE_CARRIER_UMP;
@@ -2329,28 +2887,41 @@ static OSStatus au_v2_render_impl(void *self_,
         g_callbacks->finish_output_events(inst->rustCtx, status);
     }
 
-    // Copy our processed audio to the host's original buffers
-    for (uint32_t c = 0; c < numOut && c < ioData->mNumberBuffers; c++) {
-        if (hostBufs[c] && hostBufs[c] != inst->outputBuffers[c]) {
-            memcpy(hostBufs[c], inst->outputBuffers[c], inFrameCount * sizeof(float));
-            ioData->mBuffers[c].mData = hostBufs[c];
-        } else {
-            ioData->mBuffers[c].mData = inst->outputBuffers[c];
-        }
-        ioData->mBuffers[c].mDataByteSize = inFrameCount * sizeof(float);
-    }
-
-    // Post-render notify: `ioData` now holds the output the host will
-    // consume, which is what a metering tap reads.
-    au_v2_fire_render_notifies(inst, kAudioUnitRenderAction_PostRender,
-                               ioFlags, inTimeStamp, inBusNumber, inFrameCount, ioData);
-
+    au_copy_out(inst, ioData, numOut, inFrameCount);
     return midiOutputStatus;
 }
 
 // ---------------------------------------------------------------------------
 // MIDI (instruments only)
 // ---------------------------------------------------------------------------
+
+/* Reserve `n` contiguous slots of the MIDI ring without any lock. Returns 0
+ * when they don't fit. Slots below `midiAsyncRead` are free: the consumer
+ * only advances it after copying them out. */
+static int au_midi_ring_reserve(MooseAUv2 *inst, uint32_t n, uint32_t *outPos) {
+    uint32_t w = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t r = __atomic_load_n(&inst->midiAsyncRead, __ATOMIC_ACQUIRE);
+        uint32_t used = w - r;
+        if (used > AU_MIDI_ASYNC_CAP) {
+            // `w` is stale (read already moved past it); reload.
+            w = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (n > AU_MIDI_ASYNC_CAP - used) return 0;
+        if (__atomic_compare_exchange_n(&inst->midiAsyncWrite, &w, w + n, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            *outPos = w;
+            return 1;
+        }
+    }
+}
+
+/* Fill a reserved slot and publish it to the render thread. */
+static void au_midi_ring_publish(MooseAUv2 *inst, uint32_t pos, const AuNativeEvent *ev) {
+    inst->midiAsyncRing[pos & AU_MIDI_ASYNC_MASK] = *ev;
+    __atomic_store_n(&inst->midiAsyncSeq[pos & AU_MIDI_ASYNC_MASK], pos + 1u, __ATOMIC_RELEASE);
+}
 
 static OSStatus au_v2_midi_event(void *self_, UInt32 status,
                                   UInt32 data1, UInt32 data2,
@@ -2378,6 +2949,7 @@ static OSStatus au_v2_midi_event(void *self_, UInt32 status,
     ev.port = 0; /* AU v2 is single-stream MIDI input */
 
     if (au_on_audio_thread(inst)) {
+        au_v2_take_pending_reset(inst);
         if (inst->midiCount >= 256u) {
             inst->midiOverflow = 1;
             return kAudioUnitErr_MIDIOutputBufferFull;
@@ -2386,16 +2958,9 @@ static OSStatus au_v2_midi_event(void *self_, UInt32 status,
         return noErr;
     }
 
-    os_unfair_lock_lock(&inst->midiOffThreadLock);
-    uint32_t r = __atomic_load_n(&inst->midiAsyncRead, __ATOMIC_ACQUIRE);
-    uint32_t w = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_RELAXED);
-    if ((w - r) >= AU_MIDI_ASYNC_CAP) {
-        os_unfair_lock_unlock(&inst->midiOffThreadLock);
-        return kAudioUnitErr_MIDIOutputBufferFull;
-    }
-    inst->midiAsyncRing[w & AU_MIDI_ASYNC_MASK] = ev;
-    __atomic_store_n(&inst->midiAsyncWrite, w + 1u, __ATOMIC_RELEASE);
-    os_unfair_lock_unlock(&inst->midiOffThreadLock);
+    uint32_t pos;
+    if (!au_midi_ring_reserve(inst, 1, &pos)) return kAudioUnitErr_MIDIOutputBufferFull;
+    au_midi_ring_publish(inst, pos, &ev);
     return noErr;
 }
 
@@ -2453,6 +3018,7 @@ static OSStatus au_v2_midi_event_list(void *self_, UInt32 inOffsetSampleFrame,
     }
 
     if (au_on_audio_thread(inst)) {
+        au_v2_take_pending_reset(inst);
         if (eventCount > 256u - inst->midiCount) {
             inst->midiOverflow = 1;
             return kAudioUnitErr_MIDIOutputBufferFull;
@@ -2479,37 +3045,29 @@ static OSStatus au_v2_midi_event_list(void *self_, UInt32 inOffsetSampleFrame,
         return noErr;
     }
 
-    os_unfair_lock_lock(&inst->midiOffThreadLock);
-    uint32_t r = __atomic_load_n(&inst->midiAsyncRead, __ATOMIC_ACQUIRE);
-    uint32_t w = __atomic_load_n(&inst->midiAsyncWrite, __ATOMIC_RELAXED);
-    uint32_t avail = AU_MIDI_ASYNC_CAP - (w - r);
-    if (eventCount > avail) {
-        os_unfair_lock_unlock(&inst->midiOffThreadLock);
+    uint32_t cursor;
+    if (!au_midi_ring_reserve(inst, eventCount, &cursor))
         return kAudioUnitErr_MIDIOutputBufferFull;
-    }
-    uint32_t cursor = w;
     packet = &eventList->packet[0];
     for (uint32_t packetIndex = 0; packetIndex < eventList->numPackets; packetIndex++) {
         uint32_t sampleOffset = inOffsetSampleFrame + (uint32_t)packet->timeStamp;
         uint32_t wordIndex = 0;
         while (wordIndex < packet->wordCount) {
             uint32_t width = au_ump_word_count(packet->words[wordIndex]);
-            AuNativeEvent *ev = &inst->midiAsyncRing[cursor & AU_MIDI_ASYNC_MASK];
-            memset(ev, 0, sizeof(*ev));
-            ev->sample_offset = sampleOffset;
-            ev->port = 0;
-            ev->kind = AU_NATIVE_EVENT_UMP;
-            ev->protocol = (uint8_t)protocol;
-            ev->data_len = width;
+            AuNativeEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.sample_offset = sampleOffset;
+            ev.port = 0;
+            ev.kind = AU_NATIVE_EVENT_UMP;
+            ev.protocol = (uint8_t)protocol;
+            ev.data_len = width;
             for (uint32_t i = 0; i < width; i++)
-                ev->words[i] = packet->words[wordIndex + i];
-            cursor++;
+                ev.words[i] = packet->words[wordIndex + i];
+            au_midi_ring_publish(inst, cursor++, &ev);
             wordIndex += width;
         }
         packet = MIDIEventPacketNext(packet);
     }
-    __atomic_store_n(&inst->midiAsyncWrite, cursor, __ATOMIC_RELEASE);
-    os_unfair_lock_unlock(&inst->midiOffThreadLock);
     return noErr;
 }
 
@@ -2759,8 +3317,11 @@ static AudioComponentMethod au_v2_lookup(SInt16 selector) {
 
 static void *moose_au_v2_factory(const AudioComponentDescription *desc) {
     (void)desc;
-    MooseAUv2 *inst = (MooseAUv2 *)calloc(1, sizeof(MooseAUv2));
+    // MooseAUv2 holds 64-byte aligned members; calloc only guarantees 16.
+    size_t size = (sizeof(MooseAUv2) + 63u) & ~(size_t)63u;
+    MooseAUv2 *inst = (MooseAUv2 *)aligned_alloc(64, size);
     if (!inst) return NULL;
+    memset(inst, 0, size);
 
     inst->owners = 1;
     inst->interface.Open = au_v2_open;
@@ -2768,24 +3329,15 @@ static void *moose_au_v2_factory(const AudioComponentDescription *desc) {
     inst->interface.Lookup = au_v2_lookup;
     inst->interface.reserved = NULL;
 
-    /* 132 KiB: matches moose_core::SYSEX_POOL_PREALLOC (128 KiB)
-     * plus headroom for per-packet headers (≈14 B × ≤256 events).
-     * Heap-allocated to keep the MooseAUv2 struct itself small;
-     * never reallocated after this point. */
-    inst->sysexPacketBufSize = 132 * 1024;
-    inst->sysexPacketBuf = (Byte *)malloc(inst->sysexPacketBufSize);
-    inst->sysexFrameScratchSize = 128 * 1024 + 2; /* SYSEX_POOL_PREALLOC + framing */
-    inst->sysexFrameScratch = (Byte *)malloc(inst->sysexFrameScratchSize);
+    // The MIDI output buffers are allocated by ensure_midi_output_buffers.
     pthread_mutexattr_t attr;
     bool initialized = false;
-    if (inst->sysexPacketBuf && inst->sysexFrameScratch && pthread_mutexattr_init(&attr) == 0) {
+    if (pthread_mutexattr_init(&attr) == 0) {
         initialized = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0 &&
                       pthread_mutex_init(&inst->listenerDispatch, &attr) == 0;
         pthread_mutexattr_destroy(&attr);
     }
     if (!initialized) {
-        free(inst->sysexPacketBuf);
-        free(inst->sysexFrameScratch);
         free(inst);
         return NULL;
     }

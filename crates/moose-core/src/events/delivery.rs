@@ -81,15 +81,21 @@ impl ExactDeliveryBank {
         if capacity == 0 || Self::required_bytes(capacity)? > payload_budget {
             return Err(ExactDeliveryError::Capacity);
         }
-        #[expect(
-            clippy::incompatible_msrv,
-            reason = "the pinned toolchain has try_update; fetch_update is deprecated"
-        )]
-        let owner = NEXT_EXACT_DELIVERY_BANK
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
-                owner.checked_add(1)
-            })
-            .map_err(|_| ExactDeliveryError::Overflow)?;
+        // Plain CAS loop: `try_update` is newer than the 1.92 MSRV and
+        // `fetch_update` is deprecated on the pinned toolchain.
+        let mut owner = NEXT_EXACT_DELIVERY_BANK.load(Ordering::Relaxed);
+        loop {
+            let next = owner.checked_add(1).ok_or(ExactDeliveryError::Overflow)?;
+            match NEXT_EXACT_DELIVERY_BANK.compare_exchange_weak(
+                owner,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => owner = actual,
+            }
+        }
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(capacity)

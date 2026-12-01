@@ -406,7 +406,7 @@ pub unsafe fn content_logical_size(ns_window: *mut std::ffi::c_void) -> Option<(
     let rect: NsRect = unsafe { msg_send![window, contentLayoutRect] };
     let w = rect.size.width.round();
     let h = rect.size.height.round();
-    if w <= 0.0 || h <= 0.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

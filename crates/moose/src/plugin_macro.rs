@@ -257,7 +257,7 @@ macro_rules! __plugin_impl {
                                 state,
                                 resolved_scale,
                             );
-                        $crate::core::screenshot::save_png(path, &pixels, w, h);
+                        $crate::__reexport::save_screenshot_png(path, &pixels, w, h);
                         0
                     },
                 )
@@ -322,7 +322,7 @@ macro_rules! __plugin_hot_reload {
             fn __moose_create(
                 instance: ::core::option::Option<$crate::core::tasks::InstanceContext>,
             ) -> Self {
-                let params = <$params>::new();
+                let params = <$params as $crate::params::Params>::new_arc();
                 let path = Self::dylib_path();
                 let tasks: ::core::option::Option<
                     $crate::core::tasks::AnyTaskSpawner,

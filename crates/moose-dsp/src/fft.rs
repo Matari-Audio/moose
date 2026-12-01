@@ -6,18 +6,37 @@ use std::sync::Arc;
 pub use rustfft::FftNum;
 pub use rustfft::num_complex::Complex;
 
+/// The sample types an [`Fft`] runs at: `f32` and `f64`.
+pub trait FftFloat: FftNum + crate::Float {
+    /// `values[i] *= k`, through the runtime-dispatched SIMD kernel.
+    #[doc(hidden)]
+    fn scale(values: &mut [Complex<Self>], k: Self);
+}
+
+impl FftFloat for f32 {
+    fn scale(values: &mut [Complex<Self>], k: Self) {
+        moose_simd::ops::gain_block(bytemuck::cast_slice_mut(values), k);
+    }
+}
+
+impl FftFloat for f64 {
+    fn scale(values: &mut [Complex<Self>], k: Self) {
+        moose_simd::ops64::gain_block(bytemuck::cast_slice_mut(values), k);
+    }
+}
+
 /// A complex FFT of one size, forward and inverse.
 ///
 /// Forward uses `exp(-iωt)`; [`Fft::inverse`] uses `exp(+iωt)` and scales
 /// by `1/N`, so `inverse(forward(x)) == x`.
-pub struct Fft<T: FftNum> {
+pub struct Fft<T: FftFloat> {
     forward: Arc<dyn rustfft::Fft<T>>,
     inverse: Arc<dyn rustfft::Fft<T>>,
     scratch: Vec<Complex<T>>,
     scale: T,
 }
 
-impl<T: FftNum> Fft<T> {
+impl<T: FftFloat> Fft<T> {
     /// Plans both directions for `len` points. Allocates.
     #[must_use]
     pub fn new(len: usize) -> Self {
@@ -69,9 +88,7 @@ impl<T: FftNum> Fft<T> {
             "FFT buffer does not match its plan"
         );
         self.inverse.process_with_scratch(values, &mut self.scratch);
-        for v in values {
-            *v = *v * self.scale;
-        }
+        T::scale(values, self.scale);
     }
 
     /// [`Fft::forward`] or [`Fft::inverse`].
@@ -84,7 +101,7 @@ impl<T: FftNum> Fft<T> {
     }
 }
 
-impl<T: FftNum> core::fmt::Debug for Fft<T> {
+impl<T: FftFloat> core::fmt::Debug for Fft<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Fft")
             .field("len", &self.len())
@@ -127,6 +144,49 @@ mod tests {
         for (a, b) in x.iter().zip(&src) {
             assert!((a - b).norm() < 1e-5);
         }
+    }
+
+    /// The SIMD scaling is bit-identical to scaling each complex value, at
+    /// lengths below and above the dispatch threshold (including tails past
+    /// the last whole vector), on every tier.
+    fn inverse_scaling_matches_per_value_scaling<T: FftFloat>(bits: impl Fn(T) -> u64) {
+        for tier in moose_simd::Tier::available() {
+            moose_simd::with_tier(tier, || {
+                for n in [1, 7, 64, 65, 67, 256, 263] {
+                    let src: Vec<Complex<T>> = (0..n)
+                        .map(|i| {
+                            let i = i as f64;
+                            let v = |x: f64| T::from_f64(x).unwrap_or_else(T::zero);
+                            Complex::new(v((i * 0.37).sin()), v((i * 0.11).cos()))
+                        })
+                        .collect();
+                    let mut fft = Fft::<T>::new(n);
+                    let mut got = src.clone();
+                    fft.inverse(&mut got);
+                    let mut want = src.clone();
+                    fft.inverse
+                        .process_with_scratch(&mut want, &mut fft.scratch);
+                    for (g, w) in got.iter().zip(&want) {
+                        let w = *w * fft.scale;
+                        assert_eq!(
+                            (bits(g.re), bits(g.im)),
+                            (bits(w.re), bits(w.im)),
+                            "{tier:?} n={n}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn inverse_scaling_matches_per_value_scaling_f32() {
+        inverse_scaling_matches_per_value_scaling::<f32>(|x| u64::from(x.to_bits()));
+    }
+
+    #[test]
+    fn inverse_scaling_matches_per_value_scaling_f64() {
+        inverse_scaling_matches_per_value_scaling::<f64>(f64::to_bits);
     }
 
     #[test]

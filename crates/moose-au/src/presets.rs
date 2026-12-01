@@ -1,7 +1,6 @@
 //! Factory presets (`kAudioUnitProperty_FactoryPresets`).
 
 use crate::callbacks::load_custom_state;
-use crate::instance::AuInstance;
 
 use moose_core::cast::len_u32;
 use moose_core::export::PluginExport;
@@ -164,31 +163,32 @@ pub(crate) unsafe extern "C" fn cb_factory_preset_load<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
     index: u32,
 ) -> i32 {
-    // SAFETY: The shim calls `factory_preset_load` only with its live instance (`au_v2_shim.c`
-    // checks `rustCtx`); only a shared reference is formed.
-    run_extern_callback_with::<P, i32>("au", "factory_preset_load", 0, || unsafe {
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(entry) = factory_presets::<P>().get(index as usize) else {
-            return 0;
-        };
-        // Migration-aware read: the plugin's `StateMigrationChain` runs and
-        // v2 string IDs resolve before the params are touched.
-        let Some(deserialized) =
-            state::load_preset_file::<P>(&entry.path, inst.plugin_id_hash, &inst.params_arc)
-        else {
-            return 0;
-        };
-        // Same apply path as cb_state_load: params synchronously on
-        // the host thread, full state through the audio-thread
-        // handoff, editor notified.
-        let backup = state::ParamsBackup::capture(&*inst.params_arc);
-        state::apply_params(&*inst.params_arc, &deserialized);
-        if !load_custom_state(inst, deserialized, &backup) {
-            return 0;
-        }
-        if let Some(ref mut editor) = inst.gui.enter().editor {
-            editor.state_changed();
-        }
-        1
-    })
+    // SAFETY: `latched` null-checks `ctx`; otherwise the shim's live instance. A panic mid-apply
+    // trips the latch: params may be half-restored.
+    unsafe {
+        crate::callbacks::latched::<P, i32>(ctx, "AU factory_preset_load", 0, |inst| {
+            let Some(entry) = factory_presets::<P>().get(index as usize) else {
+                return 0;
+            };
+            // Migration-aware read: the plugin's `StateMigrationChain` runs and
+            // v2 string IDs resolve before the params are touched.
+            let Some(deserialized) =
+                state::load_preset_file::<P>(&entry.path, inst.plugin_id_hash, &inst.params_arc)
+            else {
+                return 0;
+            };
+            // Same apply path as cb_state_load: params synchronously on
+            // the host thread, full state through the audio-thread
+            // handoff, editor notified.
+            let backup = state::ParamsBackup::capture(&*inst.params_arc);
+            state::apply_params(&*inst.params_arc, &deserialized);
+            if !load_custom_state(inst, deserialized, &backup) {
+                return 0;
+            }
+            if let Some(ref mut editor) = inst.gui.enter().editor {
+                editor.state_changed();
+            }
+            1
+        })
+    }
 }

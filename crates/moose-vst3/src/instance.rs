@@ -1,6 +1,6 @@
 //! Per-instance state behind [`crate::backend::Vst3Backend`], and the output note-id table.
 
-use crate::com::Host;
+use crate::com::{Host, HostWakes};
 use crate::output_events::MidiMap;
 
 use moose_core::TransportSlot;
@@ -18,8 +18,8 @@ use moose_core::tasks::AnyTaskSpawner;
 use moose_core::thread::MainThreadCell;
 use moose_core::wrapper::PluginCell;
 use moose_params::{ParamRange, PersistChangeSignal};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 // ---------------------------------------------------------------------------
 // Instance wrapper
@@ -79,14 +79,21 @@ impl EditorScaleState {
     /// points even on Retina displays where `window_scale` is `2.0`), and
     /// [`Self::host_scale`] on Windows/Linux.
     pub(crate) fn view_rect_scale(&self) -> f64 {
-        #[cfg(target_os = "macos")]
-        {
-            1.0
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.host_scale()
-        }
+        self.view_rect_scale_on(cfg!(target_os = "macos"))
+    }
+
+    /// [`Self::view_rect_scale`] for a chosen platform, so the macOS rule is
+    /// testable everywhere.
+    pub(crate) fn view_rect_scale_on(&self, macos: bool) -> f64 {
+        if macos { 1.0 } else { self.host_scale() }
+    }
+
+    /// An editor-logical point in host `ViewRect` coordinates (context menus).
+    pub(crate) fn logical_to_view_point(&self, x: i32, y: i32, macos: bool) -> (i32, i32) {
+        let scale = self.view_rect_scale_on(macos);
+        #[allow(clippy::cast_possible_truncation)]
+        let to_view = |v: i32| (f64::from(v) * scale).round() as i32;
+        (to_view(x), to_view(y))
     }
 
     /// The last content scale the host sent, if it ever did.
@@ -189,17 +196,22 @@ pub(crate) struct Vst3Instance<P: PluginExport> {
     pub(crate) gui: PluginCell<Vst3Gui>,
     /// Per-instance main-thread mailbox for signals and context-menu requests.
     pub(crate) host_queue: Arc<HostQueue>,
-    /// Monotonic COM instance registry key (`0` when unbound / standalone unit test).
-    pub(crate) host_id: AtomicUsize,
-    /// Borrowed pointer to the COM `Host`, set by `bind_host_queue` in `Host::new`
-    /// and cleared + joined via `host_queue.close()` in `Host::drop`.
-    pub(crate) host_wake_target: Arc<AtomicPtr<Host>>,
+    /// Admits one thread at a time to `main_thread` (see [`MainGate`]).
+    pub(crate) main_gate: MainGate,
+    /// The owning COM `Host`, bound once in `Host::new` (unset in standalone
+    /// unit tests). Never keeps it alive.
+    pub(crate) com_host: OnceLock<Weak<Host>>,
+    /// The `HostQueue` wake target, shared with the queue's wake closure. A
+    /// `Weak<HostWakes>`, not `Weak<Host>`: the wake can run on the audio
+    /// thread and must never become the last owner of `Host`.
+    pub(crate) wake_target: Arc<OnceLock<Weak<HostWakes>>>,
 }
+
+/// The target of calls made before (or without) a bound `Host`.
+static UNBOUND: Weak<Host> = Weak::new();
 
 impl<P: PluginExport> Drop for Vst3Instance<P> {
     fn drop(&mut self) {
-        self.host_wake_target
-            .store(std::ptr::null_mut(), Ordering::Release);
         self.host_queue.close();
         crate::lifecycle::rebind_signal(&self.persist_signal, None, None);
         crate::lifecycle::rebind_signal(&self.catalog_signal, None, None);
@@ -216,9 +228,10 @@ impl<P: PluginExport> Vst3Instance<P> {
             .map(|at| self.param_id_indices[at].1)
     }
 
+    /// The owning COM `Host` (an always-dead `Weak` until bound).
     #[inline]
-    pub(crate) fn host_id(&self) -> usize {
-        self.host_id.load(Ordering::Acquire)
+    pub(crate) fn com_host(&self) -> &Weak<Host> {
+        self.com_host.get().unwrap_or(&UNBOUND)
     }
 
     /// Cache the most recently computed non-zero physical editor size.
@@ -243,6 +256,75 @@ impl<P: PluginExport> Vst3Instance<P> {
 
     pub(crate) fn set_host_scale(&self, scale: f64) {
         self.scale.set_host_scale(scale);
+    }
+}
+
+/// Checks VST3's "edit-controller calls run on the UI thread" rule instead of
+/// assuming it: a [`MainThread`] token is minted only while no other thread
+/// holds one, so the [`MainThreadCell`] it unlocks is never reached from two
+/// threads at once. Same-thread re-entry nests. Wait-free.
+///
+/// [`MainThread`]: moose_core::thread::MainThread
+/// [`MainThreadCell`]: moose_core::thread::MainThreadCell
+#[derive(Default)]
+pub(crate) struct MainGate {
+    /// Token of the thread inside (0 = none).
+    owner: AtomicU64,
+    /// Nesting depth; only the owner touches it.
+    depth: AtomicU64,
+}
+
+/// A held [`MainGate`]; derefs to the token.
+pub(crate) struct MainGuard<'a> {
+    gate: &'a MainGate,
+    token: moose_core::thread::MainThread,
+}
+
+impl MainGate {
+    fn me() -> u64 {
+        thread_local! {
+            static TOKEN: u64 = {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            };
+        }
+        TOKEN.with(|&t| t)
+    }
+
+    /// The main-thread token, or `None` while another thread is inside: the
+    /// host broke the threading contract and the call is refused.
+    pub(crate) fn enter(&self) -> Option<MainGuard<'_>> {
+        let me = Self::me();
+        if self.owner.load(Ordering::Acquire) != me
+            && self
+                .owner
+                .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        self.depth.fetch_add(1, Ordering::Relaxed);
+        Some(MainGuard {
+            gate: self,
+            // SAFETY: This thread now owns the gate, so it is the only thread holding a token
+            // for this instance's `MainThreadCell`s until the guard drops.
+            token: unsafe { moose_core::thread::MainThread::assume() },
+        })
+    }
+}
+
+impl std::ops::Deref for MainGuard<'_> {
+    type Target = moose_core::thread::MainThread;
+    fn deref(&self) -> &Self::Target {
+        &self.token
+    }
+}
+
+impl Drop for MainGuard<'_> {
+    fn drop(&mut self) {
+        if self.gate.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.gate.owner.store(0, Ordering::Release);
+        }
     }
 }
 

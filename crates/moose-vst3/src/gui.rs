@@ -31,7 +31,7 @@ use std::sync::atomic::Ordering;
 
 /// One VST3 instance seen from its editor.
 pub(crate) struct Vst3Host<P: PluginExport> {
-    host_id: usize,
+    host: std::sync::Weak<crate::com::Host>,
     scale: Arc<EditorScaleState>,
     params: Arc<P::Params>,
     meter_store: Arc<MeterStore>,
@@ -46,7 +46,7 @@ pub(crate) struct Vst3Host<P: PluginExport> {
 impl<P: PluginExport> Vst3Host<P> {
     fn from_instance(inst: &Vst3Instance<P>) -> Self {
         Self {
-            host_id: inst.host_id(),
+            host: inst.com_host().clone(),
             scale: Arc::clone(&inst.scale),
             params: Arc::clone(&inst.params_arc),
             meter_store: Arc::clone(&inst.meter_store),
@@ -62,7 +62,7 @@ impl<P: PluginExport> Vst3Host<P> {
 
 impl<P: PluginExport> EditorBridge for Vst3Host<P> {
     fn begin_edit(&self, id: u32) {
-        com::begin_edit(self.host_id, id);
+        com::begin_edit(&self.host, id);
     }
 
     fn set_param(&self, id: u32, normalized: f64) {
@@ -72,11 +72,11 @@ impl<P: PluginExport> EditorBridge for Vst3Host<P> {
         if self.params.parameter_affects_presentation(id) {
             self.queue.signal(HostSignal::PRESENTATION);
         }
-        com::perform_edit(self.host_id, id, norm);
+        com::perform_edit(&self.host, id, norm);
     }
 
     fn end_edit(&self, id: u32) {
-        com::end_edit(self.host_id, id);
+        com::end_edit(&self.host, id);
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
@@ -84,7 +84,7 @@ impl<P: PluginExport> EditorBridge for Vst3Host<P> {
             return false;
         }
         let (pw, ph) = logical_to_phys(w, h, self.scale.view_rect_scale());
-        com::request_resize(self.host_id, pw, ph)
+        com::request_resize(&self.host, pw, ph)
     }
 
     fn get_param(&self, id: u32) -> f64 {
@@ -125,20 +125,20 @@ impl<P: PluginExport> EditorBridge for Vst3Host<P> {
 impl<P: PluginExport> HostContext for Vst3Host<P> {
     fn mark_dirty(&self) {
         self.queue.signal(HostSignal::MARK_DIRTY);
-        com::flush_host_queue(self.host_id);
+        com::flush_host_queue(&self.host);
     }
 
     fn group_edits(&self, edge: EditGroup) {
-        com::group_edit(self.host_id, edge);
+        com::group_edit(&self.host, edge);
     }
 
     fn request_restart(&self) {
         self.queue.signal(HostSignal::RESTART);
-        com::flush_host_queue(self.host_id);
+        com::flush_host_queue(&self.host);
     }
 
     fn context_menu(&self, target: MenuTarget, x: i32, y: i32) -> bool {
-        if !com::has_context_menu(self.host_id) {
+        if !com::has_context_menu(&self.host) {
             return false;
         }
         let ok = self
@@ -146,14 +146,14 @@ impl<P: PluginExport> HostContext for Vst3Host<P> {
             .post(HostMessage::ContextMenu { target, x, y })
             .is_ok();
         if ok {
-            com::flush_host_queue(self.host_id);
+            com::flush_host_queue(&self.host);
         }
         ok
     }
 
     fn notify(&self, notice: HostNotice) {
         self.queue.signal(notice);
-        com::flush_host_queue(self.host_id);
+        com::flush_host_queue(&self.host);
     }
 
     fn window_rescaled(&self, scale: f64) {
@@ -273,7 +273,7 @@ impl<P: PluginExport> Vst3Instance<P> {
             };
             drop(gui);
             if let Some((pw, ph)) = deferred_resize {
-                let _ = com::request_resize(self.host_id(), pw, ph);
+                let _ = com::request_resize(self.com_host(), pw, ph);
             }
             out
         })
@@ -324,7 +324,7 @@ impl<P: PluginExport> Vst3Instance<P> {
         let resize = sync_pending_host_scale(self, editor.as_mut());
         drop(gui);
         if let Some((pw, ph)) = resize {
-            let _ = com::request_resize(self.host_id(), pw, ph);
+            let _ = com::request_resize(self.com_host(), pw, ph);
         }
     }
 
@@ -363,7 +363,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 };
                 drop(gui);
                 if let Some((pw, ph)) = deferred_resize {
-                    let _ = com::request_resize(self.host_id(), pw, ph);
+                    let _ = com::request_resize(self.com_host(), pw, ph);
                 }
                 out
             },
@@ -430,9 +430,9 @@ impl<P: PluginExport> Vst3Instance<P> {
             Vec::new(),
             || {
                 let mut assignments = P::midi2_controller_assignments(direction);
-                // SAFETY: `IMidiMapping2` is `[UI-thread & Connected]`.
-                let main = unsafe { moose_core::thread::MainThread::assume() };
-                if let Some(hooks) = self.main_thread.try_borrow_mut(&main) {
+                if let Some(main) = self.main_gate.enter()
+                    && let Some(hooks) = self.main_thread.try_borrow_mut(&main)
+                {
                     assignments.extend(hooks.midi2_controller_assignments(&main, direction));
                 }
                 assignments.retain(|a| {

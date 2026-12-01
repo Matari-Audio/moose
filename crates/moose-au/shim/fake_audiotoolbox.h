@@ -40,7 +40,11 @@ typedef uint32_t CFStringEncoding;
 /* os_unfair_lock -> pthread_mutex_t */
 typedef pthread_mutex_t os_unfair_lock;
 #define OS_UNFAIR_LOCK_INIT ((os_unfair_lock)PTHREAD_MUTEX_INITIALIZER)
+/* Per-thread count of os_unfair_lock acquisitions: hostile tests assert
+ * audio-thread paths never take one. */
+extern __thread uint64_t fake_os_unfair_lock_acquisitions;
 static inline void os_unfair_lock_lock(os_unfair_lock *lock) {
+    fake_os_unfair_lock_acquisitions++;
     pthread_mutex_lock(lock);
 }
 static inline void os_unfair_lock_unlock(os_unfair_lock *lock) {
@@ -156,6 +160,7 @@ typedef OSStatus (*AudioComponentMethod)(void *self, ...);
 #define kAudioUnitRenderAction_PreRender (1u << 2)
 #define kAudioUnitRenderAction_PostRender (1u << 3)
 #define kAudioUnitRenderAction_OutputIsSilence (1u << 4)
+#define kAudioUnitRenderAction_PostRenderError (1u << 8)
 
 /* Error codes */
 #define kAudioUnitErr_InvalidProperty ((OSStatus)-10879)
@@ -204,6 +209,40 @@ typedef OSStatus (*AudioComponentMethod)(void *self, ...);
 #define kAudioUnitProperty_AudioUnitMIDIProtocol 59u
 #define kAudioUnitProperty_HostMIDIProtocol 60u
 #define kAudioUnitProperty_MIDIOutputEventListCallback 61u
+#define kAudioUnitProperty_SupportedChannelLayoutTags 32u
+#define kAudioUnitProperty_ClassInfoFromDocument 50u
+#define kAudioUnitProperty_SupportsMPE 58u
+/* Off the real ID (60) so it cannot collide with the fake HostMIDIProtocol;
+ * the shim compiles the property only where blocks exist. */
+#define kAudioUnitProperty_RenderContextObserver 1060u
+
+/* os/workgroup.h: an opaque workgroup handle and the render context the
+ * host hands kAudioUnitProperty_RenderContextObserver. */
+typedef struct FakeOsWorkgroup *os_workgroup_t;
+typedef struct {
+    os_workgroup_t workgroup;
+    UInt32 reserved[6];
+} AudioUnitRenderContext;
+
+/* CoreAudioBaseTypes channel layouts */
+typedef UInt32 AudioChannelLayoutTag;
+#define kAudioChannelLayoutTag_UseChannelDescriptions ((0u << 16) | 0u)
+#define kAudioChannelLayoutTag_Mono ((100u << 16) | 1u)
+#define kAudioChannelLayoutTag_Stereo ((101u << 16) | 2u)
+#define kAudioChannelLayoutTag_DiscreteInOrder (147u << 16)
+
+typedef struct {
+    UInt32 mChannelLabel;
+    UInt32 mChannelFlags;
+    Float32 mCoordinates[3];
+} AudioChannelDescription;
+
+typedef struct {
+    AudioChannelLayoutTag mChannelLayoutTag;
+    UInt32 mChannelBitmap;
+    UInt32 mNumberChannelDescriptions;
+    AudioChannelDescription mChannelDescriptions[1];
+} AudioChannelLayout;
 
 /* Selectors */
 #define kAudioUnitInitializeSelect 1

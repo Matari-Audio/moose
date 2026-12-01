@@ -72,7 +72,7 @@ pub(super) mod linux {
                 }
             }
             if let Some(host) = self.host.upgrade() {
-                (self.on_fd)(&host);
+                super::super::com_guard(&host.com_latch, "onFDIsSet", (), || (self.on_fd)(&host));
             }
         }
     }
@@ -161,7 +161,7 @@ pub(super) mod linux {
     impl ITimerHandlerTrait for TimerHandler {
         unsafe fn onTimer(&self) {
             if let Some(host) = self.host.upgrade() {
-                host.on_ui_tick();
+                super::super::com_guard(&host.com_latch, "onTimer", (), || host.on_ui_tick());
             }
         }
     }
@@ -214,6 +214,10 @@ pub(super) mod macos {
             source: *mut c_void,
             handler: unsafe extern "C" fn(*mut c_void),
         );
+        fn dispatch_source_set_cancel_handler_f(
+            source: *mut c_void,
+            handler: unsafe extern "C" fn(*mut c_void),
+        );
         fn dispatch_resume(object: *mut c_void);
         fn dispatch_source_merge_data(source: *mut c_void, value: usize);
         fn dispatch_source_cancel(source: *mut c_void);
@@ -232,10 +236,13 @@ pub(super) mod macos {
     unsafe impl Sync for MainQueueWake {}
 
     impl MainQueueWake {
-        /// `handler(context)` runs on the main queue after each `signal`.
+        /// `handler(context)` runs on the main queue after each `signal`;
+        /// `release(context)` runs once after the source is cancelled and
+        /// every `handler` run has returned.
         pub fn new(
             context: *mut c_void,
             handler: unsafe extern "C" fn(*mut c_void),
+            release: unsafe extern "C" fn(*mut c_void),
         ) -> Option<Self> {
             // SAFETY: The source is created on the main queue from the exported `DATA_OR` type and
             // checked for null. `context` is stored as an opaque word and only handed back to
@@ -253,6 +260,7 @@ pub(super) mod macos {
                 }
                 dispatch_set_context(source, context);
                 dispatch_source_set_event_handler_f(source, handler);
+                dispatch_source_set_cancel_handler_f(source, release);
                 dispatch_resume(source);
                 Some(Self(source))
             }
@@ -267,8 +275,8 @@ pub(super) mod macos {
 
     impl Drop for MainQueueWake {
         fn drop(&mut self) {
-            // A handler already running keeps the source alive; it resolves
-            // its instance through the registry, which no longer has it.
+            // A handler already running keeps the source alive; the cancel
+            // handler releases the context only after it returns.
             // SAFETY: `self.0` is the resumed source from `new`. It is cancelled, so no new handler
             // runs, then our only reference is released exactly once.
             unsafe {
