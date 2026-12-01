@@ -28,6 +28,7 @@ members = [
     "crates/moose-font",
     "crates/moose-utils",
     "crates/moose-dsp",
+    "crates/moose-grain",
     "examples/moose-example-gain",
     "examples/moose-example-gain-morf",
     "examples/moose-example-sidechain",
