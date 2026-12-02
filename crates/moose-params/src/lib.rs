@@ -3,6 +3,7 @@
 mod catalog;
 mod dynamic;
 mod info;
+mod param_index;
 mod param_text;
 mod persist_write;
 mod projection;
@@ -22,6 +23,7 @@ pub use info::{
     MidiSource, ParamFlags, ParamFunction, ParamInfo, ParamUnit, ParamValueKind,
     map_source_to_param,
 };
+pub use param_index::{ParamIndexRow, param_index, param_index_toml, render_param_index_toml};
 pub use param_text::parse_formatted_value;
 pub use persist_write::{KeyedPersistWrite, PreparedPersistWrite, write_prepared_persist};
 pub use projection::{ParamProjection, ProjectedValue, append_projected_infos};
@@ -466,6 +468,19 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// `&self`-method shape (`&dyn Params` skips this slot).
     #[must_use]
     fn param_infos_static() -> Vec<ParamInfo>
+    where
+        Self: Sized,
+    {
+        Vec::new()
+    }
+
+    /// The flattened preset-tooling index: one [`ParamIndexRow`] per
+    /// declared param (own params, then each `#[nested]` group), with
+    /// the same global ids as [`Params::param_infos_static`]. Projected
+    /// and dynamic slots are not in it. `derive(Params)` overrides this;
+    /// the default is empty. Read it through [`param_index`].
+    #[must_use]
+    fn param_index_static() -> Vec<ParamIndexRow>
     where
         Self: Sized,
     {

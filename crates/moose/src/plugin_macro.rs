@@ -97,11 +97,42 @@ macro_rules! plugin {
 #[macro_export]
 macro_rules! __plugin_impl {
     (@shell $logic:ty, $params:ty, $index:ty, $(tasks: [$($task:ty),+],)?) => {
-        // Compile-time param index: walks the params type's sidecar
-        // tree (written by `derive(Params)`) under `target/param-index/`
-        // and writes the `param_index.toml` cargo-moose's preset
-        // pipeline reads.
-        $crate::__reexport::__moose_param_index_root!($index);
+        // Param index export: `cargo moose` loads the built plugin,
+        // calls this, and writes `param_index.toml` itself. Not dev-only:
+        // `install` reads it from the release format build. It reads
+        // static metadata only and starts no plugin instance.
+        #[allow(unexpected_cfgs, unused_imports)]
+        mod __moose_param_index_export {
+            use super::*;
+
+            /// FFI export driven by `cargo moose`. Renders the plugin's
+            /// flattened param index as `param_index.toml` text and passes
+            /// it to `write`. Returns 0 on success, 2 when a panic was
+            /// caught.
+            ///
+            /// # FFI contract
+            ///
+            /// Must match `cargo-moose`'s `ParamIndexFn`:
+            /// `extern "C" fn(extern "C" fn(*mut c_void, *const u8, usize), *mut c_void) -> u32`.
+            /// The text is valid only during the `write` call.
+            #[doc(hidden)]
+            #[unsafe(no_mangle)]
+            pub extern "C" fn __moose_param_index(
+                write: extern "C" fn(*mut ::std::ffi::c_void, *const u8, usize),
+                ctx: *mut ::std::ffi::c_void,
+            ) -> u32 {
+                // Panic firewall: a panic must not unwind into the caller.
+                match ::std::panic::catch_unwind(|| {
+                    $crate::params::param_index_toml::<$index>()
+                }) {
+                    Ok(text) => {
+                        write(ctx, text.as_ptr(), text.len());
+                        0
+                    }
+                    Err(_) => 2,
+                }
+            }
+        }
 
         // Hot-reload logic exports and `__moose_screenshot` are dev-only
         // (audit finding 11): compiled only when no plugin format feature

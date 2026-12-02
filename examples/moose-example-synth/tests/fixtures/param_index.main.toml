@@ -1,0 +1,55 @@
+[[param]]
+id = 11138514
+field = "waveform"
+name = "Waveform"
+
+[[param]]
+id = 14707087
+field = "volume"
+name = "Volume"
+unit = "dB"
+
+[[param]]
+id = 7513674
+field = "bend"
+name = "Pitch Bend"
+
+[[param]]
+id = 8159387
+field = "mod_wheel"
+name = "Mod Wheel"
+
+[[param]]
+id = 4479383
+field = "cutoff"
+name = "Filter Cutoff"
+unit = "Hz"
+
+[[param]]
+id = 420630
+field = "resonance"
+name = "Filter Resonance"
+
+[[param]]
+id = 10903634
+field = "attack"
+name = "Attack"
+unit = "s"
+
+[[param]]
+id = 2526386
+field = "decay"
+name = "Decay"
+unit = "s"
+
+[[param]]
+id = 14561247
+field = "sustain"
+name = "Sustain"
+
+[[param]]
+id = 4675027
+field = "release"
+name = "Release"
+unit = "s"
+

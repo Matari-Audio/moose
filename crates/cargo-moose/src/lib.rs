@@ -11,6 +11,7 @@ pub(crate) mod dirs;
 mod error;
 mod format;
 mod install_scope;
+mod param_index;
 pub(crate) mod preset_codec;
 pub mod scaffold;
 mod templates;

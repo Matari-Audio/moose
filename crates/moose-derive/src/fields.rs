@@ -56,7 +56,7 @@ impl ParamField {
     }
 
     /// The param's path as text (`field`, `field[i]`): its hashed id and
-    /// its entry in the param-index sidecar.
+    /// its row in the preset tooling's param index.
     pub(crate) fn path(&self) -> String {
         match self.index {
             Some(i) => format!("{}[{i}]", self.ident),
@@ -679,8 +679,6 @@ pub(crate) fn parse_params_struct_attrs(
 /// historical 24-bit auto-ID space. Pure integer arithmetic
 /// over the name bytes, so the value is identical across toolchains,
 /// targets, and runs - the property a persisted parameter id needs.
-/// `pub(crate)` so the param-index aggregator (`param_index`) flattens
-/// nested hash ids with the exact same arithmetic the runtime uses.
 pub(crate) fn name_hash_id(name: &str) -> u32 {
     const FNV_OFFSET: u32 = 0x811c_9dc5;
     const FNV_PRIME: u32 = 0x0100_0193;

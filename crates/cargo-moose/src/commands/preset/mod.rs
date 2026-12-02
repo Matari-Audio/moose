@@ -115,12 +115,16 @@ impl PluginCtx<'_> {
         })
     }
 
+    /// The param index `cargo moose` wrote from the built plugin. When it
+    /// is missing, builds a dev cdylib to write it; when that fails,
+    /// warns and returns an empty map (field names then don't resolve).
     fn annotations(&self) -> BTreeMap<u32, ParamAnnotation> {
-        let sidecars = moose_build::param_index_dir(
-            &moose_build::target_dir(&self.root),
-            self.p.params_crate_name(),
-        );
-        moose_build::presets::read_param_annotations(&sidecars)
+        if let Err(e) = crate::param_index::ensure_param_index(&self.root, self.p) {
+            eprintln!("warning: no param index for {}: {e}", self.p.name);
+        }
+        moose_build::presets::read_param_annotations(&crate::param_index::param_index_path(
+            &self.root, self.p,
+        ))
     }
 
     /// The plugin's native preset container extension.

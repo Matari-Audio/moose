@@ -415,8 +415,7 @@ pub struct PluginDef {
 }
 
 impl PluginDef {
-    /// The crate whose `derive(Params)` sidecars and `param_index.toml`
-    /// belong to this plugin: [`Self::params_crate`], else the plugin crate.
+    /// The crate whose `param_index.toml` belongs to this plugin: [`Self::params_crate`], else the plugin crate.
     #[must_use]
     pub fn params_crate_name(&self) -> &str {
         self.params_crate.as_deref().unwrap_or(&self.crate_name)
@@ -565,8 +564,8 @@ pub fn preset_extension(plugin: &PluginDef) -> &str {
     )
 }
 
-/// Where `derive(Params)` writes a plugin crate's param sidecars and
-/// the flattened `param_index.toml` the preset tooling reads.
+/// Where `cargo moose` writes a plugin's flattened `param_index.toml`
+/// (read from the built plugin) for the preset tooling.
 #[must_use]
 pub fn param_index_dir(target_dir: &Path, crate_name: &str) -> PathBuf {
     target_dir.join("param-index").join(crate_name)

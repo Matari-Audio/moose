@@ -17,7 +17,6 @@ mod fields;
 mod heap_init;
 mod info;
 mod param_enum;
-mod param_index;
 mod params;
 mod state;
 mod tokens;
@@ -42,16 +41,6 @@ pub fn plugin_info(_input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn plugin_vst3_class_id(_input: TokenStream) -> TokenStream {
     info::plugin_vst3_class_id()
-}
-
-/// Write the flattened `param_index.toml` for the plugin whose root
-/// params type is `<input>` (the `.preset` field-name table
-/// `cargo moose` reads). Invoked by `moose::plugin!`'s expansion; see
-/// [`param_index::emit_root_impl`].
-#[doc(hidden)]
-#[proc_macro]
-pub fn __moose_param_index_root(input: TokenStream) -> TokenStream {
-    param_index::emit_root_impl(input)
 }
 
 // ============================================================================

@@ -132,7 +132,7 @@ pub(crate) fn shared_lib_name(stem: &str) -> String {
 /// *target* OS so a cross build names the artifact for where it will
 /// run, not the build host - `cfg!(target_os)` in a builder would read
 /// the host.
-fn shared_lib_name_for_os(stem: &str, os: &str) -> String {
+pub(crate) fn shared_lib_name_for_os(stem: &str, os: &str) -> String {
     match os {
         "windows" => format!("{stem}.dll"),
         "linux" => format!("lib{stem}.so"),

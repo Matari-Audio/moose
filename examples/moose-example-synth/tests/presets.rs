@@ -6,25 +6,18 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use moose_build::presets::{ParamNameMap, read_param_annotations, read_presets_dir};
+use moose_build::presets::{ParamNameMap, parse_param_annotations, read_presets_dir};
 use moose_example_synth::SynthParams;
 use moose_params::Params;
 use moose_utils::state::deserialize_state;
 
 fn library() -> Vec<moose_build::presets::AuthoredPreset> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
-    // The same sidecar-derived name map `cargo moose install` uses;
-    // written by `derive(Params)` during this crate's own build.
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let annotations = read_param_annotations(&moose_build::param_index_dir(
-        &moose_build::target_dir(&workspace_root),
-        "moose-example-synth",
-    ));
+    // The same name map `cargo moose install` uses: the text the
+    // plugin's `__moose_param_index` export renders.
+    let annotations = parse_param_annotations(&moose_params::param_index_toml::<SynthParams>());
     let names = ParamNameMap::from_annotations(&annotations);
-    assert!(
-        !names.is_empty(),
-        "param sidecars missing - build the crate first"
-    );
+    assert!(!names.is_empty(), "SynthParams has no param index rows");
     read_presets_dir(&dir, false, Some(&names)).expect("factory preset library parses")
 }
 
@@ -84,19 +77,15 @@ fn presets_round_trip_through_state_envelope() {
 
 #[test]
 fn nested_preset_names_resolve_to_exact_runtime_ids() {
-    // The aggregator-built name map (what `cargo moose install` and host
+    // The param-index name map (what `cargo moose install` and host
     // preset recall resolve through) must map a *nested* param's name to
     // the exact id the runtime assigns that param - not merely to some
     // valid id. With hash ids a nested param's id is a fold of its field
-    // name and its slot name; if the build-time aggregator and runtime
+    // name and its slot name; if the static index and runtime
     // `offset_ids` disagreed, a preset would silently drive the wrong
     // (but still valid) nested parameter. `cutoff`/`resonance` live in
     // the nested `filter`, `attack` in the nested `envelope`.
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let annotations = read_param_annotations(&moose_build::param_index_dir(
-        &moose_build::target_dir(&dir),
-        "moose-example-synth",
-    ));
+    let annotations = parse_param_annotations(&moose_params::param_index_toml::<SynthParams>());
     let names = ParamNameMap::from_annotations(&annotations);
     let p = SynthParams::default();
 

@@ -10,7 +10,6 @@ use crate::fields::has_persist_missing_attr;
 use crate::fields::name_hash_id;
 use crate::fields::parse_params_struct_attrs;
 use crate::fields::persist_key;
-use crate::param_index;
 use crate::tokens::gen_field_constructor;
 use crate::tokens::gen_param_info_literal;
 
@@ -272,24 +271,6 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
         }
     }
 
-    // --- Compile-time param-index sidecar ---
-    //
-    // Each Params struct writes `<target>/param-index/<crate>/<struct>
-    // .params.toml`; `__moose_param_index_root!` (from `moose::plugin!`)
-    // flattens the tree for the preset tooling. Failures here are
-    // silent - they surface when the root aggregates.
-    let nested_for_sidecar: Vec<(syn::Ident, syn::Type, Option<u32>)> = nested_fields
-        .iter()
-        .map(|n| (n.ident.clone(), n.ty.clone(), n.base))
-        .collect();
-    param_index::write_struct_sidecar(
-        struct_name,
-        scheme == IdScheme::Hash,
-        struct_attrs.projection.is_some(),
-        &param_fields,
-        &nested_for_sidecar,
-    );
-
     // --- Always generate new() ---
     // Nested structs need `new()` too: it constructs each child and
     // rebases its ids by the group's base, so reusing one Params type in
@@ -360,11 +341,12 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
         .iter()
         .filter_map(gen_param_info_literal)
         .collect();
-    let nested_static_calls: Vec<proc_macro2::TokenStream> = nested_fields
+    // One base expression per nested group, shared by
+    // `param_infos_static` and `param_index_static` so their ids agree.
+    let nested_base_exprs: Vec<proc_macro2::TokenStream> = nested_fields
         .iter()
         .enumerate()
         .map(|(i, n)| {
-            let ty = &n.ty;
             // Base/salt for the group, by scheme (an explicit
             // `#[nested(base=N)]` overrides either):
             //  - ordinal: auto-packed right after the own params and
@@ -374,7 +356,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
             // The child's ids are then folded in additively and masked
             // back into the param range; the constructor's `offset_ids`
             // does the same fold, so both paths agree.
-            let base_expr = if let Some(b) = n.base {
+            if let Some(b) = n.base {
                 quote! { #b }
             } else {
                 match scheme {
@@ -390,7 +372,14 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                         quote! { #salt }
                     }
                 }
-            };
+            }
+        })
+        .collect();
+    let nested_static_calls: Vec<proc_macro2::TokenStream> = nested_fields
+        .iter()
+        .zip(&nested_base_exprs)
+        .map(|(n, base_expr)| {
+            let ty = &n.ty;
             quote! {
                 {
                     let __base: u32 = #base_expr;
@@ -443,6 +432,57 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
             static INFOS: ::std::sync::LazyLock<Vec<::moose::params::ParamInfo>> =
                 ::std::sync::LazyLock::new(|| #static_infos_body);
             INFOS.clone()
+        }
+    };
+
+    // --- param_index_static ---
+    // The preset tooling's rows: the field path and the written name and
+    // unit text, with the ids `param_infos_static` gives (same own ids,
+    // same nested base expressions). No projected rows.
+    let own_index_rows: Vec<proc_macro2::TokenStream> = param_fields
+        .iter()
+        .map(|p| {
+            let id = p.id();
+            let field = p.path();
+            let name = p.attrs.name.clone().unwrap_or_else(|| p.path());
+            let unit = p.attrs.unit.clone().unwrap_or_default();
+            quote! {
+                ::moose::params::ParamIndexRow { id: #id, field: #field, name: #name, unit: #unit }
+            }
+        })
+        .collect();
+    let nested_index_calls: Vec<proc_macro2::TokenStream> = nested_fields
+        .iter()
+        .zip(&nested_base_exprs)
+        .map(|(n, base_expr)| {
+            let ty = &n.ty;
+            quote! {
+                {
+                    let __base: u32 = #base_expr;
+                    rows.extend(
+                        <#ty as ::moose::params::Params>::param_index_static()
+                            .into_iter()
+                            .map(|mut __row| {
+                                __row.id = ::moose::params::rebase_nested_param_id(
+                                    __row.id,
+                                    __base,
+                                );
+                                __row
+                            }),
+                    );
+                }
+            }
+        })
+        .collect();
+    let param_index_static_impl = quote! {
+        fn param_index_static() -> Vec<::moose::params::ParamIndexRow>
+        where
+            Self: ::std::marker::Sized,
+        {
+            #[allow(unused_mut)]
+            let mut rows: Vec<::moose::params::ParamIndexRow> = vec![#(#own_index_rows),*];
+            #(#nested_index_calls)*
+            rows
         }
     };
 
@@ -1894,6 +1934,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
             #append_infos_impl
 
             #param_infos_static_impl
+            #param_index_static_impl
 
             #presentation_impl
             #presentation_revision_impl

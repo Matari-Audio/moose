@@ -28,6 +28,11 @@ const LINUX_CLAP_EXPORTS: &[&str] = &["clap_entry"];
 #[cfg(any(target_os = "linux", test))]
 const LINUX_VST3_EXPORTS: &[&str] = &["GetPluginFactory", "ModuleEntry", "ModuleExit"];
 
+/// Dynamic symbols every `moose::plugin!` binary exports beside its format
+/// entry points: `cargo moose` reads the param index through it.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_MOOSE_EXPORTS: &[&str] = &["__moose_param_index"];
+
 /// Standard linker-injected ELF symbols permitted in Linux cdylib `.dynsym`.
 #[cfg(any(target_os = "linux", test))]
 const ELF_LINKER_SYMBOLS: &[&str] = &["_init", "_fini", "__bss_start", "_edata", "_end"];
@@ -207,6 +212,17 @@ pub(crate) fn build_format_dylibs(
                 {
                     verify_linux_cdylib_exports(&dst, triple, format, &p.linux_extra_exports)?;
                 }
+            }
+            // The preset tooling's param index comes from the built
+            // binary. Only a host binary can be loaded.
+            if format != BuildFormat::Aax && target.is_none_or(|t| t == moose_build::host_triple())
+            {
+                crate::param_index::write_param_index(root, p, &dst)?;
+            } else {
+                crate::vprintln!(
+                    "  Note: {} is not a host binary; its param_index.toml is not refreshed",
+                    dst.display()
+                );
             }
         }
 
@@ -570,6 +586,7 @@ fn check_linux_cdylib_exports(
         .copied()
         .filter(|sym| {
             !required.contains(sym)
+                && !LINUX_MOOSE_EXPORTS.contains(sym)
                 && !ELF_LINKER_SYMBOLS.contains(sym)
                 && !extra_exports.iter().any(|extra| extra == sym)
         })

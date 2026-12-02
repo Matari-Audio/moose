@@ -4,6 +4,14 @@ Notable changes per release.
 
 ## Unreleased
 
+- **Param index without sidecar files.** `derive(Params)` no longer writes
+  `target/param-index/<crate>/*.params.toml`, and `__moose_param_index_root!`
+  is gone. The index comes from the type: `Params::param_index_static`,
+  `moose_params::param_index::<P>()` and `param_index_toml::<P>()`.
+  `moose::plugin!` exports `__moose_param_index`; `cargo moose build`,
+  `install` and `preset` write `param_index.toml` from the built plugin.
+  Breaking: `moose_build::presets::read_param_annotations` takes the
+  `param_index.toml` path, not its folder; `parse_param_annotations` reads text.
 - **Breaking: `MigratedState` has no `Default`.** Build it with
   `MigratedState::at_schema(v)`, so every foreign migration states the plugin
   schema its entries are written in. A silent `0` sent every foreign load of

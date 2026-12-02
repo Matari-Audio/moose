@@ -97,7 +97,7 @@ struct PresetFile {
 ///
 /// `[params]` keys are either numeric param ids or Rust field
 /// identifiers (`cutoff = 8200.0`); named keys resolve through
-/// `names`, built from the `derive(Params)` sidecars. Pass `None`
+/// `names`, built from the plugin's param index. Pass `None`
 /// to accept numeric keys only (named keys then error with a
 /// build-the-plugin hint).
 ///
@@ -214,7 +214,7 @@ fn read_preset_file(
     let mut params = Vec::with_capacity(parsed.params.len());
     for (key, value) in &parsed.params {
         // Numeric keys are ids and need no schema; anything else is
-        // a Rust field identifier resolved through the sidecars.
+        // a Rust field identifier resolved through the param index.
         let id: u32 = if key.bytes().all(|b| b.is_ascii_digit()) && !key.is_empty() {
             key.parse()
                 .map_err(|_| format!("{}: param id \"{key}\" out of range", path.display()))?
@@ -226,8 +226,8 @@ fn read_preset_file(
                 _ => {
                     return Err(format!(
                         "{}: param \"{key}\" is a name, but no param manifest is \
-                         available - build the plugin once (`cargo build -p <crate>`) \
-                         so the derive sidecars exist, or use the numeric id",
+                         available - build the plugin once with `cargo moose build` \
+                         so it writes param_index.toml, or use the numeric id",
                         path.display()
                     ));
                 }
@@ -329,85 +329,68 @@ pub fn read_single_preset(
     read_preset_file(&root, path, false, names)
 }
 
-/// Per-param info from the `derive(Params)` sidecars: the Rust
+/// Per-param info from the plugin's param index: the Rust
 /// field identifier (the canonical `.preset` key), the display
 /// name, and the unit (the latter two used for generated comments).
 #[derive(Debug, Clone)]
 pub struct ParamAnnotation {
-    /// Rust field identifier (`cutoff`). Empty for sidecars written
-    /// before the field line existed; rebuild the plugin to refresh.
+    /// Rust field identifier (`cutoff`).
     pub field: String,
     pub name: String,
     pub unit: String,
 }
 
-/// Read the param-name / unit table from the `derive(Params)`
-/// sidecars in [`crate::param_index_dir`] (`*.params.toml`). Returns an
-/// empty map when the plugin hasn't been built yet (annotations are
-/// a nicety, not a requirement). Sidecars exist per params struct,
-/// including helpers; ids are unique within a plugin, so a plain
-/// union suffices.
+/// Read the param-name / unit table from `param_index.toml` at
+/// `index` (`<target>/param-index/<params crate>/param_index.toml`,
+/// which `cargo moose` writes from the built plugin). Returns an empty
+/// map when the file is missing (annotations are a nicety, not a
+/// requirement).
 #[must_use]
-pub fn read_param_annotations(
-    sidecar_dir: &Path,
-) -> std::collections::BTreeMap<u32, ParamAnnotation> {
+pub fn read_param_annotations(index: &Path) -> std::collections::BTreeMap<u32, ParamAnnotation> {
+    std::fs::read_to_string(index)
+        .map(|text| parse_param_annotations(&text))
+        .unwrap_or_default()
+}
+
+/// Parse `param_index.toml` text (as rendered by
+/// `moose_params::param_index_toml`). Malformed text gives an empty map.
+#[must_use]
+pub fn parse_param_annotations(text: &str) -> std::collections::BTreeMap<u32, ParamAnnotation> {
     let mut out = std::collections::BTreeMap::new();
-    // `param_index.toml` is the flattened, base-resolved id->field table
-    // the root `derive(Params)` writes. Prefer it: the per-struct
-    // sidecars carry struct-local ids that collide across `#[nested]`
-    // groups, so unioning them mis-resolves a nested plugin's keys.
-    let index = sidecar_dir.join("param_index.toml");
-    let sources: Vec<std::path::PathBuf> = if index.is_file() {
-        vec![index]
-    } else {
-        let Ok(entries) = std::fs::read_dir(sidecar_dir) else {
-            return out;
-        };
-        entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
-            .collect()
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return out;
     };
-    for path in sources {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+    let Some(params) = doc.get("param").and_then(toml::Value::as_array) else {
+        return out;
+    };
+    for p in params {
+        let Some(id) = p
+            .get("id")
+            .and_then(toml::Value::as_integer)
+            .and_then(|i| u32::try_from(i).ok())
+        else {
             continue;
         };
-        let Ok(doc) = content.parse::<toml::Table>() else {
-            continue;
+        let field = |key: &str| {
+            p.get(key)
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
         };
-        let Some(params) = doc.get("param").and_then(toml::Value::as_array) else {
-            continue;
-        };
-        for p in params {
-            let Some(id) = p
-                .get("id")
-                .and_then(toml::Value::as_integer)
-                .and_then(|i| u32::try_from(i).ok())
-            else {
-                continue;
-            };
-            let field = |key: &str| {
-                p.get(key)
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            out.insert(
-                id,
-                ParamAnnotation {
-                    field: field("field"),
-                    name: field("name"),
-                    unit: field("unit"),
-                },
-            );
-        }
+        out.insert(
+            id,
+            ParamAnnotation {
+                field: field("field"),
+                name: field("name"),
+                unit: field("unit"),
+            },
+        );
     }
     out
 }
 
 /// Resolves `.preset` param keys written as Rust field identifiers
-/// (`cutoff = 8200.0`) to param ids. Built from the same sidecar
+/// (`cutoff = 8200.0`) to param ids. Built from the same param-index
 /// annotations the comment generator uses; names are authoring
 /// sugar only - the wire format stores ids.
 #[derive(Debug, Default)]

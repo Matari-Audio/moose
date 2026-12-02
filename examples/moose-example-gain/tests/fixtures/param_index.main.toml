@@ -1,0 +1,12 @@
+[[param]]
+id = 5515006
+field = "gain"
+name = "Gain"
+unit = "dB"
+
+[[param]]
+id = 5631724
+field = "pan"
+name = "Pan"
+unit = "pan"
+

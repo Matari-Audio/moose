@@ -44,54 +44,6 @@ use presets::FactoryPresets;
 #[cfg(target_os = "macos")]
 use au_v3::build_and_install_au_v3;
 
-/// Guarantee the param-manifest sidecar exists for every plugin that
-/// ships presets, so install-time preset name resolution can't fail on a
-/// missing one.
-///
-/// `moose::plugin!` / `#[derive(Params)]` write
-/// `target/param-index/<crate>/param_index.toml` as a compile-time side
-/// effect, but cargo doesn't track it: delete it (or `cargo clean` only
-/// that dir) while the crate stays cached and the next *incremental* build
-/// won't re-run the macro, leaving preset install to abort with "no param
-/// manifest". When the file is missing we force `cargo clean -p <crate>`
-/// so the upcoming build recompiles the crate and regenerates it. A crate
-/// that was never built has nothing to clean (the build writes the sidecar
-/// naturally); only the deleted-but-cached case actually pays for it.
-fn ensure_preset_sidecars(plugins: &[&PluginDef], root: &Path) -> Res {
-    for p in plugins {
-        let ships_presets = presets::authored_presets_dir(root, p).is_some_and(|d| d.is_dir());
-        if !ships_presets {
-            continue;
-        }
-        let sidecar =
-            moose_build::param_index_dir(&moose_build::target_dir(root), p.params_crate_name())
-                .join("param_index.toml");
-        if sidecar.exists() {
-            continue;
-        }
-        // The params crate writes the sidecars; cleaning it rebuilds the
-        // plugin crate that aggregates them too.
-        let owner = p.params_crate_name();
-        crate::vprintln!(
-            "  Param manifest for {} is missing; cleaning {owner} so the build regenerates it.",
-            p.crate_name
-        );
-        let status = std::process::Command::new("cargo")
-            .arg("clean")
-            .arg("-p")
-            .arg(owner)
-            .status()
-            .map_err(|e| format!("running `cargo clean -p {owner}`: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "`cargo clean -p {owner}` failed; needed to regenerate its preset param manifest"
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_install(args: &[String]) -> Res {
     let config = load_config()?;
@@ -238,14 +190,6 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
         extra_features.push("shell");
     }
 
-    // Preset name resolution reads a param-manifest sidecar the plugin
-    // macro writes at compile time; force a rebuild of any preset-shipping
-    // plugin whose sidecar has gone missing so the upcoming build restores
-    // it. Skipped under `--no-build` (nothing would rebuild it).
-    if !no_build {
-        ensure_preset_sidecars(&plugins, &root)?;
-    }
-
     // --- Build ---
     //
     // One cargo invocation per (plugin, format) pair so the
@@ -282,9 +226,9 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     // and silently upgrades AU v3 to system scope, emitting a one-line
     // note (printed at most once per message via `note_once`).
     // Only these formats re-envelope the loop's factory presets. AU v3
-    // loads its own (after building its framework, so its sidecar exists),
-    // so an au3-only install must not read the param-manifest sidecar
-    // here, which for `--au3` after a clean hasn't been built yet.
+    // loads its own (after building its framework, which writes the param
+    // index), so an au3-only install must not read the param index here,
+    // which for `--au3` after a clean hasn't been written yet.
     let needs_loop_presets = clap || vst3 || au2;
 
     for p in &plugins {
