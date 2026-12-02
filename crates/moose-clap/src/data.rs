@@ -20,7 +20,7 @@ use moose_core::Sample;
 use moose_core::TransportSlot;
 use moose_core::bus_routing::BusRouting;
 use moose_core::delay::ReportedDelay;
-use moose_core::editor::{Editor, EditorBuilder, EditorFeedback};
+use moose_core::editor::{Editor, EditorBuilder, EditorFeedback, EditorScale};
 use moose_core::events::EventList;
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
@@ -34,7 +34,7 @@ use moose_core::tasks::AnyTaskSpawner;
 use moose_core::thread::{MainThread, MainThreadCell};
 use moose_core::wrapper::PluginCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -273,27 +273,11 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) remote_pages: Mutex<Vec<(String, Vec<u32>)>>,
     /// Shared transport slot: audio thread writes each block, editor reads.
     pub(crate) transport_slot: Arc<TransportSlot>,
-    /// Host-reported GUI scale (via `clap_plugin_gui::set_scale`).
-    /// Sources of truth, by platform:
-    /// - **macOS**: `gui_set_scale` refuses, so this stays unset
-    ///   (`AppKit` handles backing scale through the parent `NSView`; we
-    ///   report logical points and let the OS scale).
-    /// - **Windows / Linux**: used at `gui_get_size` to convert
-    ///   logical→physical. Unset, the editor's own window scale is used
-    ///   instead (see `window_scale`): 1.0 in a non-DPI-aware host, the
-    ///   monitor DPI or `Xft.dpi` otherwise. HiDPI-aware hosts call
-    ///   `set_scale` before `gui_get_size`.
-    ///
-    /// f64 bits, `0` until the host calls `set_scale`; GUI-thread-only, but atomic so `gui_get_size`, `set_scale`,
-    /// and the `gui_create` resize closure reach it through the shared
-    /// `&ClapPluginData` without a `&mut *ctx` - and so it stays outside the
-    /// `gui` cell, which the resize closure would otherwise re-enter.
-    pub(crate) host_scale: AtomicU64,
-    /// The open editor's own window scale (`Editor::window_scale`, f64 bits,
-    /// `0` = none), refreshed by the size callbacks. Converts sizes while the
-    /// host never called `set_scale`, so the reported size matches the child
-    /// window the editor created at the monitor DPI / `Xft.dpi`.
-    pub(crate) window_scale: AtomicU64,
+    /// Host versus window scale, in the one moose precedence
+    /// ([`EditorScale`]). Atomic so `gui_get_size`, `set_scale` and the
+    /// `gui_create` resize closure reach it through the shared
+    /// `&ClapPluginData` without re-entering the `gui` cell.
+    pub(crate) scale: EditorScale,
     /// A resize the plugin requested through `PluginContext::request_resize`
     /// that came back into a GUI callback (`gui_set_size` / `gui_get_size`)
     /// synchronously - the host answering `request_host_resize` on the same
@@ -390,40 +374,6 @@ pub(crate) struct ClapGui {
 }
 
 impl<P: PluginExport> ClapPluginData<P> {
-    /// The scale between the host's physical pixels and the editor's logical
-    /// size: the host's `gui.set_scale` value, else the open editor's window
-    /// scale, else `1.0`. Never both multiplied.
-    pub(crate) fn host_scale(&self) -> f64 {
-        self.reported_host_scale()
-            .or_else(|| match self.window_scale.load(Ordering::Relaxed) {
-                0 => None,
-                bits => Some(f64::from_bits(bits)),
-            })
-            .unwrap_or(1.0)
-    }
-
-    /// Cache `editor`'s window scale for [`Self::host_scale`].
-    pub(crate) fn note_window_scale(&self, editor: &dyn Editor) {
-        let bits = editor
-            .window_scale()
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map_or(0, f64::to_bits);
-        self.window_scale.store(bits, Ordering::Relaxed);
-    }
-
-    /// The last scale the host passed to `gui.set_scale`, if it ever did.
-    /// Bits `0` (`+0.0`, which `gui_set_scale` rejects) mean "never".
-    pub(crate) fn reported_host_scale(&self) -> Option<f64> {
-        match self.host_scale.load(Ordering::Relaxed) {
-            0 => None,
-            bits => Some(f64::from_bits(bits)),
-        }
-    }
-
-    pub(crate) fn set_host_scale(&self, scale: f64) {
-        self.host_scale.store(scale.to_bits(), Ordering::Relaxed);
-    }
-
     /// Run `f` on the plugin's main-thread hooks. `None` on a re-entrant
     /// host call that arrives while the hooks are already in use.
     pub(crate) fn with_hooks<R>(

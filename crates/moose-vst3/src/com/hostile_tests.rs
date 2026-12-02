@@ -617,7 +617,7 @@ mod surround {
 fn retina_context_menu_point_stays_in_logical_view_coordinates() {
     let scale = EditorScaleState::default();
     // The open editor reports a 2x backing scale; the host sent no content scale.
-    scale.window_scale.store(2.0f64.to_bits(), SeqCst);
+    scale.order.set_window(2.0);
     assert_eq!(scale.logical_to_view_point(100, 50, true), (100, 50));
     assert_eq!(scale.logical_to_view_point(100, 50, false), (200, 100));
 }

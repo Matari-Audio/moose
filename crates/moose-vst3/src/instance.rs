@@ -50,15 +50,14 @@ pub(crate) const K_KEYSWITCH_CHANGED: i32 = 1024;
 /// so editor callbacks read/write scales without raw instance pointers.
 #[derive(Default)]
 pub(crate) struct EditorScaleState {
-    /// Content scale from `setContentScaleFactor` (f64 bits, `0` until the
-    /// host sends one; ignored on macOS).
-    pub(crate) host_scale: AtomicU64,
+    /// Host content scale (`setContentScaleFactor`; ignored on macOS)
+    /// versus the open editor's window scale, in the one moose precedence.
+    pub(crate) order: moose_core::editor::EditorScale,
     /// Last content scale actually applied to the editor via `set_scale_factor`
-    /// (`0` = none applied yet). Tracked separately from `host_scale` so scale
-    /// changes reported while the GUI guard is held are applied after release.
+    /// (`0` = none applied yet). Tracked separately from the host scale so
+    /// scale changes reported while the GUI guard is held are applied after
+    /// release.
     pub(crate) last_applied: AtomicU64,
-    /// Open editor's own window scale (`Editor::window_scale`, f64 bits, `0` = none).
-    pub(crate) window_scale: AtomicU64,
 }
 
 impl EditorScaleState {
@@ -66,12 +65,7 @@ impl EditorScaleState {
     /// size: the host's content scale, else the open editor's window scale,
     /// else `1.0`. Never both multiplied.
     pub(crate) fn host_scale(&self) -> f64 {
-        self.reported_host_scale()
-            .or_else(|| match self.window_scale.load(Ordering::Relaxed) {
-                0 => None,
-                bits => Some(f64::from_bits(bits)),
-            })
-            .unwrap_or(1.0)
+        self.order.effective()
     }
 
     /// Scale factor between VST3 `ViewRect` coordinates and editor logical
@@ -98,10 +92,7 @@ impl EditorScaleState {
 
     /// The last content scale the host sent, if it ever did.
     pub(crate) fn reported_host_scale(&self) -> Option<f64> {
-        match self.host_scale.load(Ordering::Relaxed) {
-            0 => None,
-            bits => Some(f64::from_bits(bits)),
-        }
+        self.order.host()
     }
 
     /// The last host content scale actually applied to the editor.
@@ -114,15 +105,11 @@ impl EditorScaleState {
 
     /// Cache `editor`'s window scale for [`Self::host_scale`].
     pub(crate) fn note_window_scale(&self, editor: &dyn Editor) {
-        let bits = editor
-            .window_scale()
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map_or(0, f64::to_bits);
-        self.window_scale.store(bits, Ordering::Relaxed);
+        self.order.note_window(editor);
     }
 
     pub(crate) fn set_host_scale(&self, scale: f64) {
-        self.host_scale.store(scale.to_bits(), Ordering::Relaxed);
+        self.order.set_host(scale);
     }
 
     pub(crate) fn set_applied_host_scale(&self, scale: f64) {

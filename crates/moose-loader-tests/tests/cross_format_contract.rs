@@ -100,6 +100,7 @@ fn heap_ops<R>(f: impl FnOnce() -> R) -> (R, usize) {
 mod fixture {
     use moose::core::bus::BusLayout;
     use moose::core::state::{DeserializedState, StateLoadError, StateMigrationChain};
+    use moose::core::state::{ForeignState, MigratedState};
     use moose::prelude::*;
     use moose_core::buffer::AudioBuffer;
     use moose_core::config::{AudioConfig, ProcessMode};
@@ -212,6 +213,10 @@ mod fixture {
         BLOCK_POS.with(|p| p.set(0));
         SEEN.with(|s| s.borrow_mut().drain(..).collect())
     }
+
+    /// Foreign (non-envelope) blobs `Contract::migrate_state` accepts.
+    pub const LEGACY_SCHEMA0: &[u8] = b"LEGACY-S0";
+    pub const LEGACY_SCHEMA2: &[u8] = b"LEGACY-S2";
 
     pub fn take_migrations() -> Vec<u32> {
         MIGRATIONS.with(|m| std::mem::take(&mut *m.borrow_mut()))
@@ -353,6 +358,23 @@ mod fixture {
         }
         fn state_migrations() -> StateMigrationChain {
             StateMigrationChain::new(2).step(0, m0).step(1, m1)
+        }
+        /// A foreign framework's blob: `LEGACY-S<schema>`, saved with gain
+        /// 0.2 and the label "legacy", in the layout of `<schema>`.
+        fn migrate_state(foreign: &ForeignState<'_>) -> Option<MigratedState> {
+            let ForeignState::Raw { bytes, .. } = foreign else {
+                return None;
+            };
+            let schema = match *bytes {
+                LEGACY_SCHEMA0 => 0,
+                LEGACY_SCHEMA2 => 2,
+                _ => return None,
+            };
+            Some(MigratedState {
+                params: vec![(GAIN, 0.2)],
+                persist: ContractParams::persist_blob("legacy"),
+                ..MigratedState::at_schema(schema)
+            })
         }
         fn process(
             &mut self,
@@ -1961,6 +1983,56 @@ fn state_schema0_v1_blob_migrates_0_to_1_to_2<H: Harness>() {
     assert_eq!(label, "v0|m0|m1", "{}: persist migrated in order", H::NAME);
 }
 for_each_format!(state_schema0_v1_blob_migrates_0_to_1_to_2);
+
+/// A foreign blob migrated in today's layout (`at_schema(2)`) loads through
+/// the host's state call untouched: no migration step runs. A migration that
+/// silently reported schema 0 would run `m0` and double the gain.
+fn foreign_state_at_current_schema_loads_without_steps<H: Harness>() {
+    let mut h = H::create();
+    let _ = fixture::take_migrations();
+    assert!(
+        h.load(fixture::LEGACY_SCHEMA2),
+        "{}: foreign blob loads",
+        H::NAME
+    );
+    assert_eq!(
+        fixture::take_migrations(),
+        Vec::<u32>::new(),
+        "{}: no steps",
+        H::NAME
+    );
+    let gain = h.get_plain(GAIN);
+    assert!(close(gain, 0.2), "{}: gain as saved, got {gain}", H::NAME);
+    assert_eq!(fixture::live().label(), "legacy", "{}: persist", H::NAME);
+}
+for_each_format!(foreign_state_at_current_schema_loads_without_steps);
+
+/// A foreign blob migrated in an older layout (`at_schema(0)`) runs the
+/// registered steps from there: 0 -> 1 doubles the gain, both stamp the label.
+fn foreign_state_at_old_schema_runs_the_chain<H: Harness>() {
+    let mut h = H::create();
+    let _ = fixture::take_migrations();
+    assert!(
+        h.load(fixture::LEGACY_SCHEMA0),
+        "{}: foreign blob loads",
+        H::NAME
+    );
+    assert_eq!(
+        fixture::take_migrations(),
+        vec![0, 1],
+        "{}: 0 -> 1 -> 2",
+        H::NAME
+    );
+    let gain = h.get_plain(GAIN);
+    assert!(close(gain, 0.4), "{}: m0 doubled gain, got {gain}", H::NAME);
+    assert_eq!(
+        fixture::live().label(),
+        "legacy|m0|m1",
+        "{}: persist",
+        H::NAME
+    );
+}
+for_each_format!(foreign_state_at_old_schema_runs_the_chain);
 
 fn state_renumbered_string_ids_restore_without_touching_new_owner<H: Harness>() {
     let mut h = H::create();

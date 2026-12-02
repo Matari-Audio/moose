@@ -477,7 +477,7 @@ mod tests {
                 } if bytes == b"OLD" => Some(MigratedState {
                     params: vec![(1, 1.5)],
                     extra: Some(vec![99]),
-                    ..MigratedState::default()
+                    ..MigratedState::at_schema(0)
                 }),
                 _ => None,
             }

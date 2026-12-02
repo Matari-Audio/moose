@@ -1226,6 +1226,16 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
             .cloned()
             .collect();
 
+        let variant_idents: Vec<syn::Ident> = param_fields
+            .iter()
+            .map(ParamField::variant)
+            .chain(meter_fields.iter().map(|m| snake_to_pascal(&m.ident)))
+            .collect();
+        let param_index = crate::param_enum::param_index_impl(
+            &enum_name,
+            &variant_idents.iter().collect::<Vec<_>>(),
+        );
+
         let from_u32_arms: Vec<_> = param_fields
             .iter()
             .map(|f| {
@@ -1265,6 +1275,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                     id as u32
                 }
             }
+            #param_index
         }
     } else {
         quote! {}

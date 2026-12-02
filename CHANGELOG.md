@@ -4,6 +4,35 @@ Notable changes per release.
 
 ## Unreleased
 
+- **Breaking: `MigratedState` has no `Default`.** Build it with
+  `MigratedState::at_schema(v)`, so every foreign migration states the plugin
+  schema its entries are written in. A silent `0` sent every foreign load of
+  a plugin with schema above 0 into a missing migration step, and the host
+  reported the load as failed.
+  ```diff
+   Some(MigratedState {
+       params,
+  -    ..MigratedState::default()
+  +    ..MigratedState::at_schema(1)
+   })
+  ```
+- **`ParamEnum` stable ids.** `#[id = "..."]` on a variant pins its text id.
+  New trait methods: `stable_id`, `variant_ids`, `from_stable_id`. The default
+  id is the variant identifier, and duplicate ids are a compile error.
+- **`ParamIndex`** (in `moose-params`): a dense `0..COUNT` index over a
+  fieldless enum. `#[derive(ParamIndex)]` implements it, and
+  `#[derive(Params)]` implements it on its generated `<Struct>ParamId`.
+- **Host-invisible param stores.** `core::local_params::LocalParams<P>` holds a
+  `#[derive(Params)]` store that the host never sees. Use it as a `#[persist]`
+  field to keep project settings in the plugin state. `LocalParams::bridge`
+  binds it from editors through `PluginContext::with_bridge`.
+  `core::prefs::Prefs<P>` keeps one in a per-user text file, saved atomically
+  with a per-key merge across instances.
+- **One scale order.** `core::editor::EditorScale` holds the host's content
+  scale and the window's own scale. The host scale wins when it was sent,
+  then the window scale, then `1.0`. CLAP and VST3 both use it instead of
+  their own copies.
+
 - `math::sin_cos_block` / `math64::sin_cos_block` document their real bound:
   2 ULP or an absolute error of `2^-24` (f32) / `2^-53` (f64), whichever is
   larger. Next to a zero of sin or cos the result is tiny, so a reduction

@@ -79,7 +79,10 @@ pub fn derive_params(input: TokenStream) -> TokenStream {
 /// `variant_names`.
 ///
 /// Display names default to the variant identifier. Use `#[name = "..."]`
-/// on a variant to override:
+/// on a variant to override. Stable ids (`stable_id`, `variant_ids`,
+/// `from_stable_id`) also default to the identifier; pin one with
+/// `#[id = "..."]` before renaming a variant. Duplicate ids are a compile
+/// error.
 ///
 /// ```ignore
 /// #[derive(ParamEnum)]
@@ -87,6 +90,7 @@ pub fn derive_params(input: TokenStream) -> TokenStream {
 ///     Up,
 ///     Down,
 ///     #[name = "Up/Down"]
+///     #[id = "up_down"]
 ///     UpDown,
 ///     Random,
 /// }
@@ -95,9 +99,22 @@ pub fn derive_params(input: TokenStream) -> TokenStream {
 ///
 /// Panics if `syn` fails to parse the input token stream - same
 /// "rustc-already-rejected" condition as [`derive_params`].
-#[proc_macro_derive(ParamEnum, attributes(name))]
+#[proc_macro_derive(ParamEnum, attributes(name, id))]
 pub fn derive_param_enum(input: TokenStream) -> TokenStream {
     param_enum::derive_param_enum(input)
+}
+
+/// Derive `ParamIndex` for a fieldless enum: `index()` is the declaration
+/// position and `COUNT` the number of variants. `#[derive(Params)]` already
+/// implements it on its generated `<Struct>ParamId` enum.
+///
+/// # Panics
+///
+/// Panics if `syn` fails to parse the input token stream - same
+/// "rustc-already-rejected" condition as [`derive_params`].
+#[proc_macro_derive(ParamIndex)]
+pub fn derive_param_index(input: TokenStream) -> TokenStream {
+    param_enum::derive_param_index(input)
 }
 
 /// Derive binary serialization for a custom state struct.
