@@ -1653,8 +1653,7 @@ unsafe fn create_gated<P: PluginExport>(
             presentation_revision: AtomicU64::new(0),
             remote_pages,
             transport_slot: TransportSlot::new(),
-            host_scale: AtomicU64::new(0),
-            window_scale: AtomicU64::new(0),
+            scale: moose_core::editor::EditorScale::default(),
             pending_resize: AtomicU64::new(0),
             extensions: Extensions::<P>::new(),
             audio: PluginCell::new(ClapAudio {

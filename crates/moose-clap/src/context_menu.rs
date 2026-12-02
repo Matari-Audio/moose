@@ -235,7 +235,7 @@ pub(crate) fn popup<P: PluginExport>(
             id: 0,
         },
     };
-    let scale = data.host_scale();
+    let scale = data.scale.effective();
     // SAFETY: `can_popup` and `popup` are [main-thread] (context-menu.h),
     // which `HostHandle<MainThread>` proves; `target` lives across the call.
     unsafe {

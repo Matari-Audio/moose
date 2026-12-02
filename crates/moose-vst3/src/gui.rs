@@ -158,9 +158,7 @@ impl<P: PluginExport> HostContext for Vst3Host<P> {
 
     fn window_rescaled(&self, scale: f64) {
         if scale.is_finite() && scale > 0.0 {
-            self.scale
-                .window_scale
-                .store(scale.to_bits(), Ordering::Relaxed);
+            self.scale.order.set_window(scale);
         }
     }
 
@@ -638,10 +636,7 @@ mod tests {
         editor_ctx.request_restart();
         editor_ctx.notify_host(HostNotice::AUDIO_PORTS);
         editor_ctx.window_rescaled(1.5);
-        assert_eq!(
-            f64::from_bits(inst.scale.window_scale.load(Ordering::Relaxed)),
-            1.5
-        );
+        assert_eq!(inst.scale.order.window(), Some(1.5));
         assert!(!editor_ctx.context_menu(MenuTarget::Global, 12, 34));
 
         // SAFETY: test thread acts as host main thread.

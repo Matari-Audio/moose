@@ -230,7 +230,7 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
                 // counts.
                 // SAFETY: the host outlives the instance; `gui.request_resize` is
                 // [thread-safe & !floating] (gui.h).
-                unsafe { request_host_resize(self.host, data.host_scale(), w, h) }
+                unsafe { request_host_resize(self.host, data.scale.effective(), w, h) }
             })
             .unwrap_or(false)
     }
@@ -366,7 +366,7 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
             self.queue.with_open(|| {
                 // SAFETY: `with_open` keeps the instance alive against `destroy`.
                 let data = unsafe { data_from_plugin::<P>(self.plugin.as_ptr()) };
-                data.window_scale.store(scale.to_bits(), Ordering::Relaxed);
+                data.scale.set_window(scale);
             });
         }
     }

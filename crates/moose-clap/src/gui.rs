@@ -328,7 +328,7 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
         data.floating_mode.store(is_floating, Ordering::Release);
         // Floating and nested windows take their scale from the window system.
         if is_floating || nested {
-            data.host_scale.store(0, Ordering::Relaxed);
+            data.scale.clear_host();
         }
         gui.title = resolved_name(&data.info).into();
         // Each `create` builds a fresh editor, but the host's scale lives
@@ -336,7 +336,7 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
         // once, or calls `set_scale` before `create`, would leave the new
         // editor at 1.0 inside the host-scaled frame `gui_get_size`
         // reports, so replay it. VST3's `cb_gui_open` does the same.
-        if let (Some(scale), Some(editor)) = (data.reported_host_scale(), gui.editor.as_mut()) {
+        if let (Some(scale), Some(editor)) = (data.scale.host(), gui.editor.as_mut()) {
             editor.set_scale_factor(scale);
         }
         gui.gui_created = gui.editor.is_some();
@@ -406,8 +406,8 @@ pub(crate) unsafe extern "C" fn gui_set_scale<P: PluginExport>(
         if gui.mode != GuiMode::Embedded {
             return false;
         }
-        let changed = data.reported_host_scale() != Some(scale);
-        data.set_host_scale(scale);
+        let changed = data.scale.host() != Some(scale);
+        data.scale.set_host(scale);
         let Some(editor) = gui.editor.as_mut() else {
             return true;
         };
@@ -460,17 +460,17 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
         // `gui_set_size` because the cell was busy) before reporting.
         let packed = data.pending_resize.swap(0, Ordering::Relaxed);
         if let Some(editor) = gui.editor.as_deref() {
-            data.note_window_scale(editor);
+            data.scale.note_window(editor);
         }
         if packed != 0
             && let Some(editor) = gui.editor.as_mut()
         {
             #[allow(clippy::cast_possible_truncation)]
             let (pw, ph) = ((packed >> 32) as u32, packed as u32);
-            apply_physical_resize(editor.as_mut(), pw, ph, data.host_scale());
+            apply_physical_resize(editor.as_mut(), pw, ph, data.scale.effective());
         }
         if let Some(ref editor) = gui.editor {
-            data.note_window_scale(editor.as_ref());
+            data.scale.note_window(editor.as_ref());
             let (w, h) = editor.size();
             // Like VST3, the CLAP spec describes gui size as pixels, but
             // macOS AppKit handles Retina backing automatically. On macOS
@@ -495,7 +495,7 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
                 unsafe {
-                    let host_scale = data.host_scale();
+                    let host_scale = data.scale.effective();
                     *width = (f64::from(w) * host_scale).round() as u32;
                     *height = (f64::from(h) * host_scale).round() as u32;
                 }
@@ -748,7 +748,7 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
             GuiMode::Embedded | GuiMode::WaylandNested => false,
         };
         data.floating_visible.store(opened, Ordering::Release);
-        data.note_window_scale(editor.as_ref());
+        data.scale.note_window(editor.as_ref());
         gui.visible = opened;
         opened
     })
@@ -912,8 +912,8 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
-        data.note_window_scale(editor.as_ref());
-        let host_scale = data.host_scale();
+        data.scale.note_window(editor.as_ref());
+        let host_scale = data.scale.effective();
         if editor.can_resize() {
             // Host passes physical points; moose works in logical.
             // Divide by the host-applied scale before handing to the
@@ -981,8 +981,8 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
         let Some(editor) = gui.editor.as_ref() else {
             return false;
         };
-        data.note_window_scale(editor.as_ref());
-        let host_scale = data.host_scale();
+        data.scale.note_window(editor.as_ref());
+        let host_scale = data.scale.effective();
         if editor.can_resize() {
             // SAFETY: `width` and `height` are non-null readable/writable in/out pointers.
             let (in_w, in_h) = unsafe { (*width, *height) };

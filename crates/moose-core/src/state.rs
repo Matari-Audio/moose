@@ -117,7 +117,11 @@ pub enum ForeignState<'a> {
 /// restore pipeline as a synthetic [`DeserializedState`]; the next
 /// save writes a regular envelope, so migration is a one-shot door,
 /// not a permanent dual-format reader.
-#[derive(Default)]
+///
+/// There is no `Default`: build one with [`MigratedState::at_schema`], so
+/// every migration states the plugin schema its entries are written in. A
+/// silent `0` sent every foreign load of a plugin whose schema is above 0
+/// into a missing migration step, and the host reported the load as failed.
 pub struct MigratedState {
     pub params: Vec<(u32, f64)>,
     pub extra: Option<Vec<u8>>,
@@ -130,14 +134,33 @@ pub struct MigratedState {
     /// stable string ID (numeric fallback when the key no longer exists)
     /// like a native v2 load. Forward
     /// [`ForeignState::MismatchedEnvelope::named_params`] here, or build
-    /// entries with [`NamedParam::new`]. Default: empty.
+    /// entries with [`NamedParam::new`].
     pub named_params: Vec<NamedParam>,
     /// Plugin state schema of the returned entries; the plugin's
-    /// [`StateMigrationChain`] upgrades from here. `0` (the default) is
-    /// the pre-schema baseline - right for a foreign framework's blob.
-    /// Forward [`ForeignState::MismatchedEnvelope::schema_version`] for a
-    /// renamed plugin.
+    /// [`StateMigrationChain`] upgrades from here. Set by
+    /// [`MigratedState::at_schema`]: the current
+    /// [`crate::plugin::PluginRuntime::state_schema_version`] when the
+    /// migration writes today's layout, an older version when a registered
+    /// step should finish the job. Forward
+    /// [`ForeignState::MismatchedEnvelope::schema_version`] for a renamed
+    /// plugin.
     pub schema_version: u32,
+}
+
+impl MigratedState {
+    /// An empty migrated state whose entries are written in plugin state
+    /// schema `schema_version`. Fill the fields with struct-update syntax:
+    /// `MigratedState { params, ..MigratedState::at_schema(1) }`.
+    #[must_use]
+    pub fn at_schema(schema_version: u32) -> Self {
+        Self {
+            params: Vec::new(),
+            extra: None,
+            persist: Vec::new(),
+            named_params: Vec::new(),
+            schema_version,
+        }
+    }
 }
 
 impl From<MigratedState> for DeserializedState {
@@ -1103,7 +1126,7 @@ mod tests {
             params: vec![(0, 1.0)],
             extra: Some(vec![9, 9]),
             persist: vec![1, 2, 3],
-            ..MigratedState::default()
+            ..MigratedState::at_schema(0)
         };
         let restored: DeserializedState = migrated.into();
         assert_eq!(restored.persist, vec![1, 2, 3]);
@@ -1155,9 +1178,8 @@ mod tests {
             kept.push(NamedParam::new("filter.drive", 0.25));
             Some(MigratedState {
                 named_params: kept,
-                schema_version: *schema_version,
                 persist: persist.to_vec(),
-                ..MigratedState::default()
+                ..MigratedState::at_schema(*schema_version)
             })
         })
         .expect("the plugin accepted the envelope");
@@ -1170,13 +1192,15 @@ mod tests {
     }
 
     #[test]
-    fn migrated_state_default_has_empty_persist() {
-        let restored: DeserializedState = MigratedState::default().into();
-        assert_eq!(restored.persist, []);
-        assert!(restored.extra.is_none());
-        assert_eq!(restored.params, []);
-        assert_eq!(restored.named_params, []);
-        assert_eq!(restored.schema_version, 0);
+    fn at_schema_is_empty_at_the_stated_schema() {
+        for schema in [0, 1, 7, u32::MAX] {
+            let restored: DeserializedState = MigratedState::at_schema(schema).into();
+            assert_eq!(restored.persist, []);
+            assert!(restored.extra.is_none());
+            assert_eq!(restored.params, []);
+            assert_eq!(restored.named_params, []);
+            assert_eq!(restored.schema_version, schema);
+        }
     }
 }
 

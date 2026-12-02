@@ -6,7 +6,7 @@ pub use moose_core::heap_init::{HeapInit, heap_box_array_init};
 /// checker itself is the opt-in `rt-paranoid` feature; install it with
 /// [`enable_rt_paranoid!`]. See the audio-testing guide.
 pub use moose_core::rt;
-pub use moose_derive::{HeapInit, ParamEnum, Params, State};
+pub use moose_derive::{HeapInit, ParamEnum, ParamIndex, Params, State};
 // `moose` is renderer-agnostic. Plugins that want a GUI enable `moose`'s
 // `morf` feature (`moose::morf`) or implement `moose_core::Editor` directly.
 pub use moose_params as params;
@@ -160,7 +160,9 @@ mod prelude_impl {
         PluginCategory, PluginContext, PluginExport, PluginInfo, ProcessContext, ProcessMode,
         ProcessStatus, TransportInfo,
     };
-    pub use moose_derive::{HeapInit, ParamEnum, Params, State, plugin_info, plugin_vst3_class_id};
+    pub use moose_derive::{
+        HeapInit, ParamEnum, ParamIndex, Params, State, plugin_info, plugin_vst3_class_id,
+    };
     pub use moose_params::{
         BoolParam, DynamicParams, EnumParam, FloatParam, IntParam, MeterSlot, ParamEnum,
         ParamFlags, ParamFunction, ParamInfo, ParamRange, ParamSmoother, ParamUnit, Params,

@@ -1738,6 +1738,118 @@ fn derive_width(h: u32, min_w: u32, max_w: u32, num64: u64, denom64: u64) -> (u3
     (clamped, clamped != on_ratio)
 }
 
+/// The one scale precedence between a host's physical pixels and an
+/// editor's logical size, shared by every format wrapper and matching the
+/// editor window layer: the host's content scale when the host sent one
+/// (CLAP `gui.set_scale`, VST3 `setContentScaleFactor`), else the open
+/// window's own scale ([`Editor::window_scale`]), else `1.0`. The two are
+/// never multiplied.
+///
+/// Atomics so wrapper callbacks reach it through a shared reference
+/// without re-entering the GUI cell; host UI thread only in practice.
+#[derive(Debug, Default)]
+pub struct EditorScale {
+    /// f64 bits, `0` = the host sent none.
+    host: AtomicU64,
+    /// f64 bits, `0` = no open window or unknown.
+    window: AtomicU64,
+}
+
+impl EditorScale {
+    /// The scale to convert host pixels and editor points with.
+    #[must_use]
+    pub fn effective(&self) -> f64 {
+        self.host().or_else(|| self.window()).unwrap_or(1.0)
+    }
+
+    /// The host's content scale, if it sent one.
+    #[must_use]
+    pub fn host(&self) -> Option<f64> {
+        from_bits(self.host.load(Ordering::Relaxed))
+    }
+
+    /// The open window's own scale, if known.
+    #[must_use]
+    pub fn window(&self) -> Option<f64> {
+        from_bits(self.window.load(Ordering::Relaxed))
+    }
+
+    /// Record the host's content scale. Non-finite or non-positive values
+    /// clear it.
+    pub fn set_host(&self, scale: f64) {
+        self.host.store(to_bits(scale), Ordering::Relaxed);
+    }
+
+    /// Forget the host's scale (a floating or nested window takes its
+    /// scale from the window system).
+    pub fn clear_host(&self) {
+        self.host.store(0, Ordering::Relaxed);
+    }
+
+    /// Record the window's own scale. Non-finite or non-positive values
+    /// clear it.
+    pub fn set_window(&self, scale: f64) {
+        self.window.store(to_bits(scale), Ordering::Relaxed);
+    }
+
+    /// Refresh the window scale from `editor`.
+    pub fn note_window(&self, editor: &dyn Editor) {
+        self.set_window(editor.window_scale().unwrap_or(0.0));
+    }
+}
+
+fn to_bits(scale: f64) -> u64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.to_bits()
+    } else {
+        0
+    }
+}
+
+fn from_bits(bits: u64) -> Option<f64> {
+    (bits != 0).then(|| f64::from_bits(bits))
+}
+
+#[cfg(test)]
+mod editor_scale_tests {
+    use super::EditorScale;
+
+    /// Every (host, window) combination against the rule written out:
+    /// host if sent, else window if known, else 1.
+    #[test]
+    fn host_beats_window_beats_one() {
+        let cases = [
+            (None, None, 1.0),
+            (None, Some(1.5), 1.5),
+            (Some(2.0), None, 2.0),
+            (Some(2.0), Some(1.5), 2.0),
+            (Some(1.25), Some(3.0), 1.25),
+            (Some(f64::NAN), Some(1.5), 1.5),
+            (Some(0.0), Some(-1.0), 1.0),
+        ];
+        for (host, window, want) in cases {
+            let s = EditorScale::default();
+            if let Some(h) = host {
+                s.set_host(h);
+            }
+            if let Some(w) = window {
+                s.set_window(w);
+            }
+            assert_eq!(s.effective(), want, "host {host:?} window {window:?}");
+        }
+    }
+
+    #[test]
+    fn clearing_the_host_falls_back_to_the_window() {
+        let s = EditorScale::default();
+        s.set_host(2.0);
+        s.set_window(1.5);
+        s.clear_host();
+        assert_eq!(s.host(), None);
+        assert_eq!(s.effective(), 1.5);
+    }
+}
+
 #[cfg(test)]
 mod corrector_tests {
     use super::ResizeCorrector;

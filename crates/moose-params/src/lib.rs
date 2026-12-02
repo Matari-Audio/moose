@@ -30,7 +30,7 @@ pub use sample::{Float, Sample};
 pub use smooth::{SmoothState, Smoother, SmoothingStyle};
 pub use types::{
     AudioEditLaneGuard, BoolParam, EditEpoch, EditLane, EnumParam, FloatParam, FloatParamReadF32,
-    FloatParamReadF64, IntParam, MeterSlot, ParamEnum, ParamSmoother, ValueListParam,
+    FloatParamReadF64, IntParam, MeterSlot, ParamEnum, ParamIndex, ParamSmoother, ValueListParam,
     current_edit_lane, enter_audio_edit_lane, with_audio_edit_lane,
 };
 #[expect(deprecated, reason = "re-exported until the 8.0 removal")]

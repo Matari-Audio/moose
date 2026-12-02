@@ -1432,6 +1432,33 @@ pub trait ParamEnum: crate::__private::Sealed + Clone + Copy + Send + Sync + 'st
     fn name(&self) -> &'static str;
     fn variant_count() -> usize;
     fn variant_names() -> &'static [&'static str];
+    /// Stable string id of this variant, for anything saved as text (prefs
+    /// files, migrations). The variant's `#[id = "..."]`, else its
+    /// identifier. Never changes when variants are renamed or reordered, so
+    /// long as the attribute stays.
+    fn stable_id(&self) -> &'static str;
+    /// Ids of every variant, in index order. Unique (the derive rejects
+    /// duplicates).
+    fn variant_ids() -> &'static [&'static str];
+    /// The variant whose [`Self::stable_id`] is `id`.
+    #[must_use]
+    fn from_stable_id(id: &str) -> Option<Self> {
+        Self::variant_ids()
+            .iter()
+            .position(|v| *v == id)
+            .map(Self::from_index)
+    }
+}
+
+/// A dense index over a fieldless enum: `index()` is in `0..COUNT` and is
+/// distinct per variant. Derive it with `#[derive(ParamIndex)]` (declaration
+/// order); `#[derive(Params)]` implements it on its generated `<Struct>ParamId`
+/// enum. Editors use it to size per-parameter slot arrays.
+pub trait ParamIndex: Copy + Eq + 'static {
+    /// Number of variants.
+    const COUNT: usize;
+    /// This variant's slot, `0..COUNT`.
+    fn index(self) -> usize;
 }
 
 /// An enum parameter.
@@ -2169,6 +2196,12 @@ mod tests {
         }
         fn variant_names() -> &'static [&'static str] {
             &["A", "B", "C", "D"]
+        }
+        fn stable_id(&self) -> &'static str {
+            self.name()
+        }
+        fn variant_ids() -> &'static [&'static str] {
+            Self::variant_names()
         }
     }
 
