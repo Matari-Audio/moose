@@ -180,13 +180,13 @@ macro_rules! export_plugin {
                     // SAFETY: `params_ptr` was checked non-null above; the shell
                     // passes `Arc::as_ptr(&params)` and owns that Arc for the
                     // complete loader/task-generation lifetime.
-                    let params: Arc<$params> = unsafe {
-                        Arc::increment_strong_count(params_ptr.cast::<$params>());
-                        Arc::from_raw(params_ptr.cast::<$params>())
+                    let params: ::std::sync::Arc<$params> = unsafe {
+                        ::std::sync::Arc::increment_strong_count(params_ptr.cast::<$params>());
+                        ::std::sync::Arc::from_raw(params_ptr.cast::<$params>())
                     };
                     $(
                         let run = {
-                            let params = Arc::clone(&params);
+                            let params = ::std::sync::Arc::clone(&params);
                             move |task| {
                                 <$task as $crate::__macro_deps::moose_plugin::BackgroundTask>::run_once(
                                     task,
@@ -500,9 +500,9 @@ macro_rules! export_plugin {
             ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 // SAFETY: `params_ptr` was checked non-null and points to the
                 // shell's live `Arc<$params>`.
-                let params: Arc<$params> = unsafe {
-                    Arc::increment_strong_count(params_ptr as *const $params);
-                    Arc::from_raw(params_ptr as *const $params)
+                let params: ::std::sync::Arc<$params> = unsafe {
+                    ::std::sync::Arc::increment_strong_count(params_ptr as *const $params);
+                    ::std::sync::Arc::from_raw(params_ptr as *const $params)
                 };
                 <$logic as $crate::__macro_deps::moose_plugin::PluginEditor<Sample>>::editor(params)
             }))
