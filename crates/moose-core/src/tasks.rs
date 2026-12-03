@@ -40,6 +40,10 @@
 //! non-blocking: one plugin that blocks on I/O or a lock stalls every
 //! other instance's background work. Long or blocking work belongs on a
 //! plugin's own thread (`AudioTap::spawn_worker`), not the pool.
+//!
+//! One-shot jobs and fork-join batches ([`spawn_job`], [`run_all`]) run on
+//! the same workers, capped at [`job_slots`] at once so instance lanes keep
+//! a worker; see the `jobs` module.
 
 // Gated on `not(miri)` to match `pin_current_module`, which is a no-op
 // under Miri (no dynamic loader to pin), so these FFI types aren't used.
@@ -58,6 +62,9 @@ use crossbeam_queue::ArrayQueue;
 use crate::info::HostIdentity;
 use crate::main_thread::ProcessWaker;
 use crate::snapshot::SnapshotPublisher;
+
+mod jobs;
+pub use jobs::{BatchTask, Job, JobRejected, job_slots, run_all, spawn_job};
 
 /// Preallocated inbound-queue capacity per instance. Mirrors
 /// `EVENT_LIST_PREALLOC`: a block that schedules more tasks than this
@@ -336,8 +343,10 @@ struct Shared {
     wake: Arc<WakeSignal>,
     capacity_epoch: AtomicUsize,
     injector: ArrayQueue<Arc<dyn Drain>>,
-    /// Non-realtime notifier's round-robin wake cursor.
-    next_worker: AtomicUsize,
+    /// One flag per worker, set while it parks with an empty injector. The
+    /// notifier wakes only flagged workers, so a ready lane never waits for a
+    /// worker held by a long handler while another worker sleeps.
+    idle: Box<[AtomicBool]>,
     /// One linearizable execution gate: the high bit pauses workers before
     /// they enter a sink and the remaining bits count drains already running.
     /// Reload can therefore pause reversibly, wait for zero active handlers,
@@ -406,25 +415,25 @@ fn start_pool(pin_module: bool) -> bool {
         Err(_) => return false,
     }
 
+    // One fewer than the core count, floored at one, so the pool never
+    // starves the audio and main threads on a small machine.
+    let n = thread::available_parallelism().map_or(1, |p| p.get().saturating_sub(1).max(1));
     let shared = Arc::new(Shared {
         wake: wake_signal(),
         capacity_epoch: AtomicUsize::new(0),
         injector: ArrayQueue::new(INJECTOR_CAP),
-        next_worker: AtomicUsize::new(0),
+        idle: (0..n).map(|_| AtomicBool::new(false)).collect(),
         execution_state: AtomicUsize::new(0),
         notifier_running: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
     });
-    // One fewer than the core count, floored at one, so the pool never
-    // starves the audio and main threads on a small machine.
-    let n = thread::available_parallelism().map_or(1, |p| p.get().saturating_sub(1).max(1));
     let mut workers = Vec::with_capacity(n);
     let mut joins = Vec::with_capacity(n);
     for index in 0..n {
         let shared = Arc::clone(&shared);
         match thread::Builder::new()
             .name("moose-task-pool".into())
-            .spawn(move || worker_loop(&shared, index == 0))
+            .spawn(move || worker_loop(&shared, index, index == 0))
         {
             Ok(handle) => {
                 workers.push(handle.thread().clone());
@@ -464,6 +473,9 @@ fn start_pool(pin_module: bool) -> bool {
     shared.wake.notify();
 
     let available = !workers.is_empty();
+    if available {
+        jobs::install(workers.len(), &shared.wake);
+    }
     let pool = Box::new(Pool {
         shared,
         workers: workers.into_boxed_slice(),
@@ -694,6 +706,8 @@ pub fn shutdown_hot_reload_pool() {
         }
     }
 
+    // Reject later jobs and wait out producers inside a push.
+    jobs::close();
     let ptr = POOL_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         POOL_STATE.store(POOL_STOPPED, Ordering::Release);
@@ -782,18 +796,26 @@ fn notifier_loop(shared: &Shared, workers: &[Thread]) {
     }
 }
 
+/// Unpark up to one idle worker per ready lane. Busy workers return to the
+/// injector before they park, so they need no wake. Pairs with the idle
+/// handshake in `worker_loop`: this fence orders the epoch-published push
+/// before the flag loads, the worker's fence orders its flag store before its
+/// injector check, so either the worker sees the lane or this sees the flag.
 fn wake_ready_workers(shared: &Shared, workers: &[Thread]) {
-    let count = shared.injector.len().min(workers.len());
-    if count == 0 {
-        return;
-    }
-    let start = shared.next_worker.fetch_add(count, Ordering::Relaxed);
-    for offset in 0..count {
-        workers[(start.wrapping_add(offset)) % workers.len()].unpark();
+    fence(Ordering::SeqCst);
+    let mut count = shared.injector.len().min(workers.len());
+    for (worker, idle) in workers.iter().zip(&shared.idle) {
+        if count == 0 {
+            return;
+        }
+        if idle.load(Ordering::SeqCst) {
+            worker.unpark();
+            count -= 1;
+        }
     }
 }
 
-fn worker_loop(shared: &Shared, notifier_fallback: bool) {
+fn worker_loop(shared: &Shared, index: usize, notifier_fallback: bool) {
     let mut deferred = VecDeque::new();
     let mut prefer_injector = true;
     loop {
@@ -859,6 +881,13 @@ fn worker_loop(shared: &Shared, notifier_fallback: bool) {
         {
             continue;
         }
+        let idle = &shared.idle[index];
+        idle.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if !shared.injector.is_empty() {
+            idle.store(false, Ordering::SeqCst);
+            continue;
+        }
         if notifier_fallback
             && !shared.notifier_running.load(Ordering::Acquire)
             && shared.wake.polling_lanes.load(Ordering::Acquire) != 0
@@ -867,6 +896,7 @@ fn worker_loop(shared: &Shared, notifier_fallback: bool) {
         } else {
             thread::park();
         }
+        idle.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1674,13 +1704,13 @@ mod tests {
             wake: Arc::new(WakeSignal::default()),
             capacity_epoch: AtomicUsize::new(0),
             injector: ArrayQueue::new(2),
-            next_worker: AtomicUsize::new(0),
+            idle: Box::new([AtomicBool::new(false)]),
             execution_state: AtomicUsize::new(0),
             notifier_running: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
         });
         let owner = Arc::clone(&shared);
-        let worker = thread::spawn(move || worker_loop(&owner, false));
+        let worker = thread::spawn(move || worker_loop(&owner, 0, false));
         let workers = vec![worker.thread().clone()].into_boxed_slice();
         shared.wake.workers.set(workers.clone()).ok().unwrap();
         let owner = Arc::clone(&shared);
