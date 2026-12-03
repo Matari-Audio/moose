@@ -4,6 +4,16 @@ Notable changes per release.
 
 ## Unreleased
 
+- **feat: one-shot jobs and fork-join on the task pool.**
+  `moose_core::tasks::{spawn_job, run_all, job_slots}` run boxed closures and
+  ordered batches on the shared pool, so a plug-in needs no pool of its own.
+  At most `job_slots()` (workers - 1, at least 1) jobs run at once, so instance
+  `BackgroundTask` lanes keep a worker. `run_all` runs tasks on the caller too
+  and resumes the first task panic after the batch. Off the audio thread only.
+- **fix: the notifier wakes idle workers only.** It woke workers round-robin,
+  busy or not, so a lane could wait for a worker held by a long handler while
+  another worker slept.
+
 - **Param index without sidecar files.** `derive(Params)` no longer writes
   `target/param-index/<crate>/*.params.toml`, and `__moose_param_index_root!`
   is gone. The index comes from the type: `Params::param_index_static`,
