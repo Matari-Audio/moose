@@ -12,7 +12,7 @@ built plugin. No proc macro reads or writes a file.
 
 Today two proc macros share state through the file system:
 
-1. `derive(Params)` writes `target/param-index/<crate>/<Struct>.params.toml`
+1. `derive(Params)` writes `target/param-index/{crate}/<Struct>.params.toml`
    (`moose-derive/src/param_index.rs`, `write_struct_sidecar`).
 2. `__moose_param_index_root!` (called by `moose::plugin!`) reads those files, rebases the
    nested ids, and writes `param_index.toml` (`emit_root_impl`, `aggregate`).
@@ -76,7 +76,7 @@ pub extern "C" fn __moose_param_index(
 It renders `param_index::<$params>()` as the current `param_index.toml` text and calls
 `write`. `cargo moose` already loads a built cdylib and casts an exported symbol
 (`cargo moose screenshot`). After the build, `install` and `preset` load the plugin binary,
-call `__moose_param_index`, and write `target/param-index/<crate>/param_index.toml`
+call `__moose_param_index`, and write `target/param-index/{crate}/param_index.toml`
 themselves. The file and its readers (`moose_build::presets::read_param_annotations`,
 `examples/moose-example-synth/tests/presets.rs`) stay the same.
 
