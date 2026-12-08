@@ -8,8 +8,8 @@
 //! back on the plugin lock would show as a blown deadline or the debug
 //! overlap detector tripping.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use moose_core::AudioConfig;
@@ -38,20 +38,27 @@ fn concurrent_save_never_wedges_the_audio_thread() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let saves = Arc::new(AtomicU32::new(0));
+    let ready = Arc::new(Barrier::new(2));
 
     let save_thread = {
         let snapshot = Arc::clone(&snapshot);
         let stop = Arc::clone(&stop);
         let saves = Arc::clone(&saves);
+        let ready = Arc::clone(&ready);
         std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            ready.wait();
+            loop {
                 // A host session save reads the snapshot, never the
                 // plugin, so it can't contend the audio thread.
                 let _ = snapshot.read();
                 saves.fetch_add(1, Ordering::Relaxed);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         })
     };
+    ready.wait();
 
     let input = vec![vec![0.25_f32; BLOCK_SIZE]; 2];
     let mut output = vec![vec![0.0_f32; BLOCK_SIZE]; 2];

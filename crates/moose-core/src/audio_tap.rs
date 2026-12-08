@@ -702,19 +702,27 @@ mod tests {
             })
         };
         let mut last = 0;
-        while !writer.is_finished() || last < 200_000 {
+        let mut drain = || {
             if let Some(k) = slot.read_with(|f| {
                 assert!(f.iter().all(|&v| v == f[0]), "torn frame");
                 f[0]
             }) {
                 assert!(k >= last, "frames go backwards");
                 last = k;
+                true
+            } else {
+                false
             }
-            if writer.is_finished() && slot.read().is_none() && last == 200_000 {
-                break;
+        };
+        while !writer.is_finished() {
+            if !drain() {
+                std::hint::spin_loop();
             }
         }
         writer.join().unwrap();
+        // Writer published 200_000 before exiting; drain once after join in case
+        // the final publish landed after the last poll above.
+        let _ = drain();
         assert_eq!(last, 200_000);
     }
 }

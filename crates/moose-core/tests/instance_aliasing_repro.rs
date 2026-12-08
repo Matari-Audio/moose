@@ -20,8 +20,8 @@
 //! would reborrow the whole struct mutably on the audio thread) trips Tree
 //! Borrows against the host thread's live `&Instance` here.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 use moose_core::wrapper::PluginCell;
 
@@ -60,6 +60,7 @@ fn audio_cell_and_host_access_do_not_alias() {
         latency: AtomicU64::new(0),
     });
     let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Barrier::new(2));
 
     // Host thread: enters the `gui` cell (a different allocation region than
     // `audio`) and reads the sibling `latency` atomic, both through its own
@@ -68,16 +69,28 @@ fn audio_cell_and_host_access_do_not_alias() {
     let host = {
         let inst = Arc::clone(&inst);
         let stop = Arc::clone(&stop);
+        let ready = Arc::clone(&ready);
         std::thread::spawn(move || {
+            ready.wait();
             let mut last = 0u64;
-            while !stop.load(Ordering::Relaxed) {
+            let mut iter = 0u64;
+            loop {
                 inst.gui.enter().opened += 1;
                 last = last.max(inst.latency.load(Ordering::Relaxed));
-                std::thread::yield_now();
+                iter += 1;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if cfg!(miri) || iter.is_multiple_of(64) {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
             }
             last
         })
     };
+    ready.wait();
 
     // Audio thread: enters the `audio` cell (forming `&mut Scratch` through
     // the `UnsafeCell` only, never a whole-struct `&mut`), mutates scratch,
@@ -91,7 +104,11 @@ fn audio_cell_and_host_access_do_not_alias() {
             scr.buf[n] = scr.buf[n].wrapping_add(1);
         }
         inst.latency.store(block, Ordering::Relaxed);
-        std::thread::yield_now();
+        if cfg!(miri) || block.is_multiple_of(64) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 
     stop.store(true, Ordering::Relaxed);
