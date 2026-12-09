@@ -233,14 +233,12 @@ where
             let _ = wake_tx.send(WaylandWake::Closed);
         });
         if editor.open_floating_wayland(ctx, P::info().name, closed) {
-            for wake in &wake_rx {
-                match wake {
-                    WaylandWake::Key(kb, reply) => {
-                        let _ = reply.send(keys.key(&kb) == EventStatus::Captured);
-                    }
-                    WaylandWake::Closed => break,
-                }
-            }
+            run_wayland_loop(
+                editor.as_mut(),
+                &wake_rx,
+                |kb| keys.key(kb) == EventStatus::Captured,
+                std::time::Duration::from_millis(50),
+            );
         } else {
             eprintln!("Error: could not open a Wayland window");
         }
@@ -663,6 +661,7 @@ where
     P::Params: 'static,
 {
     fn on_frame(&mut self, window: &WindowContext) {
+        self.editor.idle();
         // Editor drives its own frame loop inside its child window;
         // the standalone outer handler does two things here:
         //  (1) honour pending resize requests posted by the editor
@@ -957,6 +956,33 @@ enum WaylandWake {
         std::sync::mpsc::SyncSender<bool>,
     ),
     Closed,
+}
+
+#[cfg(target_os = "linux")]
+fn run_wayland_loop(
+    editor: &mut dyn Editor,
+    wake_rx: &std::sync::mpsc::Receiver<WaylandWake>,
+    mut on_key: impl FnMut(&keyboard_types::KeyboardEvent) -> bool,
+    idle_interval: std::time::Duration,
+) {
+    editor.idle();
+    loop {
+        match wake_rx.recv_timeout(idle_interval) {
+            Ok(WaylandWake::Key(kb, reply)) => {
+                let _ = reply.send(on_key(&kb));
+                editor.idle();
+            }
+            Ok(WaylandWake::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                editor.idle();
+                if !editor.is_open() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The standalone's keyboard: shortcuts (save, transport, mic, output,
@@ -1267,4 +1293,76 @@ where
         unhandled_key,
     };
     PluginContext::from_host(Arc::new(host), params as Arc<dyn Params>).with_tasks(tasks)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wayland_idle_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct IdleCountingEditor {
+        idle_calls: Arc<AtomicUsize>,
+        open: Arc<AtomicBool>,
+    }
+
+    impl Editor for IdleCountingEditor {
+        fn size(&self) -> (u32, u32) {
+            (640, 480)
+        }
+        fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {}
+        fn close(&mut self) {
+            self.open.store(false, Ordering::Release);
+        }
+        fn idle(&mut self) {
+            self.idle_calls.fetch_add(1, Ordering::AcqRel);
+        }
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn wayland_loop_polls_editor_idle_on_startup_timeout_and_key_wake() {
+        let idle_calls = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicBool::new(true));
+        let mut editor = IdleCountingEditor {
+            idle_calls: Arc::clone(&idle_calls),
+            open: Arc::clone(&open),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<WaylandWake>();
+        let idle_ref = Arc::clone(&idle_calls);
+        let driver = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while idle_ref.load(Ordering::Acquire) < 2 {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(2),
+                    "timeout waiting for idle()"
+                );
+                std::thread::yield_now();
+            }
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let kb = keyboard_types::KeyboardEvent::default();
+            tx.send(WaylandWake::Key(kb, reply_tx)).expect("send key");
+            assert!(reply_rx.recv().expect("key reply"));
+            tx.send(WaylandWake::Closed).expect("send closed");
+        });
+
+        let mut key_count = 0usize;
+        run_wayland_loop(
+            &mut editor,
+            &rx,
+            |_| {
+                key_count += 1;
+                true
+            },
+            std::time::Duration::from_millis(10),
+        );
+        driver.join().expect("driver join");
+        assert_eq!(key_count, 1);
+        assert!(
+            idle_calls.load(Ordering::Acquire) >= 3,
+            "expected startup + timeout + key-wake idle() calls, got {}",
+            idle_calls.load(Ordering::Acquire)
+        );
+    }
 }
