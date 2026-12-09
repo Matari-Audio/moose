@@ -37,8 +37,8 @@ math::db_to_linear_block(out, src);         // dB -> gain
   environment access, so it is audio-thread safe.
 - **Accuracy.** Every transcendental keeps NaN payloads, gives exact
   `±inf`/`±0` limits and handles subnormals. Worst error on every tier:
-  `exp2` 1 ULP, `log2` 2, `db_to_linear` 1 (f32) / 2 (f64),
-  `linear_to_db` 3, `tanh` 2, `exp` 1, `ln` 2, `sin_cos` 2 (over
+  `exp2` 1 ULP, `log2` 3, `db_to_linear` 1 (f32) / 2 (f64),
+  `linear_to_db` 3 (f32) / 4 (f64), `tanh` 2, `exp` 1, `ln` 2, `sin_cos` 2 (over
   ±6000 at f32, ±1e6 at f64), `rsqrt` 1, `softplus` 3, with
   `tanh(x) = x` exactly for tiny `x`.
 - **Short blocks.** Gain/scale/mul/mac/mix/clamp on blocks under

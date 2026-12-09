@@ -4,6 +4,12 @@ Notable changes per release.
 
 ## Unreleased
 
+- **fix: `math64` documents its real `log2` and `linear_to_db` error.**
+  `math64::log2_block` is documented as 3 ULP, not 2, and
+  `math64::linear_to_db_block` as 4, not 3. A 4M-input random scan peaks there
+  on every tier (`log2(0.7100701799778858)` is 3 ULP; it is now a fixed test
+  case), so the property suite no longer fails at random.
+
 - **feat: one-shot jobs and fork-join on the task pool.**
   `moose_core::tasks::{spawn_job, run_all, job_slots}` run boxed closures and
   ordered batches on the shared pool, so a plug-in needs no pool of its own.

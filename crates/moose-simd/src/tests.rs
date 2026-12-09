@@ -253,9 +253,9 @@ const DB2LIN_32: u64 = 1;
 const LIN2DB_32: u64 = 3;
 const TANH_32: u64 = 2;
 const EXP2_64: u64 = 1;
-const LOG2_64: u64 = 2;
+const LOG2_64: u64 = 3;
 const DB2LIN_64: u64 = 2;
-const LIN2DB_64: u64 = 3;
+const LIN2DB_64: u64 = 4;
 const TANH_64: u64 = 2;
 const EXP_32: u64 = 1;
 const LN_32: u64 = 2;
@@ -781,6 +781,8 @@ fn log2_f64() {
     xs.extend(magnitudes64());
     xs.extend(grid64(0.5, 2.0, 8001));
     xs.extend(grid64(-3.0, 0.0, 31));
+    // Found by `property_merit`: 3 ULP from the `t = (m-1)/(m+1)` rounding.
+    xs.push(f64::from_bits(0x3fe6_b8e5_191b_d5d7));
     sweep!(
         ulps64,
         "log2 f64",

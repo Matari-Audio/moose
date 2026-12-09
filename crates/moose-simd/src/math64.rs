@@ -5,9 +5,9 @@
 //! | function             | bound   |
 //! |----------------------|---------|
 //! | `exp2_block`         | 1 ULP   |
-//! | `log2_block`         | 2 ULP   |
+//! | `log2_block`         | 3 ULP   |
 //! | `db_to_linear_block` | 2 ULP   |
-//! | `linear_to_db_block` | 3 ULP   |
+//! | `linear_to_db_block` | 4 ULP   |
 //! | `tanh_block`         | 2 ULP   |
 //! | `exp_block`          | 1 ULP   |
 //! | `ln_block`           | 2 ULP   |

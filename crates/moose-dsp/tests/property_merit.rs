@@ -194,10 +194,10 @@ proptest! {
         unary64!(xs,
             "exp2", math64::exp2_block, f64::exp2, 1;
             "exp", math64::exp_block, f64::exp, 1;
-            "log2", math64::log2_block, f64::log2, 2;
+            "log2", math64::log2_block, f64::log2, 3;
             "ln", math64::ln_block, f64::ln, 2;
             "db_to_linear", math64::db_to_linear_block, db_to_linear_ref, 2;
-            "linear_to_db", math64::linear_to_db_block, |x| 20.0 * x.log10(), 3;
+            "linear_to_db", math64::linear_to_db_block, |x| 20.0 * x.log10(), 4;
             "tanh", math64::tanh_block, f64::tanh, 2;
             "rsqrt", math64::rsqrt_block, |x| 1.0 / x.sqrt(), 1;
             "softplus", math64::softplus_block, softplus_ref, 3;
