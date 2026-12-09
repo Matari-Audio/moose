@@ -105,7 +105,7 @@ Scaffold:
         --type:<plugin>=<kind>      Per-plugin type override (effect, instrument, midi)
 
 Build / Install / Package:
-  install [--clap] [--vst3] [--au2] [--au3] [--user|--system] [--shell] [--debug] [--no-build] [-p <crate>] [--target-cpu <value>]
+  install [--clap] [--vst3] [--au2] [--au3] [--user|--system] [--shell] [--debug|--fast|--profile <name>] [--no-build] [-p <crate>] [--target-cpu <value>]
       Build and install plugins into the host's plug-in directories.
       Defaults to release because installing usually means audio-
       testing in a DAW - release avoids surprise CPU spikes from
@@ -150,7 +150,7 @@ Build / Install / Package:
                      See `cargo moose build --help` for the full
                      description and per-value caveats.
 
-  build [--clap] [--vst3] [--au2] [--au3] [-p <crate>] [--shell] [--debug] [--target-cpu <value>]
+  build [--clap] [--vst3] [--au2] [--au3] [-p <crate>] [--shell] [--debug|--fast|--profile <name>] [--target-cpu <value>]
       Build per-format bundles into target/bundles/ without installing.
       Defaults to release; pass `--debug` for the cargo dev profile
       when iterating on layout, packaging, or format-wrapper wiring.

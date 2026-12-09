@@ -31,6 +31,8 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
     let mut aax = false;
     let mut shell_mode = false;
     let mut debug = false;
+    let mut fast = false;
+    let mut custom_profile: Option<String> = None;
     let mut target_cpu_arg: Option<String> = None;
     let mut plugin_filter: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
@@ -47,6 +49,11 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
             "--aax" => aax = true,
             "--shell" => shell_mode = true,
             "--debug" => debug = true,
+            "--fast" => fast = true,
+            "--profile" => {
+                custom_profile =
+                    Some(crate::util::arg_value(args, &mut i, "--profile")?.to_string());
+            }
             "--target-cpu" => {
                 target_cpu_arg =
                     Some(crate::util::arg_value(args, &mut i, "--target-cpu")?.to_string());
@@ -99,7 +106,20 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
     // the shell dlopens at runtime). The shell itself goes to
     // `target/shell/` via the custom `[profile.shell]`; default logic
     // profile is release for better DSP perf, debug for fast iteration.
-    let logic_profile = if debug { "debug" } else { "release" };
+    if usize::from(debug) + usize::from(fast) + usize::from(custom_profile.is_some()) > 1 {
+        return Err("`--debug`, `--fast`, and `--profile` are mutually exclusive".into());
+    }
+    let logic_profile_owned = custom_profile.clone().unwrap_or_else(|| {
+        if debug {
+            "debug"
+        } else if fast {
+            "fast"
+        } else {
+            "release"
+        }
+        .into()
+    });
+    let logic_profile = logic_profile_owned.as_str();
 
     if shell_mode {
         // Bail early if the user's Cargo.toml is missing
@@ -108,7 +128,7 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
         crate::verify_shell_profile_declared()?;
         crate::set_build_profile("shell");
     } else {
-        crate::set_debug_profile(debug);
+        crate::set_build_profile(logic_profile);
     }
     crate::set_target_cpu(target_cpu);
     // Extra Cargo features apply to every underlying build in this

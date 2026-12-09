@@ -456,18 +456,38 @@ pub(crate) fn apply_extra_features(cmd: &mut Command) {
     }
 }
 
-fn build_cargo_command(profile: &str) -> Command {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build");
+/// Append `--release` or `--profile <name>` (with inline `profile.fast` defaults
+/// when `profile == "fast"` so fast iteration works in any workspace without
+/// editing `Cargo.toml` and stays isolated in `target/fast/`).
+fn apply_profile_args(cmd: &mut Command, profile: &str) {
     match profile {
         "debug" => {} // cargo's default profile, no flag needed
         "release" => {
             cmd.arg("--release");
         }
+        "fast" => {
+            for cfg in [
+                r#"profile.fast.inherits="release""#,
+                "profile.fast.lto=false",
+                "profile.fast.codegen-units=32",
+                "profile.fast.incremental=true",
+                r#"profile.fast.strip="none""#,
+                "profile.fast.debug=false",
+            ] {
+                cmd.arg("--config").arg(cfg);
+            }
+            cmd.arg("--profile").arg("fast");
+        }
         custom => {
             cmd.arg("--profile").arg(custom);
         }
     }
+}
+
+fn build_cargo_command(profile: &str) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build");
+    apply_profile_args(&mut cmd, profile);
     cmd
 }
 
@@ -599,15 +619,7 @@ pub(crate) fn cargo_rustc_bin(
 
     let mut cmd = Command::new("cargo");
     cmd.arg("rustc");
-    match build_profile_name().as_str() {
-        "debug" => {}
-        "release" => {
-            cmd.arg("--release");
-        }
-        custom => {
-            cmd.arg("--profile").arg(custom);
-        }
-    }
+    apply_profile_args(&mut cmd, &build_profile_name());
     cmd.arg("-p").arg(package);
     cmd.arg("--bin").arg(bin_name);
     apply_target_cpu(&mut cmd, &targets, &build_profile_name());
@@ -709,7 +721,7 @@ fn rustflags_env_plan(
     let encoded = env(ENCODED_RUSTFLAGS);
     let plain = env("RUSTFLAGS");
     // Even an empty global override takes precedence over target config.
-    if targets.is_empty() || encoded.is_some() || plain.is_some() {
+    if encoded.is_some() || plain.is_some() {
         let triple = targets
             .first()
             .copied()
@@ -726,7 +738,17 @@ fn rustflags_env_plan(
         }];
     }
 
-    targets
+    // Native host builds (no explicit `--target`) also use the per-target env var
+    // (`CARGO_TARGET_<HOST>_RUSTFLAGS`) rather than global `RUSTFLAGS`, so user
+    // `[target.<host>].rustflags` (fast linkers like mold/wild, parallel frontend)
+    // are appended rather than clobbered, and host proc-macros stay cached.
+    let effective_targets: Vec<&str> = if targets.is_empty() {
+        vec![moose_build::host_triple()]
+    } else {
+        targets.to_vec()
+    };
+
+    effective_targets
         .iter()
         .filter_map(|triple| {
             let flags = flags_for(triple)?;
@@ -1086,5 +1108,44 @@ mod rustflags_tests {
         let debug = target_rustflags_with_crt("x86_64-unknown-linux-gnu", "debug", false)
             .unwrap_or_default();
         assert!(!debug.contains("target-cpu"), "{debug}");
+    }
+
+    #[test]
+    fn native_host_build_uses_per_target_var_not_global_rustflags() {
+        let p = plan(&[], &[]);
+        assert!(
+            !p.contains_key("RUSTFLAGS") && !p.contains_key("CARGO_ENCODED_RUSTFLAGS"),
+            "native build must not set global RUSTFLAGS (clobbers target rustflags/linker): {p:?}"
+        );
+        let host = moose_build::host_triple();
+        if flags(host).is_some() {
+            let var = super::cargo_target_rustflags_var(host);
+            assert!(p.contains_key(&var), "expected {var} in {p:?}");
+        }
+    }
+
+    #[test]
+    fn fast_profile_emits_inline_release_fast_config() {
+        let cmd = super::build_cargo_command("fast");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(&"profile.fast.lto=false".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"profile.fast.codegen-units=32".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"profile.fast.incremental=true".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.ends_with(&["--profile".to_string(), "fast".to_string()]),
+            "{args:?}"
+        );
     }
 }
