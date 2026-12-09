@@ -56,6 +56,8 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     let mut no_build = false;
     let mut shell_mode = false;
     let mut debug = false;
+    let mut fast = false;
+    let mut custom_profile: Option<String> = None;
     let mut target_cpu_arg: Option<String> = None;
     let mut plugin_filter: Option<String> = None;
     let mut cli_scope: Option<InstallScope> = None;
@@ -73,6 +75,11 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
             "--no-build" => no_build = true,
             "--shell" => shell_mode = true,
             "--debug" => debug = true,
+            "--fast" => fast = true,
+            "--profile" => {
+                custom_profile =
+                    Some(crate::util::arg_value(args, &mut i, "--profile")?.to_string());
+            }
             "--target-cpu" => {
                 target_cpu_arg =
                     Some(crate::util::arg_value(args, &mut i, "--target-cpu")?.to_string());
@@ -165,17 +172,30 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
 
     // Profile of the logic dylib that the shell dlopens at runtime.
     // Only meaningful when `shell_mode` is on.
-    let logic_profile = if debug { "debug" } else { "release" };
+    if usize::from(debug) + usize::from(fast) + usize::from(custom_profile.is_some()) > 1 {
+        return Err("`--debug`, `--fast`, and `--profile` are mutually exclusive".into());
+    }
+    let logic_profile_owned = custom_profile.clone().unwrap_or_else(|| {
+        if debug {
+            "debug"
+        } else if fast {
+            "fast"
+        } else {
+            "release"
+        }
+        .into()
+    });
+    let logic_profile = logic_profile_owned.as_str();
 
     // For shell-mode builds the per-format cargo invocation uses the
     // custom `[profile.shell]` (defined in the user's Cargo.toml,
     // inherits from "release"). Output lands in `target/shell/`,
     // independent of `target/release/` and `target/debug/`. For the
-    // non-shell case we honor `--debug` directly.
+    // non-shell case we honor `--debug` / `--fast` / `--profile` directly.
     if shell_mode {
         crate::set_build_profile("shell");
     } else {
-        crate::set_debug_profile(debug);
+        crate::set_build_profile(logic_profile);
     }
     let target_cpu = target_cpu_arg
         .as_deref()
