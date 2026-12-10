@@ -111,9 +111,9 @@ bolero = "0.13"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 # Native windowing and MORF UI stack.
-baseview = { package = "moose-baseview", git = "https://github.com/Matari-Audio/MORF" }
-morf = { git = "https://github.com/Matari-Audio/MORF", features = ["gpu-quad", "cpu"] }
-morf-baseview = { git = "https://github.com/Matari-Audio/MORF" }
+baseview = { package = "moose-baseview", git = "https://github.com/Matari-Audio/MORF", branch = "v1", version = "0.4.1-moose.1" }
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v1", version = "0.4", features = ["gpu-quad", "cpu"] }
+morf-baseview = { git = "https://github.com/Matari-Audio/MORF", branch = "v1", version = "0.4" }
 
 # Custom profile for shell-mode (hot-reload) builds. `cargo moose
 # install --shell` invokes `cargo build --profile shell --features
