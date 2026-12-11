@@ -35,8 +35,7 @@ shell = ["moose/shell"]
 rt-paranoid = ["moose/rt-paranoid"]
 
 [dependencies]
-moose = \{ {dep_args | unescaped}, features = ["morf"] }
-moose-font = \{ {dep_args | unescaped} }
+moose = \{ {dep_args | unescaped} }
 moose-clap = \{ {dep_args | unescaped}, optional = true }
 moose-vst3 = \{ {dep_args | unescaped}, optional = true }
 moose-au = \{ {dep_args | unescaped}, optional = true }

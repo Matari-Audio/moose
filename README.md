@@ -48,8 +48,6 @@ cargo moose new my-suite --workspace gain synth arp \
 ## Minimal Example
 
 ```rust
-use moose::morf::MorfEditor;
-use moose::morf::morf::prelude::*;
 use moose::prelude::*;
 
 #[derive(Params)]
@@ -58,8 +56,6 @@ pub struct GainParams {
             unit = "dB", smooth = "exp(5)")]
     pub gain: FloatParam,
 }
-
-use GainParamsParamId as P;
 
 pub struct Gain;
 
@@ -119,23 +115,6 @@ impl Plugin for Gain {
         ProcessStatus::Normal
     }
 
-    fn editor(params: Arc<GainParams>) -> Box<dyn Editor> {
-        let mut ui = Ui::default();
-        if let Ok(font) = Font::new(moose_font::JETBRAINS_MONO) {
-            ui = ui.font(font);
-        }
-        MorfEditor::new(params, ui, (260, 180), |ui, bridge| {
-            let gain = bridge.bind(ui, P::Gain, |ui, id, v| {
-                knob(ui, id, "Gain", v, 0.0..=1.0).size(L)
-            });
-            col![gain, title(bridge.text(P::Gain))]
-                .gap(S)
-                .pad(L)
-                .center()
-                .fill(Role::Surface)
-        })
-        .into_editor()
-    }
 }
 
 moose::plugin! { plugin: Gain, params: GainParams }

@@ -23,7 +23,6 @@ pub use moose_vst3 as vst3_wrapper;
 #[cfg(feature = "aax")]
 pub use moose_aax as aax_wrapper;
 
-
 mod plugin_macro;
 
 /// Re-exports used by the plugin! macro internals.
