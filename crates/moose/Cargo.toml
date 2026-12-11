@@ -25,8 +25,6 @@ clap = ["dep:moose-clap"]
 # CLAP 1.2.10 draft-extension bindings (`moose_clap::draft`).
 clap-draft = ["clap", "moose-clap/clap-draft"]
 vst3 = ["dep:moose-vst3"]
-# MORF editors (`moose::morf`): `MorfEditor` and the parameter `Bridge`.
-morf = ["dep:moose-morf"]
 au = ["dep:moose-au"]
 aax = ["dep:moose-aax"]
 shell = ["moose-loader/shell"]
@@ -43,10 +41,6 @@ workspace = true
 optional = true
 
 [dependencies.moose-vst3]
-workspace = true
-optional = true
-
-[dependencies.moose-morf]
 workspace = true
 optional = true
 

@@ -41,16 +41,6 @@ windows_icon = "static/moose-minimal.ico"
 macos_icon = "static/moose-minimal.icns"
 
 [[plugin]]
-name = "Moose Gain MORF"
-bundle_id = "gain-morf"
-crate = "moose-example-gain-morf"
-category = "effect"
-fourcc = "TGmu"
-vst3_subcategory = "Tools"
-windows_icon = "static/moose-minimal.ico"
-macos_icon = "static/moose-minimal.icns"
-
-[[plugin]]
 name = "Moose Sidechain"
 bundle_id = "sidechain"
 crate = "moose-example-sidechain"
@@ -99,4 +89,4 @@ bundle_id = "moose-examples"
 [[suite]]
 name = "Moose Examples Subset"
 bundle_id = "moose-examples-subset"
-plugins = ["synth", "gain-morf"]
+plugins = ["synth"]

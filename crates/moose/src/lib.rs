@@ -23,10 +23,6 @@ pub use moose_vst3 as vst3_wrapper;
 #[cfg(feature = "aax")]
 pub use moose_aax as aax_wrapper;
 
-/// MORF editors: `moose::morf::MorfEditor`, the parameter `Bridge`, and the
-/// toolkit itself as `moose::morf::morf`.
-#[cfg(feature = "morf")]
-pub use moose_morf as morf;
 
 mod plugin_macro;
 
