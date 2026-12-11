@@ -4,7 +4,7 @@
 //! is the caller's prelude precision alias, guarded by the ABI canary.
 //! The macro used to name `Arc` unqualified too, so it compiled only where
 //! the caller happened to import `std::sync::Arc` (for example through
-//! `moose::prelude::*`). buffr's no-format hot-reload build had no such
+//! `moose::prelude::*`). A no-format hot-reload build had no such
 //! import and failed. This file is the oracle: if it compiles, every other
 //! path the macro emits is fully qualified.
 
