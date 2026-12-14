@@ -527,7 +527,6 @@ impl<P: PluginExport> Vst3Instance<P> {
         });
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn gui_on_timer_impl(&self) {
         run_extern_callback_with::<P, ()>("vst3", "gui_on_timer", (), || {
             if let Some(mut gui) = self.gui.try_enter()

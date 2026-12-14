@@ -296,6 +296,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     scratch: RawBufferScratch::default(),
                 }),
                 gui: PluginCell::new(AuGui {
+                    editor_timer: None,
                     editor: None,
                     view: None,
                 }),

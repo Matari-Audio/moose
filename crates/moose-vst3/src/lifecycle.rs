@@ -754,7 +754,6 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
         self.gui_on_fd_impl();
     }
 
-    #[cfg(target_os = "linux")]
     fn gui_on_timer(&self) {
         self.gui_on_timer_impl();
     }

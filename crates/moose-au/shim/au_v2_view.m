@@ -22,6 +22,7 @@
 @import AudioToolbox;
 #import <AudioUnit/AUCocoaUIView.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -45,17 +46,15 @@
 #define MOOSE_AU_FIXED_CONTAINER_NAME MooseAuFixedContainer
 #endif
 
-/// Fixed-size container the host parents the editor into. AU v2
-/// has no standardised host-driven resize protocol, and the major
-/// hosts (Logic, REAPER, Ableton, Cubase) each interpret view
-/// sizing slightly differently. We sidestep the whole mess by
-/// pinning the container to the editor's natural size from
-/// `gui_get_size` and ignoring any attempt by the host to resize
-/// us. Use AU v3 (or CLAP / VST3 / LV2) for resizable editors.
+/// Container NSView the host parents the editor into.
+/// Supports both resizable editors (forwarding host-initiated frame resizes and
+/// `preferredSize` through `gui_set_size` / `gui_get_size`) and fixed-size
+/// editors (pinned to their natural size from `gui_get_size`).
 @interface MOOSE_AU_FIXED_CONTAINER_NAME : NSView
 @property(nonatomic, assign) void *rustCtx;
 @property(nonatomic, assign) const AuCallbacks *callbacks;
 @property(nonatomic, assign) BOOL editorOpen;
+- (void)setFrameSizeFromPlugin:(NSSize)size;
 @end
 
 @implementation MOOSE_AU_FIXED_CONTAINER_NAME {
@@ -63,6 +62,7 @@
     // it before touching `rustCtx`, so a teardown off the main thread can
     // cut the container loose without racing AppKit for its properties.
     atomic_bool _detached;
+    BOOL _inSetFrameSize;
 }
 
 - (BOOL)isAttached {
@@ -74,11 +74,36 @@
     atomic_store_explicit(&_detached, true, memory_order_release);
 }
 
+- (void)setFrameSizeFromPlugin:(NSSize)size {
+    _inSetFrameSize = YES;
+    [super setFrameSize:size];
+    _inSetFrameSize = NO;
+}
+
 - (void)setFrameSize:(NSSize)newSize {
-    // Pin to the editor's natural size. Any host call to resize
-    // us (Logic embedding into its plug-in pane, Ableton's frame
-    // measurement, REAPER's FX panel layout) is ignored.
-    if ([self isAttached]) {
+    if (!_inSetFrameSize && [self isAttached]) {
+        if (self.callbacks->gui_can_resize != NULL &&
+            self.callbacks->gui_can_resize(self.rustCtx) != 0) {
+            uint32_t reqW = (newSize.width >= 1.0 && newSize.width <= 16384.0)
+                                ? (uint32_t)llround(newSize.width)
+                                : 0;
+            uint32_t reqH = (newSize.height >= 1.0 && newSize.height <= 16384.0)
+                                ? (uint32_t)llround(newSize.height)
+                                : 0;
+            _inSetFrameSize = YES;
+            if (reqW > 0 && reqH > 0 && self.callbacks->gui_set_size != NULL) {
+                self.callbacks->gui_set_size(self.rustCtx, reqW, reqH);
+            }
+            uint32_t fitW = 0, fitH = 0;
+            self.callbacks->gui_get_size(self.rustCtx, &fitW, &fitH);
+            NSSize fitted = (fitW > 0 && fitH > 0)
+                                ? NSMakeSize((CGFloat)fitW, (CGFloat)fitH)
+                                : newSize;
+            [super setFrameSize:fitted];
+            _inSetFrameSize = NO;
+            return;
+        }
+        // Non-resizable editors stay pinned to their natural size.
         uint32_t natW = 0, natH = 0;
         self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
         if (natW > 0 && natH > 0) {
@@ -157,8 +182,11 @@ void moose_au_view_detach_and_release(void *view) {
 void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
     NSView *v = (__bridge NSView *)view;
     NSSize size = NSMakeSize((CGFloat)w, (CGFloat)h);
+    if ([v isKindOfClass:[MOOSE_AU_FIXED_CONTAINER_NAME class]]) {
+        [(MOOSE_AU_FIXED_CONTAINER_NAME *)v setFrameSizeFromPlugin:size];
+        return;
+    }
     [v setFrameSize:size];
-    if ([v isKindOfClass:[MOOSE_AU_FIXED_CONTAINER_NAME class]]) return;
     NSResponder *owner = v.superview.nextResponder;
     if ([owner isKindOfClass:[NSViewController class]]) {
         ((NSViewController *)owner).preferredContentSize = size;
@@ -191,18 +219,23 @@ void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
 
     if (!cb->gui_has_editor(ctx)) return nil;
 
-    // AU v2 ignores `preferredSize` and any `.resizable(true)` on
-    // the editor. Resize-capable editors (CLAP / VST3 / LV2 /
-    // AU v3 / standalone) get host-driven resize; AU v2 stays
-    // fixed at the editor's natural size for every host.
+    BOOL canResize = (cb->gui_can_resize != NULL && cb->gui_can_resize(ctx) != 0);
+    if (canResize && cb->gui_set_size != NULL &&
+        preferredSize.width >= 1.0 && preferredSize.height >= 1.0 &&
+        preferredSize.width <= 16384.0 && preferredSize.height <= 16384.0) {
+        cb->gui_set_size(ctx,
+                         (uint32_t)llround(preferredSize.width),
+                         (uint32_t)llround(preferredSize.height));
+    }
     uint32_t w = 0, h = 0;
     cb->gui_get_size(ctx, &w, &h);
     if (w == 0 || h == 0) return nil;
-    (void)preferredSize;
 
     NSRect frame = NSMakeRect(0, 0, w, h);
     MOOSE_AU_FIXED_CONTAINER_NAME *container =
         [[MOOSE_AU_FIXED_CONTAINER_NAME alloc] initWithFrame:frame];
+    container.autoresizingMask =
+        canResize ? (NSViewWidthSizable | NSViewHeightSizable) : NSViewNotSizable;
     container.rustCtx = ctx;
     container.callbacks = cb;
     if (!cb->gui_open(ctx, (__bridge void *)container)) return nil;

@@ -19,24 +19,175 @@
 //! loads the icon `cargo moose package` embedded in the standalone
 //! `.exe` and attaches it to the window.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
+use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetDC, GetDeviceCaps, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+    ReleaseDC,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMetrics, GetWindowLongW, ICON_BIG, ICON_SMALL,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO, SM_CXSMICON, SM_CYMENU,
-    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOSIZE as SWP_NOSIZE_FLAG,
-    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, WINDOWPOS, WM_GETMINMAXINFO,
-    WM_NCDESTROY, WM_SETICON, WM_SIZING, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_LEFT, WMSZ_RIGHT,
-    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
+    AdjustWindowRectEx, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMetrics, GetWindowLongW,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO,
+    SM_CXSMICON, SM_CYMENU, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOSIZE as SWP_NOSIZE_FLAG, SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos,
+    USER_DEFAULT_SCREEN_DPI, WINDOWPOS, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETICON, WM_SIZING,
+    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+    WMSZ_TOPRIGHT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
 };
+use windows_sys::core::{BOOL, HRESULT};
 
 /// Resource name of the embedded app-icon group. `cargo moose`'s
 /// `embed_icon` writes the `RT_GROUP_ICON` under numeric name `1`.
 const APP_ICON_ID: u16 = 1;
+
+/// `MONITOR_DPI_TYPE::MDT_EFFECTIVE_DPI` from `shellscalingapi.h`.
+const MDT_EFFECTIVE_DPI: i32 = 0;
+
+/// NUL-terminated UTF-16 `"user32.dll"`.
+const USER32_DLL: &[u16] = &[
+    b'u' as u16,
+    b's' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'3' as u16,
+    b'2' as u16,
+    b'.' as u16,
+    b'd' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    0,
+];
+
+/// NUL-terminated UTF-16 `"shcore.dll"`.
+const SHCORE_DLL: &[u16] = &[
+    b's' as u16,
+    b'h' as u16,
+    b'c' as u16,
+    b'o' as u16,
+    b'r' as u16,
+    b'e' as u16,
+    b'.' as u16,
+    b'd' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    0,
+];
+
+type FarProc = unsafe extern "system" fn() -> isize;
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+type AdjustWindowRectExForDpiFn = unsafe extern "system" fn(*mut RECT, u32, BOOL, u32, u32) -> BOOL;
+type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> HRESULT;
+
+/// Dynamically resolved Windows 10 1607+ / 8.1 DPI exports.
+/// Avoiding static `user32` Win10-1607 imports keeps standalone binaries
+/// loadable on Windows 7 and Windows 8.1 hosts.
+struct DpiApi {
+    get_dpi_for_window: Option<GetDpiForWindowFn>,
+    adjust_window_rect_ex_for_dpi: Option<AdjustWindowRectExForDpiFn>,
+    get_dpi_for_monitor: Option<GetDpiForMonitorFn>,
+}
+
+fn load_system_module(name: &[u16]) -> HMODULE {
+    // SAFETY: `name` is a static NUL-terminated UTF-16 system DLL name.
+    let existing = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if !existing.is_null() {
+        return existing;
+    }
+    // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts loading strictly to System32.
+    unsafe {
+        LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+}
+
+fn resolve_proc(module: HMODULE, symbol: &CStr) -> Option<FarProc> {
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: `module` is a live system DLL HMODULE and `symbol` is NUL-terminated ASCII.
+    unsafe { GetProcAddress(module, symbol.as_ptr().cast::<u8>()) }
+}
+
+fn dpi_api() -> &'static DpiApi {
+    static API: OnceLock<DpiApi> = OnceLock::new();
+    API.get_or_init(|| {
+        let user32 = load_system_module(USER32_DLL);
+        let get_dpi_for_window = resolve_proc(user32, c"GetDpiForWindow").map(|proc| {
+            // SAFETY: `user32.dll!GetDpiForWindow` has ABI `UINT WINAPI(HWND)`.
+            unsafe { std::mem::transmute::<FarProc, GetDpiForWindowFn>(proc) }
+        });
+        let adjust_window_rect_ex_for_dpi =
+            resolve_proc(user32, c"AdjustWindowRectExForDpi").map(|proc| {
+                // SAFETY: `user32.dll!AdjustWindowRectExForDpi` has ABI
+                // `BOOL WINAPI(LPRECT, DWORD, BOOL, DWORD, UINT)`.
+                unsafe { std::mem::transmute::<FarProc, AdjustWindowRectExForDpiFn>(proc) }
+            });
+        let get_dpi_for_monitor = if get_dpi_for_window.is_none() {
+            let shcore = load_system_module(SHCORE_DLL);
+            resolve_proc(shcore, c"GetDpiForMonitor").map(|proc| {
+                // SAFETY: `shcore.dll!GetDpiForMonitor` has ABI
+                // `HRESULT WINAPI(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*)`.
+                unsafe { std::mem::transmute::<FarProc, GetDpiForMonitorFn>(proc) }
+            })
+        } else {
+            None
+        };
+        DpiApi {
+            get_dpi_for_window,
+            adjust_window_rect_ex_for_dpi,
+            get_dpi_for_monitor,
+        }
+    })
+}
+
+/// Effective DPI for `hwnd` (never zero): `GetDpiForWindow` on Windows 10 1607+,
+/// `GetDpiForMonitor` on Windows 8.1, GDI `LOGPIXELSX` on Windows 7, else 96.
+fn window_dpi(hwnd: HWND) -> u32 {
+    let api = dpi_api();
+    if let Some(get_dpi_for_window) = api.get_dpi_for_window {
+        // SAFETY: `hwnd` is a live window queried on its owning thread.
+        let dpi = unsafe { get_dpi_for_window(hwnd) };
+        if dpi > 0 {
+            return dpi;
+        }
+    }
+    if let Some(get_dpi_for_monitor) = api.get_dpi_for_monitor {
+        // SAFETY: `MonitorFromWindow` accepts any HWND and returns the nearest monitor.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.is_null() {
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            // SAFETY: Valid HMONITOR and writable out-pointers.
+            let hr = unsafe {
+                get_dpi_for_monitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y)
+            };
+            if hr >= 0 && dpi_x > 0 {
+                return dpi_x;
+            }
+        }
+    }
+    // SAFETY: Paired `GetDC`/`ReleaseDC` query on the live window.
+    unsafe {
+        let dc = GetDC(hwnd);
+        if !dc.is_null() {
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX.cast_signed());
+            ReleaseDC(hwnd, dc);
+            if dpi > 0 {
+                return dpi.cast_unsigned();
+            }
+        }
+    }
+    USER_DEFAULT_SCREEN_DPI
+}
 
 /// Strip the sizing border and the maximize / minimize buttons from
 /// `hwnd`, leaving a fixed-size window with only a close button.
@@ -214,7 +365,11 @@ fn chrome_extents(hwnd: HWND, dpi: u32) -> (i32, i32) {
             right: 0,
             bottom: 0,
         };
-        AdjustWindowRectExForDpi(&raw mut r, style, has_menu, ex_style, dpi);
+        if let Some(adjust_for_dpi) = dpi_api().adjust_window_rect_ex_for_dpi {
+            adjust_for_dpi(&raw mut r, style, has_menu, ex_style, dpi);
+        } else {
+            AdjustWindowRectEx(&raw mut r, style, has_menu, ex_style);
+        }
         (r.right - r.left, r.bottom - r.top)
     }
 }
@@ -252,10 +407,7 @@ unsafe extern "system" fn size_limits_proc(
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
                 }
                 let limits = &*(refdata as *const SizeLimits);
-                let dpi = match GetDpiForWindow(hwnd) {
-                    0 => 96,
-                    d => d,
-                };
+                let dpi = window_dpi(hwnd);
                 let (chrome_w, chrome_h) = chrome_extents(hwnd, dpi);
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 mmi.ptMinTrackSize.x = to_phys(limits.min_w, dpi) + chrome_w;
@@ -280,10 +432,7 @@ unsafe extern "system" fn size_limits_proc(
                 let limits = &*(refdata as *const SizeLimits);
                 let wp = &mut *(lparam as *mut WINDOWPOS);
                 if wp.flags & SWP_NOSIZE_FLAG == 0 {
-                    let dpi = match GetDpiForWindow(hwnd) {
-                        0 => 96,
-                        d => d,
-                    };
+                    let dpi = window_dpi(hwnd);
                     let (chrome_w, chrome_h) = chrome_extents(hwnd, dpi);
                     let max_px = |v: u32, chrome: i32| {
                         if v == u32::MAX {
@@ -313,10 +462,7 @@ unsafe extern "system" fn size_limits_proc(
                 let Some((aw, ah)) = limits.aspect.filter(|&(w, h)| w > 0 && h > 0) else {
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
                 };
-                let dpi = match GetDpiForWindow(hwnd) {
-                    0 => 96,
-                    d => d,
-                };
+                let dpi = window_dpi(hwnd);
                 let (chrome_w, chrome_h) = chrome_extents(hwnd, dpi);
                 let r = &mut *(lparam as *mut RECT);
                 let client_w = (r.right - r.left) - chrome_w;
@@ -466,8 +612,8 @@ pub fn menu_reserve_logical(hwnd: *mut c_void) -> u32 {
         if menu_px <= 0 {
             return 0;
         }
-        let dpi = GetDpiForWindow(hwnd);
-        let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+        let dpi = window_dpi(hwnd);
+        let scale = f64::from(dpi) / f64::from(USER_DEFAULT_SCREEN_DPI);
         (f64::from(menu_px) / scale).ceil() as u32
     }
 }

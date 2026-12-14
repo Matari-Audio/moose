@@ -245,6 +245,8 @@ pub fn callbacks<P: PluginExport>() -> &'static MooseAaxCallbacks {
         editor_open: callbacks::cb_editor_open::<P>,
         editor_close: callbacks::cb_editor_close::<P>,
         editor_idle: callbacks::cb_editor_idle::<P>,
+        editor_can_resize: callbacks::cb_editor_can_resize::<P>,
+        editor_set_size: callbacks::cb_editor_set_size::<P>,
     }
 }
 
@@ -1252,5 +1254,97 @@ mod tests {
 
         // SAFETY: Destroy once.
         unsafe { (cbs.destroy)(ctx) };
+    }
+
+    #[test]
+    fn aax_host_initiated_resize_handles_resizable_fixed_and_reentrant_cases() {
+        use moose_core::editor::{Editor, PluginContext, RawWindowHandle};
+
+        struct StubEditor {
+            resizable: bool,
+            size: (u32, u32),
+            open: bool,
+        }
+        impl Editor for StubEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+            fn min_size(&self) -> (u32, u32) {
+                (300, 150)
+            }
+            fn max_size(&self) -> (u32, u32) {
+                (1200, 600)
+            }
+            fn can_resize(&self) -> bool {
+                self.resizable
+            }
+            fn aspect_ratio(&self) -> Option<(u32, u32)> {
+                Some((2, 1))
+            }
+            fn set_size(&mut self, w: u32, h: u32) -> bool {
+                self.size = (w, h);
+                true
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+        }
+
+        let cbs = callbacks::<TestPlugin>();
+        // SAFETY: Null context and zero sizes must be rejected safely.
+        unsafe {
+            assert_eq!((cbs.editor_can_resize)(std::ptr::null_mut()), 0);
+            assert_eq!((cbs.editor_set_size)(std::ptr::null_mut(), 800, 400), 0);
+        }
+
+        // SAFETY: Live instance owned for this test until `destroy`.
+        unsafe {
+            let ctx = (cbs.create_with_sink)(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>();
+
+            // 1. Resizable editor: fits aspect ratio and clamps to [min, max].
+            inst.gui.enter().editor = Some(Box::new(StubEditor {
+                resizable: true,
+                size: (400, 200),
+                open: true,
+            }));
+            assert_eq!((cbs.editor_can_resize)(ctx), 1);
+            assert_eq!((cbs.editor_set_size)(ctx, 0, 400), 0);
+            assert_eq!((cbs.editor_set_size)(ctx, 800, 600), 1);
+            let (mut w, mut h) = (0u32, 0u32);
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut w, &raw mut h), 1);
+            assert_eq!((w, h), (800, 400));
+
+            // 2. Re-entrant set_size while GUI cell is busy stashes in pending_resize;
+            //    re-entrant get_size reports it and next normal get_size applies & fits it.
+            {
+                let _busy = inst.gui.enter();
+                assert_eq!((cbs.editor_set_size)(ctx, 1000, 700), 1);
+                let (mut rw, mut rh) = (0u32, 0u32);
+                assert_eq!((cbs.editor_get_size)(ctx, &raw mut rw, &raw mut rh), 1);
+                assert_eq!((rw, rh), (1000, 700));
+            }
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut w, &raw mut h), 1);
+            assert_eq!((w, h), (1000, 500));
+
+            // 3. Non-resizable editor accepts only its exact fixed size.
+            inst.gui.enter().editor = Some(Box::new(StubEditor {
+                resizable: false,
+                size: (440, 220),
+                open: true,
+            }));
+            assert_eq!((cbs.editor_can_resize)(ctx), 0);
+            assert_eq!((cbs.editor_set_size)(ctx, 800, 400), 0);
+            assert_eq!((cbs.editor_set_size)(ctx, 440, 220), 1);
+
+            (cbs.destroy)(ctx);
+        }
     }
 }

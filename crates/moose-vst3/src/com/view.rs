@@ -5,7 +5,7 @@
 //! component interfaces.
 
 use std::ffi::{CStr, c_void};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,6 +27,10 @@ pub(super) struct View {
     wayland: Mutex<WaylandState>,
     #[cfg(target_os = "linux")]
     wayland_attached: AtomicBool,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    editor_timer: Mutex<Option<super::wake::EditorTimer>>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    native_attached: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -115,6 +119,10 @@ impl View {
             wayland: Mutex::new(WaylandState::Detached),
             #[cfg(target_os = "linux")]
             wayland_attached: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            editor_timer: Mutex::new(None),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            native_attached: AtomicBool::new(false),
         });
         let Some(ptr) = wrapper.to_com_ptr::<IPlugView>() else {
             return std::ptr::null_mut();
@@ -246,6 +254,40 @@ impl View {
         self.wayland_attached.load(Ordering::Acquire)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn start_editor_timer(&self) {
+        let frame = self
+            .frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let timer = super::wake::EditorTimer::start(frame.as_ref(), Arc::downgrade(&self.host));
+        let old = {
+            let mut slot = self
+                .editor_timer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.native_attached.load(Ordering::Acquire) {
+                std::mem::replace(&mut *slot, timer)
+            } else {
+                drop(slot);
+                drop(timer);
+                return;
+            }
+        };
+        drop(old);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn sync_editor_timer_with_frame(&self, frame: Option<&ComPtr<IPlugFrame>>) {
+        super::wake::EditorTimer::sync_slot_with_frame(
+            &self.editor_timer,
+            &self.native_attached,
+            frame,
+            &self.host,
+        );
+    }
+
     fn set_frame(&self, frame: Option<ComPtr<IPlugFrame>>) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.as_ref().map(ComPtr::as_ptr) == frame.as_ref().map(ComPtr::as_ptr) {
@@ -253,6 +295,8 @@ impl View {
         }
         slot.clone_from(&frame);
         drop(slot);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let frame_for_timer = frame.clone();
         if self.host.is_current_view(self.id()) {
             #[cfg(target_os = "linux")]
             let unknown = frame.as_ref().map(|f| f.as_ptr().cast::<FUnknown>());
@@ -264,6 +308,8 @@ impl View {
                 self.host.update_run_loop_registration(unknown);
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_editor_timer_with_frame(frame_for_timer.as_ref());
     }
 }
 
@@ -272,6 +318,16 @@ impl View {
     /// the instance latched, so the plugin never outlives the host's parent
     /// window.
     fn detach(&self) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let editor_timer = {
+            self.native_attached.store(false, Ordering::Release);
+            self.editor_timer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        drop(editor_timer);
         #[cfg(target_os = "linux")]
         let (hooks, connection) = {
             self.wayland_attached.store(false, Ordering::Release);
@@ -296,6 +352,8 @@ impl View {
     /// Let go of the frame. Latched: no edit drain into the host.
     fn clear_frame(&self) {
         if self.host.com_latch.is_failed() {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            super::wake::EditorTimer::drop_host_run_loop(&self.editor_timer);
             let old = self
                 .frame
                 .lock()
@@ -363,6 +421,11 @@ impl IPlugViewTrait for View {
             if !unsafe { self.host.backend().gui_open(parent) } {
                 self.host.detach_view(self.id());
                 return kResultFalse;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                self.native_attached.store(true, Ordering::Release);
+                self.start_editor_timer();
             }
             kResultOk
         })

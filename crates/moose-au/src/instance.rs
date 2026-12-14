@@ -476,6 +476,9 @@ pub(crate) struct AuAudio<P: PluginExport> {
 
 /// Main/UI-thread-owned editor state (see [`AuInstance::gui`]).
 pub(crate) struct AuGui {
+    /// Main-thread ~60 Hz editor pump (`CFRunLoopTimer` / `NSTimer` on Apple).
+    /// Declared first so it drops and invalidates before `editor` or `view`.
+    pub(crate) editor_timer: Option<crate::gui::EditorTimer>,
     pub(crate) editor: Option<Box<dyn Editor>>,
     /// The container view the editor last opened in. Retained from
     /// `gui_open` until `finalize_destroy`, so it outlives a host that caches

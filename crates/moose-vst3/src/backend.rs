@@ -410,7 +410,6 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
 
     fn gui_on_fd(&self) {}
 
-    #[cfg(target_os = "linux")]
     fn gui_on_timer(&self) {}
 
     fn gui_wayland_set_sync(&self, _sync: bool) {}
