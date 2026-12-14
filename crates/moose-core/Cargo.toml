@@ -54,9 +54,19 @@ crossbeam-queue = "0.3"
 # off-by-default `loom` feature (see `[features]`).
 loom = { version = "0.7", optional = true }
 
-# `pin_current_module` (tasks) pins the plugin DLL via GetModuleHandleExW.
+# `pin_current_module` (tasks) and crash/VEH diagnostics (`diagnostics`) use Win32 APIs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 bolero = { workspace = true }

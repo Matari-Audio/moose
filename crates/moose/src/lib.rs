@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub use moose_core as core;
+/// Framework-level crash, panic, Windows VEH, and freeze-kill diagnostics.
+pub use moose_core::diagnostics;
 pub use moose_core::heap_init::{HeapInit, heap_box_array_init};
 /// Real-time allocation checking helpers (`allow_alloc`, `audit`). The
 /// checker itself is the opt-in `rt-paranoid` feature; install it with

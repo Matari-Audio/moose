@@ -67,6 +67,14 @@ where
     vlog!("Plugin: {}", P::info().name);
     vlog!("Category: {}", category_label(P::info().category));
 
+    let diagnostics = moose_core::diagnostics::SessionGuard::begin(
+        moose_core::diagnostics::SessionInfo::from_plugin_info(
+            &P::info(),
+            &moose_core::info::HostIdentity::from_process(moose_core::info::HostFormat::Standalone),
+        ),
+    );
+    let diag_handle = diagnostics.handle();
+
     #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
     let mut audio_handles = match audio::start_audio::<P>(opts) {
         Ok(h) => h,
@@ -232,7 +240,14 @@ where
         let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = wake_tx.send(WaylandWake::Closed);
         });
-        if editor.open_floating_wayland(ctx, P::info().name, closed) {
+        diag_handle.record_milestone(
+            moose_core::diagnostics::Milestone::EditorOpenEnter,
+            "standalone_wayland",
+        );
+        let wayland_opened = moose_core::diagnostics::with_active_session(&diag_handle, || {
+            editor.open_floating_wayland(ctx, P::info().name, closed)
+        });
+        if wayland_opened {
             run_wayland_loop(
                 editor.as_mut(),
                 &wake_rx,
@@ -245,7 +260,10 @@ where
         // Drops any key still queued, so its window thread stops waiting
         // before `close` joins it.
         drop(wake_rx);
-        editor.close();
+        moose_core::diagnostics::with_active_session(&diag_handle, || {
+            editor.close();
+        });
+        diag_handle.record_editor_close_ok();
         #[cfg(feature = "playback")]
         if let Some(capture) = capture {
             capture.finalize();
@@ -471,7 +489,13 @@ where
         // No `set_scale_factor`: without a host scale the editor's child
         // window follows the desktop scale on its own (see
         // `moose_gui::platform::host_scale_override`).
-        editor.open(moose_parent, ctx);
+        diag_handle.record_milestone(
+            moose_core::diagnostics::Milestone::EditorOpenEnter,
+            "standalone",
+        );
+        moose_core::diagnostics::with_active_session(&diag_handle, || {
+            editor.open(moose_parent, ctx);
+        });
 
         // After `editor.open()` reparents baseview's child under the
         // standalone's NSView, give the child flexible margins so
@@ -511,6 +535,7 @@ where
             _midi_ctrl: midi_ctrl,
             #[cfg(feature = "playback")]
             _capture: capture,
+            diagnostics: diag_handle,
         }
     });
 
@@ -519,6 +544,7 @@ where
             if let Err(e) = window.run_until_closed() {
                 eprintln!("Error: window event loop failed: {e}");
             }
+            diagnostics.record_editor_close_ok();
         }
         None => eprintln!("Error: could not open the standalone window"),
     }
@@ -638,6 +664,12 @@ where
     /// header.
     #[cfg(feature = "playback")]
     _capture: Option<crate::playback::CaptureSink>,
+    /// Diagnostics session handle cleared on Linux `WillClose` before `_exit(0)`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "explicitly cleared on Linux before _exit(0)")
+    )]
+    diagnostics: moose_core::diagnostics::SessionHandle,
 }
 
 /// Resize the outer standalone window so its client area becomes
@@ -916,6 +948,7 @@ where
         #[cfg(target_os = "linux")]
         if matches!(event, Event::Window(baseview::WindowEvent::WillClose)) {
             vlog!("Goodbye!");
+            self.diagnostics.record_editor_close_ok();
             // The `_capture` prefix marks the field as "owned for Drop"
             // on macOS / Windows, but on the Linux `_exit` path we *do*
             // read it (to finalize the WAV header before bypassing

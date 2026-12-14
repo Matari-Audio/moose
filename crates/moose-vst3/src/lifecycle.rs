@@ -107,6 +107,9 @@ impl<P: PluginExport> Vst3Instance<P> {
                 })
                 .collect();
 
+            let diagnostics = moose_core::diagnostics::SessionGuard::begin(
+                moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host),
+            );
             Some(Self {
                 host: std::sync::Mutex::new(host),
                 persist_signal: std::sync::Mutex::new(None),
@@ -157,6 +160,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 main_gate: crate::instance::MainGate::default(),
                 com_host: OnceLock::new(),
                 wake_target,
+                diagnostics,
             })
         })
     }

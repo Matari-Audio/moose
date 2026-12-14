@@ -378,7 +378,11 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             gui.editor.take()
         };
         if let Some(mut editor) = editor {
-            editor.close();
+            let diag = data.diagnostics.handle();
+            moose_core::diagnostics::with_active_session(&diag, || {
+                editor.close();
+            });
+            data.diagnostics.record_editor_close_ok();
         }
     })
     .is_none()
@@ -588,7 +592,14 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         #[cfg(target_os = "linux")]
         let handle = RawWindowHandle::X11(parent_ptr as u64);
 
-        editor.open(handle, context);
+        let diag = data.diagnostics.handle();
+        data.diagnostics.milestone(
+            moose_core::diagnostics::Milestone::EditorOpenEnter,
+            "clap_embedded",
+        );
+        moose_core::diagnostics::with_active_session(&diag, || {
+            editor.open(handle, context);
+        });
         // `set_parent` "returns true on success": no window, no success.
         if !editor.is_open() {
             return false;
@@ -745,7 +756,12 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
                 queue.signal(HostSignal::FLOATING_CLOSED);
             }
         });
-        let opened = match mode {
+        let diag = data.diagnostics.handle();
+        data.diagnostics.milestone(
+            moose_core::diagnostics::Milestone::EditorOpenEnter,
+            "clap_floating",
+        );
+        let opened = moose_core::diagnostics::with_active_session(&diag, || match mode {
             GuiMode::FloatingX11 => {
                 // SAFETY: `plugin` is live for the instance's lifetime.
                 let ctx = unsafe { editor_context::<P>(plugin) };
@@ -757,7 +773,7 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
                 editor.open_floating_wayland(ctx, &title, on_close)
             }
             GuiMode::Embedded | GuiMode::WaylandNested => false,
-        };
+        });
         data.floating_visible.store(opened, Ordering::Release);
         data.scale.note_window(editor.as_ref());
         gui.visible = opened;
@@ -780,7 +796,11 @@ pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_pl
         if matches!(gui.mode, GuiMode::FloatingX11 | GuiMode::FloatingWayland) {
             data.floating_visible.store(false, Ordering::Release);
             if let Some(editor) = gui.editor.as_mut() {
-                editor.close();
+                let diag = data.diagnostics.handle();
+                moose_core::diagnostics::with_active_session(&diag, || {
+                    editor.close();
+                });
+                data.diagnostics.record_editor_close_ok();
             }
             gui.visible = false;
         }

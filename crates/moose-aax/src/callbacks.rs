@@ -270,6 +270,9 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             host_queue.signal(HostSignal::LATENCY);
 
             let audio = AaxAudio::new(Arc::clone(&initial_catalog), info.emits_midi, layout);
+            let diagnostics = moose_core::diagnostics::SessionGuard::begin(
+                moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
+            );
 
             let inst = Box::new(AaxInstance::<P> {
                 host_identity,
@@ -300,6 +303,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 transport_slot: TransportSlot::new(),
                 pending_state,
                 panic_latch: PanicLatch::new(),
+                diagnostics,
                 host_sink,
             });
             Box::into_raw(inst).cast()
@@ -1438,7 +1442,12 @@ pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
             // SAFETY: `ctx` is the live instance; the editor context only dereferences it later
             // inside `with_open`.
             let context = unsafe { editor_context::<P>(ctx) };
-            editor.open(handle, context);
+            let diag = inst.diagnostics.handle();
+            inst.diagnostics
+                .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "aax");
+            moose_core::diagnostics::with_active_session(&diag, || {
+                editor.open(handle, context);
+            });
             let opened = editor.is_open();
             gui.open = opened;
             i32::from(opened)
@@ -1463,7 +1472,11 @@ pub(crate) unsafe extern "C" fn cb_editor_close<P: PluginExport>(ctx: *mut c_voi
         };
         gui.open = false;
         if let Some(mut editor) = gui.editor.take() {
-            editor.close();
+            let diag = inst.diagnostics.handle();
+            moose_core::diagnostics::with_active_session(&diag, || {
+                editor.close();
+            });
+            inst.diagnostics.record_editor_close_ok();
         }
     })
     .is_none()

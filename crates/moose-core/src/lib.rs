@@ -8,6 +8,7 @@ pub mod config;
 pub mod custom_state;
 pub mod delay;
 pub mod denormal;
+pub mod diagnostics;
 pub mod editor;
 pub mod events;
 pub mod export;

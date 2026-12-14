@@ -201,6 +201,8 @@ pub(crate) struct AuInstance<P: PluginExport> {
     pub(crate) sysex_free: SysExQueue,
     /// `legacy_au_keys` from `PluginInfo`, NUL-terminated for `ClassInfo`.
     pub(crate) legacy_key_cstrings: Vec<CString>,
+    /// Per-instance crash/freeze diagnostics session sentinel (off audio thread).
+    pub(crate) diagnostics: moose_core::diagnostics::SessionGuard,
     /// Host notification vtable. MUST remain the **last** field so its `Drop`
     /// (`release_user_data`) runs only after every signal, dispatch source,
     /// editor, and plugin resource has dropped.

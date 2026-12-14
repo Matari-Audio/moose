@@ -218,6 +218,9 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
 
             let delay = moose_core::delay::ReportedDelay::new(plugin.latency(), plugin.tail());
             let (sysex_ready_q, sysex_free_q) = crate::instance::new_sysex_queues();
+            let diagnostics = moose_core::diagnostics::SessionGuard::begin(
+                moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
+            );
             let instance = Box::new(AuInstance::<P> {
                 host_identity,
                 persist_signal,
@@ -311,6 +314,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     .iter()
                     .filter_map(|k| CString::new(*k).ok())
                     .collect(),
+                diagnostics,
                 host_sink,
             });
             let raw = Box::into_raw(instance);
