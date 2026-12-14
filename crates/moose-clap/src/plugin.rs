@@ -230,6 +230,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_destroy<P: PluginExport>(plugin: *co
                 signal.close();
             }
             (*data_ptr).host_queue.close();
+            if let Some(mut gui) = (*data_ptr).gui.try_enter() {
+                gui.editor_timer.stop((*data_ptr).host.as_ptr());
+                #[cfg(all(target_os = "linux", feature = "clap-draft"))]
+                crate::wayland_nested::unregister((*data_ptr).host.as_ptr(), &mut gui.nested);
+            }
             #[cfg(feature = "clap-draft")]
             {
                 let main = MainThread::assume();

@@ -68,6 +68,7 @@ use clap_sys::ext::state_context::{CLAP_EXT_STATE_CONTEXT, clap_plugin_state_con
 use clap_sys::ext::surround::{CLAP_EXT_SURROUND, CLAP_EXT_SURROUND_COMPAT, clap_plugin_surround};
 use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_plugin_tail};
 use clap_sys::ext::thread_pool::{CLAP_EXT_THREAD_POOL, clap_plugin_thread_pool};
+use clap_sys::ext::timer_support::{CLAP_EXT_TIMER_SUPPORT, clap_plugin_timer_support};
 use clap_sys::ext::track_info::{
     CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT, clap_plugin_track_info,
 };
@@ -365,6 +366,10 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             let _ = data.host_queue.take(HostSignal::FLOATING_CLOSED);
             gui.visible = false;
             gui.gui_created = false;
+            // SAFETY: `data.host` is live for the instance's lifetime on the main thread.
+            unsafe {
+                gui.editor_timer.stop(data.host.as_ptr());
+            }
             #[cfg(all(target_os = "linux", feature = "clap-draft"))]
             // SAFETY: `data.host` is live for the instance's lifetime on the main thread.
             unsafe {
@@ -557,6 +562,8 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         if !gui.gui_created || gui.mode != GuiMode::Embedded {
             return false;
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        gui.editor_timer.stop(data.host.as_ptr());
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
@@ -586,6 +593,10 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         if !editor.is_open() {
             return false;
         }
+        // Embedded macOS/Windows editors run on the host main thread and need a
+        // ~60 Hz timer pump (host `clap.timer-support`, or OS fallback).
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let _ = gui.editor_timer.start::<P>(data.host.as_ptr(), plugin);
         // Creating the native window invalidates the host's cached capability.
         context_menu::refresh_capability(data, &moose_core::thread::MainThread::assume());
         // baseview attaches its child NSView at the parent's
@@ -1093,6 +1104,7 @@ pub(crate) struct Extensions<P: PluginExport> {
     pub(crate) ambisonic: clap_plugin_ambisonic,
     pub(crate) note_ports: clap_plugin_note_ports,
     pub(crate) gui: clap_plugin_gui,
+    pub(crate) timer_support: clap_plugin_timer_support,
     pub(crate) latency: clap_plugin_latency,
     pub(crate) tail: clap_plugin_tail,
     pub(crate) thread_pool: clap_plugin_thread_pool,
@@ -1188,6 +1200,7 @@ impl<P: PluginExport> Extensions<P> {
             },
             note_ports: make_note_ports_extension::<P>(),
             gui: make_gui_extension::<P>(),
+            timer_support: crate::timer::make_extension::<P>(),
             latency: clap_plugin_latency {
                 get: Some(latency_get::<P>),
             },
@@ -1296,6 +1309,9 @@ pub(crate) unsafe extern "C" fn clap_plugin_get_extension<P: PluginExport>(
         }
         if ext_id == CLAP_EXT_GUI {
             return (&raw const extensions.gui).cast::<c_void>();
+        }
+        if ext_id == CLAP_EXT_TIMER_SUPPORT {
+            return (&raw const extensions.timer_support).cast::<c_void>();
         }
         if ext_id == CLAP_EXT_LATENCY {
             return (&raw const extensions.latency).cast::<c_void>();

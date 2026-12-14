@@ -698,6 +698,8 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 return 0;
             }
             let mut gui = inst.gui.enter();
+            // Stop any prior timer before re-opening so a failed re-open leaves no stale pump.
+            gui.editor_timer = None;
             let Some(editor) = gui.editor.as_mut() else {
                 return 0;
             };
@@ -713,6 +715,9 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 // SAFETY: `parent` is the live container view (non-null, checked above), and
                 // `gui_open` runs on the main thread.
                 gui.attach_view(NonNull::new_unchecked(parent));
+                // SAFETY: `ctx` is the live `AuInstance<P>` gated by `inst.host_queue`; the timer
+                // is dropped in `cb_gui_close` and `finalize_destroy` before `host_queue.close()`.
+                gui.editor_timer = EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx);
                 1
             } else {
                 gui.set_view_open(false);
@@ -731,6 +736,7 @@ pub(crate) unsafe extern "C" fn cb_gui_close<P: PluginExport>(ctx: *mut std::ffi
     unsafe {
         latched::<P, ()>(ctx, "AU gui_close", (), |inst| {
             let mut gui = inst.gui.enter();
+            gui.editor_timer = None;
             gui.set_view_open(false);
             if let Some(editor) = gui.editor.as_mut() {
                 editor.close();
@@ -821,12 +827,215 @@ impl AuGui {
         }
     }
 
-    /// Instance teardown: detach the view so it never calls back in, and hand
-    /// it back to drop (release) once the instance is gone.
+    /// Instance teardown: stop any active editor timer, detach the view so it
+    /// never calls back in, and hand it back to drop (release) once the
+    /// instance is gone.
     pub(crate) fn take_view(&mut self) -> Option<RetainedView> {
+        self.editor_timer = None;
         let view = self.view.take()?;
         view.detach();
         Some(view)
+    }
+}
+
+/// ~60 Hz main-thread editor pump interval for AU v2 / AU v3 embedded views.
+#[cfg_attr(not(all(target_vendor = "apple", not(test))), allow(dead_code))]
+const AU_EDITOR_TIMER_INTERVAL_SECS: f64 = 0.016;
+
+/// Pump one frame tick into the open embedded editor on the host main thread.
+///
+/// # Safety
+/// `ctx` must be null or a live `AuInstance<P>` pointer (typically called
+/// inside [`with_host_open`]).
+#[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
+pub(crate) unsafe fn gui_tick_editor<P: PluginExport>(ctx: *mut c_void) {
+    // SAFETY: `latched` null-checks `ctx` and isolates any panic in author code.
+    unsafe {
+        latched::<P, ()>(ctx, "AU gui_tick_editor", (), |inst| {
+            let Some(mut gui) = inst.gui.try_enter() else {
+                return;
+            };
+            if gui.editor_timer.is_none() {
+                return;
+            }
+            if let Some(editor) = gui.editor.as_mut()
+                && editor.is_open()
+            {
+                editor.on_timer();
+            }
+        });
+    }
+}
+
+/// Main-thread ~60 Hz `CFRunLoopTimer` (toll-free bridged to `NSTimer`) added
+/// to `CFRunLoopGetMain()` in `kCFRunLoopCommonModes` so embedded editors keep
+/// rendering smoothly across both AU v2 and AU v3, including during live resize
+/// and modal tracking loops.
+#[cfg(all(target_vendor = "apple", not(test)))]
+mod apple_timer {
+    use super::{AU_EDITOR_TIMER_INTERVAL_SECS, gui_tick_editor, with_host_open};
+    use moose_core::export::PluginExport;
+    use moose_core::host_queue::HostQueue;
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[repr(C)]
+    struct CfRunLoopTimerContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFAbsoluteTimeGetCurrent() -> f64;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopTimerCreate(
+            allocator: *const c_void,
+            fire_date: f64,
+            interval: f64,
+            flags: usize,
+            order: isize,
+            callout: unsafe extern "C" fn(*mut c_void, *mut c_void),
+            context: *mut CfRunLoopTimerContext,
+        ) -> *mut c_void;
+        fn CFRunLoopAddTimer(rl: *mut c_void, timer: *mut c_void, mode: *const c_void);
+        fn CFRunLoopTimerInvalidate(timer: *mut c_void);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct TimerCtx {
+        queue: Arc<HostQueue>,
+        ctx: *mut c_void,
+        tick: unsafe fn(*mut c_void),
+        active: Arc<AtomicBool>,
+    }
+
+    unsafe extern "C" fn callout<P: PluginExport>(_timer: *mut c_void, info: *mut c_void) {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: `info` is the `Box<TimerCtx>` owned by the timer until `release`.
+        let state = unsafe { &*info.cast::<TimerCtx>() };
+        if !state.active.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `state.ctx` is the `AuInstance<P>` owning `state.queue`, gated by
+        // `with_host_open` so teardown waits for this tick before freeing the instance.
+        let _ = unsafe {
+            with_host_open::<P, ()>(&state.queue, state.ctx, || {
+                // SAFETY: `state.ctx` stays live for the entire `with_host_open` call.
+                unsafe { (state.tick)(state.ctx) };
+            })
+        };
+    }
+
+    unsafe extern "C" fn release(info: *const c_void) {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: CoreFoundation invokes `release` once when finalizing the timer.
+        drop(unsafe { Box::from_raw(info.cast_mut().cast::<TimerCtx>()) });
+    }
+
+    pub(crate) struct EditorTimer {
+        timer: *mut c_void,
+        active: Arc<AtomicBool>,
+    }
+
+    // SAFETY: `CFRunLoopTimerInvalidate` and `CFRelease` are thread-safe per CoreFoundation docs,
+    // and `active` is atomic.
+    unsafe impl Send for EditorTimer {}
+
+    impl EditorTimer {
+        /// # Safety
+        /// `ctx` must be the `AuInstance<P>` owning `queue`.
+        pub(super) unsafe fn start<P: PluginExport>(
+            queue: Arc<HostQueue>,
+            ctx: *mut c_void,
+        ) -> Option<Self> {
+            if ctx.is_null() {
+                return None;
+            }
+            let active = Arc::new(AtomicBool::new(true));
+            let info = Box::into_raw(Box::new(TimerCtx {
+                queue,
+                ctx,
+                tick: gui_tick_editor::<P>,
+                active: Arc::clone(&active),
+            }))
+            .cast::<c_void>();
+            let mut cf_ctx = CfRunLoopTimerContext {
+                version: 0,
+                info,
+                retain: None,
+                release: Some(release),
+                copy_description: None,
+            };
+            // SAFETY: `cf_ctx` is initialized for this call; on null creation `info` is reclaimed
+            // immediately before returning `None`.
+            unsafe {
+                let fire_date = CFAbsoluteTimeGetCurrent() + AU_EDITOR_TIMER_INTERVAL_SECS;
+                let timer = CFRunLoopTimerCreate(
+                    std::ptr::null(),
+                    fire_date,
+                    AU_EDITOR_TIMER_INTERVAL_SECS,
+                    0,
+                    0,
+                    callout::<P>,
+                    &raw mut cf_ctx,
+                );
+                if timer.is_null() {
+                    drop(Box::from_raw(info.cast::<TimerCtx>()));
+                    return None;
+                }
+                let main_rl = CFRunLoopGetMain();
+                if main_rl.is_null() {
+                    CFRunLoopTimerInvalidate(timer);
+                    CFRelease(timer);
+                    return None;
+                }
+                CFRunLoopAddTimer(main_rl, timer, kCFRunLoopCommonModes);
+                Some(Self { timer, active })
+            }
+        }
+    }
+
+    impl Drop for EditorTimer {
+        fn drop(&mut self) {
+            self.active.store(false, Ordering::Release);
+            // SAFETY: `self.timer` is the retained `CFRunLoopTimerRef` from `start`.
+            unsafe {
+                CFRunLoopTimerInvalidate(self.timer);
+                CFRelease(self.timer);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", not(test)))]
+pub(crate) use apple_timer::EditorTimer;
+
+/// Non-Apple / test stub tracking timer active state without an `AppKit` run loop.
+#[cfg(any(not(target_vendor = "apple"), test))]
+pub(crate) struct EditorTimer {
+    _active: bool,
+}
+
+#[cfg(any(not(target_vendor = "apple"), test))]
+impl EditorTimer {
+    /// # Safety
+    /// Mirrors the Apple signature for cross-platform compilation and unit tests.
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "matches the Apple EditorTimer::start::<P> signature"
+    )]
+    unsafe fn start<P: PluginExport>(_queue: Arc<HostQueue>, ctx: *mut c_void) -> Option<Self> {
+        (!ctx.is_null()).then_some(Self { _active: true })
     }
 }
 
@@ -1172,5 +1381,92 @@ mod tests {
             );
             cb_destroy::<TestPlugin>(ctx);
         }
+    }
+
+    #[test]
+    fn au_editor_timer_starts_on_open_pumps_ticks_and_stops_on_close_with_host_resize() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ResizableTimerEditor {
+            open: bool,
+            size: (u32, u32),
+            ticks: Arc<AtomicUsize>,
+        }
+        impl Editor for ResizableTimerEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+            fn min_size(&self) -> (u32, u32) {
+                (300, 150)
+            }
+            fn max_size(&self) -> (u32, u32) {
+                (1200, 600)
+            }
+            fn can_resize(&self) -> bool {
+                true
+            }
+            fn aspect_ratio(&self) -> Option<(u32, u32)> {
+                Some((2, 1))
+            }
+            fn set_size(&mut self, w: u32, h: u32) -> bool {
+                self.size = (w, h);
+                true
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn on_timer(&mut self) {
+                self.ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        // SAFETY: `ctx` is a live instance used only on this thread until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(ResizableTimerEditor {
+                open: false,
+                size: (400, 200),
+                ticks: Arc::clone(&ticks),
+            }));
+
+            // Host-initiated resize (backing AU v2 `au_v2_view.m` & AU v3) fits constraints.
+            assert_eq!(cb_gui_can_resize::<TestPlugin>(ctx), 1);
+            cb_gui_set_size::<TestPlugin>(ctx, 800, 600);
+            let (mut w, mut h) = (0, 0);
+            cb_gui_get_size::<TestPlugin>(ctx, &raw mut w, &raw mut h);
+            assert_eq!(
+                (w, h),
+                (800, 400),
+                "AU host resize must respect 2:1 aspect ratio"
+            );
+
+            // Before open, timer ticks are no-ops.
+            gui_tick_editor::<TestPlugin>(ctx);
+            assert_eq!(ticks.load(Ordering::SeqCst), 0);
+
+            // Opening starts the editor timer and pumps ticks into `Editor::on_timer`.
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, 0x4000 as *mut _), 1);
+            assert!(inst.gui.enter().editor_timer.is_some());
+            gui_tick_editor::<TestPlugin>(ctx);
+            gui_tick_editor::<TestPlugin>(ctx);
+            assert_eq!(ticks.load(Ordering::SeqCst), 2);
+
+            // Closing clears the editor timer and stops pumping.
+            cb_gui_close::<TestPlugin>(ctx);
+            assert!(inst.gui.enter().editor_timer.is_none());
+            gui_tick_editor::<TestPlugin>(ctx);
+            assert_eq!(ticks.load(Ordering::SeqCst), 2);
+
+            cb_destroy::<TestPlugin>(ctx);
+        }
+        let _ = take_view_log();
     }
 }

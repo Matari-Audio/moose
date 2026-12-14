@@ -16,9 +16,7 @@ use clap_sys::ext::posix_fd_support::{
     CLAP_EXT_POSIX_FD_SUPPORT, CLAP_POSIX_FD_ERROR, CLAP_POSIX_FD_READ, CLAP_POSIX_FD_WRITE,
     clap_host_posix_fd_support, clap_plugin_posix_fd_support,
 };
-use clap_sys::ext::timer_support::{
-    CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support, clap_plugin_timer_support,
-};
+use clap_sys::ext::timer_support::{CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support};
 use clap_sys::id::clap_id;
 use moose_core::editor::RawWindowHandle;
 use std::marker::PhantomData;
@@ -72,7 +70,7 @@ struct HostXkbKeyForwarding {
 pub(super) struct Session {
     fd: Option<i32>,
     write_registered: bool,
-    timer: Option<clap_id>,
+    pub(crate) timer: Option<clap_id>,
 }
 
 struct Extensions<P>(PhantomData<P>);
@@ -89,9 +87,6 @@ impl<P: PluginExport> Extensions<P> {
     const FD: clap_plugin_posix_fd_support = clap_plugin_posix_fd_support {
         on_fd: Some(on_fd::<P>),
     };
-    const TIMER: clap_plugin_timer_support = clap_plugin_timer_support {
-        on_timer: Some(on_timer::<P>),
-    };
 }
 
 /// The plugin-side extensions this draft adds, by id.
@@ -104,8 +99,6 @@ pub(super) fn extension<P: PluginExport>(id: &CStr) -> Option<*const c_void> {
         ptr::from_ref(&Extensions::<P>::XDG_ACTIVATION).cast()
     } else if id == CLAP_EXT_POSIX_FD_SUPPORT {
         ptr::from_ref(&Extensions::<P>::FD).cast()
-    } else if id == CLAP_EXT_TIMER_SUPPORT {
-        ptr::from_ref(&Extensions::<P>::TIMER).cast()
     } else {
         return None;
     };
@@ -154,7 +147,11 @@ pub(super) unsafe fn forward_xkb_key(
 ///
 /// # Safety
 /// `host` must be null or a live `clap_host` on the host main thread.
-unsafe fn sync_write_interest(host: *const clap_host, session: &mut Session, wants_write: bool) {
+pub(crate) unsafe fn sync_write_interest(
+    host: *const clap_host,
+    session: &mut Session,
+    wants_write: bool,
+) {
     let Some(fd) = session.fd else {
         return;
     };
@@ -400,34 +397,12 @@ unsafe extern "C" fn on_fd<P: PluginExport>(plugin: *const clap_plugin, fd: i32,
     });
 }
 
-/// `clap_plugin_timer_support.on_timer`. [main-thread]
-unsafe extern "C" fn on_timer<P: PluginExport>(plugin: *const clap_plugin, id: clap_id) {
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
-    run_latched_main_callback::<P, ()>(data, "timer_on_timer", (), || {
-        let Some(mut gui) = data.gui.try_enter() else {
-            return;
-        };
-        if gui.nested.timer == Some(id) {
-            let wants_write = if let Some(editor) = gui.editor.as_mut() {
-                editor.on_timer();
-                editor.wants_write()
-            } else {
-                false
-            };
-            // SAFETY: `data.host` is live on the host main thread.
-            unsafe { sync_write_interest(data.host.as_ptr(), &mut gui.nested, wants_write) };
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host_value_fixture::TestPlugin;
     use crate::*;
+    use clap_sys::ext::timer_support::clap_plugin_timer_support;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
 

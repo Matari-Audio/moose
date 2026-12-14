@@ -21,7 +21,7 @@ use moose_core::c_abi_driver::{
 use moose_core::cast::sample_pos_i64;
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::delay::ReportedDelay;
-use moose_core::editor::RawWindowHandle;
+use moose_core::editor::{RawWindowHandle, fit_logical_size};
 use moose_core::events::{
     Event, EventBody, ExactEvent, ExactEventBody, LosslessEventCursor, LosslessEventRef, RawMidi1,
     TransportInfo,
@@ -1318,10 +1318,31 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_get_size", 0, || {
         let Some(mut gui) = inst.gui.try_enter() else {
-            return 0;
+            let packed = inst.pending_resize.load(Ordering::Relaxed);
+            if packed == 0 {
+                return 0;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let (pw, ph) = ((packed >> 32) as u32, packed as u32);
+            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+            unsafe {
+                width.write(pw);
+                height.write(ph);
+            }
+            return 1;
         };
         if !ensure_editor(inst, &mut gui) {
             return 0;
+        }
+        let packed = inst.pending_resize.swap(0, Ordering::Relaxed);
+        if packed != 0
+            && let Some(editor) = gui.editor.as_mut()
+            && editor.can_resize()
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let (rw, rh) = ((packed >> 32) as u32, packed as u32);
+            let (cw, ch) = fit_logical_size(rw, rh, editor.as_ref());
+            let _ = editor.set_size(cw, ch);
         }
         let Some(editor) = gui.editor.as_ref() else {
             return 0;
@@ -1334,6 +1355,58 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
             height.write(h);
         }
         1
+    })
+}
+
+pub(crate) unsafe extern "C" fn cb_editor_can_resize<P: PluginExport>(ctx: *mut c_void) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is non-null and is the shim's live instance.
+    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+    run_latched_callback::<P, i32>(inst, "editor_can_resize", 0, || {
+        let Some(mut gui) = inst.gui.try_enter() else {
+            return 0;
+        };
+        if !ensure_editor(inst, &mut gui) {
+            return 0;
+        }
+        i32::from(gui.editor.as_ref().is_some_and(|e| e.can_resize()))
+    })
+}
+
+/// Host-initiated AAX editor resize. Clamps and fits `(width, height)` against
+/// the editor's min/max/aspect constraints when resizable, or accepts only the
+/// fixed natural size when non-resizable. Re-entrant calls (from a synchronous
+/// host response to `request_resize`) stash the target size in `pending_resize`
+/// instead of re-entering the `gui` cell.
+pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
+    ctx: *mut c_void,
+    width: u32,
+    height: u32,
+) -> i32 {
+    if ctx.is_null() || width == 0 || height == 0 {
+        return 0;
+    }
+    // SAFETY: `ctx` is non-null and is the shim's live instance.
+    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+    run_latched_callback::<P, i32>(inst, "editor_set_size", 0, || {
+        let Some(mut gui) = inst.gui.try_enter() else {
+            let packed = (u64::from(width) << 32) | u64::from(height);
+            inst.pending_resize.store(packed, Ordering::Relaxed);
+            return 1;
+        };
+        if !ensure_editor(inst, &mut gui) {
+            return 0;
+        }
+        let Some(editor) = gui.editor.as_mut() else {
+            return 0;
+        };
+        if !editor.can_resize() {
+            return i32::from(editor.size() == (width, height));
+        }
+        let (cw, ch) = fit_logical_size(width, height, editor.as_ref());
+        i32::from(editor.set_size(cw, ch))
     })
 }
 

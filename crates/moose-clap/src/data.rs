@@ -369,6 +369,7 @@ pub(crate) struct ClapGui {
     pub(crate) mode: GuiMode,
     pub(crate) visible: bool,
     pub(crate) title: String,
+    pub(crate) editor_timer: crate::timer::EditorTimer,
     #[cfg(all(target_os = "linux", feature = "clap-draft"))]
     pub(crate) nested: wayland_nested::Session,
 }

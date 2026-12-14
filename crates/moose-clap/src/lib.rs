@@ -72,6 +72,7 @@ mod process;
 mod process_wake;
 mod remote_controls;
 mod state_ext;
+mod timer;
 mod track_info;
 mod voice_info;
 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
@@ -1684,6 +1685,7 @@ unsafe fn create_gated<P: PluginExport>(
                 mode: GuiMode::Embedded,
                 visible: false,
                 title: String::new(),
+                editor_timer: crate::timer::EditorTimer::new(),
                 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
                 nested: wayland_nested::Session::default(),
             }),
