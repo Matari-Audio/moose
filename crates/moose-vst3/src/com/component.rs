@@ -586,7 +586,7 @@ impl HostWakes {
             }
             state.active = true;
             let wakes = Arc::clone(self);
-            match std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("moose-vst3-persist-wake-retry".into())
                 .spawn(move || {
                     loop {
@@ -629,20 +629,18 @@ impl HostWakes {
                             state.retry_needed = true;
                         }
                     }
-                }) {
-                Ok(handle) => {
-                    state.handle = Some(handle);
-                }
-                Err(_) => {
-                    // Thread creation failed: clear `active` so a future
-                    // signal can retry, and make a bounded inline attempt now.
-                    state.active = false;
-                    drop(state);
-                    for _ in 0..3 {
-                        std::thread::yield_now();
-                        if w.signal() {
-                            break;
-                        }
+                })
+            {
+                state.handle = Some(handle);
+            } else {
+                // Thread creation failed: clear `active` so a future
+                // signal can retry, and make a bounded inline attempt now.
+                state.active = false;
+                drop(state);
+                for _ in 0..3 {
+                    std::thread::yield_now();
+                    if w.signal() {
+                        break;
                     }
                 }
             }
