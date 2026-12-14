@@ -191,6 +191,7 @@ pub(crate) struct PluginDef {
     /// (exports only `clap_entry` for CLAP or `GetPluginFactory` /
     /// `ModuleEntry` / `ModuleExit` for VST3).
     #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) linux_extra_exports: Vec<String>,
 }
 

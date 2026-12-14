@@ -229,6 +229,7 @@ impl<P: PluginExport> Vst3Instance<P> {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn host_scale(&self) -> f64 {
         self.scale.host_scale()
     }

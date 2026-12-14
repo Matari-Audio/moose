@@ -925,11 +925,11 @@ mod apple_timer {
             return;
         }
         // SAFETY: `state.ctx` is the `AuInstance<P>` owning `state.queue`, gated by
-        // `with_host_open` so teardown waits for this tick before freeing the instance.
+        // `with_host_open` so teardown waits for this tick before freeing the instance,
+        // and stays live for the entire `with_host_open` call.
         let _ = unsafe {
             with_host_open::<P, ()>(&state.queue, state.ctx, || {
-                // SAFETY: `state.ctx` stays live for the entire `with_host_open` call.
-                unsafe { (state.tick)(state.ctx) };
+                (state.tick)(state.ctx);
             })
         };
     }

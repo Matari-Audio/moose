@@ -16,7 +16,7 @@
 //!    at the same canonical cargo path).
 
 use crate::util::fs_ctx;
-use crate::{CargoMooseError, PluginDef, Res, cargo_build, release_lib_for_target};
+use crate::{PluginDef, Res, cargo_build, release_lib_for_target};
 use moose_utils::shell_sidecar::sidecar_path;
 use std::path::Path;
 
@@ -556,7 +556,7 @@ fn check_linux_cdylib_exports(
     symbols: &[&str],
     format: BuildFormat,
     extra_exports: &[String],
-) -> Result<(), CargoMooseError> {
+) -> Result<(), crate::CargoMooseError> {
     let required: &[&str] = match format {
         BuildFormat::Clap => LINUX_CLAP_EXPORTS,
         BuildFormat::Vst3 => LINUX_VST3_EXPORTS,
