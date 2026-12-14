@@ -465,7 +465,12 @@ impl<P: PluginExport> Vst3Instance<P> {
                 let (pw, ph) = editor_phys_size(self, editor.as_ref());
                 self.store_phys_size(pw, ph);
                 let context = editor_context(self);
-                editor.open(handle, context);
+                let diag = self.diagnostics.handle();
+                self.diagnostics
+                    .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "vst3");
+                moose_core::diagnostics::with_active_session(&diag, || {
+                    editor.open(handle, context);
+                });
                 if let Some(scale) = self.reported_host_scale()
                     && self.scale.applied_host_scale() == Some(scale)
                 {
@@ -485,7 +490,11 @@ impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn gui_close_impl(&self) {
         run_extern_callback_with::<P, ()>("vst3", "gui_close", (), || {
             if let Some(ref mut editor) = self.gui.enter().editor {
-                editor.close();
+                let diag = self.diagnostics.handle();
+                moose_core::diagnostics::with_active_session(&diag, || {
+                    editor.close();
+                });
+                self.diagnostics.record_editor_close_ok();
             }
         });
     }

@@ -192,6 +192,8 @@ pub(crate) struct Vst3Instance<P: PluginExport> {
     /// `Weak<HostWakes>`, not `Weak<Host>`: the wake can run on the audio
     /// thread and must never become the last owner of `Host`.
     pub(crate) wake_target: Arc<OnceLock<Weak<HostWakes>>>,
+    /// Per-instance crash/freeze diagnostics session sentinel (off audio thread).
+    pub(crate) diagnostics: moose_core::diagnostics::SessionGuard,
 }
 
 /// The target of calls made before (or without) a bound `Host`.

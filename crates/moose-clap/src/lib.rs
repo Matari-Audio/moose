@@ -1590,6 +1590,9 @@ unsafe fn create_gated<P: PluginExport>(
             .max()
             .unwrap_or(0);
 
+        let diagnostics = moose_core::diagnostics::SessionGuard::begin(
+            moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
+        );
         let data = Box::new(ClapPluginData::<P> {
             persist_signal: None,
             host_state: ptr::null(),
@@ -1645,6 +1648,7 @@ unsafe fn create_gated<P: PluginExport>(
             gui_overflow: Arc::new(AtomicBool::new(false)),
             pending_state,
             panic_latch: moose_core::wrapper::PanicLatch::new(),
+            diagnostics,
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
             render_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),

@@ -246,6 +246,8 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) pending_state: Arc<StateLoadQueue>,
     /// Set by a panic in `process`; cleared by the next activate.
     pub(crate) panic_latch: moose_core::wrapper::PanicLatch,
+    /// Per-instance crash/freeze diagnostics session sentinel (off audio thread).
+    pub(crate) diagnostics: moose_core::diagnostics::SessionGuard,
     /// `true` between `activate` and `deactivate`. `state_load` reads it
     /// to decide whether the audio thread will drain `pending_state`: if
     /// inactive, no `process` runs, so it applies the custom-state blob

@@ -798,6 +798,8 @@ impl PanicLatch {
             }
         };
         if !msg.is_empty() {
+            #[cfg(not(miri))]
+            crate::diagnostics::record_caught_panic("panic_latch", "", &msg, "");
             f(&msg);
         }
     }
@@ -981,10 +983,20 @@ pub fn run_extern_callback_with<P, R>(
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(r) => r,
         Err(payload) => {
+            let msg = extract_panic_msg(&payload);
+            #[cfg(not(miri))]
+            {
+                let bt = format!("{}", std::backtrace::Backtrace::force_capture());
+                crate::diagnostics::record_caught_panic(
+                    action,
+                    &format!("{format}::{}", type_name::<P>()),
+                    msg,
+                    &bt,
+                );
+            }
             eprintln!(
-                "[moose {format}] panic in {action} for {}: {}",
+                "[moose {format}] panic in {action} for {}: {msg}",
                 type_name::<P>(),
-                extract_panic_msg(&payload),
             );
             fallback
         }

@@ -710,7 +710,12 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
             // No AU host exists elsewhere; unit tests drive this lifecycle with an opaque handle.
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let handle = RawWindowHandle::X11(parent as u64);
-            editor.open(handle, editor_context::<P>(ctx));
+            let diag = inst.diagnostics.handle();
+            inst.diagnostics
+                .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "au");
+            moose_core::diagnostics::with_active_session(&diag, || {
+                editor.open(handle, editor_context::<P>(ctx));
+            });
             if editor.is_open() {
                 // SAFETY: `parent` is the live container view (non-null, checked above), and
                 // `gui_open` runs on the main thread.
@@ -739,7 +744,11 @@ pub(crate) unsafe extern "C" fn cb_gui_close<P: PluginExport>(ctx: *mut std::ffi
             gui.editor_timer = None;
             gui.set_view_open(false);
             if let Some(editor) = gui.editor.as_mut() {
-                editor.close();
+                let diag = inst.diagnostics.handle();
+                moose_core::diagnostics::with_active_session(&diag, || {
+                    editor.close();
+                });
+                inst.diagnostics.record_editor_close_ok();
             }
         });
     }

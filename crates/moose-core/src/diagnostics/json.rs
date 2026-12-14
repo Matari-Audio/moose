@@ -1,0 +1,543 @@
+//! Bounded, zero-dependency JSON serialization and parsing for diagnostics records.
+//!
+//! Avoids pulling `serde` / `serde_json` into `moose-core` while guaranteeing
+//! deterministic escaping, bounded recursion depth, and fail-closed parsing on
+//! corrupt or truncated sentinel files.
+
+use std::fmt::Write as _;
+
+use super::{
+    Breadcrumb, DiagnosticsReport, MAX_BREADCRUMBS, NativeCrashDetail, PanicDetail, ReportKind,
+    SCHEMA_VERSION,
+};
+
+/// Maximum JSON document size accepted by the parser (256 KiB).
+pub(crate) const MAX_JSON_BYTES: usize = 256 * 1024;
+/// Maximum nesting depth permitted by the parser.
+const MAX_JSON_DEPTH: usize = 8;
+
+/// Append a JSON-escaped string body (without surrounding quotes) to `out`.
+pub(crate) fn push_escaped(out: &mut String, input: &str) {
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn push_kv_str(out: &mut String, first: &mut bool, key: &str, value: &str) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push('"');
+    push_escaped(out, key);
+    out.push_str("\":\"");
+    push_escaped(out, value);
+    out.push('"');
+}
+
+fn push_kv_u64(out: &mut String, first: &mut bool, key: &str, value: u64) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push('"');
+    push_escaped(out, key);
+    let _ = write!(out, "\":{value}");
+}
+
+/// Serialize a [`DiagnosticsReport`] to compact, valid JSON.
+#[must_use]
+pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push('{');
+    let mut first = true;
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "schema_version",
+        u64::from(report.schema_version),
+    );
+    push_kv_str(&mut out, &mut first, "kind", report.kind.as_str());
+    push_kv_str(&mut out, &mut first, "report_id", &report.report_id);
+    push_kv_str(&mut out, &mut first, "plugin_id", &report.plugin_id);
+    push_kv_str(&mut out, &mut first, "plugin_name", &report.plugin_name);
+    push_kv_str(
+        &mut out,
+        &mut first,
+        "plugin_version",
+        &report.plugin_version,
+    );
+    push_kv_str(&mut out, &mut first, "git_sha", &report.git_sha);
+    push_kv_str(&mut out, &mut first, "format", &report.format);
+    push_kv_str(&mut out, &mut first, "host_name", &report.host_name);
+    push_kv_str(&mut out, &mut first, "host_process", &report.host_process);
+    push_kv_u64(&mut out, &mut first, "pid", u64::from(report.pid));
+    push_kv_u64(&mut out, &mut first, "instance_id", report.instance_id);
+    push_kv_str(&mut out, &mut first, "os", &report.os);
+    push_kv_str(&mut out, &mut first, "os_version", &report.os_version);
+    push_kv_str(&mut out, &mut first, "cpu_arch", &report.cpu_arch);
+    push_kv_str(&mut out, &mut first, "gpu_backend", &report.gpu_backend);
+    push_kv_str(&mut out, &mut first, "gpu_adapter", &report.gpu_adapter);
+    push_kv_str(
+        &mut out,
+        &mut first,
+        "gpu_driver_version",
+        &report.gpu_driver_version,
+    );
+    push_kv_u64(&mut out, &mut first, "started_at_ms", report.started_at_ms);
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "detected_at_ms",
+        report.detected_at_ms,
+    );
+    push_kv_str(
+        &mut out,
+        &mut first,
+        "last_milestone",
+        &report.last_milestone,
+    );
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "last_milestone_at_ms",
+        report.last_milestone_at_ms,
+    );
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "elapsed_since_milestone_ms",
+        report.elapsed_since_milestone_ms,
+    );
+
+    out.push_str(",\"breadcrumbs\":[");
+    for (idx, crumb) in report.breadcrumbs.iter().take(MAX_BREADCRUMBS).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        let mut cf = true;
+        push_kv_u64(&mut out, &mut cf, "ts_ms", crumb.ts_ms);
+        push_kv_str(&mut out, &mut cf, "milestone", &crumb.milestone);
+        push_kv_str(&mut out, &mut cf, "detail", &crumb.detail);
+        out.push('}');
+    }
+    out.push(']');
+
+    if let Some(panic) = &report.panic {
+        out.push_str(",\"panic\":{");
+        let mut pf = true;
+        push_kv_str(&mut out, &mut pf, "action", &panic.action);
+        push_kv_str(&mut out, &mut pf, "thread", &panic.thread);
+        push_kv_str(&mut out, &mut pf, "location", &panic.location);
+        push_kv_str(&mut out, &mut pf, "message", &panic.message);
+        push_kv_str(&mut out, &mut pf, "backtrace", &panic.backtrace);
+        out.push('}');
+    }
+
+    if let Some(native) = &report.native_crash {
+        out.push_str(",\"native_crash\":{");
+        let mut nf = true;
+        push_kv_u64(
+            &mut out,
+            &mut nf,
+            "exception_code",
+            u64::from(native.exception_code),
+        );
+        push_kv_str(&mut out, &mut nf, "exception_name", &native.exception_name);
+        push_kv_u64(&mut out, &mut nf, "rva", native.rva);
+        push_kv_u64(&mut out, &mut nf, "module_base", native.module_base);
+        push_kv_u64(&mut out, &mut nf, "fault_address", native.fault_address);
+        push_kv_str(&mut out, &mut nf, "module_name", &native.module_name);
+        out.push('}');
+    }
+
+    out.push('}');
+    out
+}
+
+/// Parse a [`DiagnosticsReport`] from JSON bytes. Returns `None` on malformed,
+/// oversized, or unsupported input.
+#[must_use]
+pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
+    if bytes.is_empty() || bytes.len() > MAX_JSON_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut parser = Parser::new(text);
+    let root = parser.parse_value(0)?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return None;
+    }
+    let JsonValue::Object(fields) = root else {
+        return None;
+    };
+
+    let mut report = DiagnosticsReport {
+        schema_version: SCHEMA_VERSION,
+        kind: ReportKind::FreezeOrCrash,
+        report_id: String::new(),
+        plugin_id: String::new(),
+        plugin_name: String::new(),
+        plugin_version: String::new(),
+        git_sha: String::new(),
+        format: String::new(),
+        host_name: String::new(),
+        host_process: String::new(),
+        pid: 0,
+        instance_id: 0,
+        os: String::new(),
+        os_version: String::new(),
+        cpu_arch: String::new(),
+        gpu_backend: String::new(),
+        gpu_adapter: String::new(),
+        gpu_driver_version: String::new(),
+        started_at_ms: 0,
+        detected_at_ms: 0,
+        last_milestone: String::new(),
+        last_milestone_at_ms: 0,
+        elapsed_since_milestone_ms: 0,
+        breadcrumbs: Vec::new(),
+        panic: None,
+        native_crash: None,
+    };
+
+    for (key, value) in fields {
+        match key.as_str() {
+            "schema_version" => {
+                report.schema_version = u32::try_from(value.as_u64()?).ok()?;
+            }
+            "kind" => {
+                report.kind = ReportKind::from_str(value.as_str()?)?;
+            }
+            "report_id" => report.report_id = value.into_string()?,
+            "plugin_id" => report.plugin_id = value.into_string()?,
+            "plugin_name" => report.plugin_name = value.into_string()?,
+            "plugin_version" => report.plugin_version = value.into_string()?,
+            "git_sha" => report.git_sha = value.into_string()?,
+            "format" => report.format = value.into_string()?,
+            "host_name" => report.host_name = value.into_string()?,
+            "host_process" => report.host_process = value.into_string()?,
+            "pid" => report.pid = u32::try_from(value.as_u64()?).ok()?,
+            "instance_id" => report.instance_id = value.as_u64()?,
+            "os" => report.os = value.into_string()?,
+            "os_version" => report.os_version = value.into_string()?,
+            "cpu_arch" => report.cpu_arch = value.into_string()?,
+            "gpu_backend" => report.gpu_backend = value.into_string()?,
+            "gpu_adapter" => report.gpu_adapter = value.into_string()?,
+            "gpu_driver_version" => report.gpu_driver_version = value.into_string()?,
+            "started_at_ms" => report.started_at_ms = value.as_u64()?,
+            "detected_at_ms" => report.detected_at_ms = value.as_u64()?,
+            "last_milestone" => report.last_milestone = value.into_string()?,
+            "last_milestone_at_ms" => report.last_milestone_at_ms = value.as_u64()?,
+            "elapsed_since_milestone_ms" => report.elapsed_since_milestone_ms = value.as_u64()?,
+            "breadcrumbs" => {
+                let JsonValue::Array(items) = value else {
+                    return None;
+                };
+                report.breadcrumbs.reserve(items.len().min(MAX_BREADCRUMBS));
+                for item in items.into_iter().take(MAX_BREADCRUMBS) {
+                    report.breadcrumbs.push(parse_breadcrumb(item)?);
+                }
+            }
+            "panic" if !matches!(value, JsonValue::Null) => {
+                report.panic = Some(parse_panic(value)?);
+            }
+            "native_crash" if !matches!(value, JsonValue::Null) => {
+                report.native_crash = Some(parse_native_crash(value)?);
+            }
+            _ => {}
+        }
+    }
+
+    if report.plugin_id.is_empty() {
+        return None;
+    }
+    Some(report)
+}
+
+fn parse_breadcrumb(value: JsonValue) -> Option<Breadcrumb> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut ts_ms = 0u64;
+    let mut milestone = String::new();
+    let mut detail = String::new();
+    for (k, v) in fields {
+        match k.as_str() {
+            "ts_ms" => ts_ms = v.as_u64()?,
+            "milestone" => milestone = v.into_string()?,
+            "detail" => detail = v.into_string()?,
+            _ => {}
+        }
+    }
+    Some(Breadcrumb {
+        ts_ms,
+        milestone,
+        detail,
+    })
+}
+
+fn parse_panic(value: JsonValue) -> Option<PanicDetail> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut detail = PanicDetail::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "action" => detail.action = v.into_string()?,
+            "thread" => detail.thread = v.into_string()?,
+            "location" => detail.location = v.into_string()?,
+            "message" => detail.message = v.into_string()?,
+            "backtrace" => detail.backtrace = v.into_string()?,
+            _ => {}
+        }
+    }
+    Some(detail)
+}
+
+fn parse_native_crash(value: JsonValue) -> Option<NativeCrashDetail> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut detail = NativeCrashDetail::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "exception_code" => detail.exception_code = u32::try_from(v.as_u64()?).ok()?,
+            "exception_name" => detail.exception_name = v.into_string()?,
+            "rva" => detail.rva = v.as_u64()?,
+            "module_base" => detail.module_base = v.as_u64()?,
+            "fault_address" => detail.fault_address = v.as_u64()?,
+            "module_name" => detail.module_name = v.into_string()?,
+            _ => {}
+        }
+    }
+    Some(detail)
+}
+
+enum JsonValue {
+    Null,
+    Bool,
+    Number(u64),
+    String(String),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+}
+
+impl JsonValue {
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn into_string(self) -> Option<String> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    const fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    const fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+        if depth >= MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b'0'..=b'9' => self.parse_u64().map(JsonValue::Number),
+            b't' => self.consume_literal(b"true").map(|()| JsonValue::Bool),
+            b'f' => self.consume_literal(b"false").map(|()| JsonValue::Bool),
+            b'n' => self.consume_literal(b"null").map(|()| JsonValue::Null),
+            _ => None,
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..)?.starts_with(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut fields = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth)?;
+            fields.push((key, value));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Object(fields));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonValue::Array(items));
+        }
+        loop {
+            let value = self.parse_value(depth)?;
+            items.push(value);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if let Some(ch) = char::from_u32(u32::from(code)) {
+                                out.push(ch);
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                c if c < 0x20 => return None,
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        let hex = std::str::from_utf8(slice).ok()?;
+        let val = u16::from_str_radix(hex, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        s.parse::<u64>().ok()
+    }
+}

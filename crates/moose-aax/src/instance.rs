@@ -163,6 +163,8 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     pub(crate) pending_state: Arc<StateLoadQueue>,
     /// Audio-thread panic latch cleared on the next clean `reset`.
     pub(crate) panic_latch: PanicLatch,
+    /// Per-instance crash/freeze diagnostics session sentinel (off audio thread).
+    pub(crate) diagnostics: moose_core::diagnostics::SessionGuard,
     /// Host notification sink. MUST remain the **last** field so its `Drop`
     /// (`release_user_data`) runs after every signal, editor, and plugin drops.
     pub(crate) host_sink: AaxHostSink,
