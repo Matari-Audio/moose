@@ -2492,7 +2492,7 @@ mod host_features {
 #[cfg(target_os = "linux")]
 mod wayland_embed {
     //! `WaylandSurfaceID` views: support follows the editor, `attached` opens
-    //! on the host connection, the fd handler and 16 ms timer drive the
+    //! on the host connection, the fd handler and 10 ms timer drive the
     //! editor, and teardown runs hooks → editor → connection.
 
     use std::sync::Mutex;
@@ -2693,7 +2693,7 @@ mod wayland_embed {
         }
         unsafe fn registerTimer(&self, handler: *mut ITimerHandler, ms: TimerInterval) -> tresult {
             let name = format!("timer {ms}");
-            if ms == 16 {
+            if ms == 10 {
                 // SAFETY: The plugin passes `handler` as a live `ITimerHandler`; `retain` takes the
                 // frame's own reference.
                 *self.timer.lock().unwrap() = unsafe { super::super::retain(handler) };
@@ -2797,7 +2797,7 @@ mod wayland_embed {
         let opened = format!("open {:p} {surface:p}", display());
         let teardown = [
             "unregister fd editor",
-            "unregister timer 16",
+            "unregister timer 10",
             "editor close",
             "connection close",
         ];
@@ -2836,7 +2836,7 @@ mod wayland_embed {
                 [
                     "connection open",
                     &opened,
-                    "register timer 16",
+                    "register timer 10",
                     "register fd editor"
                 ],
             );
@@ -2941,7 +2941,7 @@ mod wayland_embed {
                 "connection open",
                 "frame getWaylandSurface",
                 &opened_from_frame,
-                "register timer 16",
+                "register timer 10",
                 "register fd editor",
             ]
         );
@@ -2958,7 +2958,7 @@ mod wayland_embed {
             [
                 "frame getWaylandSurface",
                 &opened_from_frame,
-                "register timer 16",
+                "register timer 10",
                 "register fd editor",
             ]
         );
@@ -2968,7 +2968,7 @@ mod wayland_embed {
             wayland_log(),
             [
                 "unregister fd editor",
-                "unregister timer 16",
+                "unregister timer 10",
                 "editor close"
             ]
         );

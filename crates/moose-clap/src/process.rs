@@ -35,8 +35,7 @@ use clap_sys::events::{
 use clap_sys::host::clap_host;
 use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use clap_sys::process::{
-    CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_ERROR,
-    CLAP_PROCESS_SLEEP, CLAP_PROCESS_TAIL, clap_process,
+    CLAP_PROCESS_CONTINUE, CLAP_PROCESS_ERROR, CLAP_PROCESS_SLEEP, CLAP_PROCESS_TAIL, clap_process,
 };
 use moose_core::Float;
 use moose_core::buffer::AudioBuffer;
@@ -710,10 +709,9 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                 scr.input_slices.clear();
                 scr.output_slices.clear();
                 return match status {
-                    ProcessStatus::Normal => CLAP_PROCESS_CONTINUE,
+                    ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
                     ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
                     ProcessStatus::Tail(_) => CLAP_PROCESS_TAIL,
-                    ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE_IF_NOT_QUIET,
                 };
             };
             // Exact payloads are authoritative. `lossless_iter` suppresses a
@@ -1031,10 +1029,9 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
         scr.output_slices.clear();
 
         match status {
-            ProcessStatus::Normal => CLAP_PROCESS_CONTINUE,
+            ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
             ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
             ProcessStatus::Tail(_) => CLAP_PROCESS_TAIL,
-            ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE_IF_NOT_QUIET,
         }
     });
     let result = result.unwrap_or_else(|| {
@@ -1734,6 +1731,156 @@ mod thread_pool_tests {
                 "thread_pool_exec must enable FTZ/DAZ denormal flushing on worker threads"
             );
 
+            (vtable.destroy.unwrap())(plugin);
+        }
+    }
+
+    #[test]
+    fn keep_alive_maps_to_clap_process_continue_with_and_without_output_events() {
+        use clap_sys::events::clap_output_events;
+
+        struct KeepAlivePlugin(PoolPlugin);
+        impl PluginRuntime for KeepAlivePlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                PoolPlugin::info()
+            }
+            fn bus_layouts() -> Vec<BusLayout> {
+                PoolPlugin::bus_layouts()
+            }
+            fn reset(&mut self, config: &moose_core::AudioConfig) {
+                self.0.reset(config);
+            }
+            fn process(
+                &mut self,
+                buffer: &mut AudioBuffer<f32>,
+                _events: &EventList,
+                _ctx: &mut ProcessContext<'_>,
+            ) -> ProcessStatus {
+                for ch in 0..buffer.num_output_channels() {
+                    buffer.output(ch).fill(0.0);
+                }
+                ProcessStatus::KeepAlive
+            }
+        }
+        impl PluginExport for KeepAlivePlugin {
+            type Params = DynamicParams<1>;
+            fn create() -> Self {
+                Self(PoolPlugin::create())
+            }
+            fn params(&self) -> &Self::Params {
+                self.0.params()
+            }
+            fn params_arc(&self) -> Arc<Self::Params> {
+                self.0.params_arc()
+            }
+            fn meter_store(&self) -> Arc<MeterStore> {
+                self.0.meter_store()
+            }
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                self.0.snapshot_slot()
+            }
+        }
+
+        unsafe extern "C" fn nop_host(_: *const clap_host) {}
+        unsafe extern "C" fn accept_event(
+            _: *const clap_output_events,
+            _: *const clap_event_header,
+        ) -> bool {
+            true
+        }
+
+        let desc = clap_plugin_descriptor {
+            clap_version: CLAP_VERSION,
+            id: c"com.matari.test.keep_alive".as_ptr(),
+            name: c"KeepAliveTest".as_ptr(),
+            vendor: c"Matari".as_ptr(),
+            url: c"".as_ptr(),
+            manual_url: c"".as_ptr(),
+            support_url: c"".as_ptr(),
+            version: c"1.0.0".as_ptr(),
+            description: c"".as_ptr(),
+            features: [ptr::null()].as_ptr(),
+        };
+        let host = clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: ptr::null_mut(),
+            name: c"TestHost".as_ptr(),
+            vendor: c"".as_ptr(),
+            url: c"".as_ptr(),
+            version: c"".as_ptr(),
+            get_extension: None,
+            request_restart: Some(nop_host),
+            request_process: Some(nop_host),
+            request_callback: Some(nop_host),
+        };
+        let out_events = clap_output_events {
+            ctx: ptr::null_mut(),
+            try_push: Some(accept_event),
+        };
+
+        // SAFETY: `desc`, `host`, buffers, and `out_events` outlive the plugin instance.
+        unsafe {
+            let plugin =
+                create_plugin_instance::<KeepAlivePlugin>(&raw const desc, &raw const host);
+            assert!(!plugin.is_null());
+            let vtable = &*plugin;
+            assert!((vtable.init.unwrap())(plugin));
+            assert!((vtable.activate.unwrap())(plugin, 48_000.0, 1, 64));
+            assert!((vtable.start_processing.unwrap())(plugin));
+
+            let mut in_l = [0.0f32; 16];
+            let mut in_r = [0.0f32; 16];
+            let mut out_l = [0.0f32; 16];
+            let mut out_r = [0.0f32; 16];
+            let mut in_ptrs = [in_l.as_mut_ptr(), in_r.as_mut_ptr()];
+            let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+            let in_bus = clap_audio_buffer {
+                data32: in_ptrs.as_mut_ptr(),
+                data64: ptr::null_mut(),
+                channel_count: 2,
+                latency: 0,
+                constant_mask: 0,
+            };
+            let mut out_bus = clap_audio_buffer {
+                data32: out_ptrs.as_mut_ptr(),
+                data64: ptr::null_mut(),
+                channel_count: 2,
+                latency: 0,
+                constant_mask: 0,
+            };
+
+            // Path 1: `out_events` null (early return in `clap_plugin_process`).
+            let proc_no_out = clap_process {
+                steady_time: 0,
+                frames_count: 16,
+                transport: ptr::null(),
+                audio_inputs: &raw const in_bus,
+                audio_outputs: &raw mut out_bus,
+                audio_inputs_count: 1,
+                audio_outputs_count: 1,
+                in_events: ptr::null(),
+                out_events: ptr::null(),
+            };
+            assert_eq!(
+                (vtable.process.unwrap())(plugin, &raw const proc_no_out),
+                CLAP_PROCESS_CONTINUE,
+                "KeepAlive with null out_events must return CLAP_PROCESS_CONTINUE so hosts never sleep it"
+            );
+
+            // Path 2: `out_events` non-null (final return in `clap_plugin_process`).
+            let proc_with_out = clap_process {
+                out_events: &raw const out_events,
+                ..proc_no_out
+            };
+            assert_eq!(
+                (vtable.process.unwrap())(plugin, &raw const proc_with_out),
+                CLAP_PROCESS_CONTINUE,
+                "KeepAlive with non-null out_events must return CLAP_PROCESS_CONTINUE so hosts never sleep it"
+            );
+
+            (vtable.stop_processing.unwrap())(plugin);
+            (vtable.deactivate.unwrap())(plugin);
             (vtable.destroy.unwrap())(plugin);
         }
     }

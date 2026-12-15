@@ -273,6 +273,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             let diagnostics = moose_core::diagnostics::SessionGuard::begin(
                 moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
             );
+            moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
 
             let inst = Box::new(AaxInstance::<P> {
                 host_identity,

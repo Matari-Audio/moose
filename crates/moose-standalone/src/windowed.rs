@@ -83,6 +83,7 @@ where
             std::process::exit(1);
         }
     };
+    moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
 
     // `--state <path>` was already applied inside `audio::start_audio`
     // - it loads BEFORE `snap_smoothers` so the editor + first audio

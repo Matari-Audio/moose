@@ -32,12 +32,13 @@ mod json;
 mod platform;
 #[cfg(test)]
 mod tests;
+mod transport;
 pub mod veh;
 
 #[cfg(not(miri))]
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +47,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::info::{HostFormat, HostIdentity, PluginInfo};
 
 pub use platform::default_diagnostics_root;
+pub use transport::{auto_upload_enabled, set_auto_upload_enabled};
 
 /// Schema version of serialized [`DiagnosticsReport`] documents.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -67,6 +69,26 @@ static BUILD_GIT_SHA: OnceLock<String> = OnceLock::new();
 type ReportHandler = Arc<dyn Fn(PendingCrashReport) + Send + Sync + 'static>;
 static REPORT_HANDLER: Mutex<Option<ReportHandler>> = Mutex::new(None);
 static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new());
+static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static EMITTED_GPU_FAILURES: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+static EMITTED_SOFTWARE_RENDERS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn in_flight_reports() -> &'static Mutex<HashSet<PathBuf>> {
+    IN_FLIGHT_REPORTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn emitted_gpu_failures() -> &'static Mutex<HashSet<(String, String)>> {
+    EMITTED_GPU_FAILURES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn emitted_software_renders() -> &'static Mutex<HashSet<(String, String)>> {
+    EMITTED_SOFTWARE_RENDERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn auto_dispatched_plugins() -> &'static Mutex<HashSet<String>> {
+    AUTO_DISPATCHED_PLUGINS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 thread_local! {
     static THREAD_ACTIVE_SESSION: RefCell<Option<SessionHandle>> = const { RefCell::new(None) };
@@ -143,6 +165,10 @@ pub enum ReportKind {
     Panic,
     /// Native OS exception captured inside this plugin DLL (Windows VEH).
     NativeCrash,
+    /// Non-fatal GPU probe, swapchain attach, or hardware-present failure causing fallback.
+    GpuFailure,
+    /// Non-fatal fallback to software rendering (e.g. CPU rasterizer or WARP).
+    SoftwareRender,
 }
 
 impl ReportKind {
@@ -153,6 +179,8 @@ impl ReportKind {
             Self::FreezeOrCrash => "freeze_or_crash",
             Self::Panic => "panic",
             Self::NativeCrash => "native_crash",
+            Self::GpuFailure => "gpu_failure",
+            Self::SoftwareRender => "software_render",
         }
     }
 
@@ -161,6 +189,8 @@ impl ReportKind {
             "freeze_or_crash" => Some(Self::FreezeOrCrash),
             "panic" => Some(Self::Panic),
             "native_crash" => Some(Self::NativeCrash),
+            "gpu_failure" => Some(Self::GpuFailure),
+            "software_render" => Some(Self::SoftwareRender),
             _ => None,
         }
     }
@@ -214,9 +244,20 @@ pub struct DiagnosticsReport {
     pub os: String,
     pub os_version: String,
     pub cpu_arch: String,
+    pub cpu_model: String,
+    pub cpu_cores: u32,
+    pub ram_mb: u64,
     pub gpu_backend: String,
     pub gpu_adapter: String,
     pub gpu_driver_version: String,
+    pub gpu_vram_mb: u64,
+    pub gpu_shared_mem_mb: u64,
+    pub gpu_vendor_id: u32,
+    pub gpu_device_id: u32,
+    pub swapchain_mode: String,
+    pub display_hz: u32,
+    pub display_scale_pct: u32,
+    pub pacer_mode: String,
     pub started_at_ms: u64,
     pub detected_at_ms: u64,
     pub last_milestone: String,
@@ -244,12 +285,45 @@ impl DiagnosticsReport {
     }
 }
 
+#[derive(Debug)]
+struct InFlightLease(PathBuf);
+
+impl InFlightLease {
+    fn try_acquire(path: &Path) -> Option<Arc<Self>> {
+        let mut in_flight = in_flight_reports()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !in_flight.insert(path.to_path_buf()) {
+            return None;
+        }
+        Some(Arc::new(Self(path.to_path_buf())))
+    }
+}
+
+impl Drop for InFlightLease {
+    fn drop(&mut self) {
+        in_flight_reports()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
 /// A persisted crash or freeze report waiting for a plugin's uploader to deliver it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PendingCrashReport {
     pub report: DiagnosticsReport,
     path: PathBuf,
+    _lease: Arc<InFlightLease>,
 }
+
+impl PartialEq for PendingCrashReport {
+    fn eq(&self, other: &Self) -> bool {
+        self.report == other.report && self.path == other.path
+    }
+}
+
+impl Eq for PendingCrashReport {}
 
 impl PendingCrashReport {
     /// On-disk path of this pending report file.
@@ -383,6 +457,34 @@ impl SessionHandle {
         self.0.record_gpu_info(backend, adapter, driver_version);
     }
 
+    /// Updates the session's GPU VRAM, shared memory, and PCI vendor/device IDs.
+    pub fn record_gpu_details(
+        &self,
+        vram_mb: u64,
+        shared_mem_mb: u64,
+        vendor_id: u32,
+        device_id: u32,
+    ) {
+        self.0
+            .record_gpu_details(vram_mb, shared_mem_mb, vendor_id, device_id);
+    }
+
+    /// Updates the session's swapchain presentation mode, monitor refresh rate, and DPI scale.
+    pub fn record_display_info(
+        &self,
+        swapchain_mode: &str,
+        display_hz: u32,
+        display_scale_pct: u32,
+    ) {
+        self.0
+            .record_display_info(swapchain_mode, display_hz, display_scale_pct);
+    }
+
+    /// Updates the session's active frame pacer mode (e.g. `"DwmVBlank"` or `"SetTimer10ms"`).
+    pub fn record_pacer_mode(&self, mode: &str) {
+        self.0.record_pacer_mode(mode);
+    }
+
     /// Records `editor_close_ok` and clears the active freeze sentinel (clean editor close).
     pub fn record_editor_close_ok(&self) {
         self.0.record_editor_close_ok();
@@ -391,6 +493,20 @@ impl SessionHandle {
     /// Records a caught Rust panic as an immutable `panic-*.json` pending report.
     pub fn record_panic(&self, action: &str, location: &str, message: &str, backtrace: &str) {
         self.0.record_panic(action, location, message, backtrace);
+    }
+
+    /// Records a non-fatal GPU failure (probe, swapchain attach, device-lost, or CPU fallback)
+    /// as an immutable `gpu-failure-*.json` pending report (rate-limited once per `(plugin, stage)`
+    /// per process).
+    pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
+        self.0.record_gpu_failure(stage, detail);
+    }
+
+    /// Records a non-fatal fallback to software rendering as an immutable
+    /// `software-render-*.json` pending report (rate-limited once per `(plugin, reason)` per
+    /// process).
+    pub fn record_software_render(&self, reason: &str, detail: &str) {
+        self.0.record_software_render(reason, detail);
     }
 
     /// Returns a snapshot of the session's current [`DiagnosticsReport`] state.
@@ -459,6 +575,49 @@ impl SessionInner {
         }
     }
 
+    fn update_metadata_and_flush(&self, mutate: impl FnOnce(&mut DiagnosticsReport)) {
+        let serialized = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mutate(&mut st.report);
+            if self.enabled && st.sentinel_armed {
+                Some(json::serialize_report(&st.report))
+            } else {
+                None
+            }
+        };
+        if let Some(body) = serialized {
+            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+        }
+    }
+
+    fn record_gpu_details(&self, vram_mb: u64, shared_mem_mb: u64, vendor_id: u32, device_id: u32) {
+        self.update_metadata_and_flush(|report| {
+            report.gpu_vram_mb = vram_mb;
+            report.gpu_shared_mem_mb = shared_mem_mb;
+            report.gpu_vendor_id = vendor_id;
+            report.gpu_device_id = device_id;
+        });
+    }
+
+    fn record_display_info(&self, swapchain_mode: &str, display_hz: u32, display_scale_pct: u32) {
+        let mode = truncate_str(swapchain_mode, 64);
+        self.update_metadata_and_flush(|report| {
+            report.swapchain_mode = mode;
+            report.display_hz = display_hz;
+            report.display_scale_pct = display_scale_pct;
+        });
+    }
+
+    fn record_pacer_mode(&self, mode: &str) {
+        let mode = truncate_str(mode, 64);
+        self.update_metadata_and_flush(|report| {
+            report.pacer_mode = mode;
+        });
+    }
+
     fn record_editor_close_ok(&self) {
         let ts_ms = platform::now_unix_ms();
         {
@@ -510,9 +669,9 @@ impl SessionInner {
             r.panic = Some(PanicDetail {
                 action: truncate_str(action, 128),
                 thread: truncate_str(&thread_name, 128),
-                location: truncate_str(location, 256),
-                message: truncate_str(message, 1024),
-                backtrace: truncate_str(backtrace, MAX_BACKTRACE_CHARS),
+                location: truncate_str(&transport::redact_text(location), 256),
+                message: truncate_str(&transport::redact_text(message), 1024),
+                backtrace: truncate_str(&transport::redact_text(backtrace), MAX_BACKTRACE_CHARS),
             });
             r
         };
@@ -521,6 +680,102 @@ impl SessionInner {
         let body = json::serialize_report(&report);
         if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
+        }
+    }
+
+    fn record_gpu_failure(&self, stage: &str, detail: &str) {
+        if !self.enabled {
+            return;
+        }
+        let stage_clean = truncate_str(stage, 64);
+        let detail_clean = truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS);
+        let now_ms = platform::now_unix_ms();
+        let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let report = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dedupe_key = (st.report.plugin_id.clone(), stage_clean.clone());
+            let first = emitted_gpu_failures()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(dedupe_key);
+            if !first {
+                return;
+            }
+            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
+                st.breadcrumbs.pop_front();
+            }
+            st.breadcrumbs.push_back(Breadcrumb {
+                ts_ms: now_ms,
+                milestone: format!("gpu_failure:{stage_clean}"),
+                detail: detail_clean,
+            });
+            let mut r = st.report.clone();
+            r.kind = ReportKind::GpuFailure;
+            r.report_id = format!("gpu-failure-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
+            r.detected_at_ms = now_ms;
+            r.last_milestone = format!("gpu_failure:{stage_clean}");
+            r.last_milestone_at_ms = now_ms;
+            r.elapsed_since_milestone_ms = 0;
+            r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            r
+        };
+        let filename = format!("{}.json", report.report_id);
+        let dst = self.dir.join(filename);
+        let body = json::serialize_report(&report);
+        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
+            prune_pending_reports(&self.dir);
+            dispatch_live_report(&dst, &report);
+        }
+    }
+
+    fn record_software_render(&self, reason: &str, detail: &str) {
+        if !self.enabled {
+            return;
+        }
+        let reason_clean = truncate_str(reason, 64);
+        let detail_clean = truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS);
+        let now_ms = platform::now_unix_ms();
+        let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let report = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dedupe_key = (st.report.plugin_id.clone(), reason_clean.clone());
+            let first = emitted_software_renders()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(dedupe_key);
+            if !first {
+                return;
+            }
+            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
+                st.breadcrumbs.pop_front();
+            }
+            st.breadcrumbs.push_back(Breadcrumb {
+                ts_ms: now_ms,
+                milestone: format!("software_render:{reason_clean}"),
+                detail: detail_clean,
+            });
+            let mut r = st.report.clone();
+            r.kind = ReportKind::SoftwareRender;
+            r.report_id = format!("software-render-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
+            r.detected_at_ms = now_ms;
+            r.last_milestone = format!("software_render:{reason_clean}");
+            r.last_milestone_at_ms = now_ms;
+            r.elapsed_since_milestone_ms = 0;
+            r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            r
+        };
+        let filename = format!("{}.json", report.report_id);
+        let dst = self.dir.join(filename);
+        let body = json::serialize_report(&report);
+        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
+            prune_pending_reports(&self.dir);
+            dispatch_live_report(&dst, &report);
         }
     }
 
@@ -653,9 +908,20 @@ impl SessionGuard {
             os: std::env::consts::OS.to_owned(),
             os_version: platform::os_version_string(),
             cpu_arch: std::env::consts::ARCH.to_owned(),
+            cpu_model: truncate_str(&platform::cpu_model(), 128),
+            cpu_cores: platform::cpu_cores(),
+            ram_mb: platform::ram_mb(),
             gpu_backend: String::new(),
             gpu_adapter: String::new(),
             gpu_driver_version: String::new(),
+            gpu_vram_mb: 0,
+            gpu_shared_mem_mb: 0,
+            gpu_vendor_id: 0,
+            gpu_device_id: 0,
+            swapchain_mode: String::new(),
+            display_hz: 0,
+            display_scale_pct: 0,
+            pacer_mode: String::new(),
             started_at_ms: now_ms,
             detected_at_ms: 0,
             last_milestone: Milestone::PluginCreate.as_str().to_owned(),
@@ -708,6 +974,34 @@ impl SessionGuard {
         self.inner.record_gpu_info(backend, adapter, driver_version);
     }
 
+    /// Updates GPU VRAM, shared memory, and PCI vendor/device IDs on this session.
+    pub fn record_gpu_details(
+        &self,
+        vram_mb: u64,
+        shared_mem_mb: u64,
+        vendor_id: u32,
+        device_id: u32,
+    ) {
+        self.inner
+            .record_gpu_details(vram_mb, shared_mem_mb, vendor_id, device_id);
+    }
+
+    /// Updates swapchain presentation mode, monitor refresh rate, and DPI scale on this session.
+    pub fn record_display_info(
+        &self,
+        swapchain_mode: &str,
+        display_hz: u32,
+        display_scale_pct: u32,
+    ) {
+        self.inner
+            .record_display_info(swapchain_mode, display_hz, display_scale_pct);
+    }
+
+    /// Updates the active frame pacer mode on this session.
+    pub fn record_pacer_mode(&self, mode: &str) {
+        self.inner.record_pacer_mode(mode);
+    }
+
     /// Records `editor_close_ok` and clears the active freeze sentinel.
     pub fn record_editor_close_ok(&self) {
         self.inner.record_editor_close_ok();
@@ -719,10 +1013,34 @@ impl SessionGuard {
             .record_panic(action, location, message, backtrace);
     }
 
+    /// Records a non-fatal GPU failure for this session (rate-limited once per `(plugin, stage)`).
+    pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
+        self.inner.record_gpu_failure(stage, detail);
+    }
+
+    /// Records a non-fatal fallback to software rendering for this session (rate-limited once
+    /// per `(plugin, reason)`).
+    pub fn record_software_render(&self, reason: &str, detail: &str) {
+        self.inner.record_software_render(reason, detail);
+    }
+
     /// Returns the on-disk path of this session's active sentinel file.
     #[must_use]
     pub fn sentinel_path(&self) -> &Path {
         &self.inner.sentinel_path
+    }
+
+    /// Returns the sanitized plugin identifier recorded by this session (falling back
+    /// `bundle_id -> clap_id -> name` just like [`SessionInfo::from_plugin_info`]).
+    #[must_use]
+    pub fn plugin_id(&self) -> String {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report
+            .plugin_id
+            .clone()
     }
 }
 
@@ -780,6 +1098,55 @@ pub fn record_milestone(milestone: Milestone, detail: &str) {
 pub fn record_gpu_info(backend: &str, adapter: &str, driver_version: &str) {
     if let Some(session) = current_session() {
         session.record_gpu_info(backend, adapter, driver_version);
+    }
+}
+
+/// Records GPU VRAM, shared memory, and PCI vendor/device IDs against the currently active
+/// session (no-op if none).
+pub fn record_gpu_details(vram_mb: u64, shared_mem_mb: u64, vendor_id: u32, device_id: u32) {
+    if let Some(session) = current_session() {
+        session.record_gpu_details(vram_mb, shared_mem_mb, vendor_id, device_id);
+    }
+}
+
+/// Records swapchain presentation mode, monitor refresh rate, and DPI scale against the
+/// currently active session (no-op if none).
+pub fn record_display_info(swapchain_mode: &str, display_hz: u32, display_scale_pct: u32) {
+    if let Some(session) = current_session() {
+        session.record_display_info(swapchain_mode, display_hz, display_scale_pct);
+    }
+}
+
+/// Records the active frame pacer mode against the currently active session (no-op if none).
+pub fn record_pacer_mode(mode: &str) {
+    if let Some(session) = current_session() {
+        session.record_pacer_mode(mode);
+    }
+}
+
+/// Records a non-fatal GPU failure (probe, swapchain attach, device-lost, or CPU fallback)
+/// against the currently active session (no-op if none; rate-limited once per `(plugin, stage)`).
+pub fn record_gpu_failure(stage: &str, detail: &str) {
+    #[cfg(miri)]
+    {
+        let _ = (stage, detail);
+    }
+    #[cfg(not(miri))]
+    if let Some(session) = current_session() {
+        session.record_gpu_failure(stage, detail);
+    }
+}
+
+/// Records a non-fatal fallback to software rendering against the currently active session
+/// (no-op if none; rate-limited once per `(plugin, reason)`).
+pub fn record_software_render(reason: &str, detail: &str) {
+    #[cfg(miri)]
+    {
+        let _ = (reason, detail);
+    }
+    #[cfg(not(miri))]
+    if let Some(session) = current_session() {
+        session.record_software_render(reason, detail);
     }
 }
 
@@ -918,11 +1285,123 @@ fn promote_stale_sentinels(dir: &Path) {
     }
 }
 
+/// Dispatches any pending crash, freeze, VEH, or GPU-failure reports for `plugin_id` at most
+/// once per process.
+///
+/// If the plugin installed a custom handler via [`install_report_handler`] (e.g. a dedicated
+/// support uploader), reports are routed there. Otherwise, if a valid `https://` endpoint is
+/// configured via `MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT` (compile-time) or
+/// `MOOSE_DIAGNOSTICS_ENDPOINT` (runtime) and background uploads are permitted (release builds,
+/// non-test, non-CI, not disabled by env/API), a single pinned detached background thread POSTs
+/// redacted `schema: 2` envelopes and calls [`PendingCrashReport::mark_submitted`] only on HTTP 2xx.
+///
+/// Must only be called off the audio thread (e.g. right after `Plugin::create_for`).
+pub fn auto_dispatch_pending_reports(plugin_id: &str) {
+    let key = platform::sanitize_plugin_id(plugin_id);
+    {
+        let mut dispatched = auto_dispatched_plugins()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !dispatched.insert(key) {
+            return;
+        }
+    }
+
+    let has_custom = REPORT_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    if has_custom {
+        let _ = dispatch_pending_crash_reports(plugin_id);
+        return;
+    }
+
+    if !transport::auto_upload_allowed() {
+        return;
+    }
+    let Some(endpoint) = transport::resolved_endpoint() else {
+        return;
+    };
+    let pending = take_pending_crash_reports(plugin_id);
+    if pending.is_empty() {
+        return;
+    }
+
+    // Pin the loaded plugin DLL/SO before spawning a detached background uploader so a DAW
+    // scanner calling FreeLibrary/dlclose cannot unmap code while the thread is in flight.
+    crate::tasks::pin_module_for_shared_workers();
+    let _ = std::thread::Builder::new()
+        .name("moose-diag-upload".into())
+        .spawn(move || {
+            for item in pending {
+                let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
+                    continue;
+                };
+                if transport::post_json(&endpoint, envelope.as_bytes()) {
+                    let _ = item.mark_submitted();
+                }
+            }
+        });
+}
+
+fn dispatch_live_report(path: &Path, report: &DiagnosticsReport) {
+    if cfg!(any(test, miri)) {
+        return;
+    }
+
+    let custom_handler = REPORT_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(handler) = custom_handler {
+        let Some(lease) = InFlightLease::try_acquire(path) else {
+            return;
+        };
+        handler(PendingCrashReport {
+            report: report.clone(),
+            path: path.to_path_buf(),
+            _lease: lease,
+        });
+        return;
+    }
+
+    if !transport::auto_upload_allowed() {
+        return;
+    }
+    let Some(endpoint) = transport::resolved_endpoint() else {
+        return;
+    };
+    let Some(lease) = InFlightLease::try_acquire(path) else {
+        return;
+    };
+    let item = PendingCrashReport {
+        report: report.clone(),
+        path: path.to_path_buf(),
+        _lease: lease,
+    };
+
+    // Pin the loaded plugin DLL/SO before spawning a detached background uploader so a DAW
+    // scanner calling FreeLibrary/dlclose cannot unmap code while the thread is in flight.
+    crate::tasks::pin_module_for_shared_workers();
+    let _ = std::thread::Builder::new()
+        .name("moose-diag-live".into())
+        .spawn(move || {
+            let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
+                return;
+            };
+            if transport::post_json(&endpoint, envelope.as_bytes()) {
+                let _ = item.mark_submitted();
+            }
+        });
+}
+
 fn is_pending_report_filename(name: &str) -> bool {
     has_json_extension(name)
         && (name.starts_with("freeze-or-crash-")
             || name.starts_with("panic-")
-            || name.starts_with("native-crash-"))
+            || name.starts_with("native-crash-")
+            || name.starts_with("gpu-failure-")
+            || name.starts_with("software-render-"))
 }
 
 fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {
@@ -938,6 +1417,9 @@ fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {
         if !is_pending_report_filename(name) {
             continue;
         }
+        let Some(lease) = InFlightLease::try_acquire(&path) else {
+            continue;
+        };
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -945,7 +1427,11 @@ fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {
             let _ = fs::remove_file(&path);
             continue;
         };
-        out.push(PendingCrashReport { report, path });
+        out.push(PendingCrashReport {
+            report,
+            path,
+            _lease: lease,
+        });
     }
     // Newest first, deterministic tie-breaker on report_id.
     out.sort_by(|a, b| {

@@ -52,6 +52,71 @@ pub enum RawWindowHandle {
     },
 }
 
+/// Virtual key code delivered by a host via an editor key callback
+/// (e.g. VST3 `IPlugView::onKeyDown` / `onKeyUp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HostVirtualKey {
+    Backspace,
+    Tab,
+    Clear,
+    Return,
+    Pause,
+    Escape,
+    Space,
+    End,
+    Home,
+    Left,
+    Up,
+    Right,
+    Down,
+    PageUp,
+    PageDown,
+    Enter,
+    Insert,
+    Delete,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+/// Modifier flags carried by a [`HostKeyEvent`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent keyboard modifier flags match VST3 KeyModifier bits"
+)]
+pub struct HostKeyModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub command: bool,
+}
+
+/// Keyboard press or release forwarded by the host directly to the editor view
+/// (for example VST3 `IPlugView::onKeyDown` / `onKeyUp` when a DAW wrapper
+/// intercepts keys before the embedded child window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostKeyEvent {
+    /// Printable/Unicode character associated with the key, if any.
+    pub character: Option<char>,
+    /// Named virtual key code, if any.
+    pub virtual_key: Option<HostVirtualKey>,
+    /// Active modifier keys.
+    pub modifiers: HostKeyModifiers,
+    /// `true` on key-down, `false` on key-up.
+    pub pressed: bool,
+}
+
 /// Plugin GUI editor.
 pub trait Editor: Send {
     /// Whether this editor provides a UI, independent of its size or open state.
@@ -159,12 +224,20 @@ pub trait Editor: Send {
         false
     }
 
-    /// The host's ~16 ms UI timer (VST3 `IRunLoop::registerTimer`, CLAP
-    /// `timer-support`), while an
-    /// embedded Wayland editor is open. The host may read the shared display
-    /// and queue the editor's events without the fd waking, and frame
-    /// deadlines need a clock; this catches both. Host UI thread.
+    /// The host UI timer or `VBlank` pacer (VST3 `IRunLoop::registerTimer`, CLAP
+    /// `timer-support`, Windows DWM `VBlank` pacer, macOS `CFRunLoopTimer`), while
+    /// an embedded editor is open. Host UI thread.
     fn on_timer(&mut self) {}
+
+    /// Handle a keyboard press or release forwarded directly by the host (for
+    /// example VST3 `IPlugView::onKeyDown` / `onKeyUp` when a DAW wrapper
+    /// intercepts keys before the embedded child window).
+    ///
+    /// Return `true` if the editor consumed the key so the host should not also
+    /// handle it; return `false` to let the host keep the key. Host UI thread.
+    fn on_host_key(&mut self, _event: HostKeyEvent) -> bool {
+        false
+    }
 
     /// Destroy the GUI.
     fn close(&mut self);
@@ -464,6 +537,10 @@ impl Editor for TaskBoundEditor {
 
     fn state_changed(&mut self) {
         self.editor.state_changed();
+    }
+
+    fn on_host_key(&mut self, event: HostKeyEvent) -> bool {
+        self.editor.on_host_key(event)
     }
 
     fn param_at(&self, x: i32, y: i32) -> Option<u32> {

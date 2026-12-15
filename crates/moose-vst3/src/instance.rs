@@ -181,6 +181,9 @@ pub(crate) struct Vst3Instance<P: PluginExport> {
     pub(crate) audio: PluginCell<Vst3Scratch<P>>,
     /// Main/UI-thread-owned editor state.
     pub(crate) gui: PluginCell<Vst3Gui>,
+    /// Cached `editor.can_resize()` answered lock-free when a host synchronously
+    /// re-enters `canResize()` while `gui` is already held on the UI thread.
+    pub(crate) can_resize: AtomicBool,
     /// Per-instance main-thread mailbox for signals and context-menu requests.
     pub(crate) host_queue: Arc<HostQueue>,
     /// Admits one thread at a time to `main_thread` (see [`MainGate`]).

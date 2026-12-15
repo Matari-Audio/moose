@@ -4,14 +4,17 @@
 //! On macOS and Windows, `moose-morf` embeds child views directly on the host
 //! main thread (`Embedded` mode) so `AppKit` stays on the main thread and Win32
 //! avoids cross-thread `CreateWindowExW`/`DestroyWindow` deadlocks. Embedded
-//! editors are pumped by `Editor::on_timer()` at ~60 Hz (`16 ms`):
+//! editors are pumped by `Editor::on_timer()`:
 //!
-//! 1. Prefer the CLAP host's `clap_host_timer_support::register_timer` when the
-//!    host implements `clap.timer-support`.
-//! 2. If a Windows or macOS host omits `clap.timer-support` (or refuses timer
-//!    registration), fall back to a plugin-owned OS main-thread timer (Win32
-//!    `SetTimer` on an `HWND_MESSAGE` window; macOS `CFRunLoopTimer` in
-//!    `kCFRunLoopCommonModes`) so embedded rendering never stalls.
+//! 1. On Windows, prefer [`moose_core::win32_pacer::Win32EditorPacer`] (DWM
+//!    `VBlank` pacer at native monitor refresh rate with automatic `10 ms`
+//!    `SetTimer` fallback) over host `clap_host_timer_support::register_timer`,
+//!    because Windows DAWs typically back `register_timer` with Win32
+//!    `SetTimer` quantized to `31.25 ms` (~32 FPS).
+//! 2. On macOS/Linux, prefer the CLAP host's
+//!    `clap_host_timer_support::register_timer` (`10 ms`), falling back on
+//!    macOS to `CFRunLoopTimer` in `kCFRunLoopCommonModes` when the host omits
+//!    or declines `clap.timer-support`.
 
 use clap_sys::ext::timer_support::{
     CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support, clap_plugin_timer_support,
@@ -23,8 +26,12 @@ use moose_core::export::PluginExport;
 
 use crate::{run_latched_main_callback, try_data_from_plugin};
 
-/// ~60 Hz host-thread pump interval for embedded editors.
-pub(crate) const EDITOR_TIMER_MS: u32 = 16;
+/// Host-thread timer interval (`10 ms` = Win32 `USER_TIMER_MINIMUM`) for
+/// embedded editors when using host timers or OS timer fallbacks.
+///
+/// Kept strictly below `16 ms` so Win32 `SetTimer` (default `15.625 ms` system
+/// tick) never quantizes up to 2 ticks (`31.25 ms` ≈ 32 FPS).
+pub(crate) const EDITOR_TIMER_MS: u32 = moose_core::win32_pacer::FALLBACK_TIMER_MS;
 
 /// Build the per-instance `clap_plugin_timer_support` extension table.
 pub(crate) fn make_extension<P: PluginExport>() -> clap_plugin_timer_support {
@@ -64,11 +71,13 @@ impl EditorTimer {
         self.host_id
     }
 
-    /// Start pumping the embedded editor at [`EDITOR_TIMER_MS`].
+    /// Start pumping the embedded editor.
     ///
-    /// Tries `clap_host_timer_support::register_timer` first; on Windows and
-    /// macOS falls back to an OS main-thread timer when the host omits or
-    /// declines `clap.timer-support`.
+    /// On Windows, prefers the monitor-refresh-rate DWM `VBlank` pacer
+    /// ([`moose_core::win32_pacer::Win32EditorPacer`]) and falls back to
+    /// `clap_host_timer_support::register_timer` only if the OS pacer fails to
+    /// initialize. On macOS/Linux, tries `clap_host_timer_support::register_timer`
+    /// first and falls back to `CFRunLoopTimer` on macOS.
     ///
     /// # Safety
     /// `host` must be null or a live `clap_host` on the main thread, and
@@ -85,6 +94,46 @@ impl EditorTimer {
     ) -> bool {
         // SAFETY: `host` is live on the main thread per caller contract.
         unsafe { self.stop(host) };
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: `plugin` stays alive until `Self::stop` drops the pacer window.
+            self.fallback = unsafe { windows::Win32EditorTimer::new(plugin, tick_editor::<P>) };
+            if self.fallback.is_some() {
+                return true;
+            }
+            // SAFETY: `host` is live on the main thread per caller contract.
+            unsafe { self.start_host_timer(host) }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // SAFETY: `host` is live on the main thread per caller contract.
+            if unsafe { self.start_host_timer(host) } {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: `plugin` stays alive until `Self::stop` invalidates the run-loop timer.
+                self.fallback =
+                    unsafe { macos::CfRunLoopEditorTimer::new(plugin, tick_editor::<P>) };
+                self.fallback.is_some()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = plugin;
+                false
+            }
+        }
+    }
+
+    /// Register a host timer via `clap_host_timer_support::register_timer`.
+    ///
+    /// # Safety
+    /// `host` must be null or a live `clap_host` on the main thread.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
+    unsafe fn start_host_timer(&mut self, host: *const clap_host) -> bool {
         // SAFETY: `host` is null-checked inside `host_timer_ext`.
         if let Some(register) = unsafe { host_timer_ext(host) }.and_then(|ext| ext.register_timer) {
             let mut id: clap_id = 0;
@@ -94,23 +143,7 @@ impl EditorTimer {
                 return true;
             }
         }
-        #[cfg(target_os = "windows")]
-        {
-            // SAFETY: `plugin` stays alive until `Self::stop` destroys the timer window.
-            self.fallback = unsafe { windows::Win32EditorTimer::new(plugin, tick_editor::<P>) };
-            self.fallback.is_some()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: `plugin` stays alive until `Self::stop` invalidates the run-loop timer.
-            self.fallback = unsafe { macos::CfRunLoopEditorTimer::new(plugin, tick_editor::<P>) };
-            self.fallback.is_some()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let _ = plugin;
-            false
-        }
+        false
     }
 
     /// Stop any registered host timer or OS fallback timer. Safe to call
@@ -345,226 +378,10 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
-
     use clap_sys::plugin::clap_plugin;
+    use moose_core::win32_pacer::Win32EditorPacer;
 
-    const HWND_MESSAGE: *mut c_void = (-3isize) as *mut c_void;
-    const WM_CLOSE: u32 = 0x0010;
-    const WM_NCDESTROY: u32 = 0x0082;
-    const WM_TIMER: u32 = 0x0113;
-    const EDITOR_TIMER_ID: usize = 1;
-    const GWLP_USERDATA: i32 = -21;
-    const SMTO_ABORTIFHUNG: u32 = 0x0002;
-    const DROP_CLOSE_TIMEOUT_MS: u32 = 500;
-    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
-
-    type WndProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
-
-    #[repr(C)]
-    struct WndClassExW {
-        cb_size: u32,
-        style: u32,
-        lpfn_wnd_proc: Option<WndProc>,
-        cb_cls_extra: i32,
-        cb_wnd_extra: i32,
-        h_instance: *mut c_void,
-        h_icon: *mut c_void,
-        h_cursor: *mut c_void,
-        hbr_background: *mut c_void,
-        lpsz_menu_name: *const u16,
-        lpsz_class_name: *const u16,
-        h_icon_sm: *mut c_void,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn FreeLibrary(module: *mut c_void) -> i32;
-        fn GetModuleHandleExW(
-            flags: u32,
-            module_name: *const c_void,
-            module: *mut *mut c_void,
-        ) -> i32;
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn RegisterClassExW(wc: *const WndClassExW) -> u16;
-        fn UnregisterClassW(name: *const u16, instance: *mut c_void) -> i32;
-        fn CreateWindowExW(
-            ex_style: u32,
-            class_name: *const u16,
-            window_name: *const u16,
-            style: u32,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            parent: *mut c_void,
-            menu: *mut c_void,
-            instance: *mut c_void,
-            param: *mut c_void,
-        ) -> *mut c_void;
-        fn DestroyWindow(hwnd: *mut c_void) -> i32;
-        fn SendMessageTimeoutW(
-            hwnd: *mut c_void,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-            flags: u32,
-            timeout: u32,
-            result: *mut usize,
-        ) -> isize;
-        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
-        fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
-        fn SetTimer(
-            hwnd: *mut c_void,
-            id_event: usize,
-            elapse_ms: u32,
-            timer_func: Option<unsafe extern "system" fn(*mut c_void, u32, usize, u32)>,
-        ) -> usize;
-        fn KillTimer(hwnd: *mut c_void, id_event: usize) -> i32;
-    }
-
-    static CLASS_NAME: [u16; 22] = [
-        b'M' as u16,
-        b'o' as u16,
-        b'o' as u16,
-        b's' as u16,
-        b'e' as u16,
-        b'C' as u16,
-        b'l' as u16,
-        b'a' as u16,
-        b'p' as u16,
-        b'E' as u16,
-        b'd' as u16,
-        b'i' as u16,
-        b't' as u16,
-        b'o' as u16,
-        b'r' as u16,
-        b'T' as u16,
-        b'i' as u16,
-        b'm' as u16,
-        b'e' as u16,
-        b'r' as u16,
-        b'W' as u16,
-        0,
-    ];
-    static CLASS_USERS: Mutex<usize> = Mutex::new(0);
-
-    struct Win32TimerCtx {
-        plugin: *const clap_plugin,
-        tick: unsafe extern "C" fn(*const clap_plugin),
-        active: Arc<AtomicBool>,
-    }
-
-    unsafe extern "system" fn timer_wnd_proc(
-        hwnd: *mut c_void,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
-        if msg == WM_TIMER && wparam == EDITOR_TIMER_ID {
-            // SAFETY: `GWLP_USERDATA` holds `Box<Win32TimerCtx>` until `WM_NCDESTROY` on this
-            // owning thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Win32TimerCtx;
-            if !ptr.is_null() {
-                // SAFETY: Non-null and freed only in `WM_NCDESTROY` on this same thread.
-                let ctx = unsafe { &*ptr };
-                if ctx.active.load(Ordering::Acquire) {
-                    // SAFETY: `active` is cleared before `plugin` is destroyed on the main thread.
-                    unsafe { (ctx.tick)(ctx.plugin) };
-                }
-            }
-            return 0;
-        }
-        if msg == WM_CLOSE {
-            // SAFETY: Runs on the owning thread; stops the timer and destroys `hwnd`.
-            unsafe {
-                KillTimer(hwnd, EDITOR_TIMER_ID);
-                return DestroyWindow(hwnd) as isize;
-            }
-        }
-        if msg == WM_NCDESTROY {
-            // SAFETY: Final message on the owning thread; swap user data to 0 first.
-            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut Win32TimerCtx;
-            if !ptr.is_null() {
-                // SAFETY: `ptr` came from `Box::into_raw` in `Win32EditorTimer::new` and is freed
-                // once here after every `WM_TIMER` on this thread has completed.
-                drop(unsafe { Box::from_raw(ptr) });
-            }
-        }
-        // SAFETY: Forwards unhandled messages to Win32 default handling.
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    fn retain_module() -> *mut c_void {
-        let mut hmod = std::ptr::null_mut();
-        // SAFETY: `timer_wnd_proc` is a code address in this DLL; increments module refcount.
-        unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                timer_wnd_proc as *const c_void,
-                &raw mut hmod,
-            );
-        }
-        hmod
-    }
-
-    fn acquire_class(hinst: *mut c_void) -> bool {
-        let mut users = CLASS_USERS.lock().unwrap_or_else(PoisonError::into_inner);
-        if *users == 0 {
-            let wc = WndClassExW {
-                cb_size: u32::try_from(std::mem::size_of::<WndClassExW>()).unwrap_or(0),
-                style: 0,
-                lpfn_wnd_proc: Some(timer_wnd_proc),
-                cb_cls_extra: 0,
-                cb_wnd_extra: 0,
-                h_instance: hinst,
-                h_icon: std::ptr::null_mut(),
-                h_cursor: std::ptr::null_mut(),
-                hbr_background: std::ptr::null_mut(),
-                lpsz_menu_name: std::ptr::null(),
-                lpsz_class_name: CLASS_NAME.as_ptr(),
-                h_icon_sm: std::ptr::null_mut(),
-            };
-            // SAFETY: `wc` is a valid `WNDCLASSEXW` referencing static `CLASS_NAME` and `hinst`.
-            if unsafe { RegisterClassExW(&raw const wc) } == 0 {
-                return false;
-            }
-        }
-        *users += 1;
-        true
-    }
-
-    fn release_class_and_module(hinst: *mut c_void) {
-        let mut users = CLASS_USERS.lock().unwrap_or_else(PoisonError::into_inner);
-        *users -= 1;
-        // SAFETY: Last window of this class was destroyed; unregisters before `FreeLibrary`.
-        if *users == 0 && unsafe { UnregisterClassW(CLASS_NAME.as_ptr(), hinst) } == 0 {
-            *users = 1;
-            return;
-        }
-        drop(users);
-        // SAFETY: Matches `retain_module` refcount increment.
-        unsafe { FreeLibrary(hinst) };
-    }
-
-    pub(super) struct Win32EditorTimer {
-        hwnd: *mut c_void,
-        module: *mut c_void,
-        thread: std::thread::ThreadId,
-        active: Arc<AtomicBool>,
-    }
-
-    // SAFETY: `active` is atomic; teardown destroys `hwnd` on its owning thread directly or via
-    // thread-safe `SendMessageTimeoutW(..., WM_CLOSE, ...)`.
-    unsafe impl Send for Win32EditorTimer {}
-    // SAFETY: No `&self` method mutates the window handle.
-    unsafe impl Sync for Win32EditorTimer {}
+    pub(super) struct Win32EditorTimer(#[allow(dead_code)] Win32EditorPacer);
 
     impl Win32EditorTimer {
         /// # Safety
@@ -576,89 +393,12 @@ mod windows {
             if plugin.is_null() {
                 return None;
             }
-            let hinst = retain_module();
-            if hinst.is_null() {
-                return None;
-            }
-            if !acquire_class(hinst) {
-                // SAFETY: Releases module refcount on registration failure.
-                unsafe { FreeLibrary(hinst) };
-                return None;
-            }
-            // SAFETY: `CLASS_NAME` is registered for `hinst` and NUL-terminated.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    0,
-                    CLASS_NAME.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    std::ptr::null_mut(),
-                    hinst,
-                    std::ptr::null_mut(),
-                )
-            };
-            if hwnd.is_null() {
-                release_class_and_module(hinst);
-                return None;
-            }
-            let active = Arc::new(AtomicBool::new(true));
-            let ctx = Box::into_raw(Box::new(Win32TimerCtx {
-                plugin,
-                tick,
-                active: Arc::clone(&active),
-            }));
-            // SAFETY: `hwnd` was created on this thread; `WM_NCDESTROY` reclaims `ctx`.
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize) };
-            // SAFETY: `hwnd` is live on this thread; `SetTimer` arms `EDITOR_TIMER_ID`.
-            if unsafe { SetTimer(hwnd, EDITOR_TIMER_ID, super::EDITOR_TIMER_MS, None) } == 0 {
-                // SAFETY: `SetTimer` failed; destroying `hwnd` on its owning thread reclaims `ctx`
-                // inside `WM_NCDESTROY`.
-                unsafe { DestroyWindow(hwnd) };
-                release_class_and_module(hinst);
-                return None;
-            }
-            Some(Self {
-                hwnd,
-                module: hinst,
-                thread: std::thread::current().id(),
-                active,
-            })
-        }
-    }
-
-    impl Drop for Win32EditorTimer {
-        fn drop(&mut self) {
-            self.active.store(false, Ordering::Release);
-            let destroyed = if std::thread::current().id() == self.thread {
-                // SAFETY: Owning thread may kill timer and destroy `hwnd` directly.
-                unsafe {
-                    KillTimer(self.hwnd, EDITOR_TIMER_ID);
-                    DestroyWindow(self.hwnd) != 0
-                }
-            } else {
-                let mut result = 0usize;
-                // SAFETY: Thread-safe bounded synchronous dispatch of `WM_CLOSE`.
-                unsafe {
-                    SendMessageTimeoutW(
-                        self.hwnd,
-                        WM_CLOSE,
-                        0,
-                        0,
-                        SMTO_ABORTIFHUNG,
-                        DROP_CLOSE_TIMEOUT_MS,
-                        &raw mut result,
-                    ) != 0
-                        && result != 0
-                }
-            };
-            if destroyed {
-                release_class_and_module(self.module);
-            }
+            let pacer = Win32EditorPacer::start(move || {
+                // SAFETY: `Win32EditorPacer` runs `on_tick` strictly on the owning UI thread
+                // while alive; `EditorTimer::stop` drops this timer before `plugin` is destroyed.
+                unsafe { tick(plugin) };
+            })?;
+            Some(Self(pacer))
         }
     }
 }
@@ -800,6 +540,9 @@ mod tests {
                     open: true,
                     ticks: Arc::clone(&ticks),
                 }));
+                #[cfg(target_os = "windows")]
+                assert!(gui.editor_timer.start_host_timer(&raw const host));
+                #[cfg(not(target_os = "windows"))]
                 assert!(
                     gui.editor_timer
                         .start::<TestPlugin>(&raw const host, plugin)
@@ -811,6 +554,7 @@ mod tests {
                 host_state.registered_period.load(Ordering::SeqCst),
                 EDITOR_TIMER_MS
             );
+            assert_eq!(EDITOR_TIMER_MS, 10);
 
             // Matching timer ID pumps `Editor::on_timer`; mismatched ID is ignored.
             on_timer_fn(plugin, HOST_TIMER_ID);

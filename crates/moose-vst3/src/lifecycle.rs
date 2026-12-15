@@ -110,6 +110,7 @@ impl<P: PluginExport> Vst3Instance<P> {
             let diagnostics = moose_core::diagnostics::SessionGuard::begin(
                 moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host),
             );
+            moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
             Some(Self {
                 host: std::sync::Mutex::new(host),
                 persist_signal: std::sync::Mutex::new(None),
@@ -156,6 +157,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                     param_changed_this_block: false,
                 }),
                 gui: PluginCell::new(Vst3Gui { editor: None }),
+                can_resize: AtomicBool::new(false),
                 host_queue,
                 main_gate: crate::instance::MainGate::default(),
                 com_host: OnceLock::new(),
@@ -760,6 +762,10 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn gui_on_timer(&self) {
         self.gui_on_timer_impl();
+    }
+
+    fn gui_on_key(&self, event: moose_core::HostKeyEvent) -> bool {
+        self.gui_on_key_impl(event)
     }
 
     fn gui_wayland_set_sync(&self, sync: bool) {

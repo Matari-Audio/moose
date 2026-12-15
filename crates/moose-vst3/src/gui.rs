@@ -230,11 +230,20 @@ impl<P: PluginExport> Vst3Instance<P> {
                     self.scale.set_applied_host_scale(scale);
                 }
                 if let Some(ref editor) = gui.editor {
+                    self.can_resize
+                        .store(editor.can_resize(), Ordering::Release);
                     let (pw, ph) = editor_phys_size(self, editor.as_ref());
                     self.store_phys_size(pw, ph);
                 }
             }
-            gui.editor.is_some()
+            if let Some(ref editor) = gui.editor {
+                self.can_resize
+                    .store(editor.can_resize(), Ordering::Release);
+                true
+            } else {
+                self.can_resize.store(false, Ordering::Release);
+                false
+            }
         })
     }
 
@@ -328,11 +337,13 @@ impl<P: PluginExport> Vst3Instance<P> {
 
     pub(crate) fn gui_can_resize_impl(&self) -> bool {
         run_extern_callback_with::<P, bool>("vst3", "gui_can_resize", false, || {
-            self.gui
-                .enter()
-                .editor
-                .as_ref()
-                .is_some_and(|e| e.can_resize())
+            if let Some(gui) = self.gui.try_enter() {
+                let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+                self.can_resize.store(can, Ordering::Release);
+                can
+            } else {
+                self.can_resize.load(Ordering::Acquire)
+            }
         })
     }
 
@@ -471,6 +482,8 @@ impl<P: PluginExport> Vst3Instance<P> {
                 moose_core::diagnostics::with_active_session(&diag, || {
                     editor.open(handle, context);
                 });
+                self.can_resize
+                    .store(editor.can_resize(), Ordering::Release);
                 if let Some(scale) = self.reported_host_scale()
                     && self.scale.applied_host_scale() == Some(scale)
                 {
@@ -544,6 +557,17 @@ impl<P: PluginExport> Vst3Instance<P> {
                 editor.on_timer();
             }
         });
+    }
+
+    pub(crate) fn gui_on_key_impl(&self, event: moose_core::HostKeyEvent) -> bool {
+        run_extern_callback_with::<P, bool>("vst3", "gui_on_key", false, || {
+            let Some(mut gui) = self.gui.try_enter() else {
+                return false;
+            };
+            gui.editor
+                .as_mut()
+                .is_some_and(|editor| editor.on_host_key(event))
+        })
     }
 
     pub(crate) fn gui_wayland_set_sync_impl(&self, sync: bool) {
@@ -761,5 +785,72 @@ mod tests {
         let inst =
             Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
         assert_eq!(inst.midi_mapping_get_param_id_impl(0, -1, 1), None);
+    }
+
+    #[test]
+    fn gui_can_resize_returns_cached_value_on_same_thread_reentry() {
+        let inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        inst.gui.enter().editor = Some(Box::new(RecordingEditor {
+            size: (400, 300),
+            scales: Arc::new(Mutex::new(Vec::new())),
+            open: true,
+        }));
+        assert!(inst.gui_can_resize_impl());
+
+        // Simulate host synchronously calling canResize() while gui cell is held on this thread.
+        let _held = inst.gui.enter();
+        assert!(
+            inst.gui_can_resize_impl(),
+            "re-entrant gui_can_resize must answer from cached atomic without panicking"
+        );
+    }
+
+    #[test]
+    fn gui_on_key_forwards_to_editor_and_declines_on_reentry() {
+        use moose_core::{HostKeyEvent, HostKeyModifiers, HostVirtualKey};
+
+        struct KeyEditor {
+            seen: Arc<Mutex<Vec<HostKeyEvent>>>,
+        }
+        impl Editor for KeyEditor {
+            fn size(&self) -> (u32, u32) {
+                (300, 200)
+            }
+            fn open(&mut self, _: RawWindowHandle, _: PluginContext) {}
+            fn close(&mut self) {}
+            fn on_host_key(&mut self, event: HostKeyEvent) -> bool {
+                self.seen.lock().unwrap().push(event);
+                event.virtual_key == Some(HostVirtualKey::Space)
+            }
+        }
+
+        let inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        inst.gui.enter().editor = Some(Box::new(KeyEditor {
+            seen: Arc::clone(&seen),
+        }));
+
+        let space_down = HostKeyEvent {
+            character: Some(' '),
+            virtual_key: Some(HostVirtualKey::Space),
+            modifiers: HostKeyModifiers::default(),
+            pressed: true,
+        };
+        assert!(inst.gui_on_key_impl(space_down));
+
+        let letter_down = HostKeyEvent {
+            character: Some('x'),
+            virtual_key: None,
+            modifiers: HostKeyModifiers::default(),
+            pressed: true,
+        };
+        assert!(!inst.gui_on_key_impl(letter_down));
+        assert_eq!(*seen.lock().unwrap(), vec![space_down, letter_down]);
+
+        // Re-entrant host key call while `gui` is held must return false without panicking.
+        let _held = inst.gui.enter();
+        assert!(!inst.gui_on_key_impl(space_down));
     }
 }

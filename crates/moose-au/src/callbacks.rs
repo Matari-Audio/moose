@@ -221,6 +221,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             let diagnostics = moose_core::diagnostics::SessionGuard::begin(
                 moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
             );
+            moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
             let instance = Box::new(AuInstance::<P> {
                 host_identity,
                 persist_signal,
@@ -303,6 +304,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     editor: None,
                     view: None,
                 }),
+                can_resize: std::sync::atomic::AtomicBool::new(false),
                 pending_resize: AtomicU64::new(0),
                 transport_slot: TransportSlot::new(),
                 pending_state,
@@ -2152,7 +2154,9 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
             if !load_custom_state(inst, deserialized, &backup) {
                 return 0;
             }
-            if let Some(ref mut editor) = inst.gui.enter().editor {
+            if let Some(mut gui) = inst.gui.try_enter()
+                && let Some(ref mut editor) = gui.editor
+            {
                 editor.state_changed();
             }
             1
@@ -2229,7 +2233,9 @@ pub(crate) unsafe extern "C" fn cb_state_load_foreign<P: PluginExport>(
             if !load_custom_state(inst, deserialized, &backup) {
                 return 0;
             }
-            if let Some(ref mut editor) = inst.gui.enter().editor {
+            if let Some(mut gui) = inst.gui.try_enter()
+                && let Some(ref mut editor) = gui.editor
+            {
                 editor.state_changed();
             }
             1
