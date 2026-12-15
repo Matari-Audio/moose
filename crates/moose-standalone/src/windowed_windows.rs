@@ -151,7 +151,7 @@ fn dpi_api() -> &'static DpiApi {
 
 /// Effective DPI for `hwnd` (never zero): `GetDpiForWindow` on Windows 10 1607+,
 /// `GetDpiForMonitor` on Windows 8.1, GDI `LOGPIXELSX` on Windows 7, else 96.
-fn window_dpi(hwnd: HWND) -> u32 {
+pub(crate) fn window_dpi(hwnd: HWND) -> u32 {
     let api = dpi_api();
     if let Some(get_dpi_for_window) = api.get_dpi_for_window {
         // SAFETY: `hwnd` is a live window queried on its owning thread.
@@ -187,6 +187,19 @@ fn window_dpi(hwnd: HWND) -> u32 {
         }
     }
     USER_DEFAULT_SCREEN_DPI
+}
+
+/// Effective scale factor for `hwnd` (`dpi / 96.0`, never zero or non-finite).
+pub(crate) fn window_scale(hwnd: *mut c_void) -> f64 {
+    if hwnd.is_null() {
+        return 1.0;
+    }
+    let scale = f64::from(window_dpi(hwnd as HWND)) / f64::from(USER_DEFAULT_SCREEN_DPI);
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 /// Strip the sizing border and the maximize / minimize buttons from
