@@ -727,9 +727,11 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 // SAFETY: `parent` is the live container view (non-null, checked above), and
                 // `gui_open` runs on the main thread.
                 gui.attach_view(NonNull::new_unchecked(parent));
-                // SAFETY: `ctx` is the live `AuInstance<P>` gated by `inst.host_queue`; the timer
-                // is dropped in `cb_gui_close` and `finalize_destroy` before `host_queue.close()`.
-                gui.editor_timer = EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx);
+                // SAFETY: `ctx` is the live `AuInstance<P>` gated by `inst.host_queue`, and
+                // `parent` is the live host container view on the main thread; the timer is
+                // dropped in `cb_gui_close` and `finalize_destroy` before `host_queue.close()`.
+                gui.editor_timer =
+                    EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, parent);
                 1
             } else {
                 gui.set_view_open(false);
@@ -854,10 +856,6 @@ impl AuGui {
     }
 }
 
-/// ~60 Hz main-thread editor pump interval for AU v2 / AU v3 embedded views.
-#[cfg_attr(not(all(target_vendor = "apple", not(test))), allow(dead_code))]
-const AU_EDITOR_TIMER_INTERVAL_SECS: f64 = 0.016;
-
 /// Pump one frame tick into the open embedded editor on the host main thread.
 ///
 /// # Safety
@@ -883,152 +881,47 @@ pub(crate) unsafe fn gui_tick_editor<P: PluginExport>(ctx: *mut c_void) {
     }
 }
 
-/// Main-thread ~60 Hz `CFRunLoopTimer` (toll-free bridged to `NSTimer`) added
-/// to `CFRunLoopGetMain()` in `kCFRunLoopCommonModes` so embedded editors keep
-/// rendering smoothly across both AU v2 and AU v3, including during live resize
-/// and modal tracking loops.
+/// Main-thread `VSync` editor pacer for AU v2 / AU v3 embedded views backed by
+/// [`moose_core::macos_pacer::MacOsEditorPacer`] (`CADisplayLink` bound to the
+/// host `NSView` on macOS 14+, `CVDisplayLink` on macOS 12–13, `10 ms`
+/// `CFRunLoopTimer` fallback on headless / iOS).
 #[cfg(all(target_vendor = "apple", not(test)))]
 mod apple_timer {
-    use super::{AU_EDITOR_TIMER_INTERVAL_SECS, gui_tick_editor, with_host_open};
+    use super::{gui_tick_editor, with_host_open};
     use moose_core::export::PluginExport;
     use moose_core::host_queue::HostQueue;
+    use moose_core::macos_pacer::MacOsEditorPacer;
     use std::ffi::c_void;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[repr(C)]
-    struct CfRunLoopTimerContext {
-        version: isize,
-        info: *mut c_void,
-        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-        release: Option<unsafe extern "C" fn(*const c_void)>,
-        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFRunLoopCommonModes: *const c_void;
-        fn CFAbsoluteTimeGetCurrent() -> f64;
-        fn CFRunLoopGetMain() -> *mut c_void;
-        fn CFRunLoopTimerCreate(
-            allocator: *const c_void,
-            fire_date: f64,
-            interval: f64,
-            flags: usize,
-            order: isize,
-            callout: unsafe extern "C" fn(*mut c_void, *mut c_void),
-            context: *mut CfRunLoopTimerContext,
-        ) -> *mut c_void;
-        fn CFRunLoopAddTimer(rl: *mut c_void, timer: *mut c_void, mode: *const c_void);
-        fn CFRunLoopTimerInvalidate(timer: *mut c_void);
-        fn CFRelease(cf: *const c_void);
-    }
-
-    struct TimerCtx {
-        queue: Arc<HostQueue>,
-        ctx: *mut c_void,
-        tick: unsafe fn(*mut c_void),
-        active: Arc<AtomicBool>,
-    }
-
-    unsafe extern "C" fn callout<P: PluginExport>(_timer: *mut c_void, info: *mut c_void) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: `info` is the `Box<TimerCtx>` owned by the timer until `release`.
-        let state = unsafe { &*info.cast::<TimerCtx>() };
-        if !state.active.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `state.ctx` is the `AuInstance<P>` owning `state.queue`, gated by
-        // `with_host_open` so teardown waits for this tick before freeing the instance,
-        // and stays live for the entire `with_host_open` call.
-        let _ = unsafe {
-            with_host_open::<P, ()>(&state.queue, state.ctx, || {
-                (state.tick)(state.ctx);
-            })
-        };
-    }
-
-    unsafe extern "C" fn release(info: *const c_void) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: CoreFoundation invokes `release` once when finalizing the timer.
-        drop(unsafe { Box::from_raw(info.cast_mut().cast::<TimerCtx>()) });
-    }
-
-    pub(crate) struct EditorTimer {
-        timer: *mut c_void,
-        active: Arc<AtomicBool>,
-    }
-
-    // SAFETY: `CFRunLoopTimerInvalidate` and `CFRelease` are thread-safe per CoreFoundation docs,
-    // and `active` is atomic.
-    unsafe impl Send for EditorTimer {}
+    pub(crate) struct EditorTimer(#[allow(dead_code)] MacOsEditorPacer);
 
     impl EditorTimer {
         /// # Safety
-        /// `ctx` must be the `AuInstance<P>` owning `queue`.
+        /// `ctx` must be the `AuInstance<P>` owning `queue`, and `parent` must
+        /// be null or a live `NSView` / `UIView` on the main thread for the
+        /// duration of this call.
         pub(super) unsafe fn start<P: PluginExport>(
             queue: Arc<HostQueue>,
             ctx: *mut c_void,
+            parent: *mut c_void,
         ) -> Option<Self> {
             if ctx.is_null() {
                 return None;
             }
-            let active = Arc::new(AtomicBool::new(true));
-            let info = Box::into_raw(Box::new(TimerCtx {
-                queue,
-                ctx,
-                tick: gui_tick_editor::<P>,
-                active: Arc::clone(&active),
-            }))
-            .cast::<c_void>();
-            let mut cf_ctx = CfRunLoopTimerContext {
-                version: 0,
-                info,
-                retain: None,
-                release: Some(release),
-                copy_description: None,
+            let ns_view = (!parent.is_null()).then_some(parent);
+            let on_tick = move || {
+                let run_tick = || {
+                    // SAFETY: `with_host_open` keeps `ctx` live for the duration of this tick.
+                    unsafe { gui_tick_editor::<P>(ctx) };
+                };
+                // SAFETY: `ctx` is the `AuInstance<P>` owning `queue`, gated by
+                // `with_host_open` so teardown waits for this tick before freeing the instance.
+                let _ = unsafe { with_host_open::<P, ()>(&queue, ctx, run_tick) };
             };
-            // SAFETY: `cf_ctx` is initialized for this call; on null creation `info` is reclaimed
-            // immediately before returning `None`.
-            unsafe {
-                let fire_date = CFAbsoluteTimeGetCurrent() + AU_EDITOR_TIMER_INTERVAL_SECS;
-                let timer = CFRunLoopTimerCreate(
-                    std::ptr::null(),
-                    fire_date,
-                    AU_EDITOR_TIMER_INTERVAL_SECS,
-                    0,
-                    0,
-                    callout::<P>,
-                    &raw mut cf_ctx,
-                );
-                if timer.is_null() {
-                    drop(Box::from_raw(info.cast::<TimerCtx>()));
-                    return None;
-                }
-                let main_rl = CFRunLoopGetMain();
-                if main_rl.is_null() {
-                    CFRunLoopTimerInvalidate(timer);
-                    CFRelease(timer);
-                    return None;
-                }
-                CFRunLoopAddTimer(main_rl, timer, kCFRunLoopCommonModes);
-                Some(Self { timer, active })
-            }
-        }
-    }
-
-    impl Drop for EditorTimer {
-        fn drop(&mut self) {
-            self.active.store(false, Ordering::Release);
-            // SAFETY: `self.timer` is the retained `CFRunLoopTimerRef` from `start`.
-            unsafe {
-                CFRunLoopTimerInvalidate(self.timer);
-                CFRelease(self.timer);
-            }
+            // SAFETY: Called on the main thread with a live container view (or `None`).
+            let pacer = unsafe { MacOsEditorPacer::start(ns_view, on_tick) }?;
+            Some(Self(pacer))
         }
     }
 }
@@ -1050,7 +943,11 @@ impl EditorTimer {
         clippy::extra_unused_type_parameters,
         reason = "matches the Apple EditorTimer::start::<P> signature"
     )]
-    unsafe fn start<P: PluginExport>(_queue: Arc<HostQueue>, ctx: *mut c_void) -> Option<Self> {
+    unsafe fn start<P: PluginExport>(
+        _queue: Arc<HostQueue>,
+        ctx: *mut c_void,
+        _parent: *mut c_void,
+    ) -> Option<Self> {
         (!ctx.is_null()).then_some(Self { _active: true })
     }
 }

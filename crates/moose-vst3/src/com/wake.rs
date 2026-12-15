@@ -118,8 +118,10 @@ impl Drop for RunLoopEditorTimer {
 /// `VBlank` at monitor refresh rate with automatic `10 ms` `SetTimer` fallback)
 /// over host `IRunLoop` timers because Windows DAWs typically back `IRunLoop`
 /// timers with `SetTimer` quantized to ~32 FPS.
-/// On macOS, prefers the host's VST3 `IRunLoop` timer when `IPlugFrame` exposes
-/// one and falls back to `CFRunLoopTimer`.
+/// On macOS, prefers [`moose_core::macos_pacer::MacOsEditorPacer`] (3-tier
+/// `CADisplayLink` / `CVDisplayLink` / `10 ms` `CFRunLoopTimer` pacer) over
+/// host `IRunLoop` timers, falling back to `IRunLoop` only if OS pacer init
+/// fails.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(super) struct EditorTimer(EditorTimerKind);
 
@@ -133,7 +135,7 @@ enum EditorTimerKind {
     #[cfg(target_os = "windows")]
     Win32(windows::Win32EditorTimer),
     #[cfg(target_os = "macos")]
-    MacOs(macos::CfRunLoopEditorTimer),
+    MacOs(macos::MacOsEditorTimer),
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -146,7 +148,7 @@ impl EditorTimer {
         frame: Option<&vst3::ComPtr<vst3::Steinberg::IPlugFrame>>,
         host: std::sync::Weak<super::Host>,
     ) -> Option<Self> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             if let Some(pacer) = Self::start_os_fallback(host.clone()) {
                 return Some(pacer);
@@ -161,7 +163,7 @@ impl EditorTimer {
             }
             None
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             if let Some(frame) = frame {
                 // SAFETY: `frame` is a retained `IPlugFrame` valid for this call.
@@ -189,7 +191,7 @@ impl EditorTimer {
         }
         #[cfg(target_os = "macos")]
         {
-            macos::CfRunLoopEditorTimer::new(host).map(|t| Self(EditorTimerKind::MacOs(t)))
+            macos::MacOsEditorTimer::new(host).map(|t| Self(EditorTimerKind::MacOs(t)))
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
@@ -233,13 +235,13 @@ impl EditorTimer {
             return;
         }
 
-        // On Windows, keep an active DWM VBlank pacer instead of downgrading it to a host
-        // `IRunLoop` timer when `setFrame` arrives later.
-        #[cfg(target_os = "windows")]
+        // On Windows and macOS, keep an active native VSync pacer instead of downgrading it to a
+        // host `IRunLoop` timer when `setFrame` arrives later.
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !had_run_loop && has_native_pacer {
             return;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = has_native_pacer;
 
         let replacement = if had_run_loop {
@@ -544,136 +546,24 @@ pub(super) mod macos {
         unsafe { pthread_main_np() != 0 }
     }
 
-    #[repr(C)]
-    struct CfRunLoopTimerContext {
-        version: isize,
-        info: *mut c_void,
-        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-        release: Option<unsafe extern "C" fn(*const c_void)>,
-        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-    }
+    /// macOS 3-tier native `VSync` editor pacer (`CADisplayLink` / `CVDisplayLink` / `10 ms` `CFRunLoopTimer`).
+    pub(super) struct MacOsEditorTimer(
+        #[allow(dead_code)] moose_core::macos_pacer::MacOsEditorPacer,
+    );
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFRunLoopCommonModes: *const c_void;
-        fn CFAbsoluteTimeGetCurrent() -> f64;
-        fn CFRunLoopGetMain() -> *mut c_void;
-        fn CFRunLoopTimerCreate(
-            allocator: *const c_void,
-            fire_date: f64,
-            interval: f64,
-            flags: usize,
-            order: isize,
-            callout: unsafe extern "C" fn(*mut c_void, *mut c_void),
-            context: *mut CfRunLoopTimerContext,
-        ) -> *mut c_void;
-        fn CFRunLoopAddTimer(rl: *mut c_void, timer: *mut c_void, mode: *const c_void);
-        fn CFRunLoopTimerInvalidate(timer: *mut c_void);
-        fn CFRelease(cf: *const c_void);
-    }
-
-    struct CfTimerCtx {
-        host: std::sync::Weak<super::super::Host>,
-        active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    unsafe extern "C" fn cf_timer_callout(_timer: *mut c_void, info: *mut c_void) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: `info` is the `Box<CfTimerCtx>` owned by the `CFRunLoopTimer` until CoreFoundation
-        // runs `cf_timer_release` after the last callout returns.
-        let ctx = unsafe { &*info.cast::<CfTimerCtx>() };
-        if !ctx.active.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
-        if let Some(host) = ctx.host.upgrade() {
-            super::super::com_guard(&host.com_latch, "cfEditorTimer", (), || {
-                host.backend().gui_on_timer();
-            });
-        }
-    }
-
-    unsafe extern "C" fn cf_timer_release(info: *const c_void) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: CoreFoundation invokes `release` once when the timer is finalized; `info` was
-        // created with `Box::into_raw` in `CfRunLoopEditorTimer::new`.
-        drop(unsafe { Box::from_raw(info.cast_mut().cast::<CfTimerCtx>()) });
-    }
-
-    /// Fallback `CFRunLoopTimer` (toll-free bridged to `NSTimer`) added to
-    /// `CFRunLoopGetMain()` in `kCFRunLoopCommonModes` when a macOS VST3 host
-    /// does not provide `IRunLoop`.
-    pub(super) struct CfRunLoopEditorTimer {
-        timer: *mut c_void,
-        active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    // SAFETY: `CFRunLoopTimerInvalidate` and `CFRelease` are thread-safe per CoreFoundation docs,
-    // and `active` is an `Arc<AtomicBool>`.
-    unsafe impl Send for CfRunLoopEditorTimer {}
-    // SAFETY: No `&self` method mutates the underlying timer pointer.
-    unsafe impl Sync for CfRunLoopEditorTimer {}
-
-    impl CfRunLoopEditorTimer {
+    impl MacOsEditorTimer {
         pub(super) fn new(host: std::sync::Weak<super::super::Host>) -> Option<Self> {
-            let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let ctx_ptr = Box::into_raw(Box::new(CfTimerCtx {
-                host,
-                active: std::sync::Arc::clone(&active),
-            }))
-            .cast::<c_void>();
-            let mut cf_ctx = CfRunLoopTimerContext {
-                version: 0,
-                info: ctx_ptr,
-                retain: None,
-                release: Some(cf_timer_release),
-                copy_description: None,
-            };
-            let interval = (super::EDITOR_TIMER_MS as f64) / 1000.0;
-            // SAFETY: `cf_ctx` is initialized for this call, `cf_timer_callout` and
-            // `cf_timer_release` match `CFRunLoopTimerCallBack` / `release` ABIs, and `main_rl` is
-            // the process main run loop. If creation fails, `ctx_ptr` is reclaimed immediately.
-            unsafe {
-                let fire_date = CFAbsoluteTimeGetCurrent() + interval;
-                let timer = CFRunLoopTimerCreate(
-                    std::ptr::null(),
-                    fire_date,
-                    interval,
-                    0,
-                    0,
-                    cf_timer_callout,
-                    &raw mut cf_ctx,
-                );
-                if timer.is_null() {
-                    drop(Box::from_raw(ctx_ptr.cast::<CfTimerCtx>()));
-                    return None;
-                }
-                let main_rl = CFRunLoopGetMain();
-                if main_rl.is_null() {
-                    CFRunLoopTimerInvalidate(timer);
-                    CFRelease(timer);
-                    return None;
-                }
-                CFRunLoopAddTimer(main_rl, timer, kCFRunLoopCommonModes);
-                Some(Self { timer, active })
-            }
-        }
-    }
-
-    impl Drop for CfRunLoopEditorTimer {
-        fn drop(&mut self) {
-            self.active
-                .store(false, std::sync::atomic::Ordering::Release);
-            // SAFETY: `self.timer` is the retained `CFRunLoopTimerRef` from `new`; invalidating
-            // stops future ticks and `CFRelease` drops our sole reference (freeing `CfTimerCtx`
-            // via `cf_timer_release` once any in-flight callout completes).
-            unsafe {
-                CFRunLoopTimerInvalidate(self.timer);
-                CFRelease(self.timer);
-            }
+            // SAFETY: Called on the host UI/main thread; `ns_view` is `None`.
+            let pacer = unsafe {
+                moose_core::macos_pacer::MacOsEditorPacer::start(None, move || {
+                    if let Some(host) = host.upgrade() {
+                        super::super::com_guard(&host.com_latch, "macosEditorTimer", (), || {
+                            host.backend().gui_on_timer();
+                        });
+                    }
+                })
+            }?;
+            Some(Self(pacer))
         }
     }
 }
@@ -1221,12 +1111,12 @@ mod editor_timer_tests {
         );
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     struct FakePlugFrame {
         run_loop: FakeRunLoop,
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     impl FakePlugFrame {
         fn with_run_loop() -> Self {
             Self {
@@ -1235,12 +1125,12 @@ mod editor_timer_tests {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     impl Class for FakePlugFrame {
         type Interfaces = (vst3::Steinberg::IPlugFrame, IRunLoop);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     impl vst3::Steinberg::IPlugFrameTrait for FakePlugFrame {
         unsafe fn resizeView(
             &self,
@@ -1251,7 +1141,7 @@ mod editor_timer_tests {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     impl IRunLoopTrait for FakePlugFrame {
         unsafe fn registerEventHandler(
             &self,
@@ -1282,15 +1172,15 @@ mod editor_timer_tests {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     struct PlainPlugFrame;
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     impl Class for PlainPlugFrame {
         type Interfaces = (vst3::Steinberg::IPlugFrame,);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     impl vst3::Steinberg::IPlugFrameTrait for PlainPlugFrame {
         unsafe fn resizeView(
             &self,
@@ -1301,7 +1191,7 @@ mod editor_timer_tests {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn sync_slot_with_frame_rebinds_across_frame_swap_and_releases_on_none() {
         use super::EditorTimer;
