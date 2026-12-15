@@ -86,6 +86,14 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
     push_kv_str(&mut out, &mut first, "os", &report.os);
     push_kv_str(&mut out, &mut first, "os_version", &report.os_version);
     push_kv_str(&mut out, &mut first, "cpu_arch", &report.cpu_arch);
+    push_kv_str(&mut out, &mut first, "cpu_model", &report.cpu_model);
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "cpu_cores",
+        u64::from(report.cpu_cores),
+    );
+    push_kv_u64(&mut out, &mut first, "ram_mb", report.ram_mb);
     push_kv_str(&mut out, &mut first, "gpu_backend", &report.gpu_backend);
     push_kv_str(&mut out, &mut first, "gpu_adapter", &report.gpu_adapter);
     push_kv_str(
@@ -94,6 +102,44 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         "gpu_driver_version",
         &report.gpu_driver_version,
     );
+    push_kv_u64(&mut out, &mut first, "gpu_vram_mb", report.gpu_vram_mb);
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "gpu_shared_mem_mb",
+        report.gpu_shared_mem_mb,
+    );
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "gpu_vendor_id",
+        u64::from(report.gpu_vendor_id),
+    );
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "gpu_device_id",
+        u64::from(report.gpu_device_id),
+    );
+    push_kv_str(
+        &mut out,
+        &mut first,
+        "swapchain_mode",
+        &report.swapchain_mode,
+    );
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "display_hz",
+        u64::from(report.display_hz),
+    );
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "display_scale_pct",
+        u64::from(report.display_scale_pct),
+    );
+    push_kv_str(&mut out, &mut first, "pacer_mode", &report.pacer_mode);
     push_kv_u64(&mut out, &mut first, "started_at_ms", report.started_at_ms);
     push_kv_u64(
         &mut out,
@@ -200,9 +246,20 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         os: String::new(),
         os_version: String::new(),
         cpu_arch: String::new(),
+        cpu_model: String::new(),
+        cpu_cores: 0,
+        ram_mb: 0,
         gpu_backend: String::new(),
         gpu_adapter: String::new(),
         gpu_driver_version: String::new(),
+        gpu_vram_mb: 0,
+        gpu_shared_mem_mb: 0,
+        gpu_vendor_id: 0,
+        gpu_device_id: 0,
+        swapchain_mode: String::new(),
+        display_hz: 0,
+        display_scale_pct: 0,
+        pacer_mode: String::new(),
         started_at_ms: 0,
         detected_at_ms: 0,
         last_milestone: String::new(),
@@ -234,9 +291,22 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "os" => report.os = value.into_string()?,
             "os_version" => report.os_version = value.into_string()?,
             "cpu_arch" => report.cpu_arch = value.into_string()?,
+            "cpu_model" => report.cpu_model = value.into_string()?,
+            "cpu_cores" => report.cpu_cores = u32::try_from(value.as_u64()?).ok()?,
+            "ram_mb" => report.ram_mb = value.as_u64()?,
             "gpu_backend" => report.gpu_backend = value.into_string()?,
             "gpu_adapter" => report.gpu_adapter = value.into_string()?,
             "gpu_driver_version" => report.gpu_driver_version = value.into_string()?,
+            "gpu_vram_mb" => report.gpu_vram_mb = value.as_u64()?,
+            "gpu_shared_mem_mb" => report.gpu_shared_mem_mb = value.as_u64()?,
+            "gpu_vendor_id" => report.gpu_vendor_id = u32::try_from(value.as_u64()?).ok()?,
+            "gpu_device_id" => report.gpu_device_id = u32::try_from(value.as_u64()?).ok()?,
+            "swapchain_mode" => report.swapchain_mode = value.into_string()?,
+            "display_hz" => report.display_hz = u32::try_from(value.as_u64()?).ok()?,
+            "display_scale_pct" => {
+                report.display_scale_pct = u32::try_from(value.as_u64()?).ok()?;
+            }
+            "pacer_mode" => report.pacer_mode = value.into_string()?,
             "started_at_ms" => report.started_at_ms = value.as_u64()?,
             "detected_at_ms" => report.detected_at_ms = value.as_u64()?,
             "last_milestone" => report.last_milestone = value.into_string()?,

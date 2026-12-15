@@ -2,7 +2,7 @@
 //!
 //! The plugin runs on the host's own Wayland connection
 //! (`IWaylandHost::openWaylandConnection`) and the host's UI loop: the
-//! editor's fd goes to `IRunLoop::registerEventHandler` and a 16 ms
+//! editor's fd goes to `IRunLoop::registerEventHandler` and a 10 ms
 //! `IRunLoop` timer covers events the host read off the shared display.
 
 use std::ffi::c_void;
@@ -21,9 +21,8 @@ use vst3::{Class, ComPtr, ComWrapper, wl_display};
 
 use super::component::Host;
 
-/// `Editor::on_timer` period. The editor contract asks for ~16 ms (one
-/// 60 Hz frame).
-const TIMER_MS: u64 = 16;
+/// `Editor::on_timer` period (`10 ms`).
+const TIMER_MS: u64 = moose_core::win32_pacer::FALLBACK_TIMER_MS as u64;
 
 /// The host's `IWaylandHost`: the context itself, or one made through its
 /// `IHostApplication::createInstance`.

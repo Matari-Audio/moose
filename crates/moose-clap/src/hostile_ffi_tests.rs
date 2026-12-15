@@ -1720,3 +1720,39 @@ fn wayland_nested_null_and_panic_latch_guards() {
         }
     }
 }
+
+#[test]
+fn clap_gui_can_resize_survives_same_thread_reentry_without_latching() {
+    struct ResizableEditor;
+    impl Editor for ResizableEditor {
+        fn size(&self) -> (u32, u32) {
+            (640, 480)
+        }
+        fn can_resize(&self) -> bool {
+            true
+        }
+        fn open(&mut self, _: RawWindowHandle, _: PluginContext) {}
+        fn close(&mut self) {}
+    }
+
+    let live = LiveFault::new();
+    let p = live.plugin;
+    // SAFETY: `p` is a live `FaultPlugin` instance created by `LiveFault::new`.
+    unsafe {
+        let data = crate::try_data_from_plugin::<FaultPlugin>(p).expect("live data");
+        data.gui.enter().editor = Some(Box::new(ResizableEditor));
+        assert!(gui_can_resize::<FaultPlugin>(p));
+
+        // Simulate a host (e.g. PreSonus Studio Pro on Windows) synchronously
+        // re-entering `gui_can_resize` while `gui_set_parent` or `on_timer` holds `data.gui`.
+        let _held = data.gui.enter();
+        assert!(
+            gui_can_resize::<FaultPlugin>(p),
+            "re-entrant gui_can_resize must return cached true without panicking"
+        );
+        assert!(
+            !data.panic_latch.is_failed(),
+            "re-entrant gui_can_resize must never trip the panic latch"
+        );
+    }
+}

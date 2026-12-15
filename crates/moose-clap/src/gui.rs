@@ -325,6 +325,10 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
         if gui.editor.is_none() {
             gui.editor = (data.editor_builder)(data.params_arc.clone());
         }
+        data.can_resize.store(
+            gui.editor.as_ref().is_some_and(|e| e.can_resize()),
+            Ordering::Release,
+        );
         gui.mode = mode;
         data.floating_mode.store(is_floating, Ordering::Release);
         // Floating and nested windows take their scale from the window system.
@@ -523,12 +527,17 @@ pub(crate) unsafe extern "C" fn gui_can_resize<P: PluginExport>(
         return false;
     };
     // `Editor::can_resize` is author code; firewall and latch it (false = "not resizable").
+    // Hosts on Windows/macOS (e.g. PreSonus Studio Pro) can synchronously re-enter
+    // `gui_can_resize` while `gui_set_parent` or `on_timer` already holds `data.gui`;
+    // answer from the cached atomic instead of panicking on `PluginCell::enter()`.
     run_latched_main_callback::<P, bool>(data, "gui_can_resize", false, || {
-        data.gui
-            .enter()
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.can_resize())
+        if let Some(gui) = data.gui.try_enter() {
+            let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+            data.can_resize.store(can, Ordering::Release);
+            can
+        } else {
+            data.can_resize.load(Ordering::Acquire)
+        }
     })
 }
 
@@ -604,6 +613,9 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         if !editor.is_open() {
             return false;
         }
+        data.can_resize
+            .store(editor.can_resize(), Ordering::Release);
+        gui.visible = true;
         // Embedded macOS/Windows editors run on the host main thread and need a
         // ~60 Hz timer pump (host `clap.timer-support`, or OS fallback).
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -736,9 +748,19 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
         if !gui.gui_created {
             return false;
         }
-        if matches!(gui.mode, GuiMode::Embedded | GuiMode::WaylandNested)
-            || (gui.visible && data.floating_visible.load(Ordering::Acquire))
-        {
+        if matches!(gui.mode, GuiMode::Embedded | GuiMode::WaylandNested) {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if gui.mode == GuiMode::Embedded
+                && !gui.visible
+                && gui.editor.as_ref().is_some_and(|e| e.is_open())
+            {
+                // SAFETY: `data.host` and `plugin` are live on the main thread.
+                let _ = unsafe { gui.editor_timer.start::<P>(data.host.as_ptr(), plugin) };
+            }
+            gui.visible = true;
+            return true;
+        }
+        if gui.visible && data.floating_visible.load(Ordering::Acquire) {
             return true;
         }
         gui.visible = false;
@@ -801,6 +823,13 @@ pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_pl
                     editor.close();
                 });
                 data.diagnostics.record_editor_close_ok();
+            }
+            gui.visible = false;
+        } else if gui.mode == GuiMode::Embedded {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            // SAFETY: `data.host` is live on the main thread.
+            unsafe {
+                gui.editor_timer.stop(data.host.as_ptr());
             }
             gui.visible = false;
         }

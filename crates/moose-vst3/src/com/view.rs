@@ -5,11 +5,10 @@
 //! component interfaces.
 
 use std::ffi::{CStr, c_void};
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use moose_core::{HostKeyEvent, HostKeyModifiers, HostVirtualKey};
 use vst3::Steinberg::IPlugViewContentScaleSupport_::ScaleFactor;
 use vst3::Steinberg::Vst::{IParameterFinder, IParameterFinderTrait, ParamID};
 use vst3::Steinberg::*;
@@ -29,8 +28,8 @@ pub(super) struct View {
     wayland_attached: AtomicBool,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     editor_timer: Mutex<Option<super::wake::EditorTimer>>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    native_attached: AtomicBool,
+    /// Whether this view is currently attached (`attached` succeeded and `removed` has not run).
+    attached: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -121,8 +120,7 @@ impl View {
             wayland_attached: AtomicBool::new(false),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             editor_timer: Mutex::new(None),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            native_attached: AtomicBool::new(false),
+            attached: AtomicBool::new(false),
         });
         let Some(ptr) = wrapper.to_com_ptr::<IPlugView>() else {
             return std::ptr::null_mut();
@@ -245,6 +243,7 @@ impl View {
             wayland_frame,
             connection,
         });
+        self.attached.store(true, Ordering::Release);
         guard.committed = true;
         true
     }
@@ -267,7 +266,7 @@ impl View {
                 .editor_timer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if self.native_attached.load(Ordering::Acquire) {
+            if self.attached.load(Ordering::Acquire) {
                 std::mem::replace(&mut *slot, timer)
             } else {
                 drop(slot);
@@ -282,7 +281,7 @@ impl View {
     fn sync_editor_timer_with_frame(&self, frame: Option<&ComPtr<IPlugFrame>>) {
         super::wake::EditorTimer::sync_slot_with_frame(
             &self.editor_timer,
-            &self.native_attached,
+            &self.attached,
             frame,
             &self.host,
         );
@@ -318,14 +317,13 @@ impl View {
     /// the instance latched, so the plugin never outlives the host's parent
     /// window.
     fn detach(&self) {
+        self.attached.store(false, Ordering::Release);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let editor_timer = {
-            self.native_attached.store(false, Ordering::Release);
-            self.editor_timer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        };
+        let editor_timer = self
+            .editor_timer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         drop(editor_timer);
         #[cfg(target_os = "linux")]
@@ -422,11 +420,9 @@ impl IPlugViewTrait for View {
                 self.host.detach_view(self.id());
                 return kResultFalse;
             }
+            self.attached.store(true, Ordering::Release);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            {
-                self.native_attached.store(true, Ordering::Release);
-                self.start_editor_timer();
-            }
+            self.start_editor_timer();
             kResultOk
         })
     }
@@ -444,15 +440,15 @@ impl IPlugViewTrait for View {
         })
     }
 
-    unsafe fn onKeyDown(&self, _key: char16, _code: int16, _modifiers: int16) -> tresult {
+    unsafe fn onKeyDown(&self, key: char16, code: int16, modifiers: int16) -> tresult {
         com_guard(&self.host.com_latch, "onKeyDown", kInternalError, || {
-            kResultFalse
+            self.dispatch_host_key(key, code, modifiers, true)
         })
     }
 
-    unsafe fn onKeyUp(&self, _key: char16, _code: int16, _modifiers: int16) -> tresult {
+    unsafe fn onKeyUp(&self, key: char16, code: int16, modifiers: int16) -> tresult {
         com_guard(&self.host.com_latch, "onKeyUp", kInternalError, || {
-            kResultFalse
+            self.dispatch_host_key(key, code, modifiers, false)
         })
     }
 
@@ -604,5 +600,261 @@ impl IParameterFinderTrait for View {
                 }
             },
         )
+    }
+}
+
+impl View {
+    fn dispatch_host_key(
+        &self,
+        key: char16,
+        code: int16,
+        modifiers: int16,
+        pressed: bool,
+    ) -> tresult {
+        if !self.attached.load(Ordering::Acquire) || !self.host.is_current_view(self.id()) {
+            return kResultFalse;
+        }
+        let event = vst3_key_to_host_event(key, code, modifiers, pressed);
+        if self.host.backend().gui_on_key(event) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+}
+
+fn vst3_key_to_host_event(
+    key: char16,
+    code: int16,
+    modifiers: int16,
+    pressed: bool,
+) -> HostKeyEvent {
+    let character = char::from_u32(u32::from(key)).filter(|&c| c != '\0');
+    let virtual_key = vst3_virtual_key(code).or(match character {
+        Some(' ') => Some(HostVirtualKey::Space),
+        Some('\r' | '\n') => Some(HostVirtualKey::Return),
+        Some('\t') => Some(HostVirtualKey::Tab),
+        Some('\u{0008}') => Some(HostVirtualKey::Backspace),
+        Some('\u{001B}') => Some(HostVirtualKey::Escape),
+        Some('\u{007F}') => Some(HostVirtualKey::Delete),
+        _ => None,
+    });
+    let mods = i32::from(modifiers);
+    let modifiers = HostKeyModifiers {
+        shift: (mods & (KeyModifier_::kShiftKey as i32)) != 0,
+        alt: (mods & (KeyModifier_::kAlternateKey as i32)) != 0,
+        ctrl: (mods & (KeyModifier_::kControlKey as i32)) != 0,
+        command: (mods & (KeyModifier_::kCommandKey as i32)) != 0,
+    };
+    HostKeyEvent {
+        character,
+        virtual_key,
+        modifiers,
+        pressed,
+    }
+}
+
+fn vst3_virtual_key(code: int16) -> Option<HostVirtualKey> {
+    if code <= 0 {
+        return None;
+    }
+    #[allow(
+        clippy::cast_lossless,
+        clippy::cast_sign_loss,
+        reason = "Steinberg::VirtualKeyCodes is i32 on MSVC and u32 on Unix; `code > 0` checked above"
+    )]
+    let code = code as VirtualKeyCodes;
+    Some(match code {
+        VirtualKeyCodes_::KEY_BACK => HostVirtualKey::Backspace,
+        VirtualKeyCodes_::KEY_TAB => HostVirtualKey::Tab,
+        VirtualKeyCodes_::KEY_CLEAR => HostVirtualKey::Clear,
+        VirtualKeyCodes_::KEY_RETURN => HostVirtualKey::Return,
+        VirtualKeyCodes_::KEY_PAUSE => HostVirtualKey::Pause,
+        VirtualKeyCodes_::KEY_ESCAPE => HostVirtualKey::Escape,
+        VirtualKeyCodes_::KEY_SPACE => HostVirtualKey::Space,
+        VirtualKeyCodes_::KEY_END => HostVirtualKey::End,
+        VirtualKeyCodes_::KEY_HOME => HostVirtualKey::Home,
+        VirtualKeyCodes_::KEY_LEFT => HostVirtualKey::Left,
+        VirtualKeyCodes_::KEY_UP => HostVirtualKey::Up,
+        VirtualKeyCodes_::KEY_RIGHT => HostVirtualKey::Right,
+        VirtualKeyCodes_::KEY_DOWN => HostVirtualKey::Down,
+        VirtualKeyCodes_::KEY_PAGEUP => HostVirtualKey::PageUp,
+        VirtualKeyCodes_::KEY_PAGEDOWN => HostVirtualKey::PageDown,
+        VirtualKeyCodes_::KEY_ENTER => HostVirtualKey::Enter,
+        VirtualKeyCodes_::KEY_INSERT => HostVirtualKey::Insert,
+        VirtualKeyCodes_::KEY_DELETE => HostVirtualKey::Delete,
+        VirtualKeyCodes_::KEY_F1 => HostVirtualKey::F1,
+        VirtualKeyCodes_::KEY_F2 => HostVirtualKey::F2,
+        VirtualKeyCodes_::KEY_F3 => HostVirtualKey::F3,
+        VirtualKeyCodes_::KEY_F4 => HostVirtualKey::F4,
+        VirtualKeyCodes_::KEY_F5 => HostVirtualKey::F5,
+        VirtualKeyCodes_::KEY_F6 => HostVirtualKey::F6,
+        VirtualKeyCodes_::KEY_F7 => HostVirtualKey::F7,
+        VirtualKeyCodes_::KEY_F8 => HostVirtualKey::F8,
+        VirtualKeyCodes_::KEY_F9 => HostVirtualKey::F9,
+        VirtualKeyCodes_::KEY_F10 => HostVirtualKey::F10,
+        VirtualKeyCodes_::KEY_F11 => HostVirtualKey::F11,
+        VirtualKeyCodes_::KEY_F12 => HostVirtualKey::F12,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod key_tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use vst3::Steinberg::IPlugViewTrait;
+
+    use super::*;
+    use crate::backend::{PluginDescriptor, Vst3Backend, Vst3FactoryBackend};
+    use crate::com::Registration;
+
+    struct KeyRecordingBackend {
+        consume: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<HostKeyEvent>>>,
+    }
+
+    impl Vst3Backend for KeyRecordingBackend {
+        fn gui_has_editor(&self) -> bool {
+            true
+        }
+
+        fn gui_on_key(&self, event: HostKeyEvent) -> bool {
+            self.seen.lock().unwrap().push(event);
+            self.consume.load(Ordering::SeqCst)
+        }
+    }
+
+    struct KeyTestFactory {
+        consume: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<HostKeyEvent>>>,
+    }
+
+    impl Vst3FactoryBackend for KeyTestFactory {
+        fn create(&self, _host: &moose_core::info::HostIdentity) -> Option<Box<dyn Vst3Backend>> {
+            Some(Box::new(KeyRecordingBackend {
+                consume: Arc::clone(&self.consume),
+                seen: Arc::clone(&self.seen),
+            }))
+        }
+
+        fn layout_bus_channels(&self, _layout: u32, _is_output: bool, _bus: u32) -> u32 {
+            0
+        }
+    }
+
+    #[test]
+    fn on_key_down_and_up_forward_to_attached_view_and_map_return_status() {
+        let consume = Arc::new(AtomicBool::new(true));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reg: &'static Registration = Box::leak(Box::new(Registration {
+            desc: PluginDescriptor::default(),
+            factory: Box::new(KeyTestFactory {
+                consume: Arc::clone(&consume),
+                seen: Arc::clone(&seen),
+            }),
+            params: Vec::new(),
+        }));
+        let host = Host::new(reg, None, None).expect("host");
+        let raw_view = View::create(&host);
+        assert!(!raw_view.is_null());
+        // SAFETY: `View::create` returns a live `ComPtr<IPlugView>` with refcount 1.
+        let view = unsafe { ComPtr::from_raw(raw_view).expect("com ptr") };
+
+        // Detached view must decline keys without forwarding.
+        assert_eq!(
+            // SAFETY: `view` is a live COM object.
+            unsafe { view.onKeyDown(u16::from(b' '), VirtualKeyCodes_::KEY_SPACE as i16, 0) },
+            kResultFalse
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Attach with native platform handle.
+        let mut fake_parent: u8 = 0;
+        let plat = platform_type().expect("platform");
+        assert_eq!(
+            // SAFETY: `fake_parent` is non-null and `plat` is a static NUL-terminated FIDString.
+            unsafe { view.attached((&raw mut fake_parent).cast(), plat.as_ptr()) },
+            kResultOk
+        );
+
+        let mods = (KeyModifier_::kShiftKey | KeyModifier_::kControlKey) as i16;
+        assert_eq!(
+            // SAFETY: `view` is attached and live.
+            unsafe { view.onKeyDown(u16::from(b' '), VirtualKeyCodes_::KEY_SPACE as i16, mods) },
+            kResultOk
+        );
+        assert_eq!(
+            // SAFETY: `view` is attached and live.
+            unsafe { view.onKeyUp(u16::from(b' '), VirtualKeyCodes_::KEY_SPACE as i16, mods) },
+            kResultOk
+        );
+
+        // Declined keys must return `kResultFalse` so the host keeps them.
+        consume.store(false, Ordering::SeqCst);
+        assert_eq!(
+            // SAFETY: `view` is attached and live.
+            unsafe { view.onKeyDown(u16::from(b'a'), 0, KeyModifier_::kAlternateKey as i16) },
+            kResultFalse
+        );
+
+        assert_eq!(
+            // SAFETY: Detach cleanly before dropping view.
+            unsafe { view.removed() },
+            kResultOk
+        );
+
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            HostKeyEvent {
+                character: Some(' '),
+                virtual_key: Some(HostVirtualKey::Space),
+                modifiers: HostKeyModifiers {
+                    shift: true,
+                    alt: false,
+                    ctrl: true,
+                    command: false,
+                },
+                pressed: true,
+            }
+        );
+        assert_eq!(
+            events[1],
+            HostKeyEvent {
+                character: Some(' '),
+                virtual_key: Some(HostVirtualKey::Space),
+                modifiers: HostKeyModifiers {
+                    shift: true,
+                    alt: false,
+                    ctrl: true,
+                    command: false,
+                },
+                pressed: false,
+            }
+        );
+        assert_eq!(
+            events[2],
+            HostKeyEvent {
+                character: Some('a'),
+                virtual_key: None,
+                modifiers: HostKeyModifiers {
+                    shift: false,
+                    alt: true,
+                    ctrl: false,
+                    command: false,
+                },
+                pressed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn ascii_space_with_zero_vkey_maps_to_virtual_space() {
+        let ev = vst3_key_to_host_event(u16::from(b' '), 0, 0, true);
+        assert_eq!(ev.character, Some(' '));
+        assert_eq!(ev.virtual_key, Some(HostVirtualKey::Space));
     }
 }

@@ -597,6 +597,9 @@ pub(crate) unsafe extern "C" fn cb_gui_has_editor<P: PluginExport>(
         if gui.editor.is_none() {
             gui.editor = (inst.editor_builder)(inst.params_arc.clone());
         }
+        let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+        inst.can_resize
+            .store(can, std::sync::atomic::Ordering::Release);
         i32::from(gui.editor.is_some())
     })
 }
@@ -610,13 +613,15 @@ pub(crate) unsafe extern "C" fn cb_gui_can_resize<P: PluginExport>(
             return 0;
         }
         let inst = &*ctx.cast::<AuInstance<P>>();
-        i32::from(
-            inst.gui
-                .enter()
-                .editor
-                .as_ref()
-                .is_some_and(|e| e.can_resize()),
-        )
+        let can = if let Some(gui) = inst.gui.try_enter() {
+            let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+            inst.can_resize
+                .store(can, std::sync::atomic::Ordering::Release);
+            can
+        } else {
+            inst.can_resize.load(std::sync::atomic::Ordering::Acquire)
+        };
+        i32::from(can)
     })
 }
 
@@ -716,6 +721,8 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
             moose_core::diagnostics::with_active_session(&diag, || {
                 editor.open(handle, editor_context::<P>(ctx));
             });
+            inst.can_resize
+                .store(editor.can_resize(), std::sync::atomic::Ordering::Release);
             if editor.is_open() {
                 // SAFETY: `parent` is the live container view (non-null, checked above), and
                 // `gui_open` runs on the main thread.
@@ -1448,6 +1455,11 @@ mod tests {
 
             // Host-initiated resize (backing AU v2 `au_v2_view.m` & AU v3) fits constraints.
             assert_eq!(cb_gui_can_resize::<TestPlugin>(ctx), 1);
+            {
+                // Re-entrant cb_gui_can_resize while gui cell is held must not panic.
+                let _held = inst.gui.enter();
+                assert_eq!(cb_gui_can_resize::<TestPlugin>(ctx), 1);
+            }
             cb_gui_set_size::<TestPlugin>(ctx, 800, 600);
             let (mut w, mut h) = (0, 0);
             cb_gui_get_size::<TestPlugin>(ctx, &raw mut w, &raw mut h);

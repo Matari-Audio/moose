@@ -185,7 +185,9 @@ pub(crate) unsafe extern "C" fn cb_factory_preset_load<P: PluginExport>(
             if !load_custom_state(inst, deserialized, &backup) {
                 return 0;
             }
-            if let Some(ref mut editor) = inst.gui.enter().editor {
+            if let Some(mut gui) = inst.gui.try_enter()
+                && let Some(ref mut editor) = gui.editor
+            {
                 editor.state_changed();
             }
             1

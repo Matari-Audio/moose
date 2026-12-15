@@ -187,6 +187,9 @@ pub(crate) struct AuInstance<P: PluginExport> {
     pub(crate) audio: PluginCell<AuAudio<P>>,
     /// Main/UI-thread-owned editor state.
     pub(crate) gui: PluginCell<AuGui>,
+    /// Cached `editor.can_resize()` answered lock-free when a host synchronously
+    /// re-enters `cb_gui_can_resize` while `gui` is already held on the main thread.
+    pub(crate) can_resize: std::sync::atomic::AtomicBool,
     /// Deferred editor resize requested re-entrantly through `request_resize`.
     pub(crate) pending_resize: AtomicU64,
     /// Shared transport slot: audio thread writes each block, editor reads.

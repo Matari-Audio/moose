@@ -37,6 +37,7 @@ pub mod transport;
 pub mod ump;
 pub mod undo;
 pub mod util;
+pub mod win32_pacer;
 pub mod wrapper;
 
 pub use audio_tap::{AudioTap, TelemetrySlot};
@@ -48,8 +49,8 @@ pub use bus_routing::{
 };
 pub use config::{AudioConfig, ProcessMode};
 pub use editor::{
-    Editor, EditorBuilder, EditorFeedback, HostContext, IntoEditor, NoEditor, ParamModulation,
-    PluginContext,
+    Editor, EditorBuilder, EditorFeedback, HostContext, HostKeyEvent, HostKeyModifiers,
+    HostVirtualKey, IntoEditor, NoEditor, ParamModulation, PluginContext,
 };
 pub use events::{
     AuEventMetadata, Event, EventBody, EventList, ExactAddress, ExactEvent, ExactEventBody,

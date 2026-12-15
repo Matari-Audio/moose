@@ -208,7 +208,9 @@ unsafe fn state_load_with_context<P: PluginExport>(
         }
         rollback.commit();
 
-        if let Some(ref mut editor) = data.gui.enter().editor {
+        if let Some(mut gui) = data.gui.try_enter()
+            && let Some(ref mut editor) = gui.editor
+        {
             editor.state_changed();
         }
         // SAFETY: `data` is live for this call.
@@ -388,7 +390,9 @@ pub(crate) unsafe extern "C" fn preset_load_from_location<P: PluginExport>(
             return false;
         }
         rollback.commit();
-        if let Some(ref mut editor) = data.gui.enter().editor {
+        if let Some(mut gui) = data.gui.try_enter()
+            && let Some(ref mut editor) = gui.editor
+        {
             editor.state_changed();
         }
         // SAFETY: `data` is live for this call.

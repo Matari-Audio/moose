@@ -2,10 +2,13 @@
 //! zero-allocation emergency crash writer.
 //!
 //! Safety guarantees:
-//! - On Windows, the VEH inspects `GetModuleHandleExW(FROM_ADDRESS)` against this
-//!   plugin DLL's `HMODULE` and immediately returns `EXCEPTION_CONTINUE_SEARCH` for
-//!   any exception outside our own module or any non-fatal exception (C++ EH, CLR,
-//!   debugger breakpoints, `SetThreadName`). We never hijack the host DAW or peer plugins.
+//! - On Windows, `acquire_veh` precomputes this DLL's `[module_base, module_end)` virtual
+//!   address range from its PE `SizeOfImage` header on a cold lifecycle thread. Inside the
+//!   VEH callback itself, we perform only a lock-free integer range check (never calling
+//!   `GetModuleHandleExW` or acquiring the Windows loader lock) and immediately return
+//!   `EXCEPTION_CONTINUE_SEARCH` for any exception outside our own module or any non-fatal
+//!   exception (C++ EH, CLR, debugger breakpoints, `SetThreadName`). We never hijack the
+//!   host DAW or peer plugins.
 //! - Inside the VEH callback, zero Rust heap allocations, zero mutex locks, and zero
 //!   large stack buffers are used: only raw Win32 `CreateFileW`/`WriteFile`/`FlushFileBuffers`
 //!   against pre-prepared static buffers.
@@ -89,6 +92,43 @@ pub const fn compute_rva(fault_address: u64, module_base: u64) -> Option<u64> {
 #[must_use]
 pub const fn belongs_to_own_module(own_module: usize, fault_module: usize) -> bool {
     own_module != 0 && own_module == fault_module
+}
+
+/// Lock-free address range check verifying `fault_addr` falls within `[module_base, module_end)`.
+#[must_use]
+pub const fn address_in_module_range(
+    fault_addr: usize,
+    module_base: usize,
+    module_end: usize,
+) -> bool {
+    module_base != 0
+        && module_end > module_base
+        && fault_addr >= module_base
+        && fault_addr < module_end
+}
+
+/// Parses `OptionalHeader.SizeOfImage` from an in-memory PE/PE32+ image header buffer.
+///
+/// Used at cold `acquire_veh()` time to precompute `[module_base, module_end)` so the VEH
+/// callback itself never calls `GetModuleHandleExW` (which acquires the Windows loader lock).
+#[must_use]
+pub fn parse_pe_size_of_image(header_bytes: &[u8]) -> Option<usize> {
+    if header_bytes.len() < 0x40 || header_bytes[0] != b'M' || header_bytes[1] != b'Z' {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(header_bytes[0x3C..0x40].try_into().ok()?) as usize;
+    // NT signature (4) + IMAGE_FILE_HEADER (20) + OptionalHeader offset 56 (`SizeOfImage` u32,
+    // identical offset 0x38 in both PE32 and PE32+).
+    let size_off = e_lfanew.checked_add(4 + 20 + 56)?;
+    if size_off.checked_add(4)? > header_bytes.len() {
+        return None;
+    }
+    if &header_bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+    let size_of_image =
+        u32::from_le_bytes(header_bytes[size_off..size_off + 4].try_into().ok()?) as usize;
+    (size_of_image >= 0x1000).then_some(size_of_image)
 }
 
 /// Borrowed metadata snapshot written by the zero-allocation VEH formatter.
@@ -290,7 +330,8 @@ mod win_impl {
     };
 
     use super::{
-        VehMetadataSnapshot, belongs_to_own_module, format_veh_json_into, is_fatal_exception_code,
+        VehMetadataSnapshot, address_in_module_range, format_veh_json_into,
+        is_fatal_exception_code, parse_pe_size_of_image,
     };
 
     const PATH_UTF16_CAP: usize = 320;
@@ -389,6 +430,7 @@ mod win_impl {
     static VEH_OUT_BUF: SyncCell<[u8; OUT_BUF_CAP]> = SyncCell(UnsafeCell::new([0; OUT_BUF_CAP]));
     static VEH_WRITING: AtomicBool = AtomicBool::new(false);
     static OWN_MODULE: AtomicUsize = AtomicUsize::new(0);
+    static OWN_MODULE_END: AtomicUsize = AtomicUsize::new(0);
 
     struct VehRegistration {
         refcount: usize,
@@ -445,13 +487,22 @@ mod win_impl {
             return;
         }
         let (own_mod, _) = query_own_module();
-        OWN_MODULE.store(own_mod, Ordering::Release);
         if own_mod == 0 {
             return;
         }
+        // SAFETY: `own_mod` is our own live loaded PE module base; reading its first 4096 bytes
+        // (one mapped PE header page) on a cold lifecycle thread is always valid.
+        let header_page = unsafe { std::slice::from_raw_parts(own_mod as *const u8, 4096) };
+        let Some(size_of_image) = parse_pe_size_of_image(header_page) else {
+            return;
+        };
+        let own_end = own_mod.saturating_add(size_of_image);
+        OWN_MODULE.store(own_mod, Ordering::Release);
+        OWN_MODULE_END.store(own_end, Ordering::Release);
         // SAFETY: `veh_handler` has the exact `PVECTORED_EXCEPTION_HANDLER` ABI, performs
-        // no Rust heap allocations or mutex locking, and is removed before DLL unload.
-        let handle = unsafe { AddVectoredExceptionHandler(1, Some(veh_handler)) };
+        // no Rust heap allocations, no loader-lock calls, and no mutex locking, and is removed
+        // before DLL unload. Append (`0`) so debuggers/first-chance handlers see exceptions first.
+        let handle = unsafe { AddVectoredExceptionHandler(0, Some(veh_handler)) };
         reg.handle = handle as usize;
     }
 
@@ -550,22 +601,8 @@ mod win_impl {
         }
 
         let own_mod = OWN_MODULE.load(Ordering::Acquire);
-        if own_mod == 0 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-
-        let mut fault_mod: HMODULE = std::ptr::null_mut();
-        // SAFETY: `fault_addr` is queried with `FROM_ADDRESS | UNCHANGED_REFCOUNT` without
-        // altering module refcounts or allocating heap memory.
-        let ok = unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                fault_addr.cast::<u16>(),
-                &raw mut fault_mod,
-            )
-        };
-        if ok == 0 || !belongs_to_own_module(own_mod, fault_mod as usize) {
+        let own_end = OWN_MODULE_END.load(Ordering::Acquire);
+        if !address_in_module_range(fault_addr as usize, own_mod, own_end) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 

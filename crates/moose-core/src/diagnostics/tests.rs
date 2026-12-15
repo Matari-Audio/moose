@@ -13,8 +13,9 @@ use super::veh::{
 use super::{
     Breadcrumb, DiagnosticsReport, MAX_BREADCRUMBS, MAX_PENDING_REPORTS, Milestone, ReportKind,
     SCHEMA_VERSION, SessionGuard, SessionInfo, capture_panic_boundary,
-    dispatch_pending_crash_reports_in, install_report_handler, record_gpu_info, record_milestone,
-    take_pending_crash_reports_in, with_active_session,
+    dispatch_pending_crash_reports_in, install_report_handler, record_display_info,
+    record_gpu_details, record_gpu_failure, record_gpu_info, record_milestone, record_pacer_mode,
+    record_software_render, take_pending_crash_reports_in, with_active_session,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -131,9 +132,20 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
         os: "windows".to_owned(),
         os_version: "Windows 10.0.26100".to_owned(),
         cpu_arch: "x86_64".to_owned(),
+        cpu_model: "AMD Ryzen 7 7800X3D".to_owned(),
+        cpu_cores: 16,
+        ram_mb: 32_768,
         gpu_backend: "D3D11".to_owned(),
         gpu_adapter: "AMD Radeon RX 7900 XTX".to_owned(),
         gpu_driver_version: "24.10.1".to_owned(),
+        gpu_vram_mb: 24_576,
+        gpu_shared_mem_mb: 16_384,
+        gpu_vendor_id: 0x1002,
+        gpu_device_id: 0x744C,
+        swapchain_mode: "FlipDiscard".to_owned(),
+        display_hz: 144,
+        display_scale_pct: 125,
+        pacer_mode: "DwmVBlank".to_owned(),
         started_at_ms: stale_ts,
         detected_at_ms: 0,
         last_milestone: Milestone::SwapchainAttachEnter.as_str().to_owned(),
@@ -397,4 +409,254 @@ fn corrupt_sentinel_is_discarded_and_uploader_hook_dispatches_reports() {
         take_pending_crash_reports_in(&tmp.0, "com.example.hook").len(),
         0
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn gpu_failure_is_persisted_deduped_and_redacted() {
+    let tmp = TempDir::new("gpu-fail");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpufail"));
+    guard.set_gpu_info("D3d11", "GTX 750", "31.0.15.3623");
+    guard.record_gpu_failure(
+        "surface_attach_failed",
+        r"failed at C:\Users\biki\AppData\Local\shader.hlsl for biki@example.com",
+    );
+    // Second identical (plugin, stage) call in the same process is rate-limited.
+    guard.record_gpu_failure("surface_attach_failed", "duplicate");
+    drop(guard);
+
+    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.gpufail");
+    assert_eq!(
+        pending.len(),
+        1,
+        "gpu failure must dedupe per (plugin, stage)"
+    );
+    let r = &pending[0].report;
+    assert_eq!(r.kind, ReportKind::GpuFailure);
+    assert_eq!(r.last_milestone, "gpu_failure:surface_attach_failed");
+    let last_detail = &r.breadcrumbs.last().expect("breadcrumb").detail;
+    assert!(
+        !last_detail.contains("biki"),
+        "username/email must be redacted: {last_detail}"
+    );
+    assert!(
+        last_detail.contains("<user>"),
+        "expected <user> placeholder: {last_detail}"
+    );
+    assert!(
+        last_detail.contains("<email>"),
+        "expected <email> placeholder: {last_detail}"
+    );
+
+    // While `pending` is still held, concurrent readers must not double-claim the same file.
+    assert_eq!(
+        take_pending_crash_reports_in(&tmp.0, "com.example.gpufail").len(),
+        0,
+        "in-flight lease must prevent concurrent double-claim"
+    );
+    // Dropping without mark_submitted releases the lease so retry sees it again.
+    drop(pending);
+    let retried = take_pending_crash_reports_in(&tmp.0, "com.example.gpufail");
+    assert_eq!(
+        retried.len(),
+        1,
+        "dropping unsubmitted report must release in-flight lease"
+    );
+}
+
+#[test]
+fn transport_sha256_redaction_and_v2_envelope_contract() {
+    use super::transport;
+    assert_eq!(
+        transport::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        transport::redact_text(
+            "/Users/alice/dev/plugin.rs and /home/bob/a.rs and C:\\Users\\carol\\x.rs mail bob@foo.bar"
+        ),
+        "/Users/<user>/dev/plugin.rs and /home/<user>/a.rs and C:\\Users\\<user>\\x.rs mail <email>"
+    );
+    assert!(transport::is_valid_https_endpoint(
+        "https://matari-audio.com/api/support/mui"
+    ));
+    assert!(!transport::is_valid_https_endpoint(
+        "http://matari-audio.com/api/support/mui"
+    ));
+    assert!(!transport::is_valid_https_endpoint(
+        "https://matari-audio.com/api with space"
+    ));
+    assert_eq!(
+        transport::split_https_url("https://matari-audio.com/api/support/mui"),
+        Some(("matari-audio.com", 443, "/api/support/mui"))
+    );
+    // Hard-disabled under #[cfg(test)].
+    assert!(!transport::auto_upload_allowed());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn software_render_is_persisted_deduped_redacted_and_roundtrips() {
+    let tmp = TempDir::new("sw-render");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.swrender"));
+    let handle = guard.handle();
+
+    with_active_session(&handle, || {
+        // Software render and gpu failure with the same reason/stage must not collide in dedupe.
+        record_gpu_failure("warp_fallback", "probe failed");
+        record_software_render(
+            "warp_fallback",
+            r"fell back to CPU at /home/alice/plugin/ui.rs for alice@example.com",
+        );
+        // Second identical (plugin, reason) call in the same process is rate-limited.
+        record_software_render("warp_fallback", "duplicate");
+    });
+    guard.record_software_render("warp_fallback", "duplicate-via-guard");
+    drop(guard);
+
+    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.swrender");
+    assert_eq!(
+        pending.len(),
+        2,
+        "expected one gpu_failure and one deduped software_render report"
+    );
+
+    let sw = pending
+        .iter()
+        .find(|p| p.report.kind == ReportKind::SoftwareRender)
+        .expect("software_render report must be picked up");
+    assert!(
+        sw.path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("software-render-")),
+        "expected software-render-* filename, got {:?}",
+        sw.path()
+    );
+    assert_eq!(sw.report.kind.as_str(), "software_render");
+    assert_eq!(sw.report.last_milestone, "software_render:warp_fallback");
+    let last_detail = &sw.report.breadcrumbs.last().expect("breadcrumb").detail;
+    assert!(
+        !last_detail.contains("alice"),
+        "username/email must be redacted: {last_detail}"
+    );
+    assert!(
+        last_detail.contains("<user>"),
+        "expected <user> placeholder: {last_detail}"
+    );
+    assert!(
+        last_detail.contains("<email>"),
+        "expected <email> placeholder: {last_detail}"
+    );
+
+    // JSON round-trip preserves ReportKind::SoftwareRender and all fields identically.
+    let json = sw.report.to_json();
+    let parsed = DiagnosticsReport::from_json(json.as_bytes()).expect("round-trip parse");
+    assert_eq!(parsed, sw.report);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn hardware_display_and_pacer_fields_roundtrip_and_legacy_json_parses_with_defaults() {
+    let tmp = TempDir::new("hw-fields");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.hwfields"));
+    let handle = guard.handle();
+
+    with_active_session(&handle, || {
+        record_gpu_info("D3D11", "NVIDIA RTX 4090", "566.03");
+        record_gpu_details(24_576, 32_768, 0x10DE, 0x2684);
+        record_display_info("FlipDiscard", 240, 150);
+        record_pacer_mode("DwmVBlank");
+    });
+
+    // Active sentinel on disk must persist all updated hardware/display/pacer fields.
+    let sentinel_bytes = fs::read(guard.sentinel_path()).expect("read active sentinel");
+    let parsed = DiagnosticsReport::from_json(&sentinel_bytes).expect("parse sentinel");
+    assert_eq!(parsed.gpu_vram_mb, 24_576);
+    assert_eq!(parsed.gpu_shared_mem_mb, 32_768);
+    assert_eq!(parsed.gpu_vendor_id, 0x10DE);
+    assert_eq!(parsed.gpu_device_id, 0x2684);
+    assert_eq!(parsed.swapchain_mode, "FlipDiscard");
+    assert_eq!(parsed.display_hz, 240);
+    assert_eq!(parsed.display_scale_pct, 150);
+    assert_eq!(parsed.pacer_mode, "DwmVBlank");
+    assert_eq!(parsed, handle.snapshot());
+
+    // Guard setters update the same fields too.
+    guard.record_gpu_details(8_192, 16_384, 0x8086, 0x56A0);
+    guard.record_display_info("BitBlt", 60, 100);
+    guard.record_pacer_mode("SetTimer10ms");
+    let updated = handle.snapshot();
+    assert_eq!(updated.gpu_vram_mb, 8_192);
+    assert_eq!(updated.gpu_shared_mem_mb, 16_384);
+    assert_eq!(updated.gpu_vendor_id, 0x8086);
+    assert_eq!(updated.gpu_device_id, 0x56A0);
+    assert_eq!(updated.swapchain_mode, "BitBlt");
+    assert_eq!(updated.display_hz, 60);
+    assert_eq!(updated.display_scale_pct, 100);
+    assert_eq!(updated.pacer_mode, "SetTimer10ms");
+
+    // Full JSON round-trip preserves all 11 fields.
+    let roundtrip =
+        DiagnosticsReport::from_json(updated.to_json().as_bytes()).expect("round-trip parse");
+    assert_eq!(roundtrip, updated);
+
+    // Legacy JSON omitting all 11 hardware/display/pacer fields must parse cleanly with defaults.
+    let legacy_json = br#"{"schema_version":1,"kind":"gpu_failure","report_id":"gpu-failure-1-2-3-4","plugin_id":"com.example.legacy","plugin_name":"Legacy","plugin_version":"1.0.0","git_sha":"abc","format":"CLAP","host_name":"Bitwig","host_process":"bitwig","pid":2,"instance_id":3,"os":"windows","os_version":"Windows 10.0.22631","cpu_arch":"x86_64","gpu_backend":"D3D11","gpu_adapter":"GTX 1060","gpu_driver_version":"555.99","started_at_ms":100,"detected_at_ms":200,"last_milestone":"gpu_failure:probe","last_milestone_at_ms":200,"elapsed_since_milestone_ms":0,"breadcrumbs":[]}"#;
+    let legacy = DiagnosticsReport::from_json(legacy_json).expect("legacy JSON must parse");
+    assert_eq!(legacy.plugin_id, "com.example.legacy");
+    assert_eq!(legacy.kind, ReportKind::GpuFailure);
+    assert_eq!(legacy.cpu_model, "");
+    assert_eq!(legacy.cpu_cores, 0);
+    assert_eq!(legacy.ram_mb, 0);
+    assert_eq!(legacy.gpu_vram_mb, 0);
+    assert_eq!(legacy.gpu_shared_mem_mb, 0);
+    assert_eq!(legacy.gpu_vendor_id, 0);
+    assert_eq!(legacy.gpu_device_id, 0);
+    assert_eq!(legacy.swapchain_mode, "");
+    assert_eq!(legacy.display_hz, 0);
+    assert_eq!(legacy.display_scale_pct, 0);
+    assert_eq!(legacy.pacer_mode, "");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "host hardware queries disabled under miri")]
+fn platform_hardware_specs_populate_non_empty_values_on_host() {
+    let model = super::platform::cpu_model();
+    let cores = super::platform::cpu_cores();
+    let ram = super::platform::ram_mb();
+    assert!(!model.is_empty(), "cpu_model must be non-empty on host");
+    assert!(cores > 0, "cpu_cores must be > 0 on host");
+    assert!(ram > 0, "ram_mb must be > 0 on host");
+
+    let tmp = TempDir::new("host-hw");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.hosthw"));
+    let snap = guard.handle().snapshot();
+    assert_eq!(snap.cpu_model, model);
+    assert_eq!(snap.cpu_cores, cores);
+    assert_eq!(snap.ram_mb, ram);
+}
+
+#[test]
+fn veh_lock_free_module_range_and_pe_size_of_image() {
+    use super::veh::{address_in_module_range, parse_pe_size_of_image};
+
+    assert!(!address_in_module_range(0x1000, 0, 0x2000));
+    assert!(!address_in_module_range(0x0FFF, 0x1000, 0x5000));
+    assert!(address_in_module_range(0x1000, 0x1000, 0x5000));
+    assert!(address_in_module_range(0x4FFF, 0x1000, 0x5000));
+    assert!(!address_in_module_range(0x5000, 0x1000, 0x5000));
+
+    let mut hdr = vec![0u8; 256];
+    hdr[0] = b'M';
+    hdr[1] = b'Z';
+    let pe_off = 0x80u32;
+    hdr[0x3C..0x40].copy_from_slice(&pe_off.to_le_bytes());
+    hdr[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let size_off = 0x80 + 4 + 20 + 56;
+    hdr[size_off..size_off + 4].copy_from_slice(&0x0012_3000u32.to_le_bytes());
+    assert_eq!(parse_pe_size_of_image(&hdr), Some(0x0012_3000));
+
+    hdr[0x80] = b'X';
+    assert_eq!(parse_pe_size_of_image(&hdr), None);
 }

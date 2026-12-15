@@ -268,6 +268,9 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) render_mode: AtomicU8,
     pub(crate) floating_mode: AtomicBool,
     pub(crate) menu_popup_supported: AtomicBool,
+    /// Cached `editor.can_resize()` answered lock-free when a host synchronously
+    /// re-enters `gui_can_resize` during `gui_set_parent` / `on_timer` / `request_resize`.
+    pub(crate) can_resize: AtomicBool,
     pub(crate) floating_visible: Arc<AtomicBool>,
     /// Last `Params::parameter_presentation_revision` the host saw.
     pub(crate) presentation_revision: AtomicU64,

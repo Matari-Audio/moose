@@ -267,6 +267,225 @@ fn query_os_version() -> String {
     std::env::consts::OS.to_owned()
 }
 
+/// Cached logical CPU core count (computed once per process; `0` under Miri).
+#[must_use]
+pub(crate) fn cpu_cores() -> u32 {
+    #[cfg(miri)]
+    {
+        0
+    }
+    #[cfg(not(miri))]
+    {
+        static CACHED: OnceLock<u32> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map_or(0, |n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+        })
+    }
+}
+
+/// Cached CPU brand/model string (computed once per process; empty under Miri).
+#[must_use]
+pub(crate) fn cpu_model() -> String {
+    #[cfg(miri)]
+    {
+        String::new()
+    }
+    #[cfg(not(miri))]
+    {
+        static CACHED: OnceLock<String> = OnceLock::new();
+        CACHED.get_or_init(query_cpu_model).clone()
+    }
+}
+
+#[cfg(all(not(miri), any(target_arch = "x86", target_arch = "x86_64")))]
+fn query_cpu_model() -> String {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::__cpuid;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::__cpuid;
+
+    let max_ext = __cpuid(0x8000_0000);
+    if max_ext.eax < 0x8000_0004 {
+        return String::new();
+    }
+    let mut bytes = [0u8; 48];
+    for (idx, leaf) in [0x8000_0002u32, 0x8000_0003u32, 0x8000_0004u32]
+        .into_iter()
+        .enumerate()
+    {
+        let res = __cpuid(leaf);
+        let base = idx * 16;
+        bytes[base..base + 4].copy_from_slice(&res.eax.to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&res.ebx.to_le_bytes());
+        bytes[base + 8..base + 12].copy_from_slice(&res.ecx.to_le_bytes());
+        bytes[base + 12..base + 16].copy_from_slice(&res.edx.to_le_bytes());
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+}
+
+#[cfg(all(
+    not(miri),
+    target_os = "linux",
+    not(any(target_arch = "x86", target_arch = "x86_64"))
+))]
+fn query_cpu_model() -> String {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|content| {
+            content.lines().find_map(|line| {
+                let (key, val) = line.split_once(':')?;
+                let key = key.trim();
+                if key.eq_ignore_ascii_case("model name") || key.eq_ignore_ascii_case("model") {
+                    let v = val.trim();
+                    (!v.is_empty()).then(|| v.to_owned())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(all(
+    not(miri),
+    target_os = "macos",
+    not(any(target_arch = "x86", target_arch = "x86_64"))
+))]
+fn query_cpu_model() -> String {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    // SAFETY: `c"machdep.cpu.brand_string"` is NUL-terminated, `buf` is writable for `len`
+    // bytes, and `newp` is null with `newlen = 0` for a read-only sysctl query.
+    let rc = unsafe {
+        sysctlbyname(
+            c"machdep.cpu.brand_string".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 && len > 0 {
+        let valid = len.min(buf.len());
+        let end = buf[..valid].iter().position(|&b| b == 0).unwrap_or(valid);
+        let brand = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
+        if !brand.is_empty() {
+            return brand;
+        }
+    }
+    "Apple Silicon".to_owned()
+}
+
+#[cfg(all(
+    not(miri),
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+fn query_cpu_model() -> String {
+    String::new()
+}
+
+/// Cached total physical RAM in MiB (computed once per process; `0` under Miri).
+#[must_use]
+pub(crate) fn ram_mb() -> u64 {
+    #[cfg(miri)]
+    {
+        0
+    }
+    #[cfg(not(miri))]
+    {
+        static CACHED: OnceLock<u64> = OnceLock::new();
+        *CACHED.get_or_init(query_ram_mb)
+    }
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+fn query_ram_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: `MEMORYSTATUSEX` is a plain C struct; zero-initializing and setting `dwLength`
+    // to `sizeof(MEMORYSTATUSEX)` satisfies the Win32 `GlobalMemoryStatusEx` contract.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "sizeof(MEMORYSTATUSEX) is 64 bytes, well under u32::MAX"
+    )]
+    {
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    }
+    // SAFETY: `status` is valid and `dwLength` is initialized.
+    if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 {
+        status.ullTotalPhys / (1024 * 1024)
+    } else {
+        0
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn query_ram_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|content| {
+            content.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                Some(kb / 1024)
+            })
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+fn query_ram_mb() -> u64 {
+    unsafe extern "C" {
+        fn sysctl(
+            name: *mut i32,
+            namelen: u32,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    const CTL_HW: i32 = 6;
+    const HW_MEMSIZE: i32 = 24;
+    let mut mib = [CTL_HW, HW_MEMSIZE];
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `mib` has 2 elements, `bytes` is a valid writable `u64`, and `newp` is null.
+    let rc = unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&raw mut bytes).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 { bytes / (1024 * 1024) } else { 0 }
+}
+
+#[cfg(all(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+    not(miri)
+))]
+fn query_ram_mb() -> u64 {
+    0
+}
+
 /// Returns `true` if `pid` currently corresponds to a live OS process.
 ///
 /// Conservative on permission errors (`EPERM` -> `true`) so we never falsely promote

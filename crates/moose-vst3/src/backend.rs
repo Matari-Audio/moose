@@ -412,6 +412,10 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
 
     fn gui_on_timer(&self) {}
 
+    fn gui_on_key(&self, _event: moose_core::HostKeyEvent) -> bool {
+        false
+    }
+
     fn gui_wayland_set_sync(&self, _sync: bool) {}
 
     // --- MIDI, Persistence & Main-Thread Hooks ---
