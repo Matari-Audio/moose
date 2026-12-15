@@ -506,7 +506,7 @@ fn post_json_platform(url: &str, body: &[u8]) -> bool {
         ) != 0;
         let ok = if sent && WinHttpReceiveResponse(request, null_mut()) != 0 {
             let mut status: u32 = 0;
-            let mut status_len = core::mem::size_of::<u32>() as u32;
+            let mut status_len = u32::try_from(core::mem::size_of::<u32>()).unwrap_or(4);
             WinHttpQueryHeaders(
                 request,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,

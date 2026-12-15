@@ -296,20 +296,20 @@ mod imp {
         fallback_armed: AtomicBool,
     }
 
-    /// Clones a strong `Arc<Win32PacerCtx>` from `GWLP_USERDATA` on the owning UI thread so
+    /// Clones a strong `Rc<Win32PacerCtx>` from `GWLP_USERDATA` on the owning UI thread so
     /// re-entrant `DestroyWindow` -> `WM_NCDESTROY` during `(ctx.on_tick)()` (e.g. nested modal
     /// `DoDragDrop` or synchronous close) cannot free `Win32PacerCtx` while `on_tick` is live.
-    unsafe fn retain_pacer_ctx(hwnd: *mut c_void) -> Option<Arc<Win32PacerCtx>> {
-        // SAFETY: `GWLP_USERDATA` holds `Arc::into_raw` on this owning UI thread until `WM_NCDESTROY`.
+    unsafe fn retain_pacer_ctx(hwnd: *mut c_void) -> Option<std::rc::Rc<Win32PacerCtx>> {
+        // SAFETY: `GWLP_USERDATA` holds `Rc::into_raw` on this owning UI thread until `WM_NCDESTROY`.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Win32PacerCtx;
         if ptr.is_null() {
             return None;
         }
         // SAFETY: `ptr` owns a live strong count in `GWLP_USERDATA` on this thread; incrementing
-        // before wrapping yields an independent `Arc` guard.
+        // before wrapping yields an independent `Rc` guard.
         unsafe {
-            Arc::increment_strong_count(ptr);
-            Some(Arc::from_raw(ptr))
+            std::rc::Rc::increment_strong_count(ptr);
+            Some(std::rc::Rc::from_raw(ptr))
         }
     }
 
@@ -364,10 +364,10 @@ mod imp {
                 let ptr =
                     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const Win32PacerCtx;
                 if !ptr.is_null() {
-                    // SAFETY: Allocated via `Arc::into_raw` in `Win32EditorPacer::start`; this
+                    // SAFETY: Allocated via `Rc::into_raw` in `Win32EditorPacer::start`; this
                     // drops the window's strong reference while any active `retain_pacer_ctx`
                     // guard on the stack remains valid until `on_tick` returns.
-                    drop(unsafe { Arc::from_raw(ptr) });
+                    drop(unsafe { std::rc::Rc::from_raw(ptr) });
                 }
                 // SAFETY: Standard default teardown.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -495,7 +495,7 @@ mod imp {
             }
 
             let signal = Arc::new(PacerSignal::new());
-            let ctx = Arc::into_raw(Arc::new(Win32PacerCtx {
+            let ctx = std::rc::Rc::into_raw(std::rc::Rc::new(Win32PacerCtx {
                 on_tick: Box::new(on_tick),
                 signal: Arc::clone(&signal),
                 fallback_armed: AtomicBool::new(false),

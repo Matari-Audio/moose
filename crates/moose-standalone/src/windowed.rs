@@ -487,9 +487,18 @@ where
             Arc::clone(&pending_resize),
             None,
         );
-        // No `set_scale_factor`: without a host scale the editor's child
-        // window follows the desktop scale on its own (see
-        // `moose_gui::platform::host_scale_override`).
+        // On Windows, `assume_standalone_in_process()` opts into Per-Monitor DPI awareness so
+        // baseview creates the outer HWND at physical `lw * scale` x `lh * scale` pixels. Inform
+        // the embedded editor of the window's scale before `open()` so its child HWND fills the
+        // full DPI-scaled client area instead of opening at 1.0x in the top-left corner.
+        #[cfg(target_os = "windows")]
+        let initial_scale = if let Some(hwnd) = win32_hwnd(window) {
+            let scale = crate::windowed_windows::window_scale(hwnd);
+            editor.set_scale_factor(scale);
+            scale
+        } else {
+            1.0
+        };
         diag_handle.record_milestone(
             moose_core::diagnostics::Milestone::EditorOpenEnter,
             "standalone",
@@ -515,6 +524,8 @@ where
             editor,
             pending_resize,
             current_size: (lw, lh),
+            #[cfg(target_os = "windows")]
+            current_scale: initial_scale,
             #[cfg(target_os = "macos")]
             editor_reports_size: true,
             #[cfg(target_os = "macos")]
@@ -622,6 +633,9 @@ where
     /// `Resized` event -> `editor.set_size` propagation so the
     /// editor only sees real OS-driven changes.
     current_size: (u32, u32),
+    /// Last DPI scale factor forwarded to the embedded editor on Windows.
+    #[cfg(target_os = "windows")]
+    current_scale: f64,
     /// Whether the editor reports its rendered size through
     /// `Editor::size` after a `set_size` (true for builtin / egui / iced
     /// / slint). Vizia's `set_size` is a no-op returning false; its child
@@ -876,7 +890,18 @@ where
         } else {
             (phys.width, phys.height)
         };
-        if (lw, lh) != self.current_size && lw > 0 && lh > 0 {
+        #[cfg(target_os = "windows")]
+        let scale_changed =
+            if scale.is_finite() && scale > 0.0 && (scale - self.current_scale).abs() > 1e-4 {
+                self.current_scale = scale;
+                self.editor.set_scale_factor(scale);
+                true
+            } else {
+                false
+            };
+        #[cfg(not(target_os = "windows"))]
+        let scale_changed = false;
+        if ((lw, lh) != self.current_size || scale_changed) && lw > 0 && lh > 0 {
             self.current_size = (lw, lh);
             let accepted = self.editor.set_size(lw, lh);
             // macOS reconciles the child frame each frame off this.
