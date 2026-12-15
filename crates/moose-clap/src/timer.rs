@@ -11,10 +11,13 @@
 //!    `SetTimer` fallback) over host `clap_host_timer_support::register_timer`,
 //!    because Windows DAWs typically back `register_timer` with Win32
 //!    `SetTimer` quantized to `31.25 ms` (~32 FPS).
-//! 2. On macOS/Linux, prefer the CLAP host's
-//!    `clap_host_timer_support::register_timer` (`10 ms`), falling back on
-//!    macOS to `CFRunLoopTimer` in `kCFRunLoopCommonModes` when the host omits
-//!    or declines `clap.timer-support`.
+//! 2. On macOS, prefer [`moose_core::macos_pacer::MacOsEditorPacer`] (3-tier
+//!    `CADisplayLink` / `CVDisplayLink` / `10 ms` `CFRunLoopTimer` pacer at
+//!    native 60/120 Hz display refresh rate) over fixed host timers, falling
+//!    back to `clap_host_timer_support::register_timer` only if the OS pacer
+//!    fails to initialize.
+//! 3. On Linux, use the CLAP host's `clap_host_timer_support::register_timer`
+//!    (`10 ms`).
 
 use clap_sys::ext::timer_support::{
     CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support, clap_plugin_timer_support,
@@ -47,7 +50,7 @@ pub(crate) struct EditorTimer {
     #[cfg(target_os = "windows")]
     fallback: Option<windows::Win32EditorTimer>,
     #[cfg(target_os = "macos")]
-    fallback: Option<macos::CfRunLoopEditorTimer>,
+    fallback: Option<macos::MacOsEditorTimer>,
 }
 
 impl EditorTimer {
@@ -73,11 +76,11 @@ impl EditorTimer {
 
     /// Start pumping the embedded editor.
     ///
-    /// On Windows, prefers the monitor-refresh-rate DWM `VBlank` pacer
-    /// ([`moose_core::win32_pacer::Win32EditorPacer`]) and falls back to
+    /// On Windows and macOS, prefers the native monitor-refresh-rate `VSync`
+    /// pacer ([`moose_core::win32_pacer::Win32EditorPacer`] /
+    /// [`moose_core::macos_pacer::MacOsEditorPacer`]) and falls back to
     /// `clap_host_timer_support::register_timer` only if the OS pacer fails to
-    /// initialize. On macOS/Linux, tries `clap_host_timer_support::register_timer`
-    /// first and falls back to `CFRunLoopTimer` on macOS.
+    /// initialize. On Linux, registers `clap_host_timer_support::register_timer`.
     ///
     /// # Safety
     /// `host` must be null or a live `clap_host` on the main thread, and
@@ -104,24 +107,21 @@ impl EditorTimer {
             // SAFETY: `host` is live on the main thread per caller contract.
             unsafe { self.start_host_timer(host) }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            // SAFETY: `host` is live on the main thread per caller contract.
-            if unsafe { self.start_host_timer(host) } {
+            // SAFETY: `plugin` stays alive until `Self::stop` drops the macOS pacer.
+            self.fallback = unsafe { macos::MacOsEditorTimer::new(plugin, tick_editor::<P>) };
+            if self.fallback.is_some() {
                 return true;
             }
-            #[cfg(target_os = "macos")]
-            {
-                // SAFETY: `plugin` stays alive until `Self::stop` invalidates the run-loop timer.
-                self.fallback =
-                    unsafe { macos::CfRunLoopEditorTimer::new(plugin, tick_editor::<P>) };
-                self.fallback.is_some()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = plugin;
-                false
-            }
+            // SAFETY: `host` is live on the main thread per caller contract.
+            unsafe { self.start_host_timer(host) }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = plugin;
+            // SAFETY: `host` is live on the main thread per caller contract.
+            unsafe { self.start_host_timer(host) }
         }
     }
 
@@ -238,78 +238,12 @@ pub(crate) unsafe extern "C" fn on_timer<P: PluginExport>(plugin: *const clap_pl
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::c_void;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use clap_sys::plugin::clap_plugin;
+    use moose_core::macos_pacer::MacOsEditorPacer;
 
-    #[repr(C)]
-    struct CfRunLoopTimerContext {
-        version: isize,
-        info: *mut c_void,
-        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-        release: Option<unsafe extern "C" fn(*const c_void)>,
-        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-    }
+    pub(super) struct MacOsEditorTimer(#[allow(dead_code)] MacOsEditorPacer);
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFRunLoopCommonModes: *const c_void;
-        fn CFAbsoluteTimeGetCurrent() -> f64;
-        fn CFRunLoopGetMain() -> *mut c_void;
-        fn CFRunLoopTimerCreate(
-            allocator: *const c_void,
-            fire_date: f64,
-            interval: f64,
-            flags: usize,
-            order: isize,
-            callout: unsafe extern "C" fn(*mut c_void, *mut c_void),
-            context: *mut CfRunLoopTimerContext,
-        ) -> *mut c_void;
-        fn CFRunLoopAddTimer(rl: *mut c_void, timer: *mut c_void, mode: *const c_void);
-        fn CFRunLoopTimerInvalidate(timer: *mut c_void);
-        fn CFRelease(cf: *const c_void);
-    }
-
-    struct CfTimerCtx {
-        plugin: *const clap_plugin,
-        tick: unsafe extern "C" fn(*const clap_plugin),
-        active: Arc<AtomicBool>,
-    }
-
-    unsafe extern "C" fn cf_timer_callout(_timer: *mut c_void, info: *mut c_void) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: `info` is the `Box<CfTimerCtx>` owned by the timer until `cf_timer_release`.
-        let ctx = unsafe { &*info.cast::<CfTimerCtx>() };
-        if !ctx.active.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `active` is cleared before `plugin` is destroyed on the main thread.
-        unsafe { (ctx.tick)(ctx.plugin) };
-    }
-
-    unsafe extern "C" fn cf_timer_release(info: *const c_void) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: CoreFoundation invokes `release` once when finalizing the timer.
-        drop(unsafe { Box::from_raw(info.cast_mut().cast::<CfTimerCtx>()) });
-    }
-
-    pub(super) struct CfRunLoopEditorTimer {
-        timer: *mut c_void,
-        active: Arc<AtomicBool>,
-    }
-
-    // SAFETY: `CFRunLoopTimerInvalidate` and `CFRelease` are thread-safe per CoreFoundation docs.
-    unsafe impl Send for CfRunLoopEditorTimer {}
-    // SAFETY: No `&self` method mutates the underlying timer handle.
-    unsafe impl Sync for CfRunLoopEditorTimer {}
-
-    impl CfRunLoopEditorTimer {
+    impl MacOsEditorTimer {
         /// # Safety
         /// `plugin` must remain live until this timer is dropped on the main thread.
         pub(super) unsafe fn new(
@@ -319,59 +253,14 @@ mod macos {
             if plugin.is_null() {
                 return None;
             }
-            let active = Arc::new(AtomicBool::new(true));
-            let ctx_ptr = Box::into_raw(Box::new(CfTimerCtx {
-                plugin,
-                tick,
-                active: Arc::clone(&active),
-            }))
-            .cast::<c_void>();
-            let mut cf_ctx = CfRunLoopTimerContext {
-                version: 0,
-                info: ctx_ptr,
-                retain: None,
-                release: Some(cf_timer_release),
-                copy_description: None,
+            let on_tick = move || {
+                // SAFETY: `MacOsEditorPacer` runs `on_tick` strictly on the main thread while
+                // alive; `EditorTimer::stop` drops this timer before `plugin` is destroyed.
+                unsafe { tick(plugin) };
             };
-            let interval = f64::from(super::EDITOR_TIMER_MS) / 1000.0;
-            // SAFETY: `cf_ctx` is initialized for this call; on creation failure `ctx_ptr` is
-            // reclaimed immediately before returning `None`.
-            unsafe {
-                let fire_date = CFAbsoluteTimeGetCurrent() + interval;
-                let timer = CFRunLoopTimerCreate(
-                    std::ptr::null(),
-                    fire_date,
-                    interval,
-                    0,
-                    0,
-                    cf_timer_callout,
-                    &raw mut cf_ctx,
-                );
-                if timer.is_null() {
-                    drop(Box::from_raw(ctx_ptr.cast::<CfTimerCtx>()));
-                    return None;
-                }
-                let main_rl = CFRunLoopGetMain();
-                if main_rl.is_null() {
-                    CFRunLoopTimerInvalidate(timer);
-                    CFRelease(timer);
-                    return None;
-                }
-                CFRunLoopAddTimer(main_rl, timer, kCFRunLoopCommonModes);
-                Some(Self { timer, active })
-            }
-        }
-    }
-
-    impl Drop for CfRunLoopEditorTimer {
-        fn drop(&mut self) {
-            self.active.store(false, Ordering::Release);
-            // SAFETY: `self.timer` is the retained timer from `new`; invalidating prevents future
-            // ticks and `CFRelease` drops our reference (freeing `CfTimerCtx` via `release`).
-            unsafe {
-                CFRunLoopTimerInvalidate(self.timer);
-                CFRelease(self.timer);
-            }
+            // SAFETY: Called on the host main thread; `ns_view` is `None`.
+            let pacer = unsafe { MacOsEditorPacer::start(None, on_tick) }?;
+            Some(Self(pacer))
         }
     }
 }
@@ -540,9 +429,9 @@ mod tests {
                     open: true,
                     ticks: Arc::clone(&ticks),
                 }));
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 assert!(gui.editor_timer.start_host_timer(&raw const host));
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 assert!(
                     gui.editor_timer
                         .start::<TestPlugin>(&raw const host, plugin)

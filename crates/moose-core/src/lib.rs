@@ -17,6 +17,7 @@ pub mod heap_init;
 pub mod host_queue;
 pub mod info;
 pub mod local_params;
+pub mod macos_pacer;
 pub mod main_thread;
 pub mod meters;
 pub mod midi;
