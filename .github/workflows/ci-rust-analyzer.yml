@@ -47,7 +47,7 @@ permissions:
 jobs:
   macro-expansion:
     name: macro expansion under rust-analyzer
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
 

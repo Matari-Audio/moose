@@ -44,7 +44,7 @@ concurrency:
 jobs:
   setup:
     name: resolve last release
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     outputs:
       tag: ${{ steps.latest.outputs.tag }}
       skip: ${{ steps.bump.outputs.skip }}
@@ -128,7 +128,7 @@ jobs:
     # this workflow guards).
     if: needs.setup.outputs.skip != 'true'
     name: ${{ matrix.shape.id }} (scaffold w/ ${{ needs.setup.outputs.tag }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:

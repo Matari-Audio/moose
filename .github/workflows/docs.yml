@@ -32,7 +32,7 @@ permissions:
 jobs:
   build:
     name: cargo doc
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     outputs:
       pages: ${{ steps.pages.outputs.enabled }}
     steps:
@@ -99,7 +99,7 @@ jobs:
     name: deploy to Pages
     needs: build
     if: needs.build.outputs.pages == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

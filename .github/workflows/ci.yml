@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     outputs:
       # JSON lists of runner labels, e.g. ["macos-15"]
       oses: ${{ steps.pick.outputs.oses }}
@@ -198,7 +198,7 @@ jobs:
     name: msrv (1.92.0)
     needs: changes
     if: needs.changes.outputs.oses != '[]'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
@@ -281,7 +281,7 @@ jobs:
   ci-ok:
     needs: [changes, test, msrv, cargo-moose-windows, gui-window, cli-e2e, rt-paranoid]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - run: |
           echo '${{ toJSON(needs.*.result) }}'

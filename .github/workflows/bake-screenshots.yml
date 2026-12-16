@@ -46,7 +46,7 @@ jobs:
   linux:
     if: contains(inputs.platforms, 'linux')
     name: bake (ubuntu-24.04)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -99,7 +99,7 @@ jobs:
   macos:
     if: contains(inputs.platforms, 'macos')
     name: bake (macos-15)
-    runs-on: macos-15
+    runs-on: ${{ vars.RUNNER_OSS_MACOS || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
 
