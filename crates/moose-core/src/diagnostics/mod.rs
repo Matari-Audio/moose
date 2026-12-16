@@ -4,13 +4,15 @@
 //! touching real-time audio threads:
 //!
 //! 1. **Lifecycle breadcrumb trail & unclean-exit freeze sentinel** (`active-<pid>-<inst>.json`):
-//!    updated only on cold lifecycle transitions (`plugin_create`, `editor_open_enter`,
-//!    `window_create_enter`, `window_create_ok`, `gpu_probe_enter`, `gpu_device_ok`,
-//!    `swapchain_attach_enter`, `swapchain_attach_ok`, `first_frame_present_ok`,
-//!    `editor_close_ok`, `plugin_destroy_ok`). Cleared on clean `editor_close_ok` and
-//!    `plugin_destroy_ok`. If the host freezes and is force-killed (`TerminateProcess` /
-//!    `SIGKILL`), the stale sentinel is promoted on the next plugin load into an immutable
-//!    `freeze-or-crash-*.json` pending report.
+//!    updated only on cold lifecycle transitions (`plugin_create`, `audio_process_enter`,
+//!    `audio_process_ok`, `editor_open_enter`, `window_create_enter`, `window_create_ok`,
+//!    `gpu_probe_enter`, `gpu_device_ok`, `swapchain_attach_enter`, `swapchain_attach_ok`,
+//!    `first_frame_present_ok`, `editor_close_ok`, `plugin_destroy_ok`). Cleared once the
+//!    first audio block succeeds (`audio_process_ok`, when no editor open is in flight) and
+//!    on clean `first_frame_present_ok`, `editor_close_ok`, and `plugin_destroy_ok`. If the
+//!    host freezes and is force-killed (`TerminateProcess` / `SIGKILL`), the stale sentinel
+//!    is promoted on the next plugin load into an immutable `freeze-or-crash-*.json` pending
+//!    report.
 //! 2. **Rust panic capture at FFI boundaries**: `catch_unwind` boundaries record the panic
 //!    message, `file:line`, thread name, action, backtrace, and breadcrumbs into an immutable
 //!    `panic-*.json` pending report that survives clean host exit.
@@ -161,6 +163,7 @@ fn current_git_sha(explicit: &str) -> String {
 pub enum Milestone {
     PluginCreate,
     AudioProcessEnter,
+    AudioProcessOk,
     EditorOpenEnter,
     WindowCreateEnter,
     WindowCreateOk,
@@ -181,6 +184,7 @@ impl Milestone {
         match self {
             Self::PluginCreate => "plugin_create",
             Self::AudioProcessEnter => "audio_process_enter",
+            Self::AudioProcessOk => "audio_process_ok",
             Self::EditorOpenEnter => "editor_open_enter",
             Self::WindowCreateEnter => "window_create_enter",
             Self::WindowCreateOk => "window_create_ok",
@@ -470,12 +474,36 @@ const fn format_label(format: HostFormat) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioSentinel {
+    /// `AudioProcessEnter` has not yet armed the sentinel.
+    Idle,
+    /// `AudioProcessEnter` armed the sentinel; awaiting `AudioProcessOk` or editor/destroy disarm.
+    Armed,
+    /// First audio activation has already been handled or disarmed; do not re-arm on reactivation.
+    Done,
+}
+
 struct SessionState {
     report: DiagnosticsReport,
     breadcrumbs: VecDeque<Breadcrumb>,
-    sentinel_armed: bool,
-    audio_enter_seen: bool,
+    audio_sentinel: AudioSentinel,
+    editor_armed: bool,
     destroyed: bool,
+}
+
+impl SessionState {
+    #[inline]
+    const fn sentinel_armed(&self) -> bool {
+        matches!(self.audio_sentinel, AudioSentinel::Armed) || self.editor_armed
+    }
+
+    #[inline]
+    fn disarm_audio(&mut self) {
+        if self.audio_sentinel == AudioSentinel::Armed {
+            self.audio_sentinel = AudioSentinel::Done;
+        }
+    }
 }
 
 enum SentinelOp {
@@ -579,7 +607,7 @@ impl SessionHandle {
     /// (rate-limited once per `(plugin, stage)` per process).
     pub fn record_error(&self, stage: &str, detail: &str) {
         self.0
-            .record_incident(ReportKind::Error, "error", stage, detail, stage);
+            .record_incident(ReportKind::Error, "error", stage, detail, stage, None);
     }
 
     /// Records how one editor visit went. Call once when the editor closes, with how long it
@@ -649,6 +677,26 @@ impl SessionInner {
             .and_then(|t| t.summary())
     }
 
+    /// Cold watchdog check: returns `true` when the attached [`AudioPerfTracker`] has a
+    /// completed first audio block waiting to disarm the startup sentinel. Uses `try_lock`
+    /// so it never blocks while holding the watchdog registry mutex.
+    pub(crate) fn has_pending_audio_ok(&self) -> bool {
+        self.audio_perf
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|t| t.has_pending_first_block_ok()))
+            .unwrap_or(false)
+    }
+
+    /// Cold watchdog helper: atomically consumes the pending first-block-ok signal (`1 -> 2`).
+    pub(crate) fn take_pending_audio_ok(&self) -> bool {
+        self.audio_perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|t| t.take_pending_first_block_ok())
+    }
+
     fn capture_allowed(&self) -> bool {
         self.enabled && report_allowed_for_host(&self.host_process, self.allow_test_harness)
     }
@@ -668,7 +716,7 @@ impl SessionInner {
                 return;
             }
             sha.clone_into(&mut st.report.git_sha);
-            let body = if capture && st.sentinel_armed {
+            let body = if capture && st.sentinel_armed() {
                 Some(json::serialize_report(&st.report))
             } else {
                 None
@@ -702,6 +750,13 @@ impl SessionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Self::refresh_git_sha_if_default(&mut st.report);
+            // Ignore duplicate or out-of-order `AudioProcessEnter` before mutating
+            // breadcrumbs or `last_milestone` so it can never clobber `audio_process_ok`
+            // or an active editor milestone.
+            if milestone == Milestone::AudioProcessEnter && st.audio_sentinel != AudioSentinel::Idle
+            {
+                return;
+            }
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
@@ -710,15 +765,24 @@ impl SessionInner {
                 milestone: milestone.as_str().to_owned(),
                 detail,
             });
-            milestone.as_str().clone_into(&mut st.report.last_milestone);
-            st.report.last_milestone_at_ms = ts_ms;
+            // Keep an active editor-startup milestone intact when audio enters or completes
+            // concurrently during editor open.
+            let preserve_editor_milestone = matches!(
+                milestone,
+                Milestone::AudioProcessEnter | Milestone::AudioProcessOk
+            ) && st.editor_armed;
+            if !preserve_editor_milestone {
+                milestone.as_str().clone_into(&mut st.report.last_milestone);
+                st.report.last_milestone_at_ms = ts_ms;
+            }
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
 
             let op = match milestone {
                 Milestone::FirstFramePresentOk
                 | Milestone::EditorCloseOk
                 | Milestone::PluginDestroyOk => {
-                    st.sentinel_armed = false;
+                    st.disarm_audio();
+                    st.editor_armed = false;
                     if milestone == Milestone::PluginDestroyOk {
                         st.destroyed = true;
                     }
@@ -729,29 +793,42 @@ impl SessionInner {
                     }
                 }
                 Milestone::AudioProcessEnter => {
-                    // Arm at most once per session so later sample-rate reactivations do not
-                    // resurrect the startup sentinel after FirstFramePresentOk / EditorCloseOk.
-                    if st.audio_enter_seen {
-                        return;
-                    }
-                    st.audio_enter_seen = true;
+                    // Arm at most once per session (`Idle` was checked above).
                     if !st.destroyed && capture {
-                        st.sentinel_armed = true;
+                        st.audio_sentinel = AudioSentinel::Armed;
                         SentinelOp::Write(json::serialize_report(&st.report))
+                    } else {
+                        st.audio_sentinel = AudioSentinel::Done;
+                        SentinelOp::None
+                    }
+                }
+                Milestone::AudioProcessOk => {
+                    let was_armed = st.sentinel_armed();
+                    st.audio_sentinel = AudioSentinel::Done;
+                    if st.editor_armed {
+                        // Editor open is still in flight; keep the sentinel armed for it and
+                        // flush the `audio_process_ok` breadcrumb.
+                        if capture {
+                            SentinelOp::Write(json::serialize_report(&st.report))
+                        } else {
+                            SentinelOp::None
+                        }
+                    } else if was_armed && self.enabled {
+                        SentinelOp::Remove
                     } else {
                         SentinelOp::None
                     }
                 }
                 Milestone::EditorOpenEnter => {
                     if !st.destroyed && capture {
-                        st.sentinel_armed = true;
+                        st.editor_armed = true;
                         SentinelOp::Write(json::serialize_report(&st.report))
                     } else {
                         SentinelOp::None
                     }
                 }
                 _ => {
-                    if capture && st.sentinel_armed {
+                    if capture && st.sentinel_armed() {
                         SentinelOp::Write(json::serialize_report(&st.report))
                     } else {
                         SentinelOp::None
@@ -785,7 +862,7 @@ impl SessionInner {
             st.report.gpu_backend = truncate_str(backend, 64);
             st.report.gpu_adapter = truncate_str(adapter, 128);
             st.report.gpu_driver_version = truncate_str(driver_version, 96);
-            let body = if capture && st.sentinel_armed {
+            let body = if capture && st.sentinel_armed() {
                 Some(json::serialize_report(&st.report))
             } else {
                 None
@@ -808,7 +885,7 @@ impl SessionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             mutate(&mut st.report);
-            if capture && st.sentinel_armed {
+            if capture && st.sentinel_armed() {
                 Some(json::serialize_report(&st.report))
             } else {
                 None
@@ -864,7 +941,8 @@ impl SessionInner {
                 .clone_into(&mut st.report.last_milestone);
             st.report.last_milestone_at_ms = ts_ms;
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
-            st.sentinel_armed = false;
+            st.disarm_audio();
+            st.editor_armed = false;
         }
         if self.enabled {
             let _ = fs::remove_file(&self.sentinel_path);
@@ -1017,7 +1095,9 @@ impl SessionInner {
 
     /// Writes one immutable `<prefix>-*.json` report of `kind` and uploads it live, at most
     /// once per `(kind, plugin, dedup)` per process. The stage becomes the report's last
-    /// milestone (`<kind>:<stage>`) so the server groups by it.
+    /// milestone (`<kind>:<stage>`) so the server groups by it. When `sentinel_milestone` is
+    /// `Some`, the breadcrumb and active sentinel record that finer-grained label (e.g.
+    /// `hang:<stage>:<substage>`) while the incident report keeps `<kind>:<stage>`.
     fn record_incident(
         &self,
         kind: ReportKind,
@@ -1025,6 +1105,7 @@ impl SessionInner {
         stage: &str,
         detail: &str,
         dedup: &str,
+        sentinel_milestone: Option<&str>,
     ) {
         if !self.capture_allowed() {
             return;
@@ -1032,48 +1113,76 @@ impl SessionInner {
         let stage_clean = truncate_str(stage, 64);
         let detail_clean = truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS);
         let label = format!("{}:{stage_clean}", kind.as_str());
+        let crumb_label = sentinel_milestone.map_or_else(
+            || label.clone(),
+            |s| format!("{}:{}", kind.as_str(), truncate_str(s, 64)),
+        );
         let now_ms = platform::now_unix_ms();
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
         let audio_perf = self.current_audio_perf_summary();
-        let report = {
+        let (sentinel_body, veh_meta, report) = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Self::refresh_git_sha_if_default(&mut st.report);
+            let elapsed_since_prev = now_ms.saturating_sub(st.report.last_milestone_at_ms);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
             st.breadcrumbs.push_back(Breadcrumb {
                 ts_ms: now_ms,
-                milestone: label.clone(),
+                milestone: crumb_label.clone(),
                 detail: detail_clean,
             });
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            let link_sentinel = sentinel_milestone.is_some();
+            if link_sentinel {
+                crumb_label.clone_into(&mut st.report.last_milestone);
+                st.report.last_milestone_at_ms = now_ms;
+            }
+            // Update an armed sentinel (even when process-wide dedupe suppresses a duplicate
+            // hang report) so a force-kill on this instance carries the hang stage.
+            let sentinel_body = if link_sentinel && st.sentinel_armed() {
+                Some(json::serialize_report(&st.report))
+            } else {
+                None
+            };
+            let veh_meta = link_sentinel.then(|| st.report.clone());
             let key = format!("{}\n{}\n{}", kind.as_str(), st.report.plugin_id, dedup);
             let first = EMITTED_INCIDENTS
                 .get_or_init(|| Mutex::new(HashSet::new()))
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(key);
-            if !first {
-                return;
-            }
-            let mut r = st.report.clone();
-            r.kind = kind;
-            r.report_id = format!("{prefix}-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
-            r.detected_at_ms = now_ms;
-            r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
-            r.last_milestone = label;
-            r.last_milestone_at_ms = now_ms;
-            r.audio_perf = audio_perf;
-            r
+            let report = if first {
+                let mut r = st.report.clone();
+                r.kind = kind;
+                r.report_id = format!("{prefix}-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
+                r.detected_at_ms = now_ms;
+                r.elapsed_since_milestone_ms = elapsed_since_prev;
+                r.last_milestone = label;
+                r.last_milestone_at_ms = now_ms;
+                r.audio_perf = audio_perf;
+                Some(r)
+            } else {
+                None
+            };
+            (sentinel_body, veh_meta, report)
         };
-        let dst = self.dir.join(format!("{}.json", report.report_id));
-        let body = json::serialize_report(&report);
-        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
-            prune_pending_reports(&self.dir);
-            dispatch_live_report(&dst, &report, self.allow_test_harness);
+        if let Some(body) = sentinel_body {
+            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+        }
+        if let Some(meta) = veh_meta {
+            self.publish_veh(&meta);
+        }
+        if let Some(report) = report {
+            let dst = self.dir.join(format!("{}.json", report.report_id));
+            let body = json::serialize_report(&report);
+            if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
+                prune_pending_reports(&self.dir);
+                dispatch_live_report(&dst, &report, self.allow_test_harness);
+            }
         }
     }
 
@@ -1097,7 +1206,8 @@ impl SessionInner {
                 .clone_into(&mut st.report.last_milestone);
             st.report.last_milestone_at_ms = ts_ms;
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
-            st.sentinel_armed = false;
+            st.disarm_audio();
+            st.editor_armed = false;
             st.destroyed = true;
         }
         if self.enabled {
@@ -1278,8 +1388,8 @@ impl SessionGuard {
             state: Mutex::new(SessionState {
                 report: report.clone(),
                 breadcrumbs,
-                sentinel_armed: false,
-                audio_enter_seen: false,
+                audio_sentinel: AudioSentinel::Idle,
+                editor_armed: false,
                 destroyed: false,
             }),
         });
@@ -1521,8 +1631,9 @@ pub(crate) fn record_hang(
     substage: Option<&str>,
     stalled_ms: u64,
 ) {
-    let (detail, dedup) = match substage {
+    let (sentinel_stage, detail, dedup) = match substage {
         Some(sub) if !sub.is_empty() => (
+            format!("{stage}:{sub}"),
             format!(
                 "no progress for {stalled_ms} ms inside {stage} (substage={sub}); {}",
                 platform::display_server()
@@ -1530,6 +1641,7 @@ pub(crate) fn record_hang(
             format!("{stage}:{sub}"),
         ),
         _ => (
+            stage.to_owned(),
             format!(
                 "no progress for {stalled_ms} ms inside {stage}; {}",
                 platform::display_server()
@@ -1537,9 +1649,14 @@ pub(crate) fn record_hang(
             stage.to_owned(),
         ),
     };
-    session
-        .0
-        .record_incident(ReportKind::Hang, "hang", stage, &detail, &dedup);
+    session.0.record_incident(
+        ReportKind::Hang,
+        "hang",
+        stage,
+        &detail,
+        &dedup,
+        Some(&sentinel_stage),
+    );
 }
 
 /// Records a caught Rust panic against the currently active session (no-op if none).

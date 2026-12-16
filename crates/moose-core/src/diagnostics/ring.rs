@@ -478,6 +478,9 @@ pub struct AudioPerfTracker {
     worst_overrun_ratio_bits: AtomicU32,
     history_cpu_pct_bits: [AtomicU32; DSP_HISTORY_LEN],
     history_cursor: AtomicU64,
+    /// `0` = no clean audio block completed yet, `1` = first clean block completed
+    /// (pending cold sentinel disarm), `2` = already consumed by the cold diagnostics layer.
+    first_block_ok: std::sync::atomic::AtomicU8,
 }
 
 impl Default for AudioPerfTracker {
@@ -502,7 +505,50 @@ impl AudioPerfTracker {
             worst_overrun_ratio_bits: AtomicU32::new(0),
             history_cpu_pct_bits: [const { AtomicU32::new(0) }; DSP_HISTORY_LEN],
             history_cursor: AtomicU64::new(0),
+            first_block_ok: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// Returns the total number of timed audio blocks recorded so far. Wait-free.
+    #[inline]
+    #[must_use]
+    pub fn block_count(&self) -> u64 {
+        self.blocks.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` once a clean first audio block has been marked (either pending
+    /// watchdog drain or already consumed). Wait-free single relaxed byte load.
+    #[inline]
+    #[must_use]
+    pub fn is_first_block_ok_marked(&self) -> bool {
+        self.first_block_ok.load(Ordering::Relaxed) != 0
+    }
+
+    /// Audio thread: marks that the first audio block completed cleanly so the cold
+    /// watchdog thread can disarm the `AudioProcessEnter` sentinel. Wait-free; zero
+    /// allocations, zero locks.
+    #[inline]
+    pub fn mark_first_block_ok(&self) {
+        if self.first_block_ok.load(Ordering::Relaxed) == 0 {
+            let _ =
+                self.first_block_ok
+                    .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed);
+        }
+    }
+
+    /// Cold thread: returns `true` if a clean first audio block is waiting to disarm
+    /// the active sentinel.
+    #[inline]
+    pub(crate) fn has_pending_first_block_ok(&self) -> bool {
+        self.first_block_ok.load(Ordering::Acquire) == 1
+    }
+
+    /// Cold thread: atomically consumes the pending first-block-ok signal (`1 -> 2`).
+    #[inline]
+    pub(crate) fn take_pending_first_block_ok(&self) -> bool {
+        self.first_block_ok
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Audio thread: records one block duration (`block_us`) against its deadline budget

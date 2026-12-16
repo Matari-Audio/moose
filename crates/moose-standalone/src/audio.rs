@@ -2445,6 +2445,7 @@ fn audio_callback<P: PluginExport>(
                 param_infos,
                 automation,
             };
+            let _block_timing = panic_latch.begin_audio_block_timing(num_frames, sample_rate);
             process_chunked_with_bus_routing(
                 &mut *plugin,
                 params_arc.as_ref() as &dyn Params,
