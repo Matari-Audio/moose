@@ -296,6 +296,7 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
     // The editor builder is author code; firewall and latch its construction so
     // a panic can't unwind across the C ABI (false = "no editor created").
     run_latched_main_callback::<P, bool>(data, "gui_create", false, || {
+        data.scale.record_ui_thread();
         // SAFETY: `plugin` is live and `api` is null or NUL-terminated per CLAP.
         let Some(api) = (unsafe { resolve_create_api::<P>(plugin, api, is_floating) }) else {
             return false;
@@ -325,15 +326,14 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
         if gui.editor.is_none() {
             gui.editor = (data.editor_builder)(data.params_arc.clone());
         }
-        data.can_resize.store(
-            gui.editor.as_ref().is_some_and(|e| e.can_resize()),
-            Ordering::Release,
-        );
+        data.scale
+            .set_can_resize(gui.editor.as_ref().is_some_and(|e| e.can_resize()));
         gui.mode = mode;
         data.floating_mode.store(is_floating, Ordering::Release);
         // Floating and nested windows take their scale from the window system.
         if is_floating || nested {
             data.scale.clear_host();
+            data.scale.clear_applied_host_scale();
         }
         gui.title = resolved_name(&data.info).into();
         // Each `create` builds a fresh editor, but the host's scale lives
@@ -343,6 +343,12 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
         // reports, so replay it. VST3's `cb_gui_open` does the same.
         if let (Some(scale), Some(editor)) = (data.scale.host(), gui.editor.as_mut()) {
             editor.set_scale_factor(scale);
+            data.scale.set_applied_host_scale(scale);
+        }
+        if let Some(ref editor) = gui.editor {
+            let (lw, lh) = editor.size();
+            let (pw, ph) = data.scale.logical_to_phys(lw, lh);
+            data.scale.store_last_phys_size(pw, ph);
         }
         gui.gui_created = gui.editor.is_some();
         // SAFETY: `clap_plugin_gui.create` is `[main-thread]`.
@@ -413,26 +419,43 @@ pub(crate) unsafe extern "C" fn gui_set_scale<P: PluginExport>(
     // `Editor::set_scale_factor` is author code; firewall and latch it so a
     // panic can't unwind across the C ABI (false = "scale not applied").
     run_latched_main_callback::<P, bool>(data, "gui_set_scale", false, || {
-        let Some(mut gui) = data.gui.try_enter() else {
-            return false;
-        };
-        if gui.mode != GuiMode::Embedded {
+        data.scale.record_ui_thread();
+        if data.floating_mode.load(Ordering::Acquire) {
             return false;
         }
+        let scale = scale.clamp(
+            moose_core::editor::MIN_EDITOR_SCALE,
+            moose_core::editor::MAX_EDITOR_SCALE,
+        );
+        // Store host DPI atomically BEFORE `try_enter()` so scale updates
+        // delivered while `data.gui` is contended are never dropped.
         let changed = data.scale.host() != Some(scale);
         data.scale.set_host(scale);
+        let Some(mut gui) = data.gui.try_enter() else {
+            data.host_queue.signal(HostSignal::EDITOR_WAKE);
+            return true;
+        };
+        if gui.mode != GuiMode::Embedded {
+            data.scale.clear_host();
+            data.scale.clear_applied_host_scale();
+            return false;
+        }
         let Some(editor) = gui.editor.as_mut() else {
             return true;
         };
         editor.set_scale_factor(scale);
+        data.scale.set_applied_host_scale(scale);
         // An open window's physical size follows the scale; tell the host so
         // its frame matches (it need not re-query `get_size` on its own).
         let (lw, lh) = editor.size();
+        let (pw, ph) = data.scale.logical_to_phys(lw, lh);
+        data.scale.store_last_phys_size(pw, ph);
         let open = editor.is_open() && gui.gui_created;
+        let view_scale = data.scale.view_rect_scale();
         drop(gui);
         if changed && open && lw > 0 && lh > 0 {
-            // SAFETY: `data.host` is live for the instance's lifetime.
-            unsafe { request_host_resize(data.host, scale, lw, lh) };
+            // SAFETY: `data` belongs to a live instance for its lifetime.
+            let _ = unsafe { request_host_resize_for_data(data, view_scale, lw, lh) };
         }
         true
     })
@@ -453,65 +476,51 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
     // `Editor::size` is author code; firewall and latch it so a panic can't
     // unwind across the C ABI (false = "size unavailable").
     run_latched_main_callback::<P, bool>(data, "gui_get_size", false, || {
+        data.scale.record_ui_thread();
         // Re-entered while an outer GUI callback holds the cell (mid-resize):
-        // report the size the plugin just requested through `request_resize`,
-        // leaving the host's value when there is none - never re-enter the cell.
+        // report the size the plugin just requested through `request_resize`
+        // (or the last cached physical size), leaving the host's value when
+        // there is none - never re-enter the cell.
         let Some(mut gui) = data.gui.try_enter() else {
-            let packed = data.pending_resize.load(Ordering::Relaxed);
-            if packed == 0 {
+            let Some((pw, ph)) = data.scale.busy_phys_size() else {
                 return false;
-            }
-            #[allow(clippy::cast_possible_truncation)]
+            };
             // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
             unsafe {
-                *width = (packed >> 32) as u32;
-                *height = packed as u32;
+                *width = pw;
+                *height = ph;
             }
             return true;
         };
-        // Apply a resize the plugin requested re-entrantly (stashed by
-        // `gui_set_size` because the cell was busy) before reporting.
-        let packed = data.pending_resize.swap(0, Ordering::Relaxed);
-        if let Some(editor) = gui.editor.as_deref() {
-            data.scale.note_window(editor);
-        }
-        if packed != 0
-            && let Some(editor) = gui.editor.as_mut()
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            let (pw, ph) = ((packed >> 32) as u32, packed as u32);
-            apply_physical_resize(editor.as_mut(), pw, ph, data.scale.effective());
+        // Replay any pending host scale and apply a resize stashed while the
+        // cell was busy before reporting.
+        let pending = data.scale.take_pending_resize();
+        if let Some(editor) = gui.editor.as_mut() {
+            if let Some(scale) = data.scale.host()
+                && data.scale.applied_host_scale() != Some(scale)
+            {
+                editor.set_scale_factor(scale);
+                data.scale.set_applied_host_scale(scale);
+            }
+            data.scale.note_window(editor.as_ref());
+            if let Some((pw, ph)) = pending {
+                apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+            }
         }
         if let Some(ref editor) = gui.editor {
             data.scale.note_window(editor.as_ref());
             let (w, h) = editor.size();
             // Like VST3, the CLAP spec describes gui size as pixels, but
             // macOS AppKit handles Retina backing automatically. On macOS
-            // we report logical points and let the host / OS scale; on
-            // Windows/Linux we multiply by the host-reported scale (default
-            // 1.0 if the host never called `gui.set_scale`).
-            #[cfg(target_os = "macos")]
+            // `view_rect_scale()` is always 1.0 (logical points); on
+            // Windows/Linux it uses `effective()` (default 1.0 if the host
+            // never called `gui.set_scale`).
+            let (pw, ph) = data.scale.logical_to_phys(w, h);
+            data.scale.store_last_phys_size(pw, ph);
             // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
             unsafe {
-                *width = w;
-                *height = h;
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                // Round-to-nearest, not truncate - `(w * scale) as u32`
-                // would round 199.9 → 199, drifting one pixel on
-                // fractional scales. Matches VST3 / AAX / the
-                // `to_physical_px` helper used elsewhere. Logical
-                // pixel sizes are bounded by `u32::MAX / scale`; in
-                // practice no editor exceeds 16384 logical pixels, so
-                // the `f64 → u32` truncation/sign casts are safe.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
-                unsafe {
-                    let host_scale = data.scale.effective();
-                    *width = (f64::from(w) * host_scale).round() as u32;
-                    *height = (f64::from(h) * host_scale).round() as u32;
-                }
+                *width = pw;
+                *height = ph;
             }
             return true;
         }
@@ -533,10 +542,10 @@ pub(crate) unsafe extern "C" fn gui_can_resize<P: PluginExport>(
     run_latched_main_callback::<P, bool>(data, "gui_can_resize", false, || {
         if let Some(gui) = data.gui.try_enter() {
             let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
-            data.can_resize.store(can, Ordering::Release);
+            data.scale.set_can_resize(can);
             can
         } else {
-            data.can_resize.load(Ordering::Acquire)
+            data.scale.can_resize()
         }
     })
 }
@@ -568,6 +577,7 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
     // SAFETY: `data` is the live `ClapPluginData<P>` for `plugin`. `window` is null-checked before
     // `(*window).api` is read, and the host keeps the parent window alive until `gui_destroy`.
     unsafe {
+        data.scale.record_ui_thread();
         if window.is_null() || !gui_is_api_supported::<P>(plugin, (*window).api, false) {
             return false;
         }
@@ -613,8 +623,24 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         if !editor.is_open() {
             return false;
         }
-        data.can_resize
-            .store(editor.can_resize(), Ordering::Release);
+        // Discover the monitor DPI right after `editor.open()`, replay any
+        // host scale (including one stored while `gui` was contended), update
+        // cached capabilities/size, and drain any stashed pending resize.
+        let first_window_dpi = data.scale.note_window_first_dpi(editor.as_ref());
+        if let Some(scale) = data.scale.host() {
+            editor.set_scale_factor(scale);
+            data.scale.set_applied_host_scale(scale);
+        }
+        data.scale.set_can_resize(editor.can_resize());
+        let mut drained_pending_resize = false;
+        if let Some((pw, ph)) = data.scale.take_pending_resize() {
+            apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+            drained_pending_resize = true;
+        }
+        let (lw, lh) = editor.size();
+        let (pw, ph) = data.scale.logical_to_phys(lw, lh);
+        data.scale.store_last_phys_size(pw, ph);
+        let view_scale = data.scale.view_rect_scale();
         gui.visible = true;
         // Embedded macOS/Windows editors run on the host main thread and need a
         // ~60 Hz timer pump (host `clap.timer-support`, or OS fallback).
@@ -639,23 +665,48 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         // baseview's `setFrameSize:` notifications during embed can
         // override the origin we set here.
         #[cfg(target_os = "macos")]
-        anchor_child_to_top(parent_ptr);
+        if !data.scale.can_resize() {
+            anchor_child_to_top(parent_ptr);
+        }
+        drop(gui);
+        // If `note_window` just transitioned `window` from `None` to `Some(dpi)`
+        // (`dpi != 1.0`) while the host sent no content scale, ask the host to
+        // resize its HWND/X11 frame to physical pixels instead of clipping at 1.0x.
+        if !drained_pending_resize
+            && !cfg!(target_os = "macos")
+            && first_window_dpi.is_some()
+            && lw > 0
+            && lh > 0
+        {
+            let _ = request_host_resize_for_data(data, view_scale, lw, lh);
+        }
         true
     }
 }
 
+/// Compute top-anchored Cocoa origin `y` and autoresizing mask for a fixed-size
+/// subview inside a flipped (`origin.y = 0` at top) or unflipped (`origin.y = 0`
+/// at bottom) parent `NSView`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn top_anchor_y_and_mask(parent_h: f64, child_h: f64, is_flipped: bool) -> (f64, u64) {
+    const NSVIEW_MAX_X_MARGIN: u64 = 4;
+    const NSVIEW_MIN_Y_MARGIN: u64 = 8;
+    const NSVIEW_MAX_Y_MARGIN: u64 = 32;
+    if is_flipped {
+        (0.0, NSVIEW_MAX_Y_MARGIN | NSVIEW_MAX_X_MARGIN)
+    } else {
+        (
+            parent_h - child_h,
+            NSVIEW_MIN_Y_MARGIN | NSVIEW_MAX_X_MARGIN,
+        )
+    }
+}
+
 /// Move every direct subview of `parent` so its top edge sits at
-/// the parent's top in unflipped Cocoa coordinates (where
-/// `origin.y = 0` is the bottom edge). Pinning is via the
-/// autoresize mask `NSViewMinYMargin | NSViewMaxXMargin`, which
-/// keeps the gap between child-bottom and parent-bottom flexible
-/// (so a taller parent grows the empty space below the child, not
-/// above it) and the gap between child-right and parent-right
-/// flexible (so a wider parent grows the empty space to the right
-/// of the child). The child stays at its built size; `AppKit` just
-/// repositions it as the parent resizes.
-///
-/// Mirrors the non-resizable top-anchor behaviour via `objc2::msg_send!`.
+/// the parent's top in Cocoa coordinates (`y = 0.0` when `[parent isFlipped]`,
+/// `parent_h - child_h` when unflipped). Pinning keeps the bottom and right
+/// margins flexible so a larger parent grows empty space below and to the right
+/// of the fixed-size child rather than dragging the child along.
 ///
 /// # Safety
 ///
@@ -664,12 +715,6 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
 pub(crate) unsafe fn anchor_child_to_top(parent: *mut c_void) {
     use objc2::runtime::AnyObject;
     use objc2::{Encode, Encoding, msg_send};
-    // `MinYMargin | MaxXMargin`: bottom margin and right margin
-    // elastic, view size + top/left margins fixed. As the parent
-    // resizes, AppKit grows the empty space below/right of the
-    // child rather than dragging the child along.
-    const NSVIEW_MIN_Y_MARGIN: u64 = 8;
-    const NSVIEW_MAX_X_MARGIN: u64 = 4;
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct NsPoint {
@@ -708,11 +753,12 @@ pub(crate) unsafe fn anchor_child_to_top(parent: *mut c_void) {
         return;
     }
     // SAFETY: `parent` is non-null and, per the caller's contract, the host's live `NSView`, used
-    // on the main thread. Every message sent here (`frame`, `subviews`, `count`, `objectAtIndex:`,
-    // `setFrameOrigin:`, `setAutoresizingMask:`) exists on `NSView`/`NSArray` with the declared
-    // return types, and the null results are checked.
+    // on the main thread. Every message sent here (`isFlipped`, `frame`, `subviews`, `count`,
+    // `objectAtIndex:`, `setFrameOrigin:`, `setAutoresizingMask:`) exists on `NSView`/`NSArray`
+    // with the declared return types, and the null results are checked.
     unsafe {
         let parent_obj = parent.cast::<AnyObject>();
+        let is_flipped: bool = msg_send![parent_obj, isFlipped];
         let parent_frame: NsRect = msg_send![parent_obj, frame];
         let subviews: *mut AnyObject = msg_send![parent_obj, subviews];
         if subviews.is_null() {
@@ -725,13 +771,17 @@ pub(crate) unsafe fn anchor_child_to_top(parent: *mut c_void) {
                 continue;
             }
             let child_frame: NsRect = msg_send![child, frame];
+            let (y, mask) = top_anchor_y_and_mask(
+                parent_frame.size.height,
+                child_frame.size.height,
+                is_flipped,
+            );
             let new_origin = NsPoint {
                 x: child_frame.origin.x,
-                y: parent_frame.size.height - child_frame.size.height,
+                y,
             };
             let _: () = msg_send![child, setFrameOrigin: new_origin];
-            let _: () =
-                msg_send![child, setAutoresizingMask: NSVIEW_MIN_Y_MARGIN | NSVIEW_MAX_X_MARGIN];
+            let _: () = msg_send![child, setAutoresizingMask: mask];
         }
     }
 }
@@ -742,6 +792,7 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
         return false;
     };
     run_latched_main_callback::<P, bool>(data, "gui_show", false, || {
+        data.scale.record_ui_thread();
         let Some(mut gui) = data.gui.try_enter() else {
             return false;
         };
@@ -917,28 +968,138 @@ pub(crate) unsafe extern "C" fn gui_suggest_title<P: PluginExport>(
     });
 }
 
-/// Ask the host to resize its window to a logical size via
-/// `clap_host_gui.request_resize`. Returns false when the host
-/// doesn't expose the gui extension. Logical-to-physical scaling
-/// matches `gui_get_size`.
-pub(crate) unsafe fn request_host_resize(
-    host: crate::host_handle::HostHandle<crate::host_handle::Any>,
+/// Drain any pending host scale or stashed physical resize when `data.gui` is
+/// free (suitable for `on_main_thread` / `editor_wake`).
+#[allow(
+    dead_code,
+    reason = "callable from main-thread wake paths and unit tests"
+)]
+pub(crate) fn drain_pending_viewport<P: PluginExport>(data: &crate::data::ClapPluginData<P>) {
+    data.scale.record_ui_thread();
+    if !data.scale.has_pending_host_scale() && data.scale.peek_pending_resize().is_none() {
+        return;
+    }
+    let Some(mut gui) = data.gui.try_enter() else {
+        data.host_queue.signal(HostSignal::EDITOR_WAKE);
+        return;
+    };
+    let Some(editor) = gui.editor.as_mut() else {
+        return;
+    };
+    let mut scale_changed = false;
+    if let Some(scale) = data.scale.host()
+        && data.scale.applied_host_scale() != Some(scale)
+    {
+        editor.set_scale_factor(scale);
+        data.scale.set_applied_host_scale(scale);
+        scale_changed = true;
+    }
+    data.scale.note_window(editor.as_ref());
+    let mut drained_resize = false;
+    if let Some((pw, ph)) = data.scale.take_pending_resize() {
+        apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+        drained_resize = true;
+    }
+    let (lw, lh) = editor.size();
+    let (pw, ph) = data.scale.logical_to_phys(lw, lh);
+    data.scale.store_last_phys_size(pw, ph);
+    let open = editor.is_open() && gui.gui_created && gui.mode == GuiMode::Embedded;
+    let view_scale = data.scale.view_rect_scale();
+    drop(gui);
+    if scale_changed && !drained_resize && open && lw > 0 && lh > 0 {
+        // SAFETY: `data` belongs to a live instance for its lifetime.
+        let _ = unsafe { request_host_resize_for_data(data, view_scale, lw, lh) };
+    }
+}
+
+/// Determine whether the calling thread is the CLAP main thread: consult
+/// `clap_host_thread_check::is_main_thread` (`[thread-safe]`) when exposed by
+/// the host, falling back to `data.scale.is_ui_thread()`.
+///
+/// # Safety
+/// `data` belongs to a live `ClapPluginData<P>` instance.
+pub(crate) unsafe fn is_clap_main_thread<P: PluginExport>(
+    data: &crate::data::ClapPluginData<P>,
+) -> bool {
+    let host_ptr = data.host.as_ptr();
+    if !host_ptr.is_null() && !data.host_thread_check.is_null() {
+        // SAFETY: `host_ptr` and `data.host_thread_check` are live for the instance's lifetime,
+        // and `is_main_thread` is `[thread-safe]` per CLAP `ext/thread-check.h`.
+        if let Some(check) = unsafe { (*data.host_thread_check).is_main_thread } {
+            // SAFETY: `check` is `[thread-safe]` on `host_ptr`.
+            return unsafe { check(host_ptr) };
+        }
+    }
+    data.scale.is_ui_thread()
+}
+
+/// Ask the host to resize its window to logical `(lw, lh)` via
+/// `clap_host_gui.request_resize`, handling hosts that return `true` without
+/// synchronously calling `gui_set_size` (explicitly permitted by CLAP `gui.h`):
+/// - Tracks `(pw, ph)` via `begin_in_flight_request` so a re-entrant
+///   `gui_get_size` while `data.gui` is contended reports `(pw, ph)`.
+/// - When `request_resize` returns `true` and `set_size_seq` did NOT increment
+///   synchronously, applies `(pw, ph)` immediately if on the main thread and
+///   `data.gui.try_enter()` succeeds, else stashes `(pw, ph)` and raises
+///   `HostSignal::EDITOR_WAKE` (never overwriting a synchronous host-clamped
+///   `gui_set_size`).
+///
+/// # Safety
+/// `data` belongs to a live `ClapPluginData<P>` instance.
+pub(crate) unsafe fn request_host_resize_for_data<P: PluginExport>(
+    data: &crate::data::ClapPluginData<P>,
     host_scale: f64,
     lw: u32,
     lh: u32,
 ) -> bool {
-    // SAFETY: The caller passes a `HostHandle` for a live host; `clap_host_gui` comes from that
-    // host's `get_extension` and lives as long as it.
-    unsafe {
-        let Some(host_gui) = host.extension::<clap_host_gui>(CLAP_EXT_GUI) else {
+    if lw == 0 || lh == 0 {
+        return false;
+    }
+    // SAFETY: `data.host` is live; `clap_host_gui.request_resize` is `[thread-safe & !floating]`.
+    let (accepted, pw, ph, seq_before) = unsafe {
+        let Some(host_gui) = data.host.extension::<clap_host_gui>(CLAP_EXT_GUI) else {
             return false;
         };
         let Some(req) = host_gui.request_resize else {
             return false;
         };
-        let (pw, ph) = scale_logical_to_physical(lw, lh, host_scale);
-        req(host.as_ptr(), pw, ph)
+        let scale = if cfg!(target_os = "macos") {
+            1.0
+        } else {
+            host_scale
+        };
+        let (pw, ph) = scale_logical_to_physical(lw, lh, scale);
+        let seq_before = data.scale.set_size_seq();
+        let _in_flight = data.scale.begin_in_flight_request(pw, ph);
+        let ok = req(data.host.as_ptr(), pw, ph);
+        (ok, pw, ph, seq_before)
+    };
+    if accepted && data.scale.set_size_seq() == seq_before {
+        // SAFETY: `data` belongs to the live instance.
+        let on_main = unsafe { is_clap_main_thread(data) };
+        if on_main && let Some(mut gui) = data.gui.try_enter() {
+            if data.scale.set_size_seq() == seq_before {
+                data.scale.clear_pending_resize();
+                if let Some(editor) = gui.editor.as_mut() {
+                    if let Some(scale) = data.scale.host()
+                        && data.scale.applied_host_scale() != Some(scale)
+                    {
+                        editor.set_scale_factor(scale);
+                        data.scale.set_applied_host_scale(scale);
+                    }
+                    data.scale.note_window(editor.as_ref());
+                    apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+                    let adopted = editor.size();
+                    let phys = data.scale.logical_to_phys(adopted.0, adopted.1);
+                    data.scale.store_last_phys_size(phys.0, phys.1);
+                }
+            }
+        } else if data.scale.set_size_seq() == seq_before {
+            data.scale.stash_pending_resize(pw, ph);
+            data.host_queue.signal(HostSignal::EDITOR_WAKE);
+        }
     }
+    accepted
 }
 
 /// Host commits a new size. When the editor opts into resizing,
@@ -957,33 +1118,39 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
     // `Editor::set_size` / `can_resize` / `size` are author code; firewall and
     // latch them (false = "size rejected").
     run_latched_main_callback::<P, bool>(data, "gui_set_size", false, || {
-        // A host answering a plugin `request_resize` (`request_host_resize`)
+        data.scale.record_ui_thread();
+        data.scale.bump_set_size_seq();
+        // A host answering a plugin `request_resize` (`request_host_resize_for_data`)
         // synchronously calls `set_size` back here while an outer GUI callback
         // (open / set_scale / a re-entrant set_size) still holds the cell.
         // `try_enter` avoids the same-thread aliasing re-entry: apply when
-        // free, else stash for `gui_get_size` to apply on the next size query.
+        // free, else stash for `gui_get_size` / wake to apply once free.
         let Some(mut gui) = data.gui.try_enter() else {
-            data.pending_resize.store(
-                (u64::from(width) << 32) | u64::from(height),
-                Ordering::Relaxed,
-            );
+            data.scale.stash_pending_resize(width, height);
+            data.host_queue.signal(HostSignal::EDITOR_WAKE);
             return true;
         };
+        // A direct `gui_set_size` supersedes any stale deferred resize.
+        data.scale.clear_pending_resize();
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
+        if let Some(scale) = data.scale.host()
+            && data.scale.applied_host_scale() != Some(scale)
+        {
+            editor.set_scale_factor(scale);
+            data.scale.set_applied_host_scale(scale);
+        }
         data.scale.note_window(editor.as_ref());
-        let host_scale = data.scale.effective();
+        let view_scale = data.scale.view_rect_scale();
         if editor.can_resize() {
-            // Host passes physical points; moose works in logical.
-            // Divide by the host-applied scale before handing to the
-            // editor so `set_size` receives the same units `size()`
-            // returns. Fit the largest on-ratio box *inside* the request:
-            // a pure function of the request (no `current` dependence), so
-            // it can't oscillate when a host re-asserts a pinned axis every
-            // frame (Reaper caps the editor height at its FX-window content
-            // height and reverts any grow past it).
-            let req = scale_physical_to_logical(width, height, host_scale);
+            // Host passes physical points (logical points on macOS); moose works
+            // in logical. Divide by `view_rect_scale()` before handing to the
+            // editor so `set_size` receives the same units `size()` returns.
+            // Fit the largest on-ratio box *inside* the request: a pure function
+            // of the request (no `current` dependence), so it can't oscillate
+            // when a host re-asserts a pinned axis every frame.
+            let req = scale_physical_to_logical(width, height, view_scale);
             let (lw, lh) = fit_logical_size(req.0, req.1, editor.as_ref());
             let accepted = editor.set_size(lw, lh);
             // The fit is `<=` the request, so this only ever asks the host to
@@ -991,10 +1158,13 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
             // never to grow past a pinned axis. Idempotent, so the host's
             // echoed `set_size` agrees and the exchange settles.
             let adopted = editor.size();
+            let (pw, ph) = data.scale.logical_to_phys(adopted.0, adopted.1);
+            data.scale.store_last_phys_size(pw, ph);
             drop(gui);
             if accepted && adopted != req {
-                // SAFETY: `data.host` is live for the instance's lifetime.
-                unsafe { request_host_resize(data.host, host_scale, adopted.0, adopted.1) };
+                // SAFETY: `data` belongs to a live instance for its lifetime.
+                let _ =
+                    unsafe { request_host_resize_for_data(data, view_scale, adopted.0, adopted.1) };
             }
             accepted
         } else {
@@ -1042,14 +1212,14 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
             return false;
         };
         data.scale.note_window(editor.as_ref());
-        let host_scale = data.scale.effective();
+        let view_scale = data.scale.view_rect_scale();
         if editor.can_resize() {
             // SAFETY: `width` and `height` are non-null readable/writable in/out pointers.
             let (in_w, in_h) = unsafe { (*width, *height) };
-            let req = scale_physical_to_logical(in_w, in_h, host_scale);
+            let req = scale_physical_to_logical(in_w, in_h, view_scale);
             let (lw, lh) = fit_logical_size(req.0, req.1, editor.as_ref());
             // Convert clamped logical back to physical for the host.
-            let (pw, ph) = scale_logical_to_physical(lw, lh, host_scale);
+            let (pw, ph) = scale_logical_to_physical(lw, lh, view_scale);
             // SAFETY: `width` and `height` are non-null writable out-pointers.
             unsafe {
                 *width = pw;
@@ -1079,38 +1249,28 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
 /// to logical points (what `Editor` works in). CLAP host scale is
 /// 1.0 when the host hasn't called `set_scale`.
 pub(crate) fn scale_physical_to_logical(pw: u32, ph: u32, host_scale: f64) -> (u32, u32) {
-    if host_scale <= 0.0 || (host_scale - 1.0).abs() < f64::EPSILON {
-        return (pw, ph);
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lw = (f64::from(pw) / host_scale).round() as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lh = (f64::from(ph) / host_scale).round() as u32;
-    (lw.max(1), lh.max(1))
+    moose_core::editor::phys_to_logical(pw, ph, host_scale)
 }
 
-/// Apply a host-supplied physical `(w, h)` to a resizable editor: convert to
-/// logical points, fit to the editor's on-ratio box, and `set_size`. Shared by
-/// `gui_set_size` (the host's committed size) and the deferred-resize drain in
-/// `gui_get_size`.
+/// Apply an accepted physical `(w, h)` to the editor: convert to logical
+/// points, fit to the editor's on-ratio box when resizable, and `set_size`.
+/// Shared by `gui_set_size`, silent-`true` `request_host_resize_for_data`, and
+/// the deferred-resize drain in `gui_get_size` / `gui_set_parent_inner` /
+/// `drain_pending_viewport` (including discrete-preset `!can_resize()` plugins
+/// whose `request_resize` was accepted silently by the host).
 pub(crate) fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
+    let (lw, lh) = scale_physical_to_logical(w, h, host_scale);
     if editor.can_resize() {
-        let (lw, lh) = scale_physical_to_logical(w, h, host_scale);
         let (cw, ch) = fit_logical_size(lw, lh, editor);
         editor.set_size(cw, ch);
+    } else {
+        editor.set_size(lw, lh);
     }
 }
 
 /// Inverse of `scale_physical_to_logical`.
 pub(crate) fn scale_logical_to_physical(lw: u32, lh: u32, host_scale: f64) -> (u32, u32) {
-    if host_scale <= 0.0 || (host_scale - 1.0).abs() < f64::EPSILON {
-        return (lw, lh);
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pw = (f64::from(lw) * host_scale).round() as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ph = (f64::from(lh) * host_scale).round() as u32;
-    (pw.max(1), ph.max(1))
+    moose_core::editor::logical_to_phys(lw, lh, host_scale)
 }
 
 pub(crate) fn make_gui_extension<P: PluginExport>() -> clap_plugin_gui {
@@ -1824,5 +1984,252 @@ mod x11_probe_tests {
             drop(unix);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod silent_resize_and_anchor_tests {
+    use super::*;
+    use crate::host_value_fixture::TestPlugin;
+    use crate::plugin::{clap_plugin_destroy, clap_plugin_init, clap_plugin_on_main_thread};
+    use crate::{CLAP_VERSION, DescriptorHolder, create_plugin_instance, data_from_plugin};
+    use clap_sys::host::clap_host;
+    use moose_core::PluginRuntime;
+    use moose_core::editor::PluginContext;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    #[derive(Clone, Copy)]
+    enum HostResizeBehavior {
+        SilentTrue,
+        SilentTrueWithReentrantGetSize,
+        SyncClamp(u32, u32),
+        Reject,
+    }
+
+    struct HostState {
+        behavior: Mutex<HostResizeBehavior>,
+        plugin: Mutex<*const clap_plugin>,
+        requested: Mutex<Vec<(u32, u32)>>,
+        reentrant_size: Mutex<Option<(u32, u32)>>,
+        callbacks_requested: AtomicU32,
+    }
+
+    // SAFETY: Raw `*const clap_plugin` inside `HostState` is only accessed during synchronous
+    // host callbacks while the test owns the live instance.
+    unsafe impl Send for HostState {}
+    // SAFETY: Synchronized via `Mutex` and atomics for the test's lifetime.
+    unsafe impl Sync for HostState {}
+
+    unsafe extern "C" fn host_request_callback(host: *const clap_host) {
+        // SAFETY: `host_data` points to `HostState` alive for the test.
+        let state = unsafe { &*(*host).host_data.cast::<HostState>() };
+        state.callbacks_requested.fetch_add(1, Ordering::AcqRel);
+    }
+
+    unsafe extern "C" fn host_request_resize(
+        host: *const clap_host,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        // SAFETY: `host_data` points to `HostState` alive for the test.
+        let state = unsafe { &*(*host).host_data.cast::<HostState>() };
+        state.requested.lock().unwrap().push((width, height));
+        let behavior = *state.behavior.lock().unwrap();
+        let plugin = *state.plugin.lock().unwrap();
+        match behavior {
+            HostResizeBehavior::SilentTrue => true,
+            HostResizeBehavior::SilentTrueWithReentrantGetSize => {
+                let mut gw = 0u32;
+                let mut gh = 0u32;
+                // SAFETY: `plugin` is the live instance under test.
+                if unsafe { gui_get_size::<TestPlugin>(plugin, &raw mut gw, &raw mut gh) } {
+                    *state.reentrant_size.lock().unwrap() = Some((gw, gh));
+                }
+                true
+            }
+            HostResizeBehavior::SyncClamp(cw, ch) => {
+                // SAFETY: `plugin` is the live instance under test.
+                let _ = unsafe { gui_set_size::<TestPlugin>(plugin, cw, ch) };
+                true
+            }
+            HostResizeBehavior::Reject => false,
+        }
+    }
+
+    unsafe extern "C" fn host_get_extension(
+        _: *const clap_host,
+        name: *const c_char,
+    ) -> *const c_void {
+        static GUI_EXT: clap_host_gui = clap_host_gui {
+            resize_hints_changed: None,
+            request_resize: Some(host_request_resize),
+            request_show: None,
+            request_hide: None,
+            closed: None,
+        };
+        // SAFETY: `name` is a NUL-terminated extension ID.
+        if unsafe { CStr::from_ptr(name) } == CLAP_EXT_GUI {
+            (&raw const GUI_EXT).cast()
+        } else {
+            ptr::null()
+        }
+    }
+
+    struct ResizeProbeEditor {
+        size: (u32, u32),
+        resizable: bool,
+        open: Arc<AtomicBool>,
+    }
+
+    impl Editor for ResizeProbeEditor {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn can_resize(&self) -> bool {
+            self.resizable
+        }
+        fn min_size(&self) -> (u32, u32) {
+            (300, 200)
+        }
+        fn max_size(&self) -> (u32, u32) {
+            (1600, 1200)
+        }
+        fn set_size(&mut self, width: u32, height: u32) -> bool {
+            self.size = (width, height);
+            true
+        }
+        fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+            self.open.store(true, Ordering::Release);
+        }
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::Acquire)
+        }
+        fn close(&mut self) {
+            self.open.store(false, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn clap_silent_true_request_resize_applies_or_defers_without_clobbering_sync_set_size() {
+        let state = HostState {
+            behavior: Mutex::new(HostResizeBehavior::SilentTrue),
+            plugin: Mutex::new(ptr::null()),
+            requested: Mutex::new(Vec::new()),
+            reentrant_size: Mutex::new(None),
+            callbacks_requested: AtomicU32::new(0),
+        };
+        // SAFETY: Test owns host, descriptor, and plugin instance until `clap_plugin_destroy`.
+        unsafe {
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const state).cast_mut().cast();
+            host.get_extension = Some(host_get_extension);
+            host.request_callback = Some(host_request_callback);
+
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            *state.plugin.lock().unwrap() = plugin;
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            {
+                let mut gui = data.gui.enter();
+                gui.editor = Some(Box::new(ResizeProbeEditor {
+                    size: (500, 400),
+                    resizable: true,
+                    open: Arc::new(AtomicBool::new(true)),
+                }));
+                gui.gui_created = true;
+                gui.mode = GuiMode::Embedded;
+            }
+            data.scale.set_can_resize(true);
+            let ctx = editor_context::<TestPlugin>(plugin);
+
+            // 1. Main-thread silent-`true` when `gui` is free: applies immediately.
+            assert!(ctx.request_resize(800, 600));
+            let (mut w, mut h) = (0, 0);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (800, 600));
+
+            // 2. Main-thread silent-`true` while `gui` is held (e.g. inside `on_timer`):
+            //    re-entrant `gui_get_size` observes `in_flight_request_phys`, and the
+            //    stashed resize drains on `on_main_thread` via `EDITOR_WAKE`.
+            *state.behavior.lock().unwrap() = HostResizeBehavior::SilentTrueWithReentrantGetSize;
+            state.callbacks_requested.store(0, Ordering::Release);
+            {
+                let _held = data.gui.enter();
+                assert!(ctx.request_resize(960, 720));
+                assert_eq!(*state.reentrant_size.lock().unwrap(), Some((960, 720)));
+                assert_eq!(data.scale.peek_pending_resize(), Some((960, 720)));
+                assert!(state.callbacks_requested.load(Ordering::Acquire) >= 1);
+            }
+            clap_plugin_on_main_thread::<TestPlugin>(plugin);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (960, 720));
+
+            // 3. Off-main-thread silent-`true`: stashes + wakes main thread instead of
+            //    touching `data.gui` off-thread.
+            *state.behavior.lock().unwrap() = HostResizeBehavior::SilentTrue;
+            state.callbacks_requested.store(0, Ordering::Release);
+            let ctx_worker = ctx.clone();
+            assert!(
+                std::thread::spawn(move || ctx_worker.request_resize(1024, 768))
+                    .join()
+                    .expect("worker resize")
+            );
+            assert_eq!(data.scale.peek_pending_resize(), Some((1024, 768)));
+            assert!(state.callbacks_requested.load(Ordering::Acquire) >= 1);
+            clap_plugin_on_main_thread::<TestPlugin>(plugin);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (1024, 768));
+
+            // 4. Synchronous host-clamped `gui_set_size` (both free and contended):
+            //    `set_size_seq` increments before `try_enter`, so silent-`true` fallback
+            //    must NEVER overwrite the host's clamped `(700, 500)`.
+            *state.behavior.lock().unwrap() = HostResizeBehavior::SyncClamp(700, 500);
+            let seq0 = data.scale.set_size_seq();
+            assert!(ctx.request_resize(1200, 900));
+            assert!(data.scale.set_size_seq() > seq0);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (700, 500));
+
+            *state.behavior.lock().unwrap() = HostResizeBehavior::SyncClamp(640, 480);
+            {
+                let _held = data.gui.enter();
+                assert!(ctx.request_resize(1400, 1000));
+                assert_eq!(
+                    data.scale.peek_pending_resize(),
+                    Some((640, 480)),
+                    "host-clamped sync set_size while busy must not be overwritten by requested (1400, 1000)"
+                );
+            }
+            clap_plugin_on_main_thread::<TestPlugin>(plugin);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (640, 480));
+
+            // 5. Rejected `request_resize` leaves size unchanged.
+            *state.behavior.lock().unwrap() = HostResizeBehavior::Reject;
+            assert!(!ctx.request_resize(900, 600));
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (640, 480));
+
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    fn top_anchor_handles_flipped_and_unflipped_cocoa_superviews() {
+        let (y_unflipped, mask_unflipped) = top_anchor_y_and_mask(600.0, 400.0, false);
+        assert!((y_unflipped - 200.0).abs() < f64::EPSILON);
+        assert_eq!(mask_unflipped, 8 | 4);
+
+        let (y_flipped, mask_flipped) = top_anchor_y_and_mask(600.0, 400.0, true);
+        assert!(y_flipped.abs() < f64::EPSILON);
+        assert_eq!(mask_flipped, 32 | 4);
     }
 }

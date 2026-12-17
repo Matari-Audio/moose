@@ -2803,7 +2803,25 @@ impl IPluginBaseTrait for Component {
 
     unsafe fn terminate(&self) -> tresult {
         // Teardown always succeeds, latched or not.
-        com_guard(&self.host.com_latch, "terminate", kResultOk, || kResultOk)
+        com_guard(&self.host.com_latch, "terminate", kResultOk, || {
+            // If the host terminates the component without first calling `IPlugView::removed()`,
+            // close the attached editor so its diagnostics freeze sentinel is disarmed cleanly.
+            let had_attached = {
+                let mut slot = lock(&self.host.view);
+                if slot.attached != 0 {
+                    slot.attached = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if had_attached {
+                self.host.backend().gui_close();
+            } else if let Some(session) = moose_core::diagnostics::current_session() {
+                session.record_editor_close_ok();
+            }
+            kResultOk
+        })
     }
 }
 

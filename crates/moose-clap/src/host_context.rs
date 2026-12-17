@@ -26,7 +26,7 @@ use moose_params::Params;
 
 use crate::data::{GuiChangeQueue, GuiParamChange, StateLoadQueue};
 use crate::data_from_plugin;
-use crate::gui::request_host_resize;
+use crate::gui::request_host_resize_for_data;
 use crate::host_handle::{Any, HostHandle, HostParamsHandle};
 
 /// Instance pointer held by [`ClapHost`]. Only dereferenced inside
@@ -219,6 +219,9 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
         self.queue
             .with_open(|| {
                 // SAFETY: `with_open` keeps the instance alive against `destroy`.
@@ -227,10 +230,10 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
                     return false;
                 }
                 // The scale is read live, so a `set_scale` after the editor opened
-                // counts.
-                // SAFETY: the host outlives the instance; `gui.request_resize` is
-                // [thread-safe & !floating] (gui.h).
-                unsafe { request_host_resize(self.host, data.scale.effective(), w, h) }
+                // counts. On macOS, Cocoa coordinates are always logical points (1.0).
+                // SAFETY: `data` and its host outlive `with_open`; `gui.request_resize` is
+                // `[thread-safe & !floating]` (gui.h).
+                unsafe { request_host_resize_for_data(data, data.scale.view_rect_scale(), w, h) }
             })
             .unwrap_or(false)
     }
@@ -361,8 +364,9 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
 
     fn window_rescaled(&self, scale: f64) {
         // The next `request_resize` converts at the window's new scale
-        // while the host has sent none of its own.
-        if scale.is_finite() && scale > 0.0 {
+        // while the host has sent none of its own. On macOS Cocoa works in
+        // logical points (1.0), so ignore backing-scale notifications.
+        if !cfg!(target_os = "macos") && scale.is_finite() && scale > 0.0 {
             self.queue.with_open(|| {
                 // SAFETY: `with_open` keeps the instance alive against `destroy`.
                 let data = unsafe { data_from_plugin::<P>(self.plugin.as_ptr()) };
@@ -402,10 +406,11 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
 /// The context handed to the instance's editor.
 ///
 /// # Safety
-/// `plugin` is a live instance created for `P`.
+/// `plugin` is a live instance created for `P` on the CLAP main thread.
 pub(crate) unsafe fn editor_context<P: PluginExport>(plugin: *const clap_plugin) -> PluginContext {
     // SAFETY: caller contract.
     let data = unsafe { data_from_plugin::<P>(plugin) };
+    data.scale.record_ui_thread();
     // SAFETY: caller contract.
     let host: Arc<dyn HostContext> = Arc::new(unsafe { ClapHost::<P>::new(plugin) });
     PluginContext::from_host(host, Arc::clone(&data.params_arc) as Arc<dyn Params>)

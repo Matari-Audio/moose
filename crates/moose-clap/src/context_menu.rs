@@ -199,17 +199,6 @@ pub(crate) fn refresh_capability<P: PluginExport>(data: &ClapPluginData<P>, main
         .store(supported, std::sync::atomic::Ordering::Release);
 }
 
-/// Logical editor points to the host's window coordinates, at the scale
-/// `request_resize` uses.
-fn to_host_coords(v: i32, scale: f64) -> i32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a scaled window coordinate is far inside i32"
-    )]
-    let scaled = (f64::from(v) * scale).round() as i32;
-    scaled
-}
-
 /// [main-thread] Show the host's context menu for `target` at the editor's
 /// logical `(x, y)`. Nothing happens when the host has no menu or says it
 /// can't pop one up now.
@@ -235,7 +224,9 @@ pub(crate) fn popup<P: PluginExport>(
             id: 0,
         },
     };
-    let scale = data.scale.effective();
+    let (hx, hy) = data
+        .scale
+        .logical_to_view_point(x, y, cfg!(target_os = "macos"));
     // SAFETY: `can_popup` and `popup` are [main-thread] (context-menu.h),
     // which `HostHandle<MainThread>` proves; `target` lives across the call.
     unsafe {
@@ -245,13 +236,7 @@ pub(crate) fn popup<P: PluginExport>(
             return;
         }
         if let Some(popup) = menu.popup {
-            popup(
-                host.as_ptr(),
-                &raw const target,
-                0,
-                to_host_coords(x, scale),
-                to_host_coords(y, scale),
-            );
+            popup(host.as_ptr(), &raw const target, 0, hx, hy);
         }
     }
 }

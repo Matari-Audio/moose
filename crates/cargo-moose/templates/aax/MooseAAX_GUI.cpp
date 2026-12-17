@@ -45,6 +45,7 @@ void MooseAAX_GUI::CreateViewContainer() {
     if (!ctx || !cbs) return;
 
     void* parentView = GetViewContainerPtr();
+    if (!parentView) return;
     int32_t platform = MOOSE_AAX_VIEW_UNKNOWN;
     switch (GetViewContainerType()) {
         case AAX_eViewContainer_Type_NSView: platform = MOOSE_AAX_VIEW_NSVIEW; break;
@@ -52,7 +53,21 @@ void MooseAAX_GUI::CreateViewContainer() {
         default:                             platform = MOOSE_AAX_VIEW_UNKNOWN; break;
     }
 
-    mViewOpen = (cbs->editor_open(ctx, parentView, platform) != 0);
+    // Mark `mViewOpen` before `editor_open` so synchronous `RequestHostResize`
+    // calls during `cb_editor_open` (e.g. Windows HiDPI `window_scale() != 1.0`
+    // container resize) reach `AAX_IViewContainer::SetViewSize`.
+    // (`AAX_eNotificationEvent_ViewScalingUpdated` / `0x5653636C` awaits adding
+    // `NotificationReceived` to `MooseAAX_GUI.h` and `editor_set_scale` to
+    // `aax_shim_types.h`.)
+    mViewOpen = true;
+    if (cbs->editor_open(ctx, parentView, platform) == 0) {
+        mViewOpen = false;
+        return;
+    }
+    uint32_t w = 0, h = 0;
+    if (cbs->editor_get_size(ctx, &w, &h) && w > 0 && h > 0) {
+        RequestHostResize(w, h);
+    }
 }
 
 void MooseAAX_GUI::DeleteViewContainer() {

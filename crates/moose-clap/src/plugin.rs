@@ -615,6 +615,7 @@ impl<P: PluginExport> HostSink for ClapSink<'_, P> {
     }
 
     fn editor_wake(&mut self) {
+        crate::gui::drain_pending_viewport(self.data);
         self.data.feedback.wake_editor();
     }
 

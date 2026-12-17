@@ -20,7 +20,7 @@ use moose_core::Sample;
 use moose_core::TransportSlot;
 use moose_core::bus_routing::BusRouting;
 use moose_core::delay::ReportedDelay;
-use moose_core::editor::{Editor, EditorBuilder, EditorFeedback, EditorScale};
+use moose_core::editor::{Editor, EditorBuilder, EditorFeedback, EditorViewportCoordinator};
 use moose_core::events::EventList;
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
@@ -268,8 +268,12 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) render_mode: AtomicU8,
     pub(crate) floating_mode: AtomicBool,
     pub(crate) menu_popup_supported: AtomicBool,
-    /// Cached `editor.can_resize()` answered lock-free when a host synchronously
-    /// re-enters `gui_can_resize` during `gui_set_parent` / `on_timer` / `request_resize`.
+    /// Legacy slot retained for struct-literal compatibility in `lib.rs`;
+    /// lock-free `can_resize` caching is coordinated via `scale`.
+    #[allow(
+        dead_code,
+        reason = "retained for struct-literal compatibility in lib.rs; coordinated via data.scale"
+    )]
     pub(crate) can_resize: AtomicBool,
     pub(crate) floating_visible: Arc<AtomicBool>,
     /// Last `Params::parameter_presentation_revision` the host saw.
@@ -278,17 +282,17 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) remote_pages: Mutex<Vec<(String, Vec<u32>)>>,
     /// Shared transport slot: audio thread writes each block, editor reads.
     pub(crate) transport_slot: Arc<TransportSlot>,
-    /// Host versus window scale, in the one moose precedence
-    /// ([`EditorScale`]). Atomic so `gui_get_size`, `set_scale` and the
-    /// `gui_create` resize closure reach it through the shared
+    /// Centralized viewport & DPI scale coordinator
+    /// ([`EditorViewportCoordinator`]). Atomic so `gui_get_size`, `set_scale`,
+    /// `gui_can_resize`, and the resize closure reach it through the shared
     /// `&ClapPluginData` without re-entering the `gui` cell.
-    pub(crate) scale: EditorScale,
-    /// A resize the plugin requested through `PluginContext::request_resize`
-    /// that came back into a GUI callback (`gui_set_size` / `gui_get_size`)
-    /// synchronously - the host answering `request_host_resize` on the same
-    /// thread - while the `gui` cell was already held. Stashed as physical
-    /// `(w << 32) | h` (both non-zero, `0` = none) instead of re-entering the
-    /// cell; `gui_get_size` applies it on the next size query. GUI thread only.
+    pub(crate) scale: EditorViewportCoordinator,
+    /// Legacy slot retained for struct-literal compatibility in `lib.rs`;
+    /// deferred physical resizes are coordinated via `scale`.
+    #[allow(
+        dead_code,
+        reason = "retained for struct-literal compatibility in lib.rs; coordinated via data.scale"
+    )]
     pub(crate) pending_resize: AtomicU64,
     /// The immutable extension vtables this instance hands the host from
     /// `clap_plugin_get_extension`. Stored per-instance rather than in a

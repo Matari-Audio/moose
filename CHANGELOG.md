@@ -4,6 +4,11 @@ Notable changes per release.
 
 ## Unreleased
 
+- **feat: unified `EditorViewportCoordinator` across CLAP, VST3, AUv2, AAX, and Standalone.**
+  Centralizes logical-to-physical coordinate conversion (`host_scale > window_scale > 1.0`, macOS `1.0` logical points, `[0.25, 8.0]` clamp), lock-free atomic `can_resize` / `last_phys_size` / `pending_resize` / `set_size_seq` / RAII `in_flight_request_phys`, eliminating re-entrancy panics in `gui_can_resize`, silent-`true` CLAP host-clamp desyncs, `ClapSink::editor_wake` missed viewport drains, AU/AAX `cb_*_get_size` `pending_resize` swallowing, AAX Win32 physical-pixel `SetViewSize` ordering, and Wayland standalone `pending_resize` stalls.
+- **fix: diagnostics v2 startup-freeze disarm, compile-time Git SHA, and single-incident GPU deduplication.**
+  Disarms the startup freeze sentinel upon `Milestone::FirstFramePresentOk`, VST3 `IComponent::terminate()`, and standalone clean exit while keeping Win32 VEH and panic hooks active post-boot, stamps `MOOSE_BUILD_GIT_SHA` in `moose-core/build.rs`, and unifies `record_gpu_failure` / `record_software_render` behind `EMITTED_GPU_INCIDENTS`.
+
 - **fix: `math64` documents its real `log2` and `linear_to_db` error.**
   `math64::log2_block` is documented as 3 ULP, not 2, and
   `math64::linear_to_db_block` as 4, not 3. A 4M-input random scan peaks there
@@ -1295,7 +1300,7 @@ line with `truce-* = { version = "0.48"[, ...] }`. Concretely:
 -truce-vst3    = { git = "https://github.com/truce-audio/truce", tag = "v0.48.7", optional = true }
 -truce-standalone = { git = "https://github.com/truce-audio/truce", tag = "v0.48.7", features = ["gui"], optional = true }
 +truce         = { version = "0.48" }
-+truce-gui     = { version = "0.48" }
++truce-gui     = { version = "0.49" }
 +truce-clap    = { version = "0.48", optional = true }
 +truce-vst3    = { version = "0.48", optional = true }
 +truce-standalone = { version = "0.48", features = ["gui"], optional = true }

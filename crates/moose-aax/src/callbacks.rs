@@ -300,6 +300,12 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 plugin_id_hash: state::shared_plugin_state_hash(&info),
                 audio: PluginCell::new(audio),
                 gui: PluginCell::new(AaxGui::default()),
+                scale: {
+                    let s = moose_core::editor::EditorViewportCoordinator::default();
+                    s.record_ui_thread();
+                    s
+                },
+                view_platform: AtomicU8::new(0),
                 pending_resize: AtomicU64::new(0),
                 transport_slot: TransportSlot::new(),
                 pending_state,
@@ -1292,7 +1298,19 @@ fn ensure_editor<P: PluginExport>(inst: &AaxInstance<P>, gui: &mut AaxGui) -> bo
         return true;
     }
     gui.editor = (inst.editor_builder)(Arc::clone(&inst.params_arc));
-    gui.editor.is_some()
+    if let Some(editor) = gui.editor.as_mut() {
+        inst.scale.set_can_resize(editor.can_resize());
+        if let Some(scale) = inst.scale.host() {
+            editor.set_scale_factor(scale);
+            inst.scale.set_applied_host_scale(scale);
+        }
+        let (lw, lh) = editor.size();
+        let (pw, ph) = inst.logical_to_view(lw, lh);
+        inst.scale.store_last_phys_size(pw, ph);
+        true
+    } else {
+        false
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_has<P: PluginExport>(ctx: *mut c_void) -> i32 {
@@ -1323,12 +1341,28 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_get_size", 0, || {
         let Some(mut gui) = inst.gui.try_enter() else {
-            let packed = inst.pending_resize.load(Ordering::Relaxed);
-            if packed == 0 {
+            // Re-entered while `gui` is held: prefer any host-stashed physical
+            // resize or in-flight `SetViewSize` physical target, then a
+            // plugin-queued logical `pending_resize`, then the last cached
+            // physical size.
+            let busy_size = inst
+                .scale
+                .peek_pending_resize()
+                .or_else(|| inst.scale.in_flight_request_phys())
+                .or_else(|| {
+                    let packed = inst.pending_resize.load(Ordering::Acquire);
+                    if packed == 0 {
+                        None
+                    } else {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let (lw, lh) = ((packed >> 32) as u32, packed as u32);
+                        Some(inst.logical_to_view(lw, lh))
+                    }
+                })
+                .or_else(|| inst.scale.last_phys_size());
+            let Some((pw, ph)) = busy_size else {
                 return 0;
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let (pw, ph) = ((packed >> 32) as u32, packed as u32);
+            };
             // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
             unsafe {
                 width.write(pw);
@@ -1339,25 +1373,68 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
         if !ensure_editor(inst, &mut gui) {
             return 0;
         }
-        let packed = inst.pending_resize.swap(0, Ordering::Relaxed);
-        if packed != 0
-            && let Some(editor) = gui.editor.as_mut()
-            && editor.can_resize()
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            let (rw, rh) = ((packed >> 32) as u32, packed as u32);
-            let (cw, ch) = fit_logical_size(rw, rh, editor.as_ref());
-            let _ = editor.set_size(cw, ch);
+        if let Some(editor) = gui.editor.as_mut() {
+            if let Some(scale) = inst.scale.host()
+                && inst.scale.applied_host_scale() != Some(scale)
+            {
+                editor.set_scale_factor(scale);
+                inst.scale.set_applied_host_scale(scale);
+            }
+            if !inst.is_macos_view() {
+                inst.scale.note_window(editor.as_ref());
+            }
+            inst.scale.set_can_resize(editor.can_resize());
+            // Drain any host-initiated physical resize stashed during a
+            // re-entrant `cb_editor_set_size`.
+            if let Some((pw, ph)) = inst.scale.take_pending_resize()
+                && editor.can_resize()
+            {
+                let (lw, lh) = inst.view_to_logical(pw, ph);
+                let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
+                let _ = editor.set_size(cw, ch);
+            }
         }
         let Some(editor) = gui.editor.as_ref() else {
             return 0;
         };
-        let (w, h) = editor.size();
+        // Peek (never swap/consume!) plugin-initiated `pending_resize` so a
+        // `GetViewSize` query before `TimerWakeup` never drops the pending
+        // `AAX_IViewContainer::SetViewSize` call in `apply_pending_resize`.
+        let packed = inst.pending_resize.load(Ordering::Acquire);
+        if packed != 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let (rw, rh) = ((packed >> 32) as u32, packed as u32);
+            let (lw, lh) = if editor.can_resize() {
+                fit_logical_size(rw, rh, editor.as_ref())
+            } else {
+                (rw, rh)
+            };
+            let (pw, ph) = inst.logical_to_view(lw, lh);
+            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+            unsafe {
+                width.write(pw);
+                height.write(ph);
+            }
+            return 1;
+        }
+        // If a synchronous `GetViewSize` runs inside `SetViewSize` while `gui`
+        // was released for the host call, report the in-flight physical target.
+        if let Some((ipw, iph)) = inst.scale.in_flight_request_phys() {
+            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+            unsafe {
+                width.write(ipw);
+                height.write(iph);
+            }
+            return 1;
+        }
+        let (lw, lh) = editor.size();
+        let (pw, ph) = inst.logical_to_view(lw, lh);
+        inst.scale.store_last_phys_size(pw, ph);
         // SAFETY: `width` and `height` are non-null (checked on entry) and are the shim's out
         // slots.
         unsafe {
-            width.write(w);
-            height.write(h);
+            width.write(pw);
+            height.write(ph);
         }
         1
     })
@@ -1371,20 +1448,22 @@ pub(crate) unsafe extern "C" fn cb_editor_can_resize<P: PluginExport>(ctx: *mut 
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_can_resize", 0, || {
         let Some(mut gui) = inst.gui.try_enter() else {
-            return 0;
+            return i32::from(inst.scale.can_resize());
         };
         if !ensure_editor(inst, &mut gui) {
             return 0;
         }
-        i32::from(gui.editor.as_ref().is_some_and(|e| e.can_resize()))
+        let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+        inst.scale.set_can_resize(can);
+        i32::from(can)
     })
 }
 
-/// Host-initiated AAX editor resize. Clamps and fits `(width, height)` against
-/// the editor's min/max/aspect constraints when resizable, or accepts only the
-/// fixed natural size when non-resizable. Re-entrant calls (from a synchronous
-/// host response to `request_resize`) stash the target size in `pending_resize`
-/// instead of re-entering the `gui` cell.
+/// Host-initiated AAX editor resize (in host view-rect units: Win32 physical
+/// pixels, macOS logical points). Clamps and fits against the editor's
+/// min/max/aspect constraints when resizable, or accepts only the fixed size
+/// when non-resizable. Re-entrant calls stash in `inst.scale` instead of
+/// re-entering the `gui` cell.
 pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
     ctx: *mut c_void,
     width: u32,
@@ -1396,22 +1475,82 @@ pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
     // SAFETY: `ctx` is non-null and is the shim's live instance.
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_set_size", 0, || {
+        inst.scale.bump_set_size_seq();
         let Some(mut gui) = inst.gui.try_enter() else {
-            let packed = (u64::from(width) << 32) | u64::from(height);
-            inst.pending_resize.store(packed, Ordering::Relaxed);
+            inst.scale.stash_pending_resize(width, height);
             return 1;
         };
+        inst.scale.clear_pending_resize();
         if !ensure_editor(inst, &mut gui) {
             return 0;
         }
         let Some(editor) = gui.editor.as_mut() else {
             return 0;
         };
-        if !editor.can_resize() {
-            return i32::from(editor.size() == (width, height));
+        if let Some(scale) = inst.scale.host()
+            && inst.scale.applied_host_scale() != Some(scale)
+        {
+            editor.set_scale_factor(scale);
+            inst.scale.set_applied_host_scale(scale);
         }
-        let (cw, ch) = fit_logical_size(width, height, editor.as_ref());
-        i32::from(editor.set_size(cw, ch))
+        if !inst.is_macos_view() {
+            inst.scale.note_window(editor.as_ref());
+        }
+        if !editor.can_resize() {
+            let (ew, eh) = editor.size();
+            return i32::from(inst.logical_to_view(ew, eh) == (width, height));
+        }
+        inst.pending_resize.store(0, Ordering::Release);
+        let (lw, lh) = inst.view_to_logical(width, height);
+        let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
+        let accepted = editor.set_size(cw, ch);
+        let (aw, ah) = editor.size();
+        let (apw, aph) = inst.logical_to_view(aw, ah);
+        inst.scale.store_last_phys_size(apw, aph);
+        i32::from(accepted)
+    })
+}
+
+/// Host content scale notification (e.g. `AAX_eNotificationEvent_ViewScalingUpdated`).
+/// Refused on macOS `NSView` where `AppKit` manages Retina backing in logical points.
+pub(crate) unsafe extern "C" fn cb_editor_set_scale<P: PluginExport>(
+    ctx: *mut c_void,
+    scale: f64,
+) -> i32 {
+    if ctx.is_null() || !scale.is_finite() || scale <= 0.0 {
+        return 0;
+    }
+    // SAFETY: `ctx` is non-null and is the shim's live instance.
+    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+    run_latched_callback::<P, i32>(inst, "editor_set_scale", 0, || {
+        if inst.is_macos_view() {
+            return 0;
+        }
+        let scale = scale.clamp(
+            moose_core::editor::MIN_EDITOR_SCALE,
+            moose_core::editor::MAX_EDITOR_SCALE,
+        );
+        let changed = inst.scale.host() != Some(scale);
+        inst.scale.set_host(scale);
+        let Some(mut gui) = inst.gui.try_enter() else {
+            return 1;
+        };
+        let gui_open = gui.open;
+        let Some(editor) = gui.editor.as_mut() else {
+            return 1;
+        };
+        editor.set_scale_factor(scale);
+        inst.scale.set_applied_host_scale(scale);
+        let (lw, lh) = editor.size();
+        let (pw, ph) = inst.logical_to_view(lw, lh);
+        inst.scale.store_last_phys_size(pw, ph);
+        let open = gui_open && editor.is_open();
+        drop(gui);
+        if changed && open && pw > 0 && ph > 0 {
+            // SAFETY: UI thread on live instance; `gui` is released above.
+            let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
+        }
+        1
     })
 }
 
@@ -1428,18 +1567,34 @@ pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_open", 0, || {
         inst.record_ui_thread();
+        let handle = match platform {
+            MOOSE_AAX_VIEW_NSVIEW => RawWindowHandle::AppKit(parent_view),
+            MOOSE_AAX_VIEW_HWND => RawWindowHandle::Win32(parent_view),
+            _ => return 0,
+        };
+        inst.set_view_platform(platform);
+        if platform == MOOSE_AAX_VIEW_NSVIEW {
+            inst.scale.clear_host();
+            inst.scale.clear_applied_host_scale();
+            inst.scale.set_window(0.0);
+        }
         let Some(mut gui) = inst.gui.try_enter() else {
             return 0;
         };
         if !ensure_editor(inst, &mut gui) {
             return 0;
         }
-        let handle = match platform {
-            MOOSE_AAX_VIEW_NSVIEW => RawWindowHandle::AppKit(parent_view),
-            MOOSE_AAX_VIEW_HWND => RawWindowHandle::Win32(parent_view),
-            _ => return 0,
-        };
-        if let Some(editor) = gui.editor.as_mut() {
+        let AaxGui {
+            editor: editor_slot,
+            open: gui_open,
+        } = &mut *gui;
+        if let Some(editor) = editor_slot.as_mut() {
+            if !inst.is_macos_view()
+                && let Some(scale) = inst.scale.host()
+            {
+                editor.set_scale_factor(scale);
+                inst.scale.set_applied_host_scale(scale);
+            }
             // SAFETY: `ctx` is the live instance; the editor context only dereferences it later
             // inside `with_open`.
             let context = unsafe { editor_context::<P>(ctx) };
@@ -1450,8 +1605,40 @@ pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
                 editor.open(handle, context);
             });
             let opened = editor.is_open();
-            gui.open = opened;
-            i32::from(opened)
+            *gui_open = opened;
+            if !opened {
+                return 0;
+            }
+            inst.scale.set_can_resize(editor.can_resize());
+            if !inst.is_macos_view() {
+                if let Some(scale) = inst.scale.host()
+                    && inst.scale.applied_host_scale() != Some(scale)
+                {
+                    editor.set_scale_factor(scale);
+                    inst.scale.set_applied_host_scale(scale);
+                }
+                inst.scale.note_window(editor.as_ref());
+            }
+            if let Some((pw, ph)) = inst.scale.take_pending_resize()
+                && editor.can_resize()
+            {
+                let (lw, lh) = inst.view_to_logical(pw, ph);
+                let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
+                let _ = editor.set_size(cw, ch);
+            }
+            let (lw, lh) = editor.size();
+            let (pw, ph) = inst.logical_to_view(lw, lh);
+            inst.scale.store_last_phys_size(pw, ph);
+            let win_dpi_needs_resize = platform == MOOSE_AAX_VIEW_HWND
+                && (inst.view_rect_scale() - 1.0).abs() > f64::EPSILON;
+            drop(gui);
+            if inst.pending_resize.load(Ordering::Acquire) != 0 {
+                crate::host_sink::apply_pending_resize(inst);
+            } else if win_dpi_needs_resize && pw > 0 && ph > 0 {
+                // SAFETY: UI thread on live instance; `gui` is dropped above.
+                let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
+            }
+            1
         } else {
             0
         }
@@ -1472,6 +1659,7 @@ pub(crate) unsafe extern "C" fn cb_editor_close<P: PluginExport>(ctx: *mut c_voi
             return;
         };
         gui.open = false;
+        inst.scale.set_window(0.0);
         if let Some(mut editor) = gui.editor.take() {
             let diag = inst.diagnostics.handle();
             moose_core::diagnostics::with_active_session(&diag, || {
