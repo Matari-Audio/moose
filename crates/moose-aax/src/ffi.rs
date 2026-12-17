@@ -254,6 +254,7 @@ pub struct MooseAaxCallbacks {
     pub editor_idle: unsafe extern "C" fn(*mut c_void),
     pub editor_can_resize: unsafe extern "C" fn(*mut c_void) -> i32,
     pub editor_set_size: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
+    pub editor_set_scale: unsafe extern "C" fn(*mut c_void, f64) -> i32,
 }
 
 // SAFETY: Function pointers and integer fields only; immutable static vtable.

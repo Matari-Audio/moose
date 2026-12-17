@@ -247,6 +247,7 @@ pub fn callbacks<P: PluginExport>() -> &'static MooseAaxCallbacks {
         editor_idle: callbacks::cb_editor_idle::<P>,
         editor_can_resize: callbacks::cb_editor_can_resize::<P>,
         editor_set_size: callbacks::cb_editor_set_size::<P>,
+        editor_set_scale: callbacks::cb_editor_set_scale::<P>,
     }
 }
 
@@ -1344,6 +1345,184 @@ mod tests {
             assert_eq!((cbs.editor_set_size)(ctx, 800, 400), 0);
             assert_eq!((cbs.editor_set_size)(ctx, 440, 220), 1);
 
+            (cbs.destroy)(ctx);
+        }
+    }
+
+    struct DpiEditor {
+        size: (u32, u32),
+        win_scale: Option<f64>,
+        open: bool,
+        set_size_calls: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+    impl moose_core::editor::Editor for DpiEditor {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn can_resize(&self) -> bool {
+            true
+        }
+        fn min_size(&self) -> (u32, u32) {
+            (200, 100)
+        }
+        fn max_size(&self) -> (u32, u32) {
+            (1600, 1200)
+        }
+        fn window_scale(&self) -> Option<f64> {
+            self.open.then_some(self.win_scale).flatten()
+        }
+        fn set_size(&mut self, w: u32, h: u32) -> bool {
+            self.set_size_calls.lock().unwrap().push((w, h));
+            self.size = (w, h);
+            true
+        }
+        fn open(
+            &mut self,
+            _parent: moose_core::editor::RawWindowHandle,
+            _context: moose_core::editor::PluginContext,
+        ) {
+            self.open = true;
+        }
+        fn close(&mut self) {
+            self.open = false;
+        }
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    struct ResizeSinkState {
+        accept: std::sync::atomic::AtomicBool,
+        requests: Mutex<Vec<(u32, u32)>>,
+        in_flight_observed: Mutex<Option<(u32, u32)>>,
+        ctx: Mutex<*mut c_void>,
+    }
+    unsafe extern "C" fn on_dpi_request_resize(ud: *mut c_void, w: u32, h: u32) -> i32 {
+        // SAFETY: `ud` points to `ResizeSinkState` outliving the instance.
+        let state = unsafe { &*ud.cast::<ResizeSinkState>() };
+        state.requests.lock().unwrap().push((w, h));
+        let ctx = *state.ctx.lock().unwrap();
+        if !ctx.is_null() {
+            let cbs = callbacks::<TestPlugin>();
+            let (mut gw, mut gh) = (0u32, 0u32);
+            // SAFETY: `ctx` is live during synchronous `SetViewSize`.
+            if unsafe { (cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh) } == 1 {
+                *state.in_flight_observed.lock().unwrap() = Some((gw, gh));
+            }
+        }
+        i32::from(state.accept.load(Ordering::Acquire))
+    }
+
+    #[test]
+    fn aax_hidpi_set_view_size_before_commit_revert_on_failure_and_pending_resize_peek() {
+        use crate::ffi::{MOOSE_AAX_VIEW_HWND, MOOSE_AAX_VIEW_NSVIEW};
+        use crate::host_sink::editor_context;
+        use std::sync::atomic::AtomicBool;
+
+        let sink_state = Box::new(ResizeSinkState {
+            accept: AtomicBool::new(true),
+            requests: Mutex::new(Vec::new()),
+            in_flight_observed: Mutex::new(None),
+            ctx: Mutex::new(std::ptr::null_mut()),
+        });
+        let sink = MooseAaxHostSink {
+            size: u32::try_from(std::mem::size_of::<MooseAaxHostSink>()).unwrap(),
+            user_data: std::ptr::from_ref(sink_state.as_ref()).cast_mut().cast(),
+            request_resize: Some(on_dpi_request_resize),
+            ..MooseAaxHostSink::default()
+        };
+        let cbs = callbacks::<TestPlugin>();
+        let set_size_calls = Arc::new(Mutex::new(Vec::new()));
+        // SAFETY: `sink` and `sink_state` outlive `ctx`, destroyed once at end.
+        unsafe {
+            let ctx = (cbs.create_with_sink)(&raw const sink);
+            assert!(!ctx.is_null());
+            *sink_state.ctx.lock().unwrap() = ctx;
+            let inst = &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>();
+
+            // 1. Win32 HWND open discovers 1.5x DPI and resizes container to (600, 450).
+            inst.gui.enter().editor = Some(Box::new(DpiEditor {
+                size: (400, 300),
+                win_scale: Some(1.5),
+                open: false,
+                set_size_calls: Arc::clone(&set_size_calls),
+            }));
+            assert_eq!(
+                (cbs.editor_open)(ctx, 0x1234 as *mut c_void, MOOSE_AAX_VIEW_HWND),
+                1
+            );
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(600, 450)]
+            );
+
+            // 2. Rejected `SetViewSize` neither commits `editor.set_size` nor changes size.
+            let plugin_ctx = editor_context::<TestPlugin>(ctx);
+            set_size_calls.lock().unwrap().clear();
+            sink_state.accept.store(false, Ordering::Release);
+            assert!(!plugin_ctx.request_resize(600, 400));
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(900, 600)]
+            );
+            assert!(set_size_calls.lock().unwrap().is_empty());
+            let (mut gw, mut gh) = (0u32, 0u32);
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh), 1);
+            assert_eq!((gw, gh), (600, 450));
+
+            // 3. Accepted `SetViewSize` sends physical (900, 600), then commits logical (600, 400).
+            sink_state.accept.store(true, Ordering::Release);
+            assert!(plugin_ctx.request_resize(600, 400));
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(900, 600)]
+            );
+            assert_eq!(
+                *sink_state.in_flight_observed.lock().unwrap(),
+                Some((900, 600))
+            );
+            assert_eq!(
+                std::mem::take(&mut *set_size_calls.lock().unwrap()),
+                vec![(600, 400)]
+            );
+
+            // 4. Off-thread `pending_resize` is peeked by `editor_get_size` and applied on drain.
+            let worker_ctx = plugin_ctx.clone();
+            assert!(
+                std::thread::spawn(move || worker_ctx.request_resize(800, 500))
+                    .join()
+                    .unwrap()
+            );
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh), 1);
+            assert_eq!((gw, gh), (1200, 750));
+            assert!(sink_state.requests.lock().unwrap().is_empty());
+            (cbs.drain_host_queue)(ctx);
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(1200, 750)]
+            );
+
+            // 5. macOS NSView always uses 1.0x logical points.
+            (cbs.editor_close)(ctx);
+            inst.gui.enter().editor = Some(Box::new(DpiEditor {
+                size: (500, 350),
+                win_scale: Some(2.0),
+                open: false,
+                set_size_calls: Arc::clone(&set_size_calls),
+            }));
+            assert_eq!(
+                (cbs.editor_open)(ctx, 0x5678 as *mut c_void, MOOSE_AAX_VIEW_NSVIEW),
+                1
+            );
+            assert!(sink_state.requests.lock().unwrap().is_empty());
+            assert_eq!((cbs.editor_set_scale)(ctx, 2.0), 0);
+            assert!(plugin_ctx.request_resize(700, 450));
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(700, 450)]
+            );
+
+            *sink_state.ctx.lock().unwrap() = std::ptr::null_mut();
             (cbs.destroy)(ctx);
         }
     }

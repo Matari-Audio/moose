@@ -9,7 +9,7 @@ use moose_core::buffer::RawBufferScratch;
 use moose_core::bus::BusLayout;
 use moose_core::c_abi_driver::GestureQueue;
 use moose_core::delay::ReportedDelay;
-use moose_core::editor::{Editor, EditorBuilder};
+use moose_core::editor::{Editor, EditorBuilder, EditorViewportCoordinator};
 use moose_core::events::{EventList, LosslessEventCursor};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
@@ -36,7 +36,7 @@ pub(crate) fn current_thread_token() -> u64 {
     TOKEN.with(|&t| t)
 }
 
-use crate::ffi::MOOSE_AAX_EVENT_END;
+use crate::ffi::{MOOSE_AAX_EVENT_END, MOOSE_AAX_VIEW_HWND, MOOSE_AAX_VIEW_NSVIEW};
 use crate::host_sink::AaxHostSink;
 
 /// Opaque `AaxInstance<P>` handle carried across host callbacks and editor bridges.
@@ -155,7 +155,13 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     pub(crate) audio: PluginCell<AaxAudio<P>>,
     /// Main/UI-thread editor cell.
     pub(crate) gui: PluginCell<AaxGui>,
-    /// Packed `(width << 32) | height` deferred editor resize.
+    /// Centralized lock-free DPI scale & host view-rect viewport coordinator.
+    pub(crate) scale: EditorViewportCoordinator,
+    /// Last opened AAX view container platform (`0` = host OS default,
+    /// `1` = `NSView` logical points, `2` = `HWND` physical pixels).
+    pub(crate) view_platform: AtomicU8,
+    /// Packed `(width << 32) | height` deferred plugin-initiated logical resize
+    /// awaiting `AAX_IViewContainer::SetViewSize` on the UI thread.
     pub(crate) pending_resize: AtomicU64,
     /// Shared transport snapshot written by audio thread, read by editor.
     pub(crate) transport_slot: Arc<TransportSlot>,
@@ -174,10 +180,44 @@ impl<P: PluginExport> AaxInstance<P> {
     pub(crate) fn record_ui_thread(&self) {
         self.ui_thread
             .store(current_thread_token(), Ordering::Release);
+        self.scale.record_ui_thread();
     }
 
     pub(crate) fn is_ui_thread(&self) -> bool {
         self.ui_thread.load(Ordering::Acquire) == current_thread_token()
+    }
+
+    pub(crate) fn set_view_platform(&self, platform: i32) {
+        let code = match platform {
+            MOOSE_AAX_VIEW_NSVIEW => 1,
+            MOOSE_AAX_VIEW_HWND => 2,
+            _ => 0,
+        };
+        self.view_platform.store(code, Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn is_macos_view(&self) -> bool {
+        match self.view_platform.load(Ordering::Acquire) {
+            1 => true,
+            2 => false,
+            _ => cfg!(target_os = "macos"),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn view_rect_scale(&self) -> f64 {
+        self.scale.view_rect_scale_on(self.is_macos_view())
+    }
+
+    #[must_use]
+    pub(crate) fn logical_to_view(&self, lw: u32, lh: u32) -> (u32, u32) {
+        self.scale.logical_to_phys_on(lw, lh, self.is_macos_view())
+    }
+
+    #[must_use]
+    pub(crate) fn view_to_logical(&self, pw: u32, ph: u32) -> (u32, u32) {
+        self.scale.phys_to_logical_on(pw, ph, self.is_macos_view())
     }
 
     /// Rebuild the live exposed catalog snapshot from `params_arc` and return

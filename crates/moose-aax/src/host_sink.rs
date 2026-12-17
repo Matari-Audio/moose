@@ -13,7 +13,7 @@ use std::sync::{Arc, PoisonError};
 use moose_core::Float;
 use moose_core::TransportSlot;
 use moose_core::c_abi_driver::EditorGesture;
-use moose_core::editor::{EditorBridge, HostContext, PluginContext};
+use moose_core::editor::{EditorBridge, HostContext, PluginContext, fit_logical_size};
 use moose_core::events::TransportInfo;
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
@@ -267,14 +267,11 @@ impl<P: PluginExport> EditorBridge for AaxHost<P> {
                         .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
                     return true;
                 }
-                if let Some(mut gui) = inst.gui.try_enter() {
-                    let resized = gui.editor.as_mut().is_some_and(|e| e.set_size(w, h));
-                    if resized && let Some((aw, ah)) = gui.editor.as_ref().map(|e| e.size()) {
-                        // SAFETY: UI thread (checked above) inside `with_open`, so `user_data` has
-                        // not been released.
-                        return unsafe { inst.host_sink.request_resize(aw, ah) };
+                if let Some(accepted) = try_apply_plugin_resize(inst, w, h) {
+                    if accepted {
+                        inst.pending_resize.store(0, Ordering::Release);
                     }
-                    resized
+                    accepted
                 } else {
                     inst.pending_resize
                         .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
@@ -331,6 +328,18 @@ impl<P: PluginExport> HostContext for AaxHost<P> {
     fn notify(&self, notice: HostNotice) {
         self.queue.signal(notice);
     }
+
+    fn window_rescaled(&self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 {
+            let _ = self.queue.with_open(|| {
+                // SAFETY: Inside `with_open`, so the instance has not been freed.
+                let inst = unsafe { &*self.ctx.as_ptr().cast::<AaxInstance<P>>() };
+                if !inst.is_macos_view() {
+                    inst.scale.set_window(scale);
+                }
+            });
+        }
+    }
 }
 
 /// Build the [`PluginContext`] handed to the instance's editor.
@@ -379,7 +388,107 @@ pub(crate) fn drain_editor_gestures<P: PluginExport>(inst: &AaxInstance<P>) {
     }
 }
 
-fn apply_pending_resize<P: PluginExport>(inst: &AaxInstance<P>) {
+/// Request `AAX_IViewContainer::SetViewSize` (using Win32 physical pixels via
+/// `view_rect_scale()`, macOS logical points `1.0`) BEFORE committing
+/// `editor.set_size`, reverting on failure. Returns `None` if `inst.gui` is
+/// currently contended on the UI thread.
+fn try_apply_plugin_resize<P: PluginExport>(inst: &AaxInstance<P>, w: u32, h: u32) -> Option<bool> {
+    let mut gui = inst.gui.try_enter()?;
+    let Some(editor) = gui.editor.as_mut() else {
+        return Some(false);
+    };
+    if !inst.is_macos_view() {
+        if let Some(scale) = inst.scale.host()
+            && inst.scale.applied_host_scale() != Some(scale)
+        {
+            editor.set_scale_factor(scale);
+            inst.scale.set_applied_host_scale(scale);
+        }
+        inst.scale.note_window(editor.as_ref());
+    }
+    let prev_logical = editor.size();
+    let prev_phys = inst.logical_to_view(prev_logical.0, prev_logical.1);
+    let req_logical = if editor.can_resize() {
+        fit_logical_size(w, h, editor.as_ref())
+    } else {
+        (w, h)
+    };
+    let req_view = inst.logical_to_view(req_logical.0, req_logical.1);
+    let seq_before = inst.scale.set_size_seq();
+    drop(gui);
+
+    // Ask the AAX view container to resize FIRST before committing `editor.set_size`.
+    let host_ok = {
+        let _in_flight = inst.scale.begin_in_flight_request(req_view.0, req_view.1);
+        // SAFETY: UI thread inside `with_open`, so `user_data` has not been released.
+        unsafe { inst.host_sink.request_resize(req_view.0, req_view.1) }
+    };
+    if !host_ok {
+        if let Some(mut gui) = inst.gui.try_enter()
+            && let Some(editor) = gui.editor.as_mut()
+            && editor.size() != prev_logical
+        {
+            let _ = editor.set_size(prev_logical.0, prev_logical.1);
+        }
+        inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
+        return Some(false);
+    }
+    // If the host already synchronously committed a size via `cb_editor_set_size`,
+    // never overwrite its clamped size.
+    if inst.scale.set_size_seq() != seq_before {
+        return Some(true);
+    }
+
+    let Some(mut gui) = inst.gui.try_enter() else {
+        inst.pending_resize.store(
+            (u64::from(req_logical.0) << 32) | u64::from(req_logical.1),
+            Ordering::Release,
+        );
+        return Some(true);
+    };
+    let Some(editor) = gui.editor.as_mut() else {
+        return Some(false);
+    };
+    if !editor.set_size(req_logical.0, req_logical.1) {
+        let _ = editor.set_size(prev_logical.0, prev_logical.1);
+        inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
+        drop(gui);
+        // SAFETY: UI thread inside `with_open`; revert host container to previous size.
+        let _ = unsafe { inst.host_sink.request_resize(prev_phys.0, prev_phys.1) };
+        return Some(false);
+    }
+    let settled_logical = editor.size();
+    let settled_view = inst.logical_to_view(settled_logical.0, settled_logical.1);
+    if settled_view != req_view {
+        drop(gui);
+        let second_ok = {
+            let _in_flight = inst
+                .scale
+                .begin_in_flight_request(settled_view.0, settled_view.1);
+            // SAFETY: UI thread inside `with_open`.
+            unsafe {
+                inst.host_sink
+                    .request_resize(settled_view.0, settled_view.1)
+            }
+        };
+        if !second_ok {
+            if let Some(mut gui) = inst.gui.try_enter()
+                && let Some(editor) = gui.editor.as_mut()
+            {
+                let _ = editor.set_size(prev_logical.0, prev_logical.1);
+            }
+            inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
+            // SAFETY: UI thread inside `with_open`; revert host container to previous size.
+            let _ = unsafe { inst.host_sink.request_resize(prev_phys.0, prev_phys.1) };
+            return Some(false);
+        }
+    }
+    inst.scale
+        .store_last_phys_size(settled_view.0, settled_view.1);
+    Some(true)
+}
+
+pub(crate) fn apply_pending_resize<P: PluginExport>(inst: &AaxInstance<P>) {
     let packed = inst.pending_resize.swap(0, Ordering::AcqRel);
     if packed == 0 || inst.host_queue.is_closed() {
         return;
@@ -389,14 +498,7 @@ fn apply_pending_resize<P: PluginExport>(inst: &AaxInstance<P>) {
     if w == 0 || h == 0 {
         return;
     }
-    if let Some(mut gui) = inst.gui.try_enter() {
-        let resized = gui.editor.as_mut().is_some_and(|e| e.set_size(w, h));
-        if resized && let Some((aw, ah)) = gui.editor.as_ref().map(|e| e.size()) {
-            // SAFETY: UI-thread drain with the queue open (checked above), so `user_data` has not
-            // been released.
-            let _ = unsafe { inst.host_sink.request_resize(aw, ah) };
-        }
-    } else {
+    if try_apply_plugin_resize(inst, w, h).is_none() {
         let _ =
             inst.pending_resize
                 .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Relaxed);
@@ -530,10 +632,39 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
         }
         drain_editor_gestures(inst);
         apply_pending_resize(inst);
-        if let Some(mut gui) = inst.gui.try_enter()
-            && let Some(editor) = gui.editor.as_mut()
-        {
-            editor.idle();
+        let mut scale_resize = None;
+        if let Some(mut gui) = inst.gui.try_enter() {
+            let gui_open = gui.open;
+            if let Some(editor) = gui.editor.as_mut() {
+                if !inst.is_macos_view()
+                    && let Some(scale) = inst.scale.host()
+                    && inst.scale.applied_host_scale() != Some(scale)
+                {
+                    editor.set_scale_factor(scale);
+                    inst.scale.set_applied_host_scale(scale);
+                    let (lw, lh) = editor.size();
+                    let (pw, ph) = inst.logical_to_view(lw, lh);
+                    inst.scale.store_last_phys_size(pw, ph);
+                    if gui_open && editor.is_open() && pw > 0 && ph > 0 {
+                        scale_resize = Some((pw, ph));
+                    }
+                }
+                if let Some((pw, ph)) = inst.scale.take_pending_resize()
+                    && editor.can_resize()
+                {
+                    let (lw, lh) = inst.view_to_logical(pw, ph);
+                    let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
+                    let _ = editor.set_size(cw, ch);
+                    scale_resize = None;
+                }
+                if gui_open {
+                    editor.idle();
+                }
+            }
+        }
+        if let Some((pw, ph)) = scale_resize {
+            // SAFETY: UI-thread drain inside `with_open` after releasing `gui`.
+            let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
         }
     });
 }

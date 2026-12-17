@@ -70,20 +70,15 @@ type ReportHandler = Arc<dyn Fn(PendingCrashReport) + Send + Sync + 'static>;
 static REPORT_HANDLER: Mutex<Option<ReportHandler>> = Mutex::new(None);
 static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new());
 static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-static EMITTED_GPU_FAILURES: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
-static EMITTED_SOFTWARE_RENDERS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn in_flight_reports() -> &'static Mutex<HashSet<PathBuf>> {
     IN_FLIGHT_REPORTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn emitted_gpu_failures() -> &'static Mutex<HashSet<(String, String)>> {
-    EMITTED_GPU_FAILURES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn emitted_software_renders() -> &'static Mutex<HashSet<(String, String)>> {
-    EMITTED_SOFTWARE_RENDERS.get_or_init(|| Mutex::new(HashSet::new()))
+fn emitted_gpu_incidents() -> &'static Mutex<HashSet<String>> {
+    EMITTED_GPU_INCIDENTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn auto_dispatched_plugins() -> &'static Mutex<HashSet<String>> {
@@ -94,11 +89,30 @@ thread_local! {
     static THREAD_ACTIVE_SESSION: RefCell<Option<SessionHandle>> = const { RefCell::new(None) };
 }
 
+fn compiled_git_sha() -> &'static str {
+    if let Some(sha) = option_env!("MOOSE_PLUGIN_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sha;
+    }
+    option_env!("MOOSE_BUILD_GIT_SHA")
+        .map(str::trim)
+        .unwrap_or("")
+}
+
 /// Registers the plugin build's git SHA once per process so all reports include it.
+///
+/// Safe to call either before or after [`SessionGuard::begin`]: if a session is already
+/// active without an explicit `SessionInfo::git_sha` override, its metadata is backfilled.
 pub fn set_build_git_sha(sha: &str) {
     let trimmed = sha.trim();
-    if !trimmed.is_empty() {
-        let _ = BUILD_GIT_SHA.set(trimmed.to_owned());
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = BUILD_GIT_SHA.set(trimmed.to_owned());
+    if let Some(session) = current_session() {
+        session.0.backfill_git_sha(trimmed);
     }
 }
 
@@ -114,6 +128,10 @@ fn current_git_sha(explicit: &str) -> String {
         && !env_sha.trim().is_empty()
     {
         return env_sha.trim().to_owned();
+    }
+    let compiled = compiled_git_sha();
+    if !compiled.is_empty() {
+        return compiled.to_owned();
     }
     String::new()
 }
@@ -421,6 +439,13 @@ struct SessionState {
     report: DiagnosticsReport,
     breadcrumbs: VecDeque<Breadcrumb>,
     sentinel_armed: bool,
+    destroyed: bool,
+}
+
+enum SentinelOp {
+    None,
+    Write(String),
+    Remove,
 }
 
 struct SessionInner {
@@ -517,14 +542,53 @@ impl SessionHandle {
 }
 
 impl SessionInner {
-    fn record_milestone(&self, milestone: Milestone, detail: &str) {
-        let ts_ms = platform::now_unix_ms();
-        let detail = truncate_str(detail, MAX_DETAIL_CHARS);
+    fn backfill_git_sha(&self, sha: &str) {
+        let compiled = compiled_git_sha();
         let (serialized, veh_meta) = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.report.git_sha == sha {
+                return;
+            }
+            if !st.report.git_sha.is_empty() && st.report.git_sha != compiled {
+                return;
+            }
+            sha.clone_into(&mut st.report.git_sha);
+            let body = if self.enabled && st.sentinel_armed {
+                Some(json::serialize_report(&st.report))
+            } else {
+                None
+            };
+            (body, st.report.clone())
+        };
+        if let Some(body) = serialized {
+            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+        }
+        if self.enabled {
+            self.publish_veh(&veh_meta);
+        }
+    }
+
+    fn refresh_git_sha_if_default(report: &mut DiagnosticsReport) {
+        if let Some(sha) = BUILD_GIT_SHA.get() {
+            let compiled = compiled_git_sha();
+            if report.git_sha.is_empty() || report.git_sha == compiled {
+                sha.clone_into(&mut report.git_sha);
+            }
+        }
+    }
+
+    fn record_milestone(&self, milestone: Milestone, detail: &str) {
+        let ts_ms = platform::now_unix_ms();
+        let detail = truncate_str(detail, MAX_DETAIL_CHARS);
+        let (sentinel_op, veh_meta) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::refresh_git_sha_if_default(&mut st.report);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
@@ -536,17 +600,50 @@ impl SessionInner {
             milestone.as_str().clone_into(&mut st.report.last_milestone);
             st.report.last_milestone_at_ms = ts_ms;
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
-            st.sentinel_armed = true;
-            let body = if self.enabled {
-                Some(json::serialize_report(&st.report))
-            } else {
-                None
+
+            let op = match milestone {
+                Milestone::FirstFramePresentOk
+                | Milestone::EditorCloseOk
+                | Milestone::PluginDestroyOk => {
+                    st.sentinel_armed = false;
+                    if milestone == Milestone::PluginDestroyOk {
+                        st.destroyed = true;
+                    }
+                    if self.enabled {
+                        SentinelOp::Remove
+                    } else {
+                        SentinelOp::None
+                    }
+                }
+                Milestone::EditorOpenEnter => {
+                    if !st.destroyed && self.enabled {
+                        st.sentinel_armed = true;
+                        SentinelOp::Write(json::serialize_report(&st.report))
+                    } else {
+                        SentinelOp::None
+                    }
+                }
+                _ => {
+                    if self.enabled && st.sentinel_armed {
+                        SentinelOp::Write(json::serialize_report(&st.report))
+                    } else {
+                        SentinelOp::None
+                    }
+                }
             };
-            (body, st.report.clone())
+            (op, st.report.clone())
         };
 
-        if let Some(body) = serialized {
-            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+        match sentinel_op {
+            SentinelOp::Write(body) => {
+                let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+            }
+            SentinelOp::Remove => {
+                let _ = fs::remove_file(&self.sentinel_path);
+            }
+            SentinelOp::None => {}
+        }
+        if self.enabled {
             self.publish_veh(&veh_meta);
         }
     }
@@ -656,10 +753,11 @@ impl SessionInner {
             .unwrap_or("unnamed")
             .to_owned();
         let report = {
-            let st = self
+            let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::refresh_git_sha_if_default(&mut st.report);
             let mut r = st.report.clone();
             r.kind = ReportKind::Panic;
             r.report_id = format!("panic-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
@@ -696,14 +794,7 @@ impl SessionInner {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let dedupe_key = (st.report.plugin_id.clone(), stage_clean.clone());
-            let first = emitted_gpu_failures()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(dedupe_key);
-            if !first {
-                return;
-            }
+            Self::refresh_git_sha_if_default(&mut st.report);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
@@ -712,6 +803,17 @@ impl SessionInner {
                 milestone: format!("gpu_failure:{stage_clean}"),
                 detail: detail_clean,
             });
+            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            // Deduplicate the entire cascading GPU-fallback chain (`gpu.submit_failed` ->
+            // `gpu.surface_detached` -> `software_render`) to at most 1 incident per plugin
+            // per process while retaining every breadcrumb in memory.
+            let first = emitted_gpu_incidents()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(st.report.plugin_id.clone());
+            if !first {
+                return;
+            }
             let mut r = st.report.clone();
             r.kind = ReportKind::GpuFailure;
             r.report_id = format!("gpu-failure-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
@@ -744,14 +846,7 @@ impl SessionInner {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let dedupe_key = (st.report.plugin_id.clone(), reason_clean.clone());
-            let first = emitted_software_renders()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(dedupe_key);
-            if !first {
-                return;
-            }
+            Self::refresh_git_sha_if_default(&mut st.report);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
@@ -760,6 +855,16 @@ impl SessionInner {
                 milestone: format!("software_render:{reason_clean}"),
                 detail: detail_clean,
             });
+            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            // Shares the per-plugin process dedupe gate with `record_gpu_failure` so a GPU
+            // failure followed by software fallback emits 1 incident, not 2+.
+            let first = emitted_gpu_incidents()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(st.report.plugin_id.clone());
+            if !first {
+                return;
+            }
             let mut r = st.report.clone();
             r.kind = ReportKind::SoftwareRender;
             r.report_id = format!("software-render-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
@@ -800,6 +905,7 @@ impl SessionInner {
             st.report.last_milestone_at_ms = ts_ms;
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.sentinel_armed = false;
+            st.destroyed = true;
         }
         if self.enabled {
             let _ = fs::remove_file(&self.sentinel_path);
@@ -807,10 +913,11 @@ impl SessionInner {
     }
 
     fn snapshot(&self) -> DiagnosticsReport {
-        let st = self
+        let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::refresh_git_sha_if_default(&mut st.report);
         st.report.clone()
     }
 
@@ -941,6 +1048,7 @@ impl SessionGuard {
                 report: report.clone(),
                 breadcrumbs,
                 sentinel_armed: enabled,
+                destroyed: false,
             }),
         });
 

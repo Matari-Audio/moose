@@ -1815,24 +1815,75 @@ fn derive_width(h: u32, min_w: u32, max_w: u32, num64: u64, denom64: u64) -> (u3
     (clamped, clamped != on_ratio)
 }
 
-/// The one scale precedence between a host's physical pixels and an
-/// editor's logical size, shared by every format wrapper and matching the
-/// editor window layer: the host's content scale when the host sent one
-/// (CLAP `gui.set_scale`, VST3 `setContentScaleFactor`), else the open
-/// window's own scale ([`Editor::window_scale`]), else `1.0`. The two are
-/// never multiplied.
-///
-/// Atomics so wrapper callbacks reach it through a shared reference
-/// without re-entering the GUI cell; host UI thread only in practice.
+/// Minimum supported editor DPI scale factor.
+pub const MIN_EDITOR_SCALE: f64 = 0.25;
+/// Maximum supported editor DPI scale factor.
+pub const MAX_EDITOR_SCALE: f64 = 8.0;
+
+/// Convert logical editor points to physical host pixels using `scale`,
+/// clamping valid positive finite scales into `0.25..=8.0`.
+/// Non-finite or non-positive scales fall back to `1.0`.
+#[must_use]
+pub fn logical_to_phys(lw: u32, lh: u32, scale: f64) -> (u32, u32) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return (lw, lh);
+    }
+    let scale = scale.clamp(MIN_EDITOR_SCALE, MAX_EDITOR_SCALE);
+    if (scale - 1.0).abs() < f64::EPSILON {
+        return (lw, lh);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pw = if lw == 0 {
+        0
+    } else {
+        ((f64::from(lw) * scale).round() as u32).max(1)
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ph = if lh == 0 {
+        0
+    } else {
+        ((f64::from(lh) * scale).round() as u32).max(1)
+    };
+    (pw, ph)
+}
+
+/// Convert physical host pixels to logical editor points using `scale`,
+/// clamping valid positive finite scales into `0.25..=8.0`.
+/// Non-finite or non-positive scales fall back to `1.0`.
+#[must_use]
+pub fn phys_to_logical(pw: u32, ph: u32, scale: f64) -> (u32, u32) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return (pw, ph);
+    }
+    let scale = scale.clamp(MIN_EDITOR_SCALE, MAX_EDITOR_SCALE);
+    if (scale - 1.0).abs() < f64::EPSILON {
+        return (pw, ph);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let lw = if pw == 0 {
+        0
+    } else {
+        ((f64::from(pw) / scale).round() as u32).max(1)
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let lh = if ph == 0 {
+        0
+    } else {
+        ((f64::from(ph) / scale).round() as u32).max(1)
+    };
+    (lw, lh)
+}
+
+/// Atomic host-vs-window scale precedence (`host` > `window` > `1.0`).
 #[derive(Debug, Default)]
-pub struct EditorScale {
+pub struct ScaleOrder {
     /// f64 bits, `0` = the host sent none.
     host: AtomicU64,
     /// f64 bits, `0` = no open window or unknown.
     window: AtomicU64,
 }
 
-impl EditorScale {
+impl ScaleOrder {
     /// The scale to convert host pixels and editor points with.
     #[must_use]
     pub fn effective(&self) -> f64 {
@@ -1842,31 +1893,31 @@ impl EditorScale {
     /// The host's content scale, if it sent one.
     #[must_use]
     pub fn host(&self) -> Option<f64> {
-        from_bits(self.host.load(Ordering::Relaxed))
+        from_bits(self.host.load(Ordering::Acquire))
     }
 
     /// The open window's own scale, if known.
     #[must_use]
     pub fn window(&self) -> Option<f64> {
-        from_bits(self.window.load(Ordering::Relaxed))
+        from_bits(self.window.load(Ordering::Acquire))
     }
 
-    /// Record the host's content scale. Non-finite or non-positive values
-    /// clear it.
+    /// Record the host's content scale (clamped to `0.25..=8.0`).
+    /// Non-finite or non-positive values clear it.
     pub fn set_host(&self, scale: f64) {
-        self.host.store(to_bits(scale), Ordering::Relaxed);
+        self.host.store(to_bits(scale), Ordering::Release);
     }
 
     /// Forget the host's scale (a floating or nested window takes its
     /// scale from the window system).
     pub fn clear_host(&self) {
-        self.host.store(0, Ordering::Relaxed);
+        self.host.store(0, Ordering::Release);
     }
 
-    /// Record the window's own scale. Non-finite or non-positive values
-    /// clear it.
+    /// Record the window's own scale (clamped to `0.25..=8.0`).
+    /// Non-finite or non-positive values clear it.
     pub fn set_window(&self, scale: f64) {
-        self.window.store(to_bits(scale), Ordering::Relaxed);
+        self.window.store(to_bits(scale), Ordering::Release);
     }
 
     /// Refresh the window scale from `editor`.
@@ -1875,9 +1926,356 @@ impl EditorScale {
     }
 }
 
+/// Centralized lock-free viewport & DPI scale coordinator shared across format
+/// wrappers (CLAP, VST3, AU, AAX).
+///
+/// Owns:
+/// - host vs. window scale precedence (`order`: `host` > `window` > `1.0`),
+/// - `last_applied_host_scale` so host DPI reported while the GUI cell is
+///   contended is replayed once free,
+/// - `view_rect_scale_on(is_macos)` (`1.0` on macOS, `effective()` elsewhere),
+/// - atomic `can_resize` cache (lock-free re-entry fallback),
+/// - atomic `last_phys_size`, `in_flight_request_phys`, and `pending_resize`
+///   (physical `(w << 32) | h`),
+/// - monotonic `set_size_seq` incremented on every host `set_size` callback,
+/// - lock-free `ui_thread_token` recording the host main/UI thread.
+#[derive(Debug, Default)]
+pub struct EditorViewportCoordinator {
+    /// Host content scale versus the open editor's window scale, in the one
+    /// moose precedence (`host` > `window` > `1.0`).
+    pub order: ScaleOrder,
+    /// Last host content scale actually applied to the editor via
+    /// `set_scale_factor` (`0` = none applied yet).
+    last_applied_host_scale: AtomicU64,
+    /// Cached `editor.can_resize()` answered lock-free on re-entry.
+    can_resize: AtomicBool,
+    /// Last known non-zero physical/view-rect editor size `(w << 32) | h`
+    /// (`0` = unknown).
+    last_phys_size: AtomicU64,
+    /// Physical/view-rect size `(w << 32) | h` currently in flight inside a
+    /// plugin-initiated host `request_resize` (`0` = none).
+    in_flight_request_phys: AtomicU64,
+    /// Deferred physical/view-rect resize `(w << 32) | h` stashed while the
+    /// GUI cell is busy (`0` = none).
+    pending_resize: AtomicU64,
+    /// Monotonic counter incremented at the top of host `set_size` callbacks
+    /// before `try_enter`, so callers can detect synchronous host `set_size`
+    /// responses vs. silent-`true` `request_resize` hosts.
+    set_size_seq: AtomicU64,
+    /// Lock-free token of the host main/UI thread (`0` = unrecorded).
+    ui_thread_token: AtomicU64,
+}
+
+/// RAII guard clearing an in-flight physical resize request on scope exit
+/// unless superseded by a newer concurrent request.
+pub struct InFlightRequestGuard<'a> {
+    slot: &'a AtomicU64,
+    packed: u64,
+}
+
+impl Drop for InFlightRequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.packed != 0 {
+            let _ = self
+                .slot
+                .compare_exchange(self.packed, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Backwards-compatible alias for [`EditorViewportCoordinator`].
+pub type EditorScale = EditorViewportCoordinator;
+
+impl EditorViewportCoordinator {
+    /// The scale to convert host pixels and editor points with on platforms
+    /// where host views use physical pixels (`host` > `window` > `1.0`).
+    #[must_use]
+    pub fn effective(&self) -> f64 {
+        self.order.effective()
+    }
+
+    /// The host's content scale, if it sent one.
+    #[must_use]
+    pub fn host(&self) -> Option<f64> {
+        self.order.host()
+    }
+
+    /// The open window's own scale, if known.
+    #[must_use]
+    pub fn window(&self) -> Option<f64> {
+        self.order.window()
+    }
+
+    /// Record the host's content scale (clamped to `0.25..=8.0`).
+    /// Non-finite or non-positive values clear it.
+    pub fn set_host(&self, scale: f64) {
+        self.order.set_host(scale);
+    }
+
+    /// Forget the host's scale (a floating or nested window takes its
+    /// scale from the window system).
+    pub fn clear_host(&self) {
+        self.order.clear_host();
+    }
+
+    /// Record the window's own scale (clamped to `0.25..=8.0`).
+    /// Non-finite or non-positive values clear it.
+    pub fn set_window(&self, scale: f64) {
+        self.order.set_window(scale);
+    }
+
+    /// Refresh the window scale from `editor`.
+    pub fn note_window(&self, editor: &dyn Editor) {
+        self.order.note_window(editor);
+    }
+
+    /// Refresh the window scale from `editor` and return `Some(dpi)` if
+    /// `window` just transitioned from `None` to `Some(dpi)` with `dpi != 1.0`
+    /// while `host` scale is still `None`.
+    ///
+    /// Wrappers use this right after `editor.open()` on non-macOS platforms to
+    /// ask the host to resize its frame to match the newly-discovered monitor
+    /// DPI instead of clipping at `1.0x`.
+    #[must_use]
+    pub fn note_window_first_dpi(&self, editor: &dyn Editor) -> Option<f64> {
+        let prev = self.order.window();
+        self.order.note_window(editor);
+        let next = self.order.window()?;
+        if prev.is_none() && self.order.host().is_none() && (next - 1.0).abs() > f64::EPSILON {
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// The last host content scale actually applied to the editor.
+    #[must_use]
+    pub fn applied_host_scale(&self) -> Option<f64> {
+        from_bits(self.last_applied_host_scale.load(Ordering::Acquire))
+    }
+
+    /// Record the host content scale that was applied to the editor.
+    pub fn set_applied_host_scale(&self, scale: f64) {
+        self.last_applied_host_scale
+            .store(to_bits(scale), Ordering::Release);
+    }
+
+    /// Clear the recorded applied host scale (e.g. when switching to floating
+    /// mode or tearing down).
+    pub fn clear_applied_host_scale(&self) {
+        self.last_applied_host_scale.store(0, Ordering::Release);
+    }
+
+    /// Whether a reported host scale has not yet been applied to the editor.
+    #[must_use]
+    pub fn has_pending_host_scale(&self) -> bool {
+        self.host() != self.applied_host_scale()
+    }
+
+    /// Scale factor between host view-rect coordinates and editor logical
+    /// points: always `1.0` on macOS (AppKit/Cocoa view rects are in logical
+    /// points even on Retina displays), and [`Self::effective`] elsewhere.
+    #[must_use]
+    pub fn view_rect_scale(&self) -> f64 {
+        self.view_rect_scale_on(cfg!(target_os = "macos"))
+    }
+
+    /// [`Self::view_rect_scale`] for an explicit platform flag, so the macOS
+    /// `1.0` rule is unit-testable on every OS.
+    #[must_use]
+    pub fn view_rect_scale_on(&self, is_macos: bool) -> f64 {
+        if is_macos { 1.0 } else { self.effective() }
+    }
+
+    /// Convert logical editor dimensions to host view-rect dimensions for the
+    /// current platform.
+    #[must_use]
+    pub fn logical_to_phys(&self, lw: u32, lh: u32) -> (u32, u32) {
+        logical_to_phys(lw, lh, self.view_rect_scale())
+    }
+
+    /// [`Self::logical_to_phys`] for an explicit `is_macos` view flag.
+    #[must_use]
+    pub fn logical_to_phys_on(&self, lw: u32, lh: u32, is_macos: bool) -> (u32, u32) {
+        logical_to_phys(lw, lh, self.view_rect_scale_on(is_macos))
+    }
+
+    /// Convert host view-rect dimensions to logical editor dimensions for the
+    /// current platform.
+    #[must_use]
+    pub fn phys_to_logical(&self, pw: u32, ph: u32) -> (u32, u32) {
+        phys_to_logical(pw, ph, self.view_rect_scale())
+    }
+
+    /// [`Self::phys_to_logical`] for an explicit `is_macos` view flag.
+    #[must_use]
+    pub fn phys_to_logical_on(&self, pw: u32, ph: u32, is_macos: bool) -> (u32, u32) {
+        phys_to_logical(pw, ph, self.view_rect_scale_on(is_macos))
+    }
+
+    /// Convert an editor-logical point to host view-rect coordinates (e.g.
+    /// context menu popups).
+    #[must_use]
+    pub fn logical_to_view_point(&self, x: i32, y: i32, is_macos: bool) -> (i32, i32) {
+        let scale = self.view_rect_scale_on(is_macos);
+        #[allow(clippy::cast_possible_truncation)]
+        let to_view = |v: i32| (f64::from(v) * scale).round() as i32;
+        (to_view(x), to_view(y))
+    }
+
+    /// Convert a host view-rect point to editor-logical coordinates (e.g.
+    /// VST3 `IParameterFinder::findParameter`).
+    #[must_use]
+    pub fn view_point_to_logical(&self, x: i32, y: i32, is_macos: bool) -> (i32, i32) {
+        let scale = self.view_rect_scale_on(is_macos);
+        if (scale - 1.0).abs() < f64::EPSILON {
+            return (x, y);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let to_logical = |v: i32| (f64::from(v) / scale).round() as i32;
+        (to_logical(x), to_logical(y))
+    }
+
+    /// Lock-free cached `editor.can_resize()` value for re-entrant callbacks.
+    #[must_use]
+    pub fn can_resize(&self) -> bool {
+        self.can_resize.load(Ordering::Acquire)
+    }
+
+    /// Update the lock-free `can_resize` cache.
+    pub fn set_can_resize(&self, can: bool) {
+        self.can_resize.store(can, Ordering::Release);
+    }
+
+    /// Most recently cached non-zero physical/view-rect editor size.
+    #[must_use]
+    pub fn last_phys_size(&self) -> Option<(u32, u32)> {
+        unpack_size(self.last_phys_size.load(Ordering::Acquire))
+    }
+
+    /// Cache a non-zero physical/view-rect editor size.
+    pub fn store_last_phys_size(&self, w: u32, h: u32) {
+        if w > 0 && h > 0 {
+            self.last_phys_size
+                .store(pack_size(w, h), Ordering::Release);
+        }
+    }
+
+    /// Physical/view-rect size currently in flight inside a plugin-initiated
+    /// host `request_resize` call, if any.
+    #[must_use]
+    pub fn in_flight_request_phys(&self) -> Option<(u32, u32)> {
+        unpack_size(self.in_flight_request_phys.load(Ordering::Acquire))
+    }
+
+    /// Mark `(pw, ph)` as the in-flight physical/view-rect size for the
+    /// duration of a host `request_resize` call so synchronous host `get_size`
+    /// queries while the GUI cell is busy see `(pw, ph)` before any
+    /// `pending_resize` is stashed.
+    #[must_use]
+    pub fn begin_in_flight_request(&self, pw: u32, ph: u32) -> InFlightRequestGuard<'_> {
+        let packed = if pw > 0 && ph > 0 {
+            let p = pack_size(pw, ph);
+            self.in_flight_request_phys.store(p, Ordering::Release);
+            p
+        } else {
+            0
+        };
+        InFlightRequestGuard {
+            slot: &self.in_flight_request_phys,
+            packed,
+        }
+    }
+
+    /// Stash a deferred physical/view-rect resize while the GUI cell is busy.
+    pub fn stash_pending_resize(&self, w: u32, h: u32) {
+        if w > 0 && h > 0 {
+            self.pending_resize
+                .store(pack_size(w, h), Ordering::Release);
+        }
+    }
+
+    /// Inspect any stashed physical/view-rect resize without clearing it.
+    #[must_use]
+    pub fn peek_pending_resize(&self) -> Option<(u32, u32)> {
+        unpack_size(self.pending_resize.load(Ordering::Acquire))
+    }
+
+    /// Take and clear any stashed physical/view-rect resize.
+    #[must_use]
+    pub fn take_pending_resize(&self) -> Option<(u32, u32)> {
+        unpack_size(self.pending_resize.swap(0, Ordering::AcqRel))
+    }
+
+    /// Discard any stashed pending resize (e.g. after a direct resize
+    /// succeeds).
+    pub fn clear_pending_resize(&self) {
+        self.pending_resize.store(0, Ordering::Release);
+    }
+
+    /// Best known physical/view-rect size while the GUI cell is contended:
+    /// pending resize if present, else in-flight host resize request, else
+    /// last cached physical size.
+    #[must_use]
+    pub fn busy_phys_size(&self) -> Option<(u32, u32)> {
+        self.peek_pending_resize()
+            .or_else(|| self.in_flight_request_phys())
+            .or_else(|| self.last_phys_size())
+    }
+
+    /// Current monotonic host `set_size` sequence counter.
+    #[must_use]
+    pub fn set_size_seq(&self) -> u64 {
+        self.set_size_seq.load(Ordering::Acquire)
+    }
+
+    /// Increment and return the monotonic host `set_size` sequence counter.
+    /// Call at the top of host `set_size` callbacks before `try_enter`.
+    pub fn bump_set_size_seq(&self) -> u64 {
+        self.set_size_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Record the calling thread as the host main/UI thread.
+    pub fn record_ui_thread(&self) {
+        self.ui_thread_token
+            .store(current_viewport_thread_token(), Ordering::Release);
+    }
+
+    /// Whether the calling thread matches the last recorded main/UI thread.
+    #[must_use]
+    pub fn is_ui_thread(&self) -> bool {
+        let recorded = self.ui_thread_token.load(Ordering::Acquire);
+        recorded != 0 && recorded == current_viewport_thread_token()
+    }
+}
+
+fn current_viewport_thread_token() -> u64 {
+    thread_local! {
+        static TOKEN: u64 = {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+    }
+    TOKEN.with(|&t| t)
+}
+
+fn pack_size(w: u32, h: u32) -> u64 {
+    (u64::from(w) << 32) | u64::from(h)
+}
+
+fn unpack_size(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(((packed >> 32) as u32, packed as u32))
+}
+
 fn to_bits(scale: f64) -> u64 {
     if scale.is_finite() && scale > 0.0 {
-        scale.to_bits()
+        scale.clamp(MIN_EDITOR_SCALE, MAX_EDITOR_SCALE).to_bits()
     } else {
         0
     }
@@ -1889,7 +2287,23 @@ fn from_bits(bits: u64) -> Option<f64> {
 
 #[cfg(test)]
 mod editor_scale_tests {
-    use super::EditorScale;
+    use super::{
+        Editor, EditorScale, EditorViewportCoordinator, PluginContext, RawWindowHandle,
+        logical_to_phys, phys_to_logical,
+    };
+
+    struct ScaleEditor(Option<f64>);
+
+    impl Editor for ScaleEditor {
+        fn size(&self) -> (u32, u32) {
+            (400, 300)
+        }
+        fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {}
+        fn close(&mut self) {}
+        fn window_scale(&self) -> Option<f64> {
+            self.0
+        }
+    }
 
     /// Every (host, window) combination against the rule written out:
     /// host if sent, else window if known, else 1.
@@ -1924,6 +2338,135 @@ mod editor_scale_tests {
         s.clear_host();
         assert_eq!(s.host(), None);
         assert_eq!(s.effective(), 1.5);
+    }
+
+    #[test]
+    fn view_rect_scale_macos_guard_always_returns_one() {
+        let vp = EditorViewportCoordinator::default();
+        vp.set_window(2.0);
+        assert_eq!(vp.view_rect_scale_on(true), 1.0);
+        assert_eq!(vp.view_rect_scale_on(false), 2.0);
+        assert_eq!(vp.logical_to_view_point(100, 50, true), (100, 50));
+        assert_eq!(vp.logical_to_view_point(100, 50, false), (200, 100));
+        assert_eq!(vp.view_point_to_logical(200, 100, true), (200, 100));
+        assert_eq!(vp.view_point_to_logical(200, 100, false), (100, 50));
+
+        vp.set_host(1.5);
+        assert_eq!(vp.view_rect_scale_on(true), 1.0);
+        assert_eq!(vp.view_rect_scale_on(false), 1.5);
+    }
+
+    #[test]
+    fn scale_clamping_and_pixel_conversions() {
+        let vp = EditorViewportCoordinator::default();
+        vp.set_host(0.05);
+        assert_eq!(vp.host(), Some(0.25));
+        vp.set_host(32.0);
+        assert_eq!(vp.host(), Some(8.0));
+
+        assert_eq!(logical_to_phys(400, 300, 1.5), (600, 450));
+        assert_eq!(phys_to_logical(600, 450, 1.5), (400, 300));
+        assert_eq!(logical_to_phys(400, 300, 16.0), (3200, 2400));
+        assert_eq!(logical_to_phys(400, 300, 0.1), (100, 75));
+        assert_eq!(logical_to_phys(400, 300, f64::NAN), (400, 300));
+        assert_eq!(phys_to_logical(400, 300, -2.0), (400, 300));
+        assert_eq!(logical_to_phys(0, 0, 2.0), (0, 0));
+    }
+
+    #[test]
+    fn pending_resize_stash_clear_drain_and_busy_fallback() {
+        let vp = EditorViewportCoordinator::default();
+        assert_eq!(vp.busy_phys_size(), None);
+        vp.store_last_phys_size(800, 600);
+        assert_eq!(vp.busy_phys_size(), Some((800, 600)));
+
+        // In-flight request overrides last_phys_size while busy, until a host
+        // pending_resize supersedes it or the guard drops.
+        {
+            let _guard = vp.begin_in_flight_request(960, 720);
+            assert_eq!(vp.in_flight_request_phys(), Some((960, 720)));
+            assert_eq!(vp.busy_phys_size(), Some((960, 720)));
+
+            vp.stash_pending_resize(900, 675);
+            assert_eq!(vp.busy_phys_size(), Some((900, 675)));
+            vp.clear_pending_resize();
+            assert_eq!(vp.busy_phys_size(), Some((960, 720)));
+        }
+        assert_eq!(vp.in_flight_request_phys(), None);
+        assert_eq!(vp.busy_phys_size(), Some((800, 600)));
+
+        vp.stash_pending_resize(1000, 750);
+        assert_eq!(vp.peek_pending_resize(), Some((1000, 750)));
+        assert_eq!(vp.busy_phys_size(), Some((1000, 750)));
+
+        vp.clear_pending_resize();
+        assert_eq!(vp.peek_pending_resize(), None);
+        assert_eq!(vp.busy_phys_size(), Some((800, 600)));
+
+        vp.stash_pending_resize(1200, 900);
+        assert_eq!(vp.take_pending_resize(), Some((1200, 900)));
+        assert_eq!(vp.take_pending_resize(), None);
+    }
+
+    #[test]
+    fn set_size_seq_and_ui_thread_tracking() {
+        let vp = EditorViewportCoordinator::default();
+        assert_eq!(vp.set_size_seq(), 0);
+        assert_eq!(vp.bump_set_size_seq(), 1);
+        assert_eq!(vp.set_size_seq(), 1);
+        assert_eq!(vp.bump_set_size_seq(), 2);
+        assert_eq!(vp.set_size_seq(), 2);
+
+        assert!(!vp.is_ui_thread());
+        vp.record_ui_thread();
+        assert!(vp.is_ui_thread());
+        let vp_ref = std::sync::Arc::new(vp);
+        let vp_worker = std::sync::Arc::clone(&vp_ref);
+        let worker_is_ui = std::thread::spawn(move || vp_worker.is_ui_thread())
+            .join()
+            .expect("worker join");
+        assert!(!worker_is_ui);
+        assert!(vp_ref.is_ui_thread());
+    }
+
+    #[test]
+    fn atomic_can_resize_and_applied_host_scale() {
+        let vp = EditorViewportCoordinator::default();
+        assert!(!vp.can_resize());
+        vp.set_can_resize(true);
+        assert!(vp.can_resize());
+        vp.set_can_resize(false);
+        assert!(!vp.can_resize());
+
+        assert!(!vp.has_pending_host_scale());
+        vp.set_host(1.5);
+        assert!(vp.has_pending_host_scale());
+        vp.set_applied_host_scale(1.5);
+        assert!(!vp.has_pending_host_scale());
+        assert_eq!(vp.applied_host_scale(), Some(1.5));
+        vp.clear_applied_host_scale();
+        assert!(vp.has_pending_host_scale());
+    }
+
+    #[test]
+    fn note_window_first_dpi_detects_initial_non_unit_transition() {
+        let vp = EditorViewportCoordinator::default();
+        assert_eq!(vp.note_window_first_dpi(&ScaleEditor(None)), None);
+        assert_eq!(vp.note_window_first_dpi(&ScaleEditor(Some(1.5))), Some(1.5));
+        // Second call is already Some(1.5) -> Some(1.5), not None -> Some(dpi).
+        assert_eq!(vp.note_window_first_dpi(&ScaleEditor(Some(1.5))), None);
+
+        // When host_scale is already set, initial window DPI must not trigger.
+        let vp_hosted = EditorViewportCoordinator::default();
+        vp_hosted.set_host(2.0);
+        assert_eq!(
+            vp_hosted.note_window_first_dpi(&ScaleEditor(Some(1.5))),
+            None
+        );
+
+        // 1.0x window DPI must not trigger.
+        let vp_unit = EditorViewportCoordinator::default();
+        assert_eq!(vp_unit.note_window_first_dpi(&ScaleEditor(Some(1.0))), None);
     }
 }
 

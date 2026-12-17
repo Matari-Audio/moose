@@ -80,6 +80,8 @@ where
         Ok(h) => h,
         Err(e) => {
             eprintln!("Error: {e}");
+            diag_handle.record_editor_close_ok();
+            drop(diagnostics);
             std::process::exit(1);
         }
     };
@@ -114,6 +116,7 @@ where
         eprintln!("Plugin returned no editor - falling back to headless mode.");
         drop((midi_thread, midi_ctrl));
         drop(audio_handles);
+        drop(diagnostics);
         crate::headless::run::<P>(opts);
         return;
     };
@@ -179,21 +182,30 @@ where
     let capture = audio_handles.capture.take();
 
     // A terminal Ctrl-C would otherwise kill the process under the
-    // default SIGINT disposition, skipping the capture finalize the
-    // window-close path runs and leaving a truncated WAV header. Grab a
-    // cross-thread handle (before `capture` moves into the window
-    // closure) and finalize on the ctrlc thread, then exit hard - the
-    // same teardown bypass the window-close path uses.
+    // default SIGINT disposition, skipping both diagnostics sentinel
+    // disarm and the capture finalize the window-close path runs (which
+    // would leave a truncated WAV header or a false-positive freeze
+    // sentinel). Grab a cross-thread handle (before `capture` moves
+    // into the window closure), disarm diagnostics, finalize any WAV
+    // capture on the ctrlc thread, then exit hard - the same teardown
+    // bypass the window-close path uses.
     #[cfg(feature = "playback")]
-    if let Some(sink) = &capture {
-        let shutdown = sink.shutdown_handle();
+    {
+        let shutdown = capture
+            .as_ref()
+            .map(super::playback::CaptureSink::shutdown_handle);
+        let ctrlc_diag = diag_handle.clone();
         if let Err(e) = ctrlc::set_handler(move || {
             unsafe extern "C" {
                 fn _exit(status: i32) -> !;
             }
-            shutdown.finalize_blocking();
+            ctrlc_diag.record_editor_close_ok();
+            if let Some(shutdown) = &shutdown {
+                shutdown.finalize_blocking();
+            }
             // SAFETY: immediate process termination from the ctrlc
-            // thread once the WAV is byte-complete; nothing to unwind.
+            // thread once diagnostics are disarmed and any WAV capture
+            // is byte-complete; nothing to unwind.
             unsafe { _exit(0) };
         }) {
             eprintln!("warning: could not install Ctrl-C handler: {e}");
@@ -227,11 +239,15 @@ where
         };
         let (wake_tx, wake_rx) = std::sync::mpsc::channel::<WaylandWake>();
         let key_tx = wake_tx.clone();
+        let resize_tx = wake_tx.clone();
         let ctx = synthesize_editor_context::<P>(
             &plugin,
             &transport,
             Arc::clone(&pending_state),
             Arc::clone(&pending_resize),
+            Some(Box::new(move || {
+                let _ = resize_tx.send(WaylandWake::Resize);
+            })),
             Some(Box::new(move |kb| {
                 let (reply, answer) = std::sync::mpsc::sync_channel(1);
                 key_tx.send(WaylandWake::Key(kb.clone(), reply)).is_ok()
@@ -251,6 +267,7 @@ where
         if wayland_opened {
             run_wayland_loop(
                 editor.as_mut(),
+                &pending_resize,
                 &wake_rx,
                 |kb| keys.key(kb) == EventStatus::Captured,
                 std::time::Duration::from_millis(50),
@@ -486,6 +503,7 @@ where
             Arc::clone(&pending_state),
             Arc::clone(&pending_resize),
             None,
+            None,
         );
         // On Windows, `assume_standalone_in_process()` opts into Per-Monitor DPI awareness so
         // baseview creates the outer HWND at physical `lw * scale` x `lh * scale` pixels. Inform
@@ -716,7 +734,7 @@ where
         //  (2) poll the OS window size and forward user-driven
         //      edge drags to `editor.set_size`. `resized` normally
         //      covers these; the poll (macOS) catches any it missed.
-        let packed = self.pending_resize.swap(0, Ordering::Acquire);
+        let packed = self.pending_resize.swap(0, Ordering::AcqRel);
         if packed != 0 {
             let (w, h) = unpack_size(packed);
             if (w, h) != self.current_size && w > 0 && h > 0 {
@@ -1014,28 +1032,51 @@ enum WaylandWake {
         keyboard_types::KeyboardEvent,
         std::sync::mpsc::SyncSender<bool>,
     ),
+    /// The editor posted a `pending_resize` via `request_resize`.
+    Resize,
     Closed,
+}
+
+#[cfg(target_os = "linux")]
+fn apply_wayland_pending_resize(editor: &mut dyn Editor, pending_resize: &AtomicU64) {
+    let packed = pending_resize.swap(0, Ordering::AcqRel);
+    if packed != 0 {
+        let (w, h) = unpack_size(packed);
+        if w > 0 && h > 0 {
+            let _ = editor.set_size(w, h);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn run_wayland_loop(
     editor: &mut dyn Editor,
+    pending_resize: &AtomicU64,
     wake_rx: &std::sync::mpsc::Receiver<WaylandWake>,
     mut on_key: impl FnMut(&keyboard_types::KeyboardEvent) -> bool,
     idle_interval: std::time::Duration,
 ) {
+    apply_wayland_pending_resize(editor, pending_resize);
     editor.idle();
+    apply_wayland_pending_resize(editor, pending_resize);
     loop {
         match wake_rx.recv_timeout(idle_interval) {
             Ok(WaylandWake::Key(kb, reply)) => {
                 let _ = reply.send(on_key(&kb));
+                apply_wayland_pending_resize(editor, pending_resize);
                 editor.idle();
+                apply_wayland_pending_resize(editor, pending_resize);
+            }
+            Ok(WaylandWake::Resize) => {
+                apply_wayland_pending_resize(editor, pending_resize);
             }
             Ok(WaylandWake::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                apply_wayland_pending_resize(editor, pending_resize);
                 editor.idle();
+                apply_wayland_pending_resize(editor, pending_resize);
                 if !editor.is_open() {
                     break;
                 }
@@ -1240,6 +1281,10 @@ fn is_mod_pressed(mods: Modifiers) -> bool {
 /// A key listener for keys the editor's own window didn't use.
 type UnhandledKey = Box<dyn Fn(&keyboard_types::KeyboardEvent) -> bool + Send + Sync>;
 
+/// Optional wake callback invoked when `StandaloneHost::request_resize` posts
+/// a new `pending_resize` (wakes the native Wayland loop immediately).
+type ResizeWake = Box<dyn Fn() + Send + Sync>;
+
 /// The standalone app as the editor's host: parameter reads and writes go
 /// straight to the shared param store, meters and custom state through the
 /// live plugin, resizes to the window loop. It has no DAW to notify, so the
@@ -1250,6 +1295,7 @@ struct StandaloneHost<P: PluginExport> {
     transport: Transport,
     pending_state: Arc<ArrayQueue<Vec<u8>>>,
     pending_resize: Arc<AtomicU64>,
+    resize_wake: Option<ResizeWake>,
     unhandled_key: Option<UnhandledKey>,
 }
 
@@ -1268,6 +1314,9 @@ impl<P: PluginExport> EditorBridge for StandaloneHost<P> {
         }
         self.pending_resize
             .store(pack_size((w, h)), Ordering::Release);
+        if let Some(wake) = &self.resize_wake {
+            wake();
+        }
         true
     }
 
@@ -1329,6 +1378,7 @@ fn synthesize_editor_context<P: PluginExport>(
     transport: &Transport,
     pending_state: Arc<ArrayQueue<Vec<u8>>>,
     pending_resize: Arc<AtomicU64>,
+    resize_wake: Option<ResizeWake>,
     unhandled_key: Option<UnhandledKey>,
 ) -> PluginContext
 where
@@ -1349,6 +1399,7 @@ where
         transport: transport.clone(),
         pending_state,
         pending_resize,
+        resize_wake,
         unhandled_key,
     };
     PluginContext::from_host(Arc::new(host), params as Arc<dyn Params>).with_tasks(tasks)
@@ -1362,11 +1413,12 @@ mod wayland_idle_tests {
     struct IdleCountingEditor {
         idle_calls: Arc<AtomicUsize>,
         open: Arc<AtomicBool>,
+        size: Arc<Mutex<(u32, u32)>>,
     }
 
     impl Editor for IdleCountingEditor {
         fn size(&self) -> (u32, u32) {
-            (640, 480)
+            *self.size.lock().unwrap()
         }
         fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {}
         fn close(&mut self) {
@@ -1374,6 +1426,10 @@ mod wayland_idle_tests {
         }
         fn idle(&mut self) {
             self.idle_calls.fetch_add(1, Ordering::AcqRel);
+        }
+        fn set_size(&mut self, width: u32, height: u32) -> bool {
+            *self.size.lock().unwrap() = (width, height);
+            true
         }
         fn is_open(&self) -> bool {
             self.open.load(Ordering::Acquire)
@@ -1384,18 +1440,43 @@ mod wayland_idle_tests {
     fn wayland_loop_polls_editor_idle_on_startup_timeout_and_key_wake() {
         let idle_calls = Arc::new(AtomicUsize::new(0));
         let open = Arc::new(AtomicBool::new(true));
+        let size = Arc::new(Mutex::new((640, 480)));
+        let pending_resize = Arc::new(AtomicU64::new(pack_size((800, 600))));
         let mut editor = IdleCountingEditor {
             idle_calls: Arc::clone(&idle_calls),
             open: Arc::clone(&open),
+            size: Arc::clone(&size),
         };
         let (tx, rx) = std::sync::mpsc::channel::<WaylandWake>();
         let idle_ref = Arc::clone(&idle_calls);
+        let pending_ref = Arc::clone(&pending_resize);
+        let size_ref = Arc::clone(&size);
         let driver = std::thread::spawn(move || {
             let start = std::time::Instant::now();
             while idle_ref.load(Ordering::Acquire) < 2 {
                 assert!(
                     start.elapsed() < std::time::Duration::from_secs(2),
                     "timeout waiting for idle()"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(*size_ref.lock().unwrap(), (800, 600));
+            // Post an off-thread resize without an explicit wake and wait for timeout poll,
+            // then post a resize with an explicit `WaylandWake::Resize`.
+            pending_ref.store(pack_size((1024, 768)), Ordering::Release);
+            while *size_ref.lock().unwrap() != (1024, 768) {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(2),
+                    "timeout waiting for Wayland pending_resize poll"
+                );
+                std::thread::yield_now();
+            }
+            pending_ref.store(pack_size((1280, 720)), Ordering::Release);
+            tx.send(WaylandWake::Resize).expect("send resize");
+            while *size_ref.lock().unwrap() != (1280, 720) {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(2),
+                    "timeout waiting for WaylandWake::Resize"
                 );
                 std::thread::yield_now();
             }
@@ -1409,6 +1490,7 @@ mod wayland_idle_tests {
         let mut key_count = 0usize;
         run_wayland_loop(
             &mut editor,
+            &pending_resize,
             &rx,
             |_| {
                 key_count += 1;
@@ -1418,6 +1500,7 @@ mod wayland_idle_tests {
         );
         driver.join().expect("driver join");
         assert_eq!(key_count, 1);
+        assert_eq!(editor.size(), (1280, 720));
         assert!(
             idle_calls.load(Ordering::Acquire) >= 3,
             "expected startup + timeout + key-wake idle() calls, got {}",

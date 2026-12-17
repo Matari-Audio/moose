@@ -82,6 +82,10 @@ fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
     assert_eq!(snap.gpu_adapter, "Test GPU 9000");
     assert_eq!(snap.gpu_driver_version, "560.94");
     assert_eq!(snap.breadcrumbs.len(), 9);
+    assert!(
+        !sentinel.exists(),
+        "FirstFramePresentOk must disarm and remove the startup freeze sentinel"
+    );
 
     guard.record_editor_close_ok();
     assert!(
@@ -502,13 +506,11 @@ fn software_render_is_persisted_deduped_redacted_and_roundtrips() {
     let handle = guard.handle();
 
     with_active_session(&handle, || {
-        // Software render and gpu failure with the same reason/stage must not collide in dedupe.
-        record_gpu_failure("warp_fallback", "probe failed");
         record_software_render(
             "warp_fallback",
             r"fell back to CPU at /home/alice/plugin/ui.rs for alice@example.com",
         );
-        // Second identical (plugin, reason) call in the same process is rate-limited.
+        // Second call in the same process for the same plugin is rate-limited.
         record_software_render("warp_fallback", "duplicate");
     });
     guard.record_software_render("warp_fallback", "duplicate-via-guard");
@@ -517,8 +519,8 @@ fn software_render_is_persisted_deduped_redacted_and_roundtrips() {
     let pending = take_pending_crash_reports_in(&tmp.0, "com.example.swrender");
     assert_eq!(
         pending.len(),
-        2,
-        "expected one gpu_failure and one deduped software_render report"
+        1,
+        "expected one deduped software_render report"
     );
 
     let sw = pending
@@ -659,4 +661,156 @@ fn veh_lock_free_module_range_and_pe_size_of_image() {
 
     hdr[0x80] = b'X';
     assert_eq!(parse_pe_size_of_image(&hdr), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
+    let tmp = TempDir::new("first-frame-disarm");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.firstframe"));
+    let sentinel = guard.sentinel_path().to_path_buf();
+    let handle = guard.handle();
+    assert!(sentinel.exists(), "sentinel armed on plugin_create");
+
+    with_active_session(&handle, || {
+        record_milestone(Milestone::EditorOpenEnter, "vst3");
+        record_milestone(Milestone::SwapchainAttachOk, "rgba8");
+        assert!(sentinel.exists(), "sentinel stays armed during startup");
+
+        record_milestone(Milestone::FirstFramePresentOk, "first-frame");
+        assert!(
+            !sentinel.exists(),
+            "FirstFramePresentOk must disarm and remove the freeze sentinel"
+        );
+
+        // Late milestones after FirstFramePresentOk must never resurrect the sentinel.
+        record_milestone(Milestone::WindowCreateOk, "late-window");
+        record_milestone(Milestone::GpuDeviceOk, "late-gpu");
+        record_milestone(Milestone::SwapchainAttachOk, "late-swapchain");
+        record_milestone(Milestone::FirstFramePresentOk, "late-frame");
+        assert!(
+            !sentinel.exists(),
+            "late milestones after post-boot disarm must not resurrect sentinel"
+        );
+
+        // Post-boot panic capture still works even after freeze sentinel disarm.
+        capture_panic_boundary("post_boot_action", (), || {
+            panic!("post-boot panic after first frame");
+        });
+    });
+
+    // Re-opening the editor re-arms the sentinel; closing disarms it and late milestones
+    // after `record_editor_close_ok()` cannot resurrect it.
+    guard.milestone(Milestone::EditorOpenEnter, "reopen");
+    assert!(sentinel.exists(), "EditorOpenEnter re-arms sentinel");
+    guard.record_editor_close_ok();
+    assert!(!sentinel.exists(), "editor_close_ok disarms sentinel");
+    guard.milestone(Milestone::SwapchainAttachOk, "late-after-close");
+    guard.milestone(Milestone::GpuDeviceOk, "late-after-close-gpu");
+    assert!(
+        !sentinel.exists(),
+        "late milestones after record_editor_close_ok must not resurrect sentinel"
+    );
+
+    // After plugin destroy, even EditorOpenEnter cannot resurrect the sentinel.
+    drop(guard);
+    handle.record_milestone(Milestone::EditorOpenEnter, "late-after-destroy");
+    assert!(
+        !sentinel.exists(),
+        "milestones after plugin destroy must not resurrect sentinel"
+    );
+
+    // Only the real post-boot panic report exists; zero false-positive freeze reports.
+    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.firstframe");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].report.kind, ReportKind::Panic);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn git_sha_compile_time_fallback_and_late_set_build_git_sha_backfill() {
+    // Compile-time fallback from `build.rs` must populate a non-empty git SHA in a git checkout.
+    let compiled = super::compiled_git_sha();
+    assert!(
+        !compiled.is_empty(),
+        "MOOSE_BUILD_GIT_SHA must be populated at compile time by build.rs"
+    );
+
+    let tmp = TempDir::new("git-sha");
+    let mut empty_sha_info = sample_info("com.example.gitsha.default");
+    empty_sha_info.git_sha.clear();
+    let default_guard = SessionGuard::begin_in(&tmp.0, empty_sha_info);
+    let default_handle = default_guard.handle();
+
+    let mut explicit_info = sample_info("com.example.gitsha.explicit");
+    explicit_info.git_sha = "explicit-override-999".to_owned();
+    let explicit_guard = SessionGuard::begin_in(&tmp.0, explicit_info);
+    let explicit_handle = explicit_guard.handle();
+
+    // Even before `set_build_git_sha`, the default session already has a non-empty git SHA.
+    assert!(
+        !default_handle.snapshot().git_sha.is_empty(),
+        "session git_sha must fall back to compile-time SHA"
+    );
+
+    // Calling `set_build_git_sha` AFTER `SessionGuard::begin` (standalone init order)
+    // backfills the default session without clobbering an explicit SessionInfo::git_sha.
+    with_active_session(&default_handle, || {
+        super::set_build_git_sha("late-standalone-sha-42");
+    });
+    let expected = super::BUILD_GIT_SHA
+        .get()
+        .expect("BUILD_GIT_SHA initialized")
+        .as_str();
+    assert_eq!(default_handle.snapshot().git_sha, expected);
+    assert_eq!(explicit_handle.snapshot().git_sha, "explicit-override-999");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn gpu_fallback_chain_deduplicates_to_single_incident_per_process() {
+    let tmp = TempDir::new("gpu-chain");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpuchain"));
+    let handle = guard.handle();
+
+    with_active_session(&handle, || {
+        record_gpu_failure("gpu.submit_failed", "device removed");
+        record_gpu_failure("gpu.surface_detached", "swapchain lost");
+        record_gpu_failure("gpu.surface_attach_failed", "reattach failed");
+        record_software_render("runtime.surface_detached", "falling back to CPU");
+    });
+
+    // All cascading events are preserved in breadcrumbs for debugging.
+    let snap = handle.snapshot();
+    let milestones: Vec<&str> = snap
+        .breadcrumbs
+        .iter()
+        .map(|b| b.milestone.as_str())
+        .collect();
+    assert!(milestones.contains(&"gpu_failure:gpu.submit_failed"));
+    assert!(milestones.contains(&"gpu_failure:gpu.surface_detached"));
+    assert!(milestones.contains(&"gpu_failure:gpu.surface_attach_failed"));
+    assert!(milestones.contains(&"software_render:runtime.surface_detached"));
+    drop(guard);
+
+    // Exactly 1 pending incident is emitted for the entire cascade.
+    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.gpuchain");
+    assert_eq!(
+        pending.len(),
+        1,
+        "cascading GPU fallback chain must emit exactly 1 incident per plugin per process"
+    );
+    assert_eq!(pending[0].report.kind, ReportKind::GpuFailure);
+    assert_eq!(
+        pending[0].report.last_milestone,
+        "gpu_failure:gpu.submit_failed"
+    );
+
+    // A separate plugin in the same process is unaffected by the first plugin's dedupe.
+    let other = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpuchain.other"));
+    other.record_software_render("direct_warp", "no hardware adapter");
+    drop(other);
+    let other_pending = take_pending_crash_reports_in(&tmp.0, "com.example.gpuchain.other");
+    assert_eq!(other_pending.len(), 1);
+    assert_eq!(other_pending[0].report.kind, ReportKind::SoftwareRender);
 }

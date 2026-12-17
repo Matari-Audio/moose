@@ -231,12 +231,21 @@ fn apply_pending_resize<P: PluginExport>(inst: &AuInstance<P>) {
         return;
     }
     if let Some(mut gui) = inst.gui.try_enter() {
-        let resized = gui.editor.as_mut().is_some_and(|e| e.set_size(w, h));
-        if resized && let Some((aw, ah)) = gui.editor.as_ref().map(|e| e.size()) {
+        let resized_to = gui.editor.as_mut().and_then(|e| {
+            let (cw, ch) = if e.can_resize() {
+                fit_logical_size(w, h, e.as_ref())
+            } else {
+                (w, h)
+            };
+            e.set_size(cw, ch).then(|| e.size())
+        });
+        drop(gui);
+        if let Some((aw, ah)) = resized_to {
             // SAFETY: Main-thread drain with the queue open (checked above), so the sink's
-            // `user_data` has not been released.
+            // `user_data` has not been released. `gui` is dropped first so any synchronous host
+            // re-entry into `cb_gui_get_size` / `cb_gui_set_size` succeeds without contention.
             let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
-            if !handled {
+            if !handled && let Some(gui) = inst.gui.try_enter() {
                 // SAFETY: Main-thread drain, as `fit_view` requires.
                 unsafe { gui.fit_view(aw, ah) };
             }
@@ -286,20 +295,34 @@ impl<P: PluginExport> EditorBridge for AuHost<P> {
                 return true;
             }
             if let Some(mut gui) = inst.gui.try_enter() {
-                let resized = gui.editor.as_mut().is_some_and(|e| e.set_size(w, h));
-                if resized && let Some((aw, ah)) = gui.editor.as_ref().map(|e| e.size()) {
+                inst.pending_resize.store(0, Ordering::Release);
+                let resized_to = gui.editor.as_mut().and_then(|e| {
+                    let (cw, ch) = if e.can_resize() {
+                        fit_logical_size(w, h, e.as_ref())
+                    } else {
+                        (w, h)
+                    };
+                    e.set_size(cw, ch).then(|| e.size())
+                });
+                drop(gui);
+                if let Some((aw, ah)) = resized_to {
                     // SAFETY: UI thread (checked above) inside `with_open`, so the sink's
-                    // `user_data` has not been released.
+                    // `user_data` has not been released. `gui` is released before the host call.
                     let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
-                    if !handled {
+                    if !handled && let Some(gui) = inst.gui.try_enter() {
                         // SAFETY: UI thread (checked above), as `fit_view` requires.
                         unsafe { gui.fit_view(aw, ah) };
                     }
+                    true
+                } else {
+                    false
                 }
-                resized
             } else {
                 inst.pending_resize
                     .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+                if let Some(dispatch) = &inst.host_dispatch {
+                    dispatch.trigger_now();
+                }
                 true
             }
         })
@@ -642,6 +665,7 @@ pub(crate) unsafe extern "C" fn cb_gui_set_size<P: PluginExport>(
         if let Some(editor) = gui.editor.as_mut()
             && editor.can_resize()
         {
+            inst.pending_resize.store(0, Ordering::Release);
             let (cw, ch) = fit_logical_size(w, h, editor.as_ref());
             editor.set_size(cw, ch);
         }
@@ -661,7 +685,7 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
         }
         let inst = &*ctx.cast::<AuInstance<P>>();
         let Some(mut gui) = inst.gui.try_enter() else {
-            let packed = inst.pending_resize.load(Ordering::Relaxed);
+            let packed = inst.pending_resize.load(Ordering::Acquire);
             if packed != 0 {
                 #[allow(clippy::cast_possible_truncation)]
                 {
@@ -674,13 +698,23 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
         if gui.editor.is_none() {
             gui.editor = (inst.editor_builder)(inst.params_arc.clone());
         }
-        let packed = inst.pending_resize.swap(0, Ordering::Relaxed);
+        // Peek (never swap/consume!) `pending_resize` so `drain_host_queue` /
+        // `apply_pending_resize` still notifies `host_sink.request_resize` or
+        // `gui.fit_view` instead of swallowing the host resize notification.
+        let packed = inst.pending_resize.load(Ordering::Acquire);
         if packed != 0
-            && let Some(editor) = gui.editor.as_mut()
+            && let Some(ref editor) = gui.editor
         {
             #[allow(clippy::cast_possible_truncation)]
             let (rw, rh) = ((packed >> 32) as u32, packed as u32);
-            editor.set_size(rw, rh);
+            let (ew, eh) = if editor.can_resize() {
+                fit_logical_size(rw, rh, editor.as_ref())
+            } else {
+                (rw, rh)
+            };
+            *w = ew;
+            *h = eh;
+            return;
         }
         if let Some(ref editor) = gui.editor {
             let (ew, eh) = editor.size();
@@ -732,6 +766,8 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 // dropped in `cb_gui_close` and `finalize_destroy` before `host_queue.close()`.
                 gui.editor_timer =
                     EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, parent);
+                drop(gui);
+                apply_pending_resize(inst);
                 1
             } else {
                 gui.set_view_open(false);
@@ -866,17 +902,20 @@ pub(crate) unsafe fn gui_tick_editor<P: PluginExport>(ctx: *mut c_void) {
     // SAFETY: `latched` null-checks `ctx` and isolates any panic in author code.
     unsafe {
         latched::<P, ()>(ctx, "AU gui_tick_editor", (), |inst| {
-            let Some(mut gui) = inst.gui.try_enter() else {
-                return;
-            };
-            if gui.editor_timer.is_none() {
-                return;
-            }
-            if let Some(editor) = gui.editor.as_mut()
-                && editor.is_open()
             {
-                editor.on_timer();
+                let Some(mut gui) = inst.gui.try_enter() else {
+                    return;
+                };
+                if gui.editor_timer.is_none() {
+                    return;
+                }
+                if let Some(editor) = gui.editor.as_mut()
+                    && editor.is_open()
+                {
+                    editor.on_timer();
+                }
             }
+            apply_pending_resize(inst);
         });
     }
 }
@@ -1386,5 +1425,100 @@ mod tests {
             cb_destroy::<TestPlugin>(ctx);
         }
         let _ = take_view_log();
+    }
+
+    #[test]
+    fn cb_gui_get_size_peeks_pending_resize_without_swallowing_host_fit_or_sink_resize() {
+        use view_ops::Op::{Detach, DetachRelease, Fit, Retain};
+        const VIEW: usize = 0x5000;
+
+        struct NonIdempotentResizeEditor {
+            open: bool,
+            size: (u32, u32),
+        }
+        impl Editor for NonIdempotentResizeEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+            fn can_resize(&self) -> bool {
+                true
+            }
+            fn min_size(&self) -> (u32, u32) {
+                (200, 100)
+            }
+            fn max_size(&self) -> (u32, u32) {
+                (1600, 800)
+            }
+            fn aspect_ratio(&self) -> Option<(u32, u32)> {
+                Some((2, 1))
+            }
+            fn set_size(&mut self, w: u32, h: u32) -> bool {
+                if self.size == (w, h) {
+                    return false;
+                }
+                self.size = (w, h);
+                true
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+        }
+
+        let _ = take_view_log();
+
+        // SAFETY: `ctx` is owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(NonIdempotentResizeEditor {
+                open: false,
+                size: (400, 200),
+            }));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, VIEW as *mut _), 1);
+            assert_eq!(take_view_log(), [Retain(VIEW)]);
+
+            // Request resize from a background thread -> stashes `pending_resize`.
+            let context = editor_context::<TestPlugin>(ctx);
+            assert!(
+                std::thread::spawn(move || context.request_resize(900, 600))
+                    .join()
+                    .expect("worker resize")
+            );
+            assert_ne!(inst.pending_resize.load(Ordering::Acquire), 0);
+
+            // Host queries `cb_gui_get_size` BEFORE `drain_host_queue` runs:
+            // must report the aspect-fitted `(900, 450)` AND keep `pending_resize`
+            // armed so `drain_host_queue` still calls `fit_view` / `host_sink.request_resize`.
+            let (mut w, mut h) = (0u32, 0u32);
+            cb_gui_get_size::<TestPlugin>(ctx, &raw mut w, &raw mut h);
+            assert_eq!((w, h), (900, 450));
+            assert_ne!(
+                inst.pending_resize.load(Ordering::Acquire),
+                0,
+                "cb_gui_get_size must peek pending_resize, not consume it"
+            );
+
+            let main = MainThread::assume();
+            drain_host_queue::<TestPlugin>(ctx, &main);
+            assert_eq!(inst.pending_resize.load(Ordering::Acquire), 0);
+            assert_eq!(
+                take_view_log(),
+                [Fit(VIEW)],
+                "drain_host_queue must still notify host/view after cb_gui_get_size peeked"
+            );
+            cb_gui_get_size::<TestPlugin>(ctx, &raw mut w, &raw mut h);
+            assert_eq!((w, h), (900, 450));
+
+            cb_gui_close::<TestPlugin>(ctx);
+            cb_destroy::<TestPlugin>(ctx);
+            assert_eq!(take_view_log(), [Detach(VIEW), DetachRelease(VIEW)]);
+        }
     }
 }
