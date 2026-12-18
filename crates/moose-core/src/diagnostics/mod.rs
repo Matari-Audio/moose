@@ -36,6 +36,7 @@ pub mod sysinfo;
 mod tests;
 mod transport;
 pub mod veh;
+mod watchdog;
 
 #[cfg(not(miri))]
 use std::backtrace::Backtrace;
@@ -50,6 +51,8 @@ use crate::info::{HostFormat, HostIdentity, PluginInfo};
 
 pub use platform::default_diagnostics_root;
 pub use transport::{auto_upload_enabled, set_auto_upload_enabled};
+pub(crate) use watchdog::host_callback_probe;
+pub use watchdog::{AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, UI_HANG_MS};
 
 /// Schema version of serialized [`DiagnosticsReport`] documents.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -74,6 +77,15 @@ static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new(
 static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// `(kind, plugin, stage)` keys already reported this process (hang / unresponsive / error).
+static EMITTED_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Wall-clock ms when an editor last closed without ever receiving pointer input (0 = none).
+static LAST_DEAD_EDITOR_MS: AtomicU64 = AtomicU64::new(0);
+
+/// An editor open at least this long with zero pointer events counts as "input never arrived".
+const DEAD_EDITOR_MIN_OPEN_MS: u64 = 4_000;
+/// Two dead editor visits within this window raise one `unresponsive` report.
+const DEAD_EDITOR_WINDOW_MS: u64 = 120_000;
 
 fn in_flight_reports() -> &'static Mutex<HashSet<PathBuf>> {
     IN_FLIGHT_REPORTS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -189,6 +201,14 @@ pub enum ReportKind {
     GpuFailure,
     /// Non-fatal fallback to software rendering (e.g. CPU rasterizer or WARP).
     SoftwareRender,
+    /// Our own code stopped making progress inside a probed scope (UI frame, audio block,
+    /// host callback) for longer than its threshold. Reported live, during the stall.
+    Hang,
+    /// The editor stayed open but pointer input never reached it, twice in a row (host or
+    /// window-system input routing failure, focus stealing).
+    Unresponsive,
+    /// A recoverable framework or plugin error reported through [`record_error`].
+    Error,
 }
 
 impl ReportKind {
@@ -201,6 +221,9 @@ impl ReportKind {
             Self::NativeCrash => "native_crash",
             Self::GpuFailure => "gpu_failure",
             Self::SoftwareRender => "software_render",
+            Self::Hang => "hang",
+            Self::Unresponsive => "unresponsive",
+            Self::Error => "error",
         }
     }
 
@@ -211,6 +234,9 @@ impl ReportKind {
             "native_crash" => Some(Self::NativeCrash),
             "gpu_failure" => Some(Self::GpuFailure),
             "software_render" => Some(Self::SoftwareRender),
+            "hang" => Some(Self::Hang),
+            "unresponsive" => Some(Self::Unresponsive),
+            "error" => Some(Self::Error),
             _ => None,
         }
     }
@@ -534,6 +560,38 @@ impl SessionHandle {
     /// process).
     pub fn record_software_render(&self, reason: &str, detail: &str) {
         self.0.record_software_render(reason, detail);
+    }
+
+    /// Records a recoverable error as an `error-*.json` report, uploaded live
+    /// (rate-limited once per `(plugin, stage)` per process).
+    pub fn record_error(&self, stage: &str, detail: &str) {
+        self.0
+            .record_incident(ReportKind::Error, "error", stage, detail, stage);
+    }
+
+    /// Records how one editor visit went. Call once when the editor closes, with how long it
+    /// was open and how many pointer events (move, button, wheel) reached it. Two visits in a
+    /// row of at least 4 s with zero pointer events raise one `unresponsive` report.
+    pub fn record_editor_visit(&self, open_ms: u64, pointer_events: u64) {
+        if pointer_events > 0 || open_ms < DEAD_EDITOR_MIN_OPEN_MS {
+            LAST_DEAD_EDITOR_MS.store(0, Ordering::Relaxed);
+            return;
+        }
+        let now = platform::now_unix_ms();
+        let prev = LAST_DEAD_EDITOR_MS.swap(now, Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) <= DEAD_EDITOR_WINDOW_MS {
+            let detail = format!(
+                "editor open {open_ms} ms twice in a row with no pointer input; {}",
+                platform::display_server()
+            );
+            self.0.record_incident(
+                ReportKind::Unresponsive,
+                "unresponsive",
+                "ui.no_pointer_input",
+                &detail,
+                "ui.no_pointer_input",
+            );
+        }
     }
 
     /// Returns a snapshot of the session's current [`DiagnosticsReport`] state.
@@ -879,6 +937,66 @@ impl SessionInner {
         };
         let filename = format!("{}.json", report.report_id);
         let dst = self.dir.join(filename);
+        let body = json::serialize_report(&report);
+        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
+            prune_pending_reports(&self.dir);
+            dispatch_live_report(&dst, &report);
+        }
+    }
+
+    /// Writes one immutable `<prefix>-*.json` report of `kind` and uploads it live, at most
+    /// once per `(kind, plugin, dedup)` per process. The stage becomes the report's last
+    /// milestone (`<kind>:<stage>`) so the server groups by it.
+    fn record_incident(
+        &self,
+        kind: ReportKind,
+        prefix: &str,
+        stage: &str,
+        detail: &str,
+        dedup: &str,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let stage_clean = truncate_str(stage, 64);
+        let detail_clean = truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS);
+        let label = format!("{}:{stage_clean}", kind.as_str());
+        let now_ms = platform::now_unix_ms();
+        let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let report = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::refresh_git_sha_if_default(&mut st.report);
+            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
+                st.breadcrumbs.pop_front();
+            }
+            st.breadcrumbs.push_back(Breadcrumb {
+                ts_ms: now_ms,
+                milestone: label.clone(),
+                detail: detail_clean,
+            });
+            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            let key = format!("{}\n{}\n{}", kind.as_str(), st.report.plugin_id, dedup);
+            let first = EMITTED_INCIDENTS
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key);
+            if !first {
+                return;
+            }
+            let mut r = st.report.clone();
+            r.kind = kind;
+            r.report_id = format!("{prefix}-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
+            r.detected_at_ms = now_ms;
+            r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
+            r.last_milestone = label;
+            r.last_milestone_at_ms = now_ms;
+            r
+        };
+        let dst = self.dir.join(format!("{}.json", report.report_id));
         let body = json::serialize_report(&report);
         if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
@@ -1260,6 +1378,38 @@ pub fn record_software_render(reason: &str, detail: &str) {
     }
 }
 
+/// Records a recoverable framework or plugin error against the currently active session
+/// (no-op if none; rate-limited once per `(plugin, stage)` per process).
+///
+/// Use for failures the user notices but that do not crash: a preset or sample that fails
+/// to load, a state blob that cannot be parsed, a device that cannot be opened. `stage` is a
+/// short stable dotted label (`state.load`, `sample.decode`); `detail` is free text (home
+/// paths and emails are redacted). Cold path only, never the audio thread.
+pub fn record_error(stage: &str, detail: &str) {
+    #[cfg(miri)]
+    {
+        let _ = (stage, detail);
+    }
+    #[cfg(not(miri))]
+    if let Some(session) = current_session() {
+        session.record_error(stage, detail);
+    }
+}
+
+/// Called by the watchdog thread when a probed scope has been stuck past its threshold.
+pub(crate) fn record_hang(stage: &str, stalled_ms: u64) {
+    let Some(session) = current_session() else {
+        return;
+    };
+    let detail = format!(
+        "no progress for {stalled_ms} ms inside {stage}; {}",
+        platform::display_server()
+    );
+    session
+        .0
+        .record_incident(ReportKind::Hang, "hang", stage, &detail, stage);
+}
+
 /// Records a caught Rust panic against the currently active session (no-op if none).
 ///
 /// Must only be called off the audio thread (cold FFI / main / UI thread boundaries).
@@ -1280,7 +1430,10 @@ pub fn record_caught_panic(action: &str, location: &str, message: &str, backtrac
 ///
 /// Cold / non-audio boundaries only.
 pub fn capture_panic_boundary<R>(action: &str, fallback: R, body: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+    // Silenced: this boundary records the panic itself, so the global hook must not.
+    match crate::wrapper::quiet_panic_hook::silenced(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+    }) {
         Ok(value) => value,
         Err(payload) => {
             #[cfg(miri)]
@@ -1444,6 +1597,9 @@ pub fn auto_dispatch_pending_reports(plugin_id: &str) {
         .name("moose-diag-upload".into())
         .spawn(move || {
             for item in pending {
+                if transport::is_dev_tool_host(&item.report.host_process) {
+                    continue;
+                }
                 let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
                     continue;
                 };
@@ -1475,7 +1631,7 @@ fn dispatch_live_report(path: &Path, report: &DiagnosticsReport) {
         return;
     }
 
-    if !transport::auto_upload_allowed() {
+    if !transport::auto_upload_allowed() || transport::is_dev_tool_host(&report.host_process) {
         return;
     }
     let Some(endpoint) = transport::resolved_endpoint() else {
@@ -1511,7 +1667,10 @@ fn is_pending_report_filename(name: &str) -> bool {
             || name.starts_with("panic-")
             || name.starts_with("native-crash-")
             || name.starts_with("gpu-failure-")
-            || name.starts_with("software-render-"))
+            || name.starts_with("software-render-")
+            || name.starts_with("hang-")
+            || name.starts_with("unresponsive-")
+            || name.starts_with("error-"))
 }
 
 fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {

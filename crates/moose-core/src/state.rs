@@ -625,6 +625,7 @@ fn finish_parse_or_migrate<P: PluginExport>(
     let mut state = route_parsed_state(parsed, data, format, source_key, P::migrate_state)?;
     if let Err(err) = migrate_to_current::<P>(&mut state) {
         eprintln!("moose: {err} - load failed");
+        crate::diagnostics::record_error("state.migrate", &err.to_string());
         return None;
     }
     Some(state)
@@ -663,10 +664,15 @@ fn route_parsed_state(
                 "moose: state blob carries envelope version {version}; this build \
                  reads versions 1..=2 - load failed"
             );
+            crate::diagnostics::record_error(
+                "state.unknown_version",
+                &format!("envelope version {version}; this build reads 1..=2"),
+            );
             None
         }
         StateParse::Corrupt => {
             eprintln!("moose: state blob is a corrupt moose envelope - load failed");
+            crate::diagnostics::record_error("state.corrupt", "corrupt moose state envelope");
             None
         }
     }
@@ -1072,7 +1078,10 @@ pub fn load_preset_file<P: PluginExport>(
 ) -> Option<DeserializedState> {
     let state = crate::presets::load_preset_file(path, plugin_id_hash)?;
     prepare_preset::<P>(params, state)
-        .inspect_err(|err| eprintln!("moose: preset {}: {err}", path.display()))
+        .inspect_err(|err| {
+            eprintln!("moose: preset {}: {err}", path.display());
+            crate::diagnostics::record_error("preset.load", &format!("{}: {err}", path.display()));
+        })
         .ok()
 }
 
@@ -1089,6 +1098,7 @@ pub fn load_preset<P: PluginExport>(
     let state = store.load(uri_or_uuid)?;
     prepare_preset::<P>(params, state).map_err(|err| {
         eprintln!("moose: preset {uri_or_uuid}: {err}");
+        crate::diagnostics::record_error("preset.load", &format!("{uri_or_uuid}: {err}"));
         crate::presets::PresetError::InvalidState
     })
 }

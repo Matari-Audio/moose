@@ -2,7 +2,8 @@
 //! framework-level crash, freeze, VEH, and GPU diagnostics auto-upload.
 //!
 //! - Windows: inbox `winhttp.dll` via `windows-sys` (no subprocess, respects system proxy & TLS 1.2+).
-//! - Unix (Linux/macOS): inbox `/usr/bin/curl` with argv-only execution and JSON on stdin.
+//! - Unix (Linux/macOS): inbox `/usr/bin/curl` (falling back to `curl` on `PATH`) with argv-only
+//!   execution and JSON on stdin.
 //! - Public open-source hygiene: silent unless `MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT` (compile-time)
 //!   or `MOOSE_DIAGNOSTICS_ENDPOINT` (runtime override) is configured to an `https://` URL.
 //! - Strictly disabled in tests (`cfg!(any(test, miri))`), debug builds (unless explicitly
@@ -76,6 +77,29 @@ pub(crate) fn auto_upload_allowed() -> bool {
         }
     }
     true
+}
+
+/// Reports produced inside plugin validators and test hosts are developer noise, not user
+/// failures: they stay on disk but are never uploaded.
+#[must_use]
+pub(crate) fn is_dev_tool_host(host_process: &str) -> bool {
+    let name = host_process
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(host_process)
+        .to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    matches!(
+        stem,
+        "clap-validator"
+            | "pluginval"
+            | "validator"
+            | "vstvalidator"
+            | "auval"
+            | "auvaltool"
+            | "aax-validator"
+            | "dsh"
+    ) || stem.starts_with("cargo-moose")
 }
 
 fn env_is_truthy(key: &str) -> bool {
@@ -553,7 +577,14 @@ fn post_json_platform(url: &str, body: &[u8]) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let Ok(mut child) = Command::new("/usr/bin/curl")
+    // `/usr/bin/curl` first (never a PATH-hijacked binary on FHS systems); NixOS, Guix and
+    // other non-FHS distros only have curl on PATH.
+    let curl = if std::path::Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let Ok(mut child) = Command::new(curl)
         .args([
             "--proto",
             "=https",
@@ -589,6 +620,30 @@ fn post_json_platform(url: &str, body: &[u8]) -> bool {
         return false;
     }
     child.wait().is_ok_and(|st| st.success())
+}
+
+#[cfg(test)]
+mod dev_tool_tests {
+    #[test]
+    fn validators_are_dev_tools_and_daws_are_not() {
+        for host in [
+            "clap-validator",
+            "/usr/bin/pluginval",
+            "C:\\x\\VSTValidator.exe",
+            "auvaltool",
+        ] {
+            assert!(super::is_dev_tool_host(host), "{host}");
+        }
+        for host in [
+            "reaper",
+            "Bitwig Studio",
+            "Studio Pro.exe",
+            "FL64.exe",
+            "Logic Pro X",
+        ] {
+            assert!(!super::is_dev_tool_host(host), "{host}");
+        }
+    }
 }
 
 #[cfg(any(miri, not(any(target_os = "windows", unix))))]

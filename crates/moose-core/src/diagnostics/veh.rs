@@ -250,6 +250,27 @@ pub fn format_veh_json_into(
     fault_address: u64,
     module_base: u64,
 ) -> usize {
+    format_native_crash_json_into(
+        buf,
+        meta,
+        code,
+        exception_code_name(code),
+        fault_address,
+        module_base,
+    )
+}
+
+/// Like [`format_veh_json_into`] with an explicit exception name (Unix signal names such as
+/// `SIGSEGV`, whose numbers have no NTSTATUS meaning).
+#[must_use]
+pub fn format_native_crash_json_into(
+    buf: &mut [u8],
+    meta: &VehMetadataSnapshot<'_>,
+    code: u32,
+    exception_name: &str,
+    fault_address: u64,
+    module_base: u64,
+) -> usize {
     let rva = compute_rva(fault_address, module_base).unwrap_or(0);
     let mut w = FixedWriter::new(buf);
     w.push_bytes(b"{");
@@ -291,7 +312,7 @@ pub fn format_veh_json_into(
     w.push_bytes(b",\"breadcrumbs\":[],\"native_crash\":{");
     let mut nf = true;
     w.kv_u64(&mut nf, "exception_code", u64::from(code));
-    w.kv_str(&mut nf, "exception_name", exception_code_name(code));
+    w.kv_str(&mut nf, "exception_name", exception_name);
     w.kv_u64(&mut nf, "rva", rva);
     w.kv_u64(&mut nf, "module_base", module_base);
     w.kv_u64(&mut nf, "fault_address", fault_address);
@@ -689,13 +710,19 @@ mod win_impl {
 #[cfg(all(target_os = "windows", not(miri)))]
 pub(crate) use win_impl::{acquire_veh, publish_veh_snapshot, release_veh};
 
-#[cfg(not(all(target_os = "windows", not(miri))))]
+#[cfg(all(unix, not(miri)))]
+mod unix_impl;
+
+#[cfg(all(unix, not(miri)))]
+pub(crate) use unix_impl::{acquire_veh, publish_veh_snapshot, release_veh};
+
+#[cfg(not(any(all(target_os = "windows", not(miri)), all(unix, not(miri)))))]
 pub(crate) fn acquire_veh() {}
 
-#[cfg(not(all(target_os = "windows", not(miri))))]
+#[cfg(not(any(all(target_os = "windows", not(miri)), all(unix, not(miri)))))]
 pub(crate) fn release_veh() {}
 
-#[cfg(not(all(target_os = "windows", not(miri))))]
+#[cfg(not(any(all(target_os = "windows", not(miri)), all(unix, not(miri)))))]
 pub(crate) fn publish_veh_snapshot(
     _crash_file_path: &std::path::Path,
     _meta: &VehMetadataSnapshot<'_>,

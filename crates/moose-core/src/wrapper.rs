@@ -734,6 +734,8 @@ const PANIC_MESSAGE_CAP: usize = 256;
 pub struct PanicLatch {
     failed: std::sync::atomic::AtomicBool,
     message: std::sync::Mutex<String>,
+    /// Watchdog probe covering each audio block (`diagnostics` `hang` report on a stall).
+    hang: crate::diagnostics::HangProbe,
 }
 
 impl Default for PanicLatch {
@@ -749,6 +751,10 @@ impl PanicLatch {
         Self {
             failed: std::sync::atomic::AtomicBool::new(false),
             message: std::sync::Mutex::new(String::with_capacity(PANIC_MESSAGE_CAP)),
+            hang: crate::diagnostics::HangProbe::new(
+                "audio.process",
+                crate::diagnostics::AUDIO_HANG_MS,
+            ),
         }
     }
 
@@ -840,6 +846,8 @@ pub fn run_audio_block_latched<P, R>(
     format: &str,
     body: impl FnOnce() -> R,
 ) -> Option<R> {
+    // Two wait-free atomics; the watchdog thread reports a block stuck past AUDIO_HANG_MS.
+    let _busy = latch.hang.enter();
     run_extern_callback_latched::<P, R>(latch, format, "process()", body)
 }
 
@@ -885,7 +893,7 @@ pub fn run_extern_callback_latched<P, R>(
 ///
 /// A host or plugin that replaces the hook afterwards wins; then its hook
 /// prints, as before this existed.
-mod quiet_panic_hook {
+pub(crate) mod quiet_panic_hook {
     use std::cell::{Cell, RefCell};
     use std::fmt::Write as _;
     use std::sync::Once;
@@ -938,14 +946,48 @@ mod quiet_panic_hook {
                         }
                     });
                 } else {
+                    #[cfg(not(miri))]
+                    record_unbounded(info);
                     previous(info);
                 }
             }));
         });
     }
 
+    /// A panic no moose boundary will record (plugin worker threads, `catch_unwind` in plugin
+    /// code, editor threads): report it once per source location per process.
+    #[cfg(not(miri))]
+    fn record_unbounded(info: &std::panic::PanicHookInfo<'_>) {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        thread_local! {
+            static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+        }
+        static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+        if IN_HOOK.replace(true) {
+            return;
+        }
+        let location = info
+            .location()
+            .map(|at| format!("{}:{}:{}", at.file(), at.line(), at.column()))
+            .unwrap_or_default();
+        let first = SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashSet::new)
+            .insert(location.clone());
+        if first {
+            let message = info
+                .payload_as_str()
+                .unwrap_or("<non-string panic payload>");
+            let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+            crate::diagnostics::record_caught_panic("thread_panic", &location, message, &backtrace);
+        }
+        IN_HOOK.set(false);
+    }
+
     /// Run `f` with this thread's panics kept off stderr.
-    pub(super) fn silenced<R>(f: impl FnOnce() -> R) -> R {
+    pub(crate) fn silenced<R>(f: impl FnOnce() -> R) -> R {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -980,7 +1022,9 @@ pub fn run_extern_callback_with<P, R>(
     fallback: R,
     body: impl FnOnce() -> R,
 ) -> R {
-    match catch_unwind(AssertUnwindSafe(body)) {
+    let _busy = crate::diagnostics::host_callback_probe().enter();
+    // Silenced: this boundary records the panic itself, so the global hook must not.
+    match quiet_panic_hook::silenced(|| catch_unwind(AssertUnwindSafe(body))) {
         Ok(r) => r,
         Err(payload) => {
             let msg = extract_panic_msg(&payload);

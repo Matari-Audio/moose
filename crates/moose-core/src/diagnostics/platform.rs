@@ -78,9 +78,68 @@ pub fn default_diagnostics_root() -> PathBuf {
         {
             return PathBuf::from(override_dir);
         }
+        // Test binaries (nextest, or a `cargo test` harness under `target/*/deps/`) keep their
+        // fixture reports out of the user's real diagnostics folder.
+        if running_under_test_harness() {
+            return std::env::temp_dir()
+                .join("moose-diagnostics-tests")
+                .join(current_pid().to_string());
+        }
         os_app_data_root()
             .join(APP_DIR_NAME)
             .join(DIAGNOSTICS_SUBDIR)
+    }
+}
+
+/// `true` inside a Rust test harness process: nextest sets `NEXTEST_RUN_ID`, and plain
+/// `cargo test` runs binaries from `target/<profile>/deps/`. A DAW never matches either.
+#[cfg(not(miri))]
+pub(crate) fn running_under_test_harness() -> bool {
+    static UNDER_DEPS: OnceLock<bool> = OnceLock::new();
+    if std::env::var_os("NEXTEST_RUN_ID").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    *UNDER_DEPS.get_or_init(|| {
+        std::env::current_exe().is_ok_and(|exe| {
+            exe.parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|n| n == "deps")
+        })
+    })
+}
+
+/// One-line description of the display stack for hang / input reports, e.g.
+/// `display=wayland (WAYLAND_DISPLAY, DISPLAY)`. Reads environment variables only.
+#[must_use]
+pub(crate) fn display_server() -> String {
+    #[cfg(all(unix, not(target_os = "macos"), not(miri)))]
+    {
+        let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        let mut present = Vec::new();
+        for var in ["WAYLAND_DISPLAY", "DISPLAY"] {
+            if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                present.push(var);
+            }
+        }
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let session = if session.is_empty() {
+            "unknown"
+        } else {
+            session.as_str()
+        };
+        format!(
+            "display={session} ({}){}",
+            present.join(", "),
+            if desktop.is_empty() {
+                String::new()
+            } else {
+                format!(" desktop={desktop}")
+            }
+        )
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(miri))))]
+    {
+        format!("display={}", std::env::consts::OS)
     }
 }
 

@@ -2272,6 +2272,7 @@ pub(crate) fn load_custom_state<P: PluginExport>(
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("[moose AU] state load rejected by load_state: {e}");
+                    moose_core::diagnostics::record_error("state.load_rejected", &e.to_string());
                     false
                 }
             };
@@ -2302,6 +2303,10 @@ pub(crate) fn load_custom_state<P: PluginExport>(
                         Some(Err(e)) => {
                             inst.pending_state.rollback_failed(&*inst.params_arc);
                             eprintln!("[moose AU] state load rejected by load_state: {e}");
+                            moose_core::diagnostics::record_error(
+                                "state.load_rejected",
+                                &e.to_string(),
+                            );
                             return false;
                         }
                         None => {}
@@ -2312,6 +2317,7 @@ pub(crate) fn load_custom_state<P: PluginExport>(
         }
         Err(e) => {
             eprintln!("[moose AU] state load rejected by load_state: {e}");
+            moose_core::diagnostics::record_error("state.load_rejected", &e.to_string());
             false
         }
     }

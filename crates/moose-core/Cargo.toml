@@ -69,6 +69,11 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+# Unix crash-signal capture (`diagnostics::veh` unix_impl): `sigaction`, `ucontext_t`,
+# `dl_iterate_phdr` / `dladdr`, raw `open`/`write` inside the signal handler.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 bolero = { workspace = true }
 proptest = { workspace = true }

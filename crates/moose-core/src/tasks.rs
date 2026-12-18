@@ -444,6 +444,7 @@ fn start_pool(pin_module: bool) -> bool {
             // did start; a zero-worker pool is reported as unavailable.
             Err(e) => {
                 eprintln!("[moose] task-pool worker spawn failed: {e}");
+                crate::diagnostics::record_error("tasks.worker_spawn", &e.to_string());
                 break;
             }
         }
