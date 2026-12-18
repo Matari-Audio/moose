@@ -28,7 +28,7 @@ use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
 use moose_core::info::HostIdentity;
 use moose_core::main_thread::{
     BusDirection, HostColor, HostNotifier, Keyswitch, LearnSource, MenuTarget, Midi2Controller,
-    Midi2ControllerAssignment, Midi2ControllerKind, ProgramPreset, TrackInfo,
+    Midi2ControllerAssignment, Midi2ControllerKind, NoteName, ProgramPreset, TrackInfo,
 };
 use moose_core::plugin::{PreparationConfig, PreparationFrameBound};
 use moose_core::rt::RtSection;
@@ -388,6 +388,13 @@ impl<P: PluginExport> HostSink for Vst3Sink<'_, P> {
     }
 
     fn keyswitches_changed(&mut self) {
+        self.restart |= K_KEYSWITCH_CHANGED;
+    }
+
+    fn note_names_changed(&mut self) {
+        if let Some(host) = self.host.upgrade() {
+            host.notify_pitch_names();
+        }
         self.restart |= K_KEYSWITCH_CHANGED;
     }
 
@@ -889,6 +896,18 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
             self.main_thread
                 .try_borrow_mut(&main)
                 .map(|hooks| hooks.keyswitches(&main, bus, channel))
+                .unwrap_or_default()
+        })
+    }
+
+    fn pitch_names(&self) -> Vec<NoteName> {
+        run_extern_callback_with::<P, Vec<NoteName>>("vst3", "pitch_names", Vec::new(), || {
+            let Some(main) = self.main_gate.enter() else {
+                return Vec::new();
+            };
+            self.main_thread
+                .try_borrow_mut(&main)
+                .map(|hooks| hooks.note_names(&main))
                 .unwrap_or_default()
         })
     }
