@@ -1289,6 +1289,18 @@ impl Host {
         lock(&self.handler).clone()
     }
 
+    /// Tell a connected VST3 host that the program's pitch names changed.
+    pub(crate) fn notify_pitch_names(&self) {
+        let Some(handler) = self.handler() else {
+            return;
+        };
+        if let Some(units) = handler.cast::<IUnitHandler>() {
+            // SAFETY: `units` is a retained host callback pointer on the UI
+            // thread; `kNoProgramListId` asks the host to refresh all lists.
+            unsafe { units.notifyProgramListChange(kNoProgramListId, -1) };
+        }
+    }
+
     // --- UI-thread delivery -------------------------------------------------
 
     /// Whether this thread may call the host now.
@@ -4296,7 +4308,13 @@ impl IUnitInfoTrait for Component {
             &self.host.com_latch,
             "hasProgramPitchNames",
             kInternalError,
-            || kNotImplemented,
+            || {
+                if self.host.backend().pitch_names().is_empty() {
+                    kResultFalse
+                } else {
+                    kResultTrue
+                }
+            },
         )
     }
 
@@ -4304,14 +4322,29 @@ impl IUnitInfoTrait for Component {
         &self,
         _list: ProgramListID,
         _index: int32,
-        _pitch: int16,
-        _name: *mut String128,
+        pitch: int16,
+        name: *mut String128,
     ) -> tresult {
         com_guard(
             &self.host.com_latch,
             "getProgramPitchName",
             kInternalError,
-            || kNotImplemented,
+            || {
+                // SAFETY: `name` is null (rejected) or the host's `String128` out slot.
+                let Some(name) = (unsafe { name.as_mut() }) else {
+                    return kInvalidArgument;
+                };
+                let Ok(key) = u8::try_from(pitch) else {
+                    return kResultFalse;
+                };
+                let names = self.host.backend().pitch_names();
+                let Some(found) = names.iter().find(|n| n.key == Some(key) || n.key.is_none())
+                else {
+                    return kResultFalse;
+                };
+                utf16_into(name, &found.name);
+                kResultTrue
+            },
         )
     }
 

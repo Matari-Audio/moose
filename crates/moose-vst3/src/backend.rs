@@ -9,7 +9,7 @@ use moose_core::info::HostIdentity;
 use std::ffi::{CStr, c_void};
 
 use moose_core::main_thread::{
-    BusDirection, Keyswitch, MenuTarget, Midi2ControllerAssignment, ProgramPreset,
+    BusDirection, Keyswitch, MenuTarget, Midi2ControllerAssignment, NoteName, ProgramPreset,
 };
 use moose_core::state::StateContext;
 
@@ -484,6 +484,10 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
     }
 
     fn keyswitches(&self, _bus: u32, _channel: u8) -> Vec<Keyswitch> {
+        Vec::new()
+    }
+
+    fn pitch_names(&self) -> Vec<NoteName> {
         Vec::new()
     }
 
