@@ -30,6 +30,8 @@
 
 mod json;
 mod platform;
+pub mod ring;
+pub mod sysinfo;
 #[cfg(test)]
 mod tests;
 mod transport;

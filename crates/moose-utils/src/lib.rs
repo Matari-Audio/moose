@@ -22,7 +22,11 @@
 //!   during host preset scans.
 //! - [`presets`] - the preset *library*: scope roots, discovery
 //!   walk, and the `PresetStore` management API (re-exported as
-//!   `moose_core::presets`).
+//!   `moose_core::presets`), plus the headless browser re-exports.
+//! - [`preset_browser`] - headless preset browser core (natural sort,
+//!   multi-word search highlight spans, safe-triangle hover intent,
+//!   2-step confirmation arming, A/B slot, LRU recents, audition
+//!   keep/cancel, and filtered stepping).
 //! - [`slugify`] - ASCII-safe filesystem / IRI slug used by the LV2
 //!   staging path and runtime bundle-name derivation.
 //! - [`safe_filename`] - case-preserving sanitizer for plugin
@@ -39,6 +43,7 @@ pub mod cast;
 pub mod env;
 pub mod midi;
 pub mod preset;
+pub mod preset_browser;
 pub mod presets;
 pub mod shell_sidecar;
 pub mod state;

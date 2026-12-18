@@ -36,9 +36,21 @@ pub trait Float:
     #[must_use]
     fn exp(self) -> Self;
     #[must_use]
+    fn exp2(self) -> Self;
+    #[must_use]
+    fn log2(self) -> Self;
+    #[must_use]
+    fn log10(self) -> Self;
+    #[must_use]
+    fn powf(self, n: Self) -> Self;
+    #[must_use]
+    fn max(self, other: Self) -> Self;
+    #[must_use]
     fn tan(self) -> Self;
     #[must_use]
     fn is_finite(self) -> bool;
+    #[must_use]
+    fn from_f64(v: f64) -> Self;
 }
 
 macro_rules! float {
@@ -58,12 +70,37 @@ macro_rules! float {
                 $t::exp(self)
             }
             #[inline]
+            fn exp2(self) -> Self {
+                $t::exp2(self)
+            }
+            #[inline]
+            fn log2(self) -> Self {
+                $t::log2(self)
+            }
+            #[inline]
+            fn log10(self) -> Self {
+                $t::log10(self)
+            }
+            #[inline]
+            fn powf(self, n: Self) -> Self {
+                $t::powf(self, n)
+            }
+            #[inline]
+            fn max(self, other: Self) -> Self {
+                $t::max(self, other)
+            }
+            #[inline]
             fn tan(self) -> Self {
                 $t::tan(self)
             }
             #[inline]
             fn is_finite(self) -> bool {
                 $t::is_finite(self)
+            }
+            #[inline]
+            #[allow(clippy::cast_possible_truncation)]
+            fn from_f64(v: f64) -> Self {
+                v as Self
             }
         }
     };

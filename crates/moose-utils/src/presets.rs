@@ -23,6 +23,12 @@ use crate::state::{
 };
 
 pub use crate::preset::{PRESET_FILE_EXT, PresetMeta, parse_preset_file, write_preset_file};
+pub use crate::preset_browser as browser;
+pub use crate::preset_browser::{
+    AbSlot, AuditionAction, AuditionOrigin, ConfirmArm, DEFAULT_AIM_CONE_TIMEOUT,
+    DEFAULT_HOVER_DWELL, DEFAULT_MAX_RECENT, HoverIntent, HoverOutcome, Point2, PresetBrowserState,
+    PresetEntry, PresetShelf, Rect2, match_spans, natural_cmp, point_in_triangle,
+};
 
 /// Where a preset lives. `Factory` presets sit inside the plugin
 /// bundle, written at install time; `User` presets live in the

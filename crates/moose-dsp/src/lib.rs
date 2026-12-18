@@ -58,6 +58,36 @@ pub fn flush<T: Float>(x: &mut T, floor: T) {
     }
 }
 
+/// Converts decibels to linear amplitude (`10^(db / 20)`).
+#[inline]
+#[must_use]
+pub fn db_to_gain<T: Float>(db: T) -> T {
+    T::from_f64(10.0).powf(db * T::from_f64(0.05))
+}
+
+/// Converts linear amplitude to decibels (`20 * log10(max(gain, floor))`).
+/// Clamps non-positive values at `1e-12` (-240 dB) to avoid `-inf` / `NaN`.
+#[inline]
+#[must_use]
+pub fn gain_to_db<T: Float>(gain: T) -> T {
+    T::from_f64(20.0) * gain.max(T::from_f64(1e-12)).log10()
+}
+
+/// Converts a MIDI note number (69.0 = A4 = 440 Hz) to frequency in Hz.
+#[inline]
+#[must_use]
+pub fn midi_to_hz<T: Float>(midi: T) -> T {
+    T::from_f64(440.0) * ((midi - T::from_f64(69.0)) / T::from_f64(12.0)).exp2()
+}
+
+/// Converts a positive frequency in Hz to a MIDI note number (440 Hz = 69.0).
+/// Clamps non-positive inputs at `1e-6` Hz to avoid `-inf` / `NaN`.
+#[inline]
+#[must_use]
+pub fn hz_to_midi<T: Float>(hz: T) -> T {
+    T::from_f64(69.0) + T::from_f64(12.0) * (hz.max(T::from_f64(1e-6)) / T::from_f64(440.0)).log2()
+}
+
 /// `frames` samples of `channels`, at most: the shortest channel.
 fn frames<T>(channels: &[&mut [T]]) -> usize {
     channels.iter().map(|c| c.len()).min().unwrap_or(0)
@@ -82,4 +112,26 @@ pub(crate) mod test_util {
 
     /// Block lengths: empty, short, odd and longer than any vector.
     pub const LENGTHS: [usize; 6] = [0, 1, 7, 64, 129, 527];
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn db_gain_round_trips_and_clamps_zero() {
+        assert!((db_to_gain(0.0_f64) - 1.0).abs() < 1e-12);
+        assert!((db_to_gain(-6.020_599_913_279_624_f64) - 0.5).abs() < 1e-12);
+        assert!((gain_to_db(db_to_gain(-18.0_f32)) + 18.0).abs() < 1e-4);
+        assert!(gain_to_db(0.0_f32).is_finite());
+        assert!(gain_to_db(-1.0_f64).is_finite());
+    }
+
+    #[test]
+    fn midi_hz_round_trips_and_clamps_zero() {
+        assert!((midi_to_hz(69.0_f64) - 440.0).abs() < 1e-12);
+        assert!((midi_to_hz(81.0_f64) - 880.0).abs() < 1e-12);
+        assert!((hz_to_midi(midi_to_hz(60.0_f32)) - 60.0).abs() < 1e-4);
+        assert!(hz_to_midi(0.0_f32).is_finite());
+    }
 }
