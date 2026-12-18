@@ -33,17 +33,38 @@ fn resolve_git_sha() -> Option<String> {
         }
     }
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")?;
-    let output = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(manifest_dir)
+    // Git checkouts and worktrees first; non-colocated jj workspaces have no `.git`, so ask
+    // jj for the working-copy commit's parent (the last described change).
+    run_trimmed(&manifest_dir, "git", &["rev-parse", "--short=12", "HEAD"]).or_else(|| {
+        run_trimmed(
+            &manifest_dir,
+            "jj",
+            &[
+                "log",
+                "--no-graph",
+                "--ignore-working-copy",
+                "-r",
+                "@-",
+                "-T",
+                "commit_id.short(12)",
+            ],
+        )
+    })
+}
+
+fn run_trimmed(dir: &std::ffi::OsStr, program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(dir)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let sha = String::from_utf8(output.stdout).ok()?;
-    let trimmed = sha.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| trimmed.to_owned())
 }
 
 fn emit_git_rerun_hints(start: &Path) {

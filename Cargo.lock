@@ -1277,6 +1277,7 @@ dependencies = [
  "crossbeam-queue",
  "crossbeam-utils",
  "keyboard-types",
+ "libc",
  "loom",
  "moose-params",
  "moose-utils",
