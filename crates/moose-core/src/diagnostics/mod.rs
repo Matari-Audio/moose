@@ -79,13 +79,9 @@ static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new()
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// `(kind, plugin, stage)` keys already reported this process (hang / unresponsive / error).
 static EMITTED_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-/// Wall-clock ms when an editor last closed without ever receiving pointer input (0 = none).
-static LAST_DEAD_EDITOR_MS: AtomicU64 = AtomicU64::new(0);
-
-/// An editor open at least this long with zero pointer events counts as "input never arrived".
-const DEAD_EDITOR_MIN_OPEN_MS: u64 = 4_000;
-/// Two dead editor visits within this window raise one `unresponsive` report.
-const DEAD_EDITOR_WINDOW_MS: u64 = 120_000;
+/// Record repeated passive visits as context for the independent hang watchdog.
+const IDLE_VISIT_MIN_MS: u64 = 4_000;
+const IDLE_VISIT_WINDOW_MS: u64 = 120_000;
 
 fn in_flight_reports() -> &'static Mutex<HashSet<PathBuf>> {
     IN_FLIGHT_REPORTS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -163,6 +159,7 @@ pub enum Milestone {
     SwapchainAttachEnter,
     SwapchainAttachOk,
     FirstFramePresentOk,
+    RepeatedIdleVisit,
     EditorCloseOk,
     PluginDestroyOk,
 }
@@ -181,6 +178,7 @@ impl Milestone {
             Self::SwapchainAttachEnter => "swapchain_attach_enter",
             Self::SwapchainAttachOk => "swapchain_attach_ok",
             Self::FirstFramePresentOk => "first_frame_present_ok",
+            Self::RepeatedIdleVisit => "repeated_idle_visit",
             Self::EditorCloseOk => "editor_close_ok",
             Self::PluginDestroyOk => "plugin_destroy_ok",
         }
@@ -204,8 +202,7 @@ pub enum ReportKind {
     /// Our own code stopped making progress inside a probed scope (UI frame, audio block,
     /// host callback) for longer than its threshold. Reported live, during the stall.
     Hang,
-    /// The editor stayed open but pointer input never reached it, twice in a row (host or
-    /// window-system input routing failure, focus stealing).
+    /// Legacy reports inferred a routing failure from two visits without pointer input.
     Unresponsive,
     /// A recoverable framework or plugin error reported through [`record_error`].
     Error,
@@ -477,6 +474,7 @@ enum SentinelOp {
 }
 
 struct SessionInner {
+    last_idle_visit_ms: AtomicU64,
     dir: PathBuf,
     sentinel_path: PathBuf,
     veh_crash_path: PathBuf,
@@ -569,27 +567,19 @@ impl SessionHandle {
             .record_incident(ReportKind::Error, "error", stage, detail, stage);
     }
 
-    /// Records how one editor visit went. Call once when the editor closes, with how long it
-    /// was open and how many pointer events (move, button, wheel) reached it. Two visits in a
-    /// row of at least 4 s with zero pointer events raise one `unresponsive` report.
-    pub fn record_editor_visit(&self, open_ms: u64, pointer_events: u64) {
-        if pointer_events > 0 || open_ms < DEAD_EDITOR_MIN_OPEN_MS {
-            LAST_DEAD_EDITOR_MS.store(0, Ordering::Relaxed);
+    /// Record repeated idle visits for this instance. A passive meter view may
+    /// receive zero input while rendering normally, so only log a breadcrumb.
+    pub fn record_editor_visit(&self, open_ms: u64, input_events: u64) {
+        if input_events > 0 || open_ms < IDLE_VISIT_MIN_MS {
+            self.0.last_idle_visit_ms.store(0, Ordering::Relaxed);
             return;
         }
         let now = platform::now_unix_ms();
-        let prev = LAST_DEAD_EDITOR_MS.swap(now, Ordering::Relaxed);
-        if prev != 0 && now.saturating_sub(prev) <= DEAD_EDITOR_WINDOW_MS {
-            let detail = format!(
-                "editor open {open_ms} ms twice in a row with no pointer input; {}",
-                platform::display_server()
-            );
-            self.0.record_incident(
-                ReportKind::Unresponsive,
-                "unresponsive",
-                "ui.no_pointer_input",
-                &detail,
-                "ui.no_pointer_input",
+        let prev = self.0.last_idle_visit_ms.swap(now, Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) <= IDLE_VISIT_WINDOW_MS {
+            self.record_milestone(
+                Milestone::RepeatedIdleVisit,
+                &format!("last visit {open_ms} ms without input"),
             );
         }
     }
@@ -1160,6 +1150,7 @@ impl SessionGuard {
         };
 
         let inner = Arc::new(SessionInner {
+            last_idle_visit_ms: AtomicU64::new(0),
             dir,
             sentinel_path,
             veh_crash_path,

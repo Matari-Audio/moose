@@ -16,6 +16,7 @@ public:
 
     AAX_Result GetViewSize(AAX_Point* oViewSize) const override;
     AAX_Result TimerWakeup() override;
+    AAX_Result NotificationReceived(AAX_CTypeID type, const void* data, uint32_t size) override;
     AAX_Result ParameterUpdated(AAX_CParamID paramID) override;
 
     bool RequestHostResize(uint32_t width, uint32_t height);
@@ -25,4 +26,8 @@ private:
 
     bool mEditorExists;
     bool mViewOpen;
+    bool mFittingView = false;
+#ifdef _WIN32
+    uint32_t mLastDpi = 0;
+#endif
 };

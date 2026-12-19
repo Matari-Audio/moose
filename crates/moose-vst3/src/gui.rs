@@ -573,6 +573,16 @@ impl<P: PluginExport> Vst3Instance<P> {
         })
     }
 
+    pub(crate) fn gui_view_event_impl(&self, event: moose_core::HostViewEvent) -> bool {
+        run_extern_callback_with::<P, bool>("vst3", "gui_view_event", false, || {
+            self.gui.try_enter().is_some_and(|mut gui| {
+                gui.editor
+                    .as_mut()
+                    .is_some_and(|editor| editor.on_host_view_event(event))
+            })
+        })
+    }
+
     pub(crate) fn gui_wayland_set_sync_impl(&self, sync: bool) {
         run_extern_callback_with::<P, ()>("vst3", "gui_wayland_set_sync", (), || {
             if let Some(mut gui) = self.gui.try_enter()

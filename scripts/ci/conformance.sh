@@ -2,7 +2,7 @@
 #
 # conformance.sh - build example plugins and run the format validators on
 # every bundle: clap-validator on .clap, the VST3 SDK validator and
-# pluginval on .vst3. Runs headless; pluginval skips its GUI tests.
+# pluginval on .vst3. Set PLUGINVAL_GUI=1 on a runner with a display.
 #
 #   scripts/ci/conformance.sh [example-package ...]
 #
@@ -20,6 +20,8 @@ CLAP_VALIDATOR=${CLAP_VALIDATOR:-clap-validator}
 VST3_VALIDATOR=${VST3_VALIDATOR:-validator}
 PLUGINVAL=${PLUGINVAL:-pluginval}
 STRICTNESS=${PLUGINVAL_STRICTNESS:-5}
+pluginval_args=(--validate-in-process)
+if [[ ${PLUGINVAL_GUI:-0} != 1 ]]; then pluginval_args+=(--skip-gui-tests); fi
 
 if [[ $# -gt 0 ]]; then
     examples=("$@")
@@ -28,7 +30,7 @@ else
 fi
 
 for tool in "$CARGO_MOOSE" "$CLAP_VALIDATOR" "$VST3_VALIDATOR" "$PLUGINVAL"; do
-    command -v "$tool" >/dev/null || { echo "::error::$tool not found" >&2; exit 1; }
+    [[ -x "$tool" ]] || command -v "$tool" >/dev/null || { echo "::error::$tool not found" >&2; exit 1; }
 done
 
 clap=()
@@ -39,8 +41,16 @@ for example in "${examples[@]}"; do
         echo "::error::build failed: $example" >&2
         exit 1
     }
-    while IFS= read -r path; do clap+=("$path"); done < <(sed -nE 's/^ +CLAP: (.*)$/\1/p' <<<"$log")
-    while IFS= read -r path; do vst3+=("$path"); done < <(sed -nE 's/^ +VST3: (.*)$/\1/p' <<<"$log")
+    log=${log//$'\r'/}
+    clap_path=$(sed -nE 's/^ +CLAP: (.*)$/\1/p' <<<"$log")
+    vst3_path=$(sed -nE 's/^ +VST3: (.*)$/\1/p' <<<"$log")
+    if [[ ! -e "$clap_path" || ! -e "$vst3_path" ]]; then
+        echo "$log" >&2
+        echo "::error::expected one CLAP and one VST3 bundle for $example" >&2
+        exit 1
+    fi
+    clap+=("$clap_path")
+    vst3+=("$vst3_path")
 done
 
 failed=()
@@ -62,7 +72,7 @@ done
 for bundle in "${vst3[@]}"; do
     check "vst3 validator $(basename "$bundle")" "$VST3_VALIDATOR" "$bundle"
     check "pluginval $(basename "$bundle")" "$PLUGINVAL" --strictness-level "$STRICTNESS" \
-        --validate-in-process --skip-gui-tests --validate "$bundle"
+        "${pluginval_args[@]}" --validate "$bundle"
 done
 
 echo "checked ${#clap[@]} CLAP and ${#vst3[@]} VST3 bundles"

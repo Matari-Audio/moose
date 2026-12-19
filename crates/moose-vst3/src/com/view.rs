@@ -254,13 +254,23 @@ impl View {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn start_editor_timer(&self) {
+    unsafe fn start_editor_timer(&self, _parent: *mut c_void) {
         let frame = self
             .frame
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let timer = super::wake::EditorTimer::start(frame.as_ref(), Arc::downgrade(&self.host));
+        let host = Arc::downgrade(&self.host);
+        #[cfg(target_os = "macos")]
+        let timer = if self.host.backend().gui_uses_native_view() {
+            // SAFETY: the host keeps the native view alive through removed().
+            unsafe { super::wake::EditorTimer::for_view(host.clone(), _parent) }
+        } else {
+            None
+        }
+        .or_else(|| super::wake::EditorTimer::start(frame.as_ref(), host));
+        #[cfg(target_os = "windows")]
+        let timer = super::wake::EditorTimer::start(frame.as_ref(), host);
         let old = {
             let mut slot = self
                 .editor_timer
@@ -422,7 +432,10 @@ impl IPlugViewTrait for View {
             }
             self.attached.store(true, Ordering::Release);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.start_editor_timer();
+            // SAFETY: native attachment succeeded and owns the parent until removal.
+            unsafe {
+                self.start_editor_timer(parent)
+            };
             kResultOk
         })
     }
@@ -434,9 +447,21 @@ impl IPlugViewTrait for View {
         })
     }
 
-    unsafe fn onWheel(&self, _distance: f32) -> tresult {
+    unsafe fn onWheel(&self, distance: f32) -> tresult {
         com_guard(&self.host.com_latch, "onWheel", kInternalError, || {
-            kResultFalse
+            if distance.is_finite()
+                && distance != 0.0
+                && self.attached.load(Ordering::Acquire)
+                && self.host.is_current_view(self.id())
+                && self
+                    .host
+                    .backend()
+                    .gui_view_event(moose_core::HostViewEvent::Wheel(distance))
+            {
+                kResultOk
+            } else {
+                kResultFalse
+            }
         })
     }
 
@@ -496,8 +521,13 @@ impl IPlugViewTrait for View {
         })
     }
 
-    unsafe fn onFocus(&self, _state: TBool) -> tresult {
+    unsafe fn onFocus(&self, state: TBool) -> tresult {
         com_guard(&self.host.com_latch, "onFocus", kInternalError, || {
+            if self.attached.load(Ordering::Acquire) && self.host.is_current_view(self.id()) {
+                self.host
+                    .backend()
+                    .gui_view_event(moose_core::HostViewEvent::Focus(state != 0));
+            }
             kResultOk
         })
     }
@@ -724,6 +754,16 @@ mod key_tests {
             true
         }
 
+        fn gui_view_event(&self, event: moose_core::HostViewEvent) -> bool {
+            match event {
+                moose_core::HostViewEvent::Focus(focused) => {
+                    self.consume.store(focused, Ordering::SeqCst)
+                }
+                moose_core::HostViewEvent::Wheel(delta) => assert_eq!(delta, 0.5),
+            }
+            true
+        }
+
         fn gui_on_key(&self, event: HostKeyEvent) -> bool {
             self.seen.lock().unwrap().push(event);
             self.consume.load(Ordering::SeqCst)
@@ -774,6 +814,8 @@ mod key_tests {
         );
         assert!(seen.lock().unwrap().is_empty());
 
+        // SAFETY: the view is live but detached.
+        assert_eq!(unsafe { view.onWheel(0.5) }, kResultFalse);
         // Attach with native platform handle.
         let mut fake_parent: u8 = 0;
         let plat = platform_type().expect("platform");
@@ -783,6 +825,15 @@ mod key_tests {
             kResultOk
         );
 
+        // SAFETY: the attached view remains live throughout these calls.
+        unsafe {
+            assert_eq!(view.onWheel(0.5), kResultOk);
+            assert_eq!(view.onWheel(f32::NAN), kResultFalse);
+            assert_eq!(view.onFocus(0), kResultOk);
+            assert!(!consume.load(Ordering::SeqCst));
+            assert_eq!(view.onFocus(1), kResultOk);
+            assert!(consume.load(Ordering::SeqCst));
+        }
         let mods = (KeyModifier_::kShiftKey | KeyModifier_::kControlKey) as i16;
         assert_eq!(
             // SAFETY: `view` is attached and live.
