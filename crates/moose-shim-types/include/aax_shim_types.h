@@ -19,7 +19,7 @@ extern "C" {
  * ========================================================================= */
 
 #define MOOSE_AAX_ABI_MAGIC   0x4D417800u
-#define MOOSE_AAX_ABI_VERSION 0x4D417801u
+#define MOOSE_AAX_ABI_VERSION 0x4D417802u
 
 /* Parameter taper hints matching moose_params::ParamRange. */
 #define MOOSE_AAX_RANGE_LINEAR   0u
@@ -204,7 +204,16 @@ typedef struct MooseAaxCallbacks {
     int32_t (*editor_open)(void* ctx, void* parent_view, int32_t platform);
     void (*editor_close)(void* ctx);
     void (*editor_idle)(void* ctx);
+    int32_t (*editor_can_resize)(void* ctx);
+    int32_t (*editor_set_size)(void* ctx, uint32_t width, uint32_t height);
+    int32_t (*editor_set_scale)(void* ctx, double scale);
 } MooseAaxCallbacks;
+
+#if UINTPTR_MAX == UINT64_MAX && defined(__cplusplus)
+static_assert(offsetof(MooseAaxCallbacks, editor_idle) == 232, "AAX editor prefix");
+static_assert(offsetof(MooseAaxCallbacks, editor_set_scale) == 256, "AAX scale callback");
+static_assert(sizeof(MooseAaxCallbacks) == 264, "AAX callback ABI");
+#endif
 
 /* Static-linked entry points exported by moose_aax::export_aax!(). */
 extern uint32_t moose_aax_abi_version(void);

@@ -12,7 +12,7 @@ use std::os::raw::c_char;
 pub const MOOSE_AAX_ABI_MAGIC: u32 = 0x4D41_7800;
 
 /// Current modernized single-vtable AAX C ABI revision.
-pub const MOOSE_AAX_ABI_VERSION: u32 = MOOSE_AAX_ABI_MAGIC | 1;
+pub const MOOSE_AAX_ABI_VERSION: u32 = MOOSE_AAX_ABI_MAGIC | 2;
 
 // Parameter taper hints.
 pub const MOOSE_AAX_RANGE_LINEAR: u8 = 0;
@@ -256,6 +256,13 @@ pub struct MooseAaxCallbacks {
     pub editor_set_size: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
     pub editor_set_scale: unsafe extern "C" fn(*mut c_void, f64) -> i32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_idle) == 232);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_set_scale) == 256);
+    assert!(std::mem::size_of::<MooseAaxCallbacks>() == 264);
+};
 
 // SAFETY: Function pointers and integer fields only; immutable static vtable.
 unsafe impl Send for MooseAaxCallbacks {}

@@ -376,6 +376,10 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             let _ = data.host_queue.take(HostSignal::FLOATING_CLOSED);
             gui.visible = false;
             gui.gui_created = false;
+            #[cfg(target_os = "macos")]
+            {
+                gui.editor_timer.parent_view = 0;
+            }
             // SAFETY: `data.host` is live for the instance's lifetime on the main thread.
             unsafe {
                 gui.editor_timer.stop(data.host.as_ptr());
@@ -642,6 +646,10 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         data.scale.store_last_phys_size(pw, ph);
         let view_scale = data.scale.view_rect_scale();
         gui.visible = true;
+        #[cfg(target_os = "macos")]
+        {
+            gui.editor_timer.parent_view = parent_ptr as usize;
+        }
         // Embedded macOS/Windows editors run on the host main thread and need a
         // ~60 Hz timer pump (host `clap.timer-support`, or OS fallback).
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -800,6 +808,11 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
             return false;
         }
         if matches!(gui.mode, GuiMode::Embedded | GuiMode::WaylandNested) {
+            if !gui.visible
+                && let Some(editor) = gui.editor.as_mut()
+            {
+                editor.set_visible(true);
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if gui.mode == GuiMode::Embedded
                 && !gui.visible
@@ -820,6 +833,11 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
+        if editor.is_open() && editor.set_visible(true) {
+            data.floating_visible.store(true, Ordering::Release);
+            gui.visible = true;
+            return true;
+        }
         let visible = data.floating_visible.clone();
         let queue = Arc::clone(&data.host_queue);
         visible.store(true, Ordering::Release);
@@ -866,24 +884,25 @@ pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_pl
         if !gui.gui_created {
             return false;
         }
-        if matches!(gui.mode, GuiMode::FloatingX11 | GuiMode::FloatingWayland) {
+        let floating = matches!(gui.mode, GuiMode::FloatingX11 | GuiMode::FloatingWayland);
+        if floating {
             data.floating_visible.store(false, Ordering::Release);
-            if let Some(editor) = gui.editor.as_mut() {
-                let diag = data.diagnostics.handle();
-                moose_core::diagnostics::with_active_session(&diag, || {
-                    editor.close();
-                });
-                data.diagnostics.record_editor_close_ok();
-            }
-            gui.visible = false;
-        } else if gui.mode == GuiMode::Embedded {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            // SAFETY: `data.host` is live on the main thread.
-            unsafe {
-                gui.editor_timer.stop(data.host.as_ptr());
-            }
-            gui.visible = false;
         }
+        if let Some(editor) = gui.editor.as_mut()
+            && !editor.set_visible(false)
+            && floating
+        {
+            // Legacy floating editors only support closing and reopening.
+            let diag = data.diagnostics.handle();
+            moose_core::diagnostics::with_active_session(&diag, || editor.close());
+            data.diagnostics.record_editor_close_ok();
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if gui.mode == GuiMode::Embedded {
+            // SAFETY: the host is live on the main thread.
+            unsafe { gui.editor_timer.stop(data.host.as_ptr()) };
+        }
+        gui.visible = false;
         true
     })
 }

@@ -416,6 +416,16 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
         false
     }
 
+    /// True when the editor has actually attached to the host NSView.
+    #[cfg(target_os = "macos")]
+    fn gui_uses_native_view(&self) -> bool {
+        false
+    }
+
+    fn gui_view_event(&self, _event: moose_core::HostViewEvent) -> bool {
+        false
+    }
+
     fn gui_wayland_set_sync(&self, _sync: bool) {}
 
     // --- MIDI, Persistence & Main-Thread Hooks ---

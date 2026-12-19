@@ -1511,7 +1511,7 @@ pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
     })
 }
 
-/// Host content scale notification (e.g. `AAX_eNotificationEvent_ViewScalingUpdated`).
+/// Content scale reported by the native view container.
 /// Refused on macOS `NSView` where `AppKit` manages Retina backing in logical points.
 pub(crate) unsafe extern "C" fn cb_editor_set_scale<P: PluginExport>(
     ctx: *mut c_void,

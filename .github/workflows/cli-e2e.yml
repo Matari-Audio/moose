@@ -34,7 +34,6 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  PLUGINVAL_VERSION: v1.0.4
   CLAP_VALIDATOR_REV: 2f71690639a742ce805574ce42e31250e3147aa9
 
 jobs:
@@ -105,7 +104,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/clap-validator
-          key: clap-validator-${{ runner.os }}-${{ env.CLAP_VALIDATOR_REV }}
+          key: clap-validator-${{ matrix.os }}-${{ runner.arch }}-${{ env.CLAP_VALIDATOR_REV }}
 
       - name: Build clap-validator (cache miss)
         if: steps.cache-cv.outputs.cache-hit != 'true'
@@ -113,25 +112,15 @@ jobs:
           cargo install --locked --git https://github.com/free-audio/clap-validator \
             --rev "$CLAP_VALIDATOR_REV" --root "$RUNNER_TEMP/clap-validator" clap-validator
 
-      - name: Validators on PATH
+      - name: Cache pluginval
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/validators
+          key: pluginval-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/validators.py') }}
+      - name: Provision pluginval and expose the CLI-compatible clap-validator
         run: |
-          set -euo pipefail
           echo "$RUNNER_TEMP/clap-validator/bin" >> "$GITHUB_PATH"
-          bin="$RUNNER_TEMP/pluginval"; mkdir -p "$bin"
-          case "$RUNNER_OS" in
-            Linux)   zip=pluginval_Linux.zip ;;
-            macOS)   zip=pluginval_macOS.zip ;;
-            Windows) zip=pluginval_Windows.zip ;;
-          esac
-          curl -fsSL -o "$RUNNER_TEMP/pv.zip" \
-            "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/$zip"
-          if [ "$RUNNER_OS" = macOS ]; then
-            unzip -oq "$RUNNER_TEMP/pv.zip" -d /Applications/
-          else
-            unzip -oq "$RUNNER_TEMP/pv.zip" -d "$bin"
-            chmod +x "$bin"/pluginval*
-            echo "$bin" >> "$GITHUB_PATH"
-          fi
+          python scripts/ci/validators.py --pluginval-only
 
       - name: Build cargo-moose
         run: |
@@ -144,12 +133,8 @@ jobs:
       - name: Pre-flight - validators present
         run: |
           command -v clap-validator
-          if [ "$RUNNER_OS" = macOS ]; then
-            test -x /Applications/pluginval.app/Contents/MacOS/pluginval
-            command -v auval
-          else
-            command -v pluginval
-          fi
+          test -x "$PLUGINVAL"
+          if [ "$RUNNER_OS" = macOS ]; then command -v auval; fi
 
       - name: cargo moose doctor
         if: matrix.part != 'scaffolds'

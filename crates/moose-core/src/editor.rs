@@ -117,6 +117,14 @@ pub struct HostKeyEvent {
     pub pressed: bool,
 }
 
+/// Input sent by the host when it intercepts native child-window messages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HostViewEvent {
+    /// Vertical wheel distance, positive toward the top of the view.
+    Wheel(f32),
+    Focus(bool),
+}
+
 /// Plugin GUI editor.
 pub trait Editor: Send {
     /// Whether this editor provides a UI, independent of its size or open state.
@@ -236,6 +244,16 @@ pub trait Editor: Send {
     /// Return `true` if the editor consumed the key so the host should not also
     /// handle it; return `false` to let the host keep the key. Host UI thread.
     fn on_host_key(&mut self, _event: HostKeyEvent) -> bool {
+        false
+    }
+
+    /// Return true if the editor handled the host callback.
+    fn on_host_view_event(&mut self, _event: HostViewEvent) -> bool {
+        false
+    }
+
+    /// Change native visibility without destroying the GUI. Return false if unsupported.
+    fn set_visible(&mut self, _visible: bool) -> bool {
         false
     }
 
@@ -481,6 +499,14 @@ impl Editor for TaskBoundEditor {
     }
     fn on_timer(&mut self) {
         self.editor.on_timer();
+    }
+
+    fn on_host_view_event(&mut self, event: HostViewEvent) -> bool {
+        self.editor.on_host_view_event(event)
+    }
+
+    fn set_visible(&mut self, visible: bool) -> bool {
+        self.editor.set_visible(visible)
     }
 
     fn close(&mut self) {

@@ -3,6 +3,12 @@
 
 #include "AAX_GUITypes.h"
 #include "AAX_IViewContainer.h"
+#include "AAX_Enums.h"
+
+#include <cmath>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifdef __APPLE__
 extern "C" void* objc_autoreleasePoolPush();
@@ -56,9 +62,9 @@ void MooseAAX_GUI::CreateViewContainer() {
     // Mark `mViewOpen` before `editor_open` so synchronous `RequestHostResize`
     // calls during `cb_editor_open` (e.g. Windows HiDPI `window_scale() != 1.0`
     // container resize) reach `AAX_IViewContainer::SetViewSize`.
-    // (`AAX_eNotificationEvent_ViewScalingUpdated` / `0x5653636C` awaits adding
-    // `NotificationReceived` to `MooseAAX_GUI.h` and `editor_set_scale` to
-    // `aax_shim_types.h`.)
+#ifdef _WIN32
+    mLastDpi = 0;
+#endif
     mViewOpen = true;
     if (cbs->editor_open(ctx, parentView, platform) == 0) {
         mViewOpen = false;
@@ -101,12 +107,60 @@ AAX_Result MooseAAX_GUI::GetViewSize(AAX_Point* oViewSize) const {
     return AAX_ERROR_NULL_OBJECT;
 }
 
+AAX_Result MooseAAX_GUI::NotificationReceived(AAX_CTypeID type, const void* data, uint32_t size) {
+    const auto result = AAX_CEffectGUI::NotificationReceived(type, data, size);
+    if (type != AAX_eNotificationEvent_MaxViewSizeChanged || !mViewOpen || mFittingView ||
+        !data || size != sizeof(AAX_Point)) return result;
+
+    const auto& limit = *static_cast<const AAX_Point*>(data);
+    if (!std::isfinite(limit.horz) || !std::isfinite(limit.vert) ||
+        limit.horz < 1 || limit.vert < 1) return result;
+    const auto* cbs = MooseAax_Callbacks();
+    void* ctx = GetRustCtx();
+    uint32_t w = 0, h = 0;
+    if (!ctx || !cbs || !cbs->editor_can_resize(ctx) || !cbs->editor_get_size(ctx, &w, &h))
+        return result;
+    const auto fit = [](uint32_t current, float maxSize) {
+        return maxSize < static_cast<double>(current) ? static_cast<uint32_t>(maxSize) : current;
+    };
+    const auto targetW = fit(w, limit.horz);
+    const auto targetH = fit(h, limit.vert);
+    if (w == targetW && h == targetH) return result;
+
+    // Rust applies aspect and minimum constraints. Ask for the accepted size,
+    // rolling back if the container cannot accommodate it.
+    mFittingView = true;
+    if (cbs->editor_set_size(ctx, targetW, targetH)) {
+        uint32_t actualW = 0, actualH = 0;
+        if (!cbs->editor_get_size(ctx, &actualW, &actualH) ||
+            actualW > limit.horz || actualH > limit.vert ||
+            !RequestHostResize(actualW, actualH)) {
+            cbs->editor_set_size(ctx, w, h);
+        }
+    }
+    mFittingView = false;
+    return result;
+}
+
 AAX_Result MooseAAX_GUI::TimerWakeup() {
     const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
     void* ctx = GetRustCtx();
     if (ctx && cbs) {
         if (mViewOpen && mEditorExists) {
-            cbs->editor_idle(ctx);
+#ifdef _WIN32
+            // GetDpiForWindow arrived in Windows 10 version 1607.
+            using GetDpi = UINT (WINAPI*)(HWND);
+            static const auto getDpi = reinterpret_cast<GetDpi>(
+                GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+            if (getDpi && GetViewContainerType() == AAX_eViewContainer_Type_HWND) {
+                const UINT dpi = getDpi(static_cast<HWND>(GetViewContainerPtr()));
+                if (dpi && dpi != mLastDpi) {
+                    mLastDpi = dpi;
+                    cbs->editor_set_scale(ctx, dpi / 96.0);
+                }
+            }
+#endif
+            if (mViewOpen) cbs->editor_idle(ctx);
         }
         cbs->drain_host_queue(ctx);
     }
