@@ -519,13 +519,45 @@ mod tests {
 
     #[test]
     fn header_abi_constants_match_rust_ffi() {
+        assert_eq!(MOOSE_AAX_ABI_VERSION, 0x4D41_7802);
         assert!(AAX_SHIM_TYPES_H.contains(&format!("0x{MOOSE_AAX_ABI_MAGIC:08X}u")));
         assert!(AAX_SHIM_TYPES_H.contains(&format!("0x{MOOSE_AAX_ABI_VERSION:08X}u")));
         assert!(AAX_SHIM_TYPES_H.contains("MooseAaxCallbacks"));
         assert!(AAX_SHIM_TYPES_H.contains("MooseAaxHostSink"));
+        assert!(AAX_SHIM_TYPES_H.contains("editor_can_resize"));
+        assert!(AAX_SHIM_TYPES_H.contains("editor_set_size"));
+        assert!(AAX_SHIM_TYPES_H.contains("editor_set_scale"));
         assert!(AAX_SHIM_TYPES_H.contains("moose_aax_descriptor"));
         assert!(AAX_SHIM_TYPES_H.contains("moose_aax_callbacks"));
         assert_eq!(aax_version_packed("2.3.4"), (2 << 16) | (3 << 8) | 4);
+    }
+
+    #[test]
+    fn mixed_abi_v1_rejected_by_v2_bridge() {
+        let v1 = MOOSE_AAX_ABI_MAGIC | 1;
+        let v2 = MOOSE_AAX_ABI_VERSION;
+        assert_ne!(v1, v2);
+        assert!(!ffi::validate_abi_version(v1));
+        assert!(!ffi::validate_abi_version(0));
+        assert!(!ffi::validate_abi_version(MOOSE_AAX_ABI_MAGIC | 3));
+        assert!(ffi::validate_abi_version(v2));
+
+        let desc_v2 = descriptor::<TestPlugin>();
+        let cbs_v2 = callbacks::<TestPlugin>();
+        assert!(ffi::validate_bridge_descriptor(v2, desc_v2));
+        assert!(ffi::validate_bridge_callbacks(v2, cbs_v2));
+        // Mixed ABI: v1 handshake word rejected by v2 bridge.
+        assert!(!ffi::validate_bridge_descriptor(v1, desc_v2));
+        assert!(!ffi::validate_bridge_callbacks(v1, cbs_v2));
+
+        // Mixed ABI: v2 handshake word with stale v1 struct abi_version rejected.
+        let mut stale_desc = *desc_v2;
+        stale_desc.abi_version = v1;
+        assert!(!ffi::validate_bridge_descriptor(v2, &stale_desc));
+
+        let mut stale_cbs = *cbs_v2;
+        stale_cbs.abi_version = v1;
+        assert!(!ffi::validate_bridge_callbacks(v2, &stale_cbs));
     }
 
     #[test]

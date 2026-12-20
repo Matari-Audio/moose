@@ -7,8 +7,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    Breadcrumb, DiagnosticsReport, MAX_BREADCRUMBS, NativeCrashDetail, PanicDetail, ReportKind,
-    SCHEMA_VERSION,
+    AudioPerfSummary, Breadcrumb, DiagnosticsReport, MAX_BREADCRUMBS, NativeCrashDetail,
+    PanicDetail, ReportKind, SCHEMA_VERSION,
 };
 
 /// Maximum JSON document size accepted by the parser (256 KiB).
@@ -219,6 +219,29 @@ fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
         push_kv_str(out, &mut nf, "module_name", &native.module_name);
         out.push('}');
     }
+
+    if let Some(perf) = &report.audio_perf {
+        out.push_str(",\"audio_perf\":{");
+        let mut af = true;
+        push_kv_u64(out, &mut af, "blocks", perf.blocks);
+        push_kv_u64(out, &mut af, "deadline_overruns", perf.deadline_overruns);
+        push_kv_u64(out, &mut af, "host_xrun_count", perf.host_xrun_count);
+        push_kv_u64(out, &mut af, "worst_block_us", perf.worst_block_us);
+        push_kv_u64(out, &mut af, "last_budget_us", perf.last_budget_us);
+        push_kv_u64(
+            out,
+            &mut af,
+            "worst_overrun_ratio_pct",
+            u64::from(perf.worst_overrun_ratio_pct),
+        );
+        push_kv_u64(
+            out,
+            &mut af,
+            "max_overrun_streak",
+            u64::from(perf.max_overrun_streak),
+        );
+        out.push('}');
+    }
 }
 
 /// Parse a [`DiagnosticsReport`] from JSON bytes. Returns `None` on malformed,
@@ -278,6 +301,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         breadcrumbs: Vec::new(),
         panic: None,
         native_crash: None,
+        audio_perf: None,
     };
 
     for (key, value) in fields {
@@ -337,6 +361,9 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             }
             "native_crash" if !matches!(value, JsonValue::Null) => {
                 report.native_crash = Some(parse_native_crash(value)?);
+            }
+            "audio_perf" if !matches!(value, JsonValue::Null) => {
+                report.audio_perf = Some(parse_audio_perf(value)?);
             }
             _ => {}
         }
@@ -405,6 +432,30 @@ fn parse_native_crash(value: JsonValue) -> Option<NativeCrashDetail> {
         }
     }
     Some(detail)
+}
+
+fn parse_audio_perf(value: JsonValue) -> Option<AudioPerfSummary> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut perf = AudioPerfSummary::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "blocks" => perf.blocks = v.as_u64()?,
+            "deadline_overruns" => perf.deadline_overruns = v.as_u64()?,
+            "host_xrun_count" => perf.host_xrun_count = v.as_u64()?,
+            "worst_block_us" => perf.worst_block_us = v.as_u64()?,
+            "last_budget_us" => perf.last_budget_us = v.as_u64()?,
+            "worst_overrun_ratio_pct" => {
+                perf.worst_overrun_ratio_pct = u32::try_from(v.as_u64()?).ok()?;
+            }
+            "max_overrun_streak" => {
+                perf.max_overrun_streak = u32::try_from(v.as_u64()?).ok()?;
+            }
+            _ => {}
+        }
+    }
+    Some(perf)
 }
 
 enum JsonValue {

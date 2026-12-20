@@ -22,11 +22,31 @@
 @import AudioToolbox;
 #import <AudioUnit/AUCocoaUIView.h>
 
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
 #include "au_shim_types.h"
+
+// Pin the Mach-O image containing registered Objective-C classes so a host
+// calling `dlclose` / `CFBundleUnloadExecutable` can never unmap live
+// `__objc_classlist` metadata out from under `libobjc`.
+static void moose_au_pin_objc_dylib(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info;
+        if (dladdr((const void *)&moose_au_pin_objc_dylib, &info) != 0 &&
+            info.dli_fname != NULL) {
+            (void)dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE);
+        }
+    });
+}
+
+__attribute__((constructor))
+static void moose_au_v2_view_init(void) {
+    moose_au_pin_objc_dylib();
+}
 
 // Private properties exposed by `au_v2_shim.c`:
 //   64000: AuPlugin context pointer (rustCtx)
@@ -54,6 +74,7 @@
 @property(nonatomic, assign) void *rustCtx;
 @property(nonatomic, assign) const AuCallbacks *callbacks;
 @property(nonatomic, assign) BOOL editorOpen;
+@property(nonatomic, assign) BOOL editorHidden;
 - (void)setFrameSizeFromPlugin:(NSSize)size;
 @end
 
@@ -114,25 +135,69 @@
     [super setFrameSize:newSize];
 }
 
-/// The host owns this view. The editor lives while the view is in a window:
-/// closed when the host closes or detaches it, reopened if it comes back.
-- (void)viewDidMoveToWindow {
-    [super viewDidMoveToWindow];
+/// Hide-vs-close separation: removing the container from its window
+/// (`viewWillMoveToWindow:nil`) happens during transient host hides, tab
+/// switches, and view reparenting. Pause timers and notify `gui_set_visible(0)`
+/// without calling `gui_close`, preserving editor state for reattachment.
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [super viewWillMoveToWindow:newWindow];
     if (![self isAttached]) return;
-    if (self.window == nil && self.editorOpen) {
-        self.editorOpen = NO;
-        self.callbacks->gui_close(self.rustCtx);
-    } else if (self.window != nil && !self.editorOpen) {
-        self.editorOpen = self.callbacks->gui_open(self.rustCtx, (__bridge void *)self) != 0;
+    if (newWindow == nil && self.editorOpen && !self.editorHidden) {
+        self.editorHidden = YES;
+        if (self.callbacks->abi_version >= 0x4D41750Fu &&
+            self.callbacks->gui_set_visible != NULL) {
+            self.callbacks->gui_set_visible(self.rustCtx, 0);
+        }
     }
 }
 
+/// Reattaching to a window restores visibility without tearing down or
+/// recreating editor state; only if the editor was never opened (or was
+/// explicitly closed) do we call `gui_open`.
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (![self isAttached]) return;
+    if (self.window != nil) {
+        if (self.editorOpen && self.editorHidden && ![self isHidden]) {
+            self.editorHidden = NO;
+            if (self.callbacks->abi_version >= 0x4D41750Fu &&
+                self.callbacks->gui_set_visible != NULL) {
+                self.callbacks->gui_set_visible(self.rustCtx, 1);
+            }
+        } else if (!self.editorOpen) {
+            self.editorOpen = self.callbacks->gui_open(self.rustCtx, (__bridge void *)self) != 0;
+            self.editorHidden = NO;
+        }
+    }
+}
+
+/// Forward explicit `[NSView setHidden:]` transitions while in a window.
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    if (![self isAttached] || !self.editorOpen || self.window == nil) return;
+    if (hidden && !self.editorHidden) {
+        self.editorHidden = YES;
+        if (self.callbacks->abi_version >= 0x4D41750Fu &&
+            self.callbacks->gui_set_visible != NULL) {
+            self.callbacks->gui_set_visible(self.rustCtx, 0);
+        }
+    } else if (!hidden && self.editorHidden) {
+        self.editorHidden = NO;
+        if (self.callbacks->abi_version >= 0x4D41750Fu &&
+            self.callbacks->gui_set_visible != NULL) {
+            self.callbacks->gui_set_visible(self.rustCtx, 1);
+        }
+    }
+}
+
+/// Actual container teardown: close the editor if still open and attached.
 /// Rust holds a retain on this container from `gui_open` until the
 /// instance is destroyed, and detaches it before releasing it, so by the
-/// time this runs `rustCtx` is already NULL. Kept as a guard for a container
-/// that never reached `gui_open`.
+/// time this runs after instance destruction `rustCtx` is already NULL.
 - (void)dealloc {
     if (self.editorOpen && [self isAttached]) {
+        self.editorOpen = NO;
+        self.editorHidden = NO;
         self.callbacks->gui_close(self.rustCtx);
     }
 }
@@ -153,6 +218,7 @@ void moose_au_view_detach(void *view) {
     container.rustCtx = NULL;
     container.callbacks = NULL;
     container.editorOpen = NO;
+    container.editorHidden = NO;
 }
 
 static void moose_au_view_release_on_main(void *view) {
@@ -198,6 +264,10 @@ void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
 
 @implementation MOOSE_AU_VIEW_FACTORY_NAME
 
++ (void)load {
+    moose_au_pin_objc_dylib();
+}
+
 - (unsigned)interfaceVersion {
     return 0;
 }
@@ -240,6 +310,7 @@ void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
     container.callbacks = cb;
     if (!cb->gui_open(ctx, (__bridge void *)container)) return nil;
     container.editorOpen = YES;
+    container.editorHidden = NO;
     return container;
 }
 

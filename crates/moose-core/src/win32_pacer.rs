@@ -9,19 +9,25 @@
 //!
 //! 1. Dynamically loads `dwmapi.dll!DwmFlush` from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`).
 //! 2. Pins the plugin module via `crate::tasks::pin_module_for_shared_workers`
-//!    and runs one lightweight background thread that kernel-sleeps on `DwmFlush()`.
-//! 3. On each `VBlank`, coalesces via an atomic flag and posts `WM_APP_VBLANK` to
-//!    a plugin-owned `HWND_MESSAGE` window on the host UI thread, which invokes
-//!    the editor tick callback.
+//!    and runs **one shared** lightweight background thread per dylib that
+//!    parks when no editors are open and kernel-sleeps on `DwmFlush()` while
+//!    at least one window is subscribed.
+//! 3. On each `VBlank`, snapshots active subscribers under the registry lock,
+//!    drops the lock before posting any messages, coalesces per-window via an
+//!    atomic pending flag, and posts `WM_APP_VBLANK` carrying each window's
+//!    monotonic generation token to its `HWND_MESSAGE` window on the host UI
+//!    thread.
 //! 4. Automatically falls back to `SetTimer(hwnd, id, 10, None)` (`USER_TIMER_MINIMUM`)
-//!    and exits the background thread if `dwmapi.dll`/`DwmFlush` is unavailable,
-//!    returns `HRESULT < 0` (`DWM_E_COMPOSITIONDISABLED` on RDP/headless/CI/Win7),
-//!    or returns in `< 1 ms` 4 consecutive times (Wine/dummy stub) so it never
-//!    busy-spins.
-//! 5. Dropping `Win32EditorPacer` sets the stop flag and destroys the message
-//!    window without blocking the host UI thread on `JoinHandle::join`.
+//!    for all active and future subscribers and exits the shared background
+//!    thread if `dwmapi.dll`/`DwmFlush` is unavailable, returns `HRESULT < 0`
+//!    (`DWM_E_COMPOSITIONDISABLED` on RDP/headless/CI/Win7), or returns in
+//!    `< 1 ms` 4 consecutive times (Wine/dummy stub) so it never busy-spins.
+//! 5. Dropping `Win32EditorPacer` sets the stop flag, unregisters its token,
+//!    and destroys the message window without blocking the host UI thread on
+//!    `JoinHandle::join`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Win32 `USER_TIMER_MINIMUM` (`10 ms`) used for fallback timers.
@@ -42,94 +48,617 @@ const MIN_VBLANK_INTERVAL: Duration = Duration::from_millis(1);
 /// `SetTimer` fallback to prevent busy-spinning.
 const FAST_RETURN_LIMIT: u32 = 4;
 
-/// Shared stop + coalescing state between the UI message window and the `VBlank`
-/// background thread.
+/// Pack a 64-bit monotonic generation token into `(WPARAM, LPARAM)` without
+/// losing high bits on 32-bit Windows.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const fn pack_token(token: u64) -> (usize, isize) {
+    let bytes = token.to_le_bytes();
+    let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let hi = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    (lo, isize::from_ne_bytes(hi.to_ne_bytes()))
+}
+
+/// Unpack a 64-bit monotonic generation token from `(WPARAM, LPARAM)`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "each half is masked to 32 bits before narrowing to u32"
+)]
+const fn unpack_token(wparam: usize, lparam: isize) -> u64 {
+    let lo = (wparam & 0xFFFF_FFFF) as u32;
+    let hi = (usize::from_ne_bytes(lparam.to_ne_bytes()) & 0xFFFF_FFFF) as u32;
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+/// Per-window stop + coalescing + fallback-ack + monotonic generation state
+/// shared between the UI message window and the dylib's single shared `VBlank`
+/// worker thread.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 struct PacerSignal {
+    token: u64,
     stop: AtomicBool,
     vblank_pending: AtomicBool,
+    /// Set to `true` on the UI thread ONLY after `SetTimer(...) != 0` succeeds
+    /// (either during `Win32EditorPacer::start` or inside `WM_APP_FALLBACK_TIMER`).
+    fallback_armed: AtomicBool,
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl PacerSignal {
-    const fn new() -> Self {
+    const fn new(token: u64) -> Self {
         Self {
+            token,
             stop: AtomicBool::new(false),
             vblank_pending: AtomicBool::new(false),
+            fallback_armed: AtomicBool::new(false),
         }
     }
 }
 
-/// Maximum retries for `post_fallback` if `PostMessageW` transiently fails while the window is live.
+/// One active window subscription inside `SharedPacerHub`.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-const FALLBACK_POST_RETRIES: u32 = 5;
+#[derive(Clone)]
+struct Subscriber {
+    token: u64,
+    hwnd_raw: usize,
+    signal: Arc<PacerSignal>,
+}
 
-/// Platform-agnostic `VBlank` pacing loop, factored out so all fallback and
-/// coalescing paths are deterministically unit-tested on every OS.
+/// Lifecycle state of the dylib's single shared `DwmFlush` worker thread.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn run_vblank_loop<F, V, B, W>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerState {
+    /// No worker thread has been spawned yet (or an earlier spawn attempt failed).
+    Idle,
+    /// A subscriber is currently inside `std::thread::Builder::spawn`.
+    /// Concurrent subscribers wait on `spawn_cv` so they never assume a live
+    /// worker exists before the spawn succeeds.
+    Spawning,
+    /// The single shared worker thread was spawned and owns draining `subscribers`.
+    Running,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct HubState {
+    subscribers: Vec<Subscriber>,
+    /// Live windows waiting for `WM_APP_FALLBACK_TIMER` delivery + `SetTimer`
+    /// acknowledgement after DWM failed. Kept alive until `fallback_armed`,
+    /// explicit `unregister`/`stop`, or `!is_window(hwnd)`.
+    pending_fallback: Vec<Subscriber>,
+    dwm_failed: bool,
+    worker_state: WorkerState,
+    shutdown: bool,
+}
+
+/// Ensures `worker_state` returns to `Idle` and wakes waiting subscribers if a
+/// `spawn_worker` callback unwinds unexpectedly.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct SpawnResetGuard<'a> {
+    hub: &'a SharedPacerHub,
+    committed: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl Drop for SpawnResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.worker_state == WorkerState::Spawning {
+                guard.worker_state = WorkerState::Idle;
+            }
+            self.hub.spawn_cv.notify_all();
+        }
+    }
+}
+
+/// Per-dylib shared `DwmFlush` subscriber registry and worker coordinator.
+///
+/// The mutex protects only subscriber vector mutations and flag checks; it is
+/// ALWAYS dropped before invoking `spawn_worker`, `flush`, `post_vblank`,
+/// `post_fallback`, `is_window`, or any editor callback so re-entrant
+/// register/unregister from a callback can never deadlock.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct SharedPacerHub {
+    next_token: AtomicU64,
+    state: Mutex<HubState>,
+    wake_cv: Condvar,
+    spawn_cv: Condvar,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl SharedPacerHub {
+    fn new() -> Self {
+        Self {
+            next_token: AtomicU64::new(1),
+            state: Mutex::new(HubState {
+                subscribers: Vec::new(),
+                pending_fallback: Vec::new(),
+                dwm_failed: false,
+                worker_state: WorkerState::Idle,
+                shutdown: false,
+            }),
+            wake_cv: Condvar::new(),
+            spawn_cv: Condvar::new(),
+        }
+    }
+
+    /// Allocate a non-zero monotonic generation token and per-window signal
+    /// without mutating subscriber or worker state.
+    fn alloc_signal(&self) -> Arc<PacerSignal> {
+        let token = loop {
+            let candidate = self.next_token.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 {
+                break candidate;
+            }
+        };
+        Arc::new(PacerSignal::new(token))
+    }
+
+    /// Subscribe `hwnd_raw` + `signal` and ensure the single shared DWM worker
+    /// thread is running.
+    ///
+    /// Returns `true` ONLY when a live shared worker thread is guaranteed to
+    /// service this subscription; returns `false` when DWM has permanently
+    /// failed, the hub is shut down, or spawning the worker failed (in which
+    /// case `signal` is NOT inserted into `subscribers` and the caller must
+    /// arm its local `SetTimer` fallback).
+    ///
+    /// Concurrent callers arriving while another thread is spawning the worker
+    /// wait on `spawn_cv` until the spawn either succeeds (`Running`) or fails
+    /// (`Idle`), so no subscriber can ever be stranded without either a live
+    /// worker or a fallback timer.
+    fn subscribe_and_ensure_worker<S>(
+        self: &Arc<Self>,
+        hwnd_raw: usize,
+        signal: Arc<PacerSignal>,
+        spawn_worker: S,
+    ) -> bool
+    where
+        S: FnOnce(Arc<Self>) -> bool,
+    {
+        let mut spawn_worker = Some(spawn_worker);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if guard.dwm_failed || guard.shutdown {
+                return false;
+            }
+            match guard.worker_state {
+                WorkerState::Running => {
+                    guard.subscribers.push(Subscriber {
+                        token: signal.token,
+                        hwnd_raw,
+                        signal,
+                    });
+                    self.wake_cv.notify_one();
+                    return true;
+                }
+                WorkerState::Spawning => {
+                    guard = self
+                        .spawn_cv
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                WorkerState::Idle => {
+                    guard.worker_state = WorkerState::Spawning;
+                    drop(guard);
+
+                    let mut reset_guard = SpawnResetGuard {
+                        hub: self,
+                        committed: false,
+                    };
+                    let spawned = spawn_worker
+                        .take()
+                        .is_some_and(|spawn| spawn(Arc::clone(self)));
+
+                    guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if spawned {
+                        guard.worker_state = WorkerState::Running;
+                        reset_guard.committed = true;
+                        let active = !guard.dwm_failed && !guard.shutdown;
+                        if active {
+                            guard.subscribers.push(Subscriber {
+                                token: signal.token,
+                                hwnd_raw,
+                                signal,
+                            });
+                            self.wake_cv.notify_one();
+                        }
+                        self.spawn_cv.notify_all();
+                        return active;
+                    }
+                    guard.worker_state = WorkerState::Idle;
+                    reset_guard.committed = true;
+                    self.spawn_cv.notify_all();
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Remove the subscriber matching `token` from active and pending-fallback sets.
+    fn unregister(&self, token: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.subscribers.retain(|sub| sub.token != token);
+        let had_pending = !guard.pending_fallback.is_empty();
+        guard.pending_fallback.retain(|sub| sub.token != token);
+        if had_pending && guard.pending_fallback.is_empty() {
+            self.wake_cv.notify_all();
+        }
+    }
+
+    /// Acknowledge that the UI thread successfully installed `SetTimer` for
+    /// `token`, removing it from `pending_fallback` and waking the worker if
+    /// all fallback handovers have completed.
+    fn ack_fallback(&self, token: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let had_pending = !guard.pending_fallback.is_empty();
+        guard.pending_fallback.retain(|sub| sub.token != token);
+        if had_pending && guard.pending_fallback.is_empty() {
+            self.wake_cv.notify_all();
+        }
+    }
+
+    /// Mark DWM unavailable for this hub, moving all active subscribers into
+    /// `pending_fallback` so the worker retries handover until each window
+    /// confirms `SetTimer` succeeded, stops/unregisters, or disappears.
+    fn mark_dwm_failed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.dwm_failed = true;
+        let mut active = std::mem::take(&mut guard.subscribers);
+        guard.pending_fallback.append(&mut active);
+        self.wake_cv.notify_all();
+        self.spawn_cv.notify_all();
+    }
+
+    /// Snapshot all currently unacknowledged fallback subscribers into `out`
+    /// and immediately drop the registry lock. Returns `false` when the hub is
+    /// shut down or no unacknowledged fallback subscribers remain.
+    fn snapshot_pending_fallback(&self, out: &mut Vec<Subscriber>) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.shutdown || guard.pending_fallback.is_empty() {
+            out.clear();
+            return false;
+        }
+        out.clear();
+        out.extend(guard.pending_fallback.iter().cloned());
+        true
+    }
+
+    /// Remove acknowledged, stopped, or destroyed tokens from `pending_fallback`.
+    fn prune_pending_fallback(&self, done_tokens: &[u64]) {
+        if done_tokens.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .pending_fallback
+            .retain(|sub| !done_tokens.contains(&sub.token));
+        if guard.pending_fallback.is_empty() {
+            self.wake_cv.notify_all();
+        }
+    }
+
+    /// Wait up to `delay` before the next fallback retry pass, waking early if
+    /// all pending fallback subscribers acknowledge/unregister or the hub shuts
+    /// down. Returns `true` if another retry pass should run.
+    fn wait_fallback_backoff(&self, delay: Duration) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.shutdown || guard.pending_fallback.is_empty() {
+            return false;
+        }
+        if delay.is_zero() {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + delay;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, timeout) = self
+                .wake_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+            if guard.shutdown || guard.pending_fallback.is_empty() {
+                return false;
+            }
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        !guard.shutdown && !guard.pending_fallback.is_empty()
+    }
+
+    /// Wait until at least one subscriber is active (or shutdown/failure), then
+    /// return whether the worker should run a `flush()` cycle. Never holds the
+    /// lock on return.
+    fn wait_until_active(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while guard.subscribers.is_empty() && !guard.shutdown && !guard.dwm_failed {
+            guard = self
+                .wake_cv
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        !guard.shutdown && !guard.dwm_failed
+    }
+
+    /// Snapshot all currently registered subscribers into `out` and immediately
+    /// drop the registry lock.
+    fn snapshot_subscribers(&self, out: &mut Vec<Subscriber>) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.shutdown || guard.dwm_failed {
+            out.clear();
+            return false;
+        }
+        out.clear();
+        out.extend(guard.subscribers.iter().cloned());
+        true
+    }
+
+    /// Remove any tokens that stopped or whose target windows disappeared.
+    fn prune_tokens(&self, dead_tokens: &[u64]) {
+        if dead_tokens.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .subscribers
+            .retain(|sub| !dead_tokens.contains(&sub.token));
+    }
+
+    #[cfg(test)]
+    fn subscriber_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .subscribers
+            .len()
+    }
+
+    #[cfg(test)]
+    fn pending_fallback_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_fallback
+            .len()
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.shutdown = true;
+        self.wake_cv.notify_all();
+        self.spawn_cv.notify_all();
+    }
+}
+
+/// Initial backoff between fallback handover retry passes when `PostMessageW`
+/// fails transiently or the UI thread has not yet confirmed `SetTimer`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const FALLBACK_RETRY_INITIAL: Duration = Duration::from_millis(10);
+
+/// Upper bound on exponential backoff between fallback handover retry passes.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const FALLBACK_RETRY_MAX: Duration = Duration::from_millis(250);
+
+/// Handle a `WM_APP_FALLBACK_TIMER` delivery on the owning UI thread.
+///
+/// Verifies the generation token and stop flag, calls `arm_timer()` (`SetTimer`)
+/// BEFORE marking `signal.fallback_armed = true`, and invokes `on_armed()` only
+/// after `arm_timer()` succeeds. If `arm_timer()` fails transiently,
+/// `fallback_armed` stays `false` so the worker retries delivery until the
+/// timer is installed or the window closes.
+///
+/// Returns `true` if the fallback timer was newly armed by this call.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn handle_fallback_timer_message<A, T>(
+    msg_token: u64,
     signal: &PacerSignal,
+    arm_timer: A,
+    on_armed: T,
+) -> bool
+where
+    A: FnOnce() -> bool,
+    T: FnOnce(),
+{
+    if msg_token != signal.token
+        || signal.stop.load(Ordering::Acquire)
+        || signal.fallback_armed.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    if !arm_timer() {
+        return false;
+    }
+    signal.fallback_armed.store(true, Ordering::Release);
+    on_armed();
+    true
+}
+
+/// Deliver `WM_APP_FALLBACK_TIMER` to every live subscriber with bounded
+/// exponential backoff until each subscriber either confirms `SetTimer`
+/// succeeded (`fallback_armed`), stops/unregisters, or its HWND disappears.
+///
+/// The hub's subscriber lock is NEVER held while calling `post_fallback` or
+/// `is_window`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn deliver_fallback_until_acked<B, W>(
+    hub: &SharedPacerHub,
+    pending: &mut Vec<Subscriber>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    post_fallback: &mut B,
+    is_window: &mut W,
+) where
+    B: FnMut(usize, u64) -> bool,
+    W: FnMut(usize) -> bool,
+{
+    hub.mark_dwm_failed();
+    let mut backoff = initial_backoff;
+    let mut done_tokens: Vec<u64> = Vec::new();
+
+    while hub.snapshot_pending_fallback(pending) {
+        done_tokens.clear();
+        let mut any_needs_retry = false;
+
+        for sub in pending.iter() {
+            if sub.signal.stop.load(Ordering::Acquire)
+                || sub.signal.fallback_armed.load(Ordering::Acquire)
+                || !is_window(sub.hwnd_raw)
+            {
+                done_tokens.push(sub.token);
+                continue;
+            }
+
+            let posted = post_fallback(sub.hwnd_raw, sub.token);
+            if sub.signal.stop.load(Ordering::Acquire)
+                || sub.signal.fallback_armed.load(Ordering::Acquire)
+                || (!posted && !is_window(sub.hwnd_raw))
+            {
+                done_tokens.push(sub.token);
+            } else {
+                // Either `PostMessageW` failed transiently on a live window
+                // (e.g. temporarily full message queue), or the message was
+                // posted and the UI thread has not yet confirmed `SetTimer`.
+                any_needs_retry = true;
+            }
+        }
+
+        hub.prune_pending_fallback(&done_tokens);
+        pending.clear();
+
+        if !any_needs_retry || !hub.wait_fallback_backoff(backoff) {
+            break;
+        }
+        backoff = backoff.saturating_mul(2).min(max_backoff);
+    }
+}
+
+/// Platform-agnostic shared `VBlank` pacing loop, factored out so all
+/// multi-window fan-out, fallback, coalescing, and reentrancy paths are
+/// deterministically unit-tested on every OS.
+///
+/// The hub's subscriber lock is NEVER held while calling `flush`,
+/// `post_vblank`, `post_fallback`, or `is_window`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn run_shared_vblank_loop<F, V, B, W>(
+    hub: &SharedPacerHub,
+    flush: F,
+    post_vblank: V,
+    post_fallback: B,
+    is_window: W,
+) where
+    F: FnMut() -> (i32, Duration),
+    V: FnMut(usize, u64) -> bool,
+    B: FnMut(usize, u64) -> bool,
+    W: FnMut(usize) -> bool,
+{
+    run_shared_vblank_loop_with_backoff(
+        hub,
+        FALLBACK_RETRY_INITIAL,
+        FALLBACK_RETRY_MAX,
+        flush,
+        post_vblank,
+        post_fallback,
+        is_window,
+    );
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
+    hub: &SharedPacerHub,
+    initial_backoff: Duration,
+    max_backoff: Duration,
     mut flush: F,
     mut post_vblank: V,
     mut post_fallback: B,
     mut is_window: W,
 ) where
     F: FnMut() -> (i32, Duration),
-    V: FnMut() -> bool,
-    B: FnMut() -> bool,
-    W: FnMut() -> bool,
+    V: FnMut(usize, u64) -> bool,
+    B: FnMut(usize, u64) -> bool,
+    W: FnMut(usize) -> bool,
 {
-    let trigger_fallback = |post_fallback: &mut B, is_window: &mut W| {
-        for attempt in 0..FALLBACK_POST_RETRIES {
-            if signal.stop.load(Ordering::Acquire) || post_fallback() || !is_window() {
-                return;
-            }
-            if attempt + 1 < FALLBACK_POST_RETRIES {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    };
     let mut fast_returns = 0u32;
-    while !signal.stop.load(Ordering::Acquire) {
+    let mut snapshot: Vec<Subscriber> = Vec::new();
+    let mut dead_tokens: Vec<u64> = Vec::new();
+
+    while hub.wait_until_active() {
         let (hr, elapsed) = flush();
-        if signal.stop.load(Ordering::Acquire) {
-            break;
-        }
         if hr < 0 {
-            trigger_fallback(&mut post_fallback, &mut is_window);
+            deliver_fallback_until_acked(
+                hub,
+                &mut snapshot,
+                initial_backoff,
+                max_backoff,
+                &mut post_fallback,
+                &mut is_window,
+            );
             break;
         }
         if elapsed < MIN_VBLANK_INTERVAL {
             fast_returns = fast_returns.saturating_add(1);
             if fast_returns >= FAST_RETURN_LIMIT {
-                trigger_fallback(&mut post_fallback, &mut is_window);
+                deliver_fallback_until_acked(
+                    hub,
+                    &mut snapshot,
+                    initial_backoff,
+                    max_backoff,
+                    &mut post_fallback,
+                    &mut is_window,
+                );
                 break;
             }
         } else {
             fast_returns = 0;
         }
-        if signal
-            .vblank_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-            && !post_vblank()
-        {
-            signal.vblank_pending.store(false, Ordering::Release);
-            if !is_window() {
-                break;
+
+        if !hub.snapshot_subscribers(&mut snapshot) {
+            break;
+        }
+        dead_tokens.clear();
+        for sub in &snapshot {
+            if sub.signal.stop.load(Ordering::Acquire) {
+                dead_tokens.push(sub.token);
+                continue;
+            }
+            if sub
+                .signal
+                .vblank_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                && !post_vblank(sub.hwnd_raw, sub.token)
+            {
+                sub.signal.vblank_pending.store(false, Ordering::Release);
+                if !is_window(sub.hwnd_raw) {
+                    dead_tokens.push(sub.token);
+                }
             }
         }
+        hub.prune_tokens(&dead_tokens);
+        // Drop `Arc<PacerSignal>` clones promptly before blocking in the next `flush()`.
+        snapshot.clear();
     }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Instant;
 
-    use super::{FALLBACK_TIMER_MS, PacerSignal, run_vblank_loop};
+    use super::{
+        FALLBACK_TIMER_MS, PacerSignal, SharedPacerHub, handle_fallback_timer_message, pack_token,
+        run_shared_vblank_loop, unpack_token,
+    };
 
     const WM_CLOSE: u32 = 0x0010;
     const WM_NCDESTROY: u32 = 0x0082;
@@ -259,6 +788,11 @@ mod imp {
 
     static CLASS_USERS: Mutex<usize> = Mutex::new(0);
     static DWM_FLUSH: OnceLock<Option<DwmFlushFn>> = OnceLock::new();
+    static SHARED_HUB: OnceLock<Arc<SharedPacerHub>> = OnceLock::new();
+
+    fn shared_hub() -> &'static Arc<SharedPacerHub> {
+        SHARED_HUB.get_or_init(|| Arc::new(SharedPacerHub::new()))
+    }
 
     fn load_dwm_flush() -> Option<DwmFlushFn> {
         *DWM_FLUSH.get_or_init(|| {
@@ -293,7 +827,6 @@ mod imp {
     struct Win32PacerCtx {
         on_tick: Box<dyn Fn()>,
         signal: Arc<PacerSignal>,
-        fallback_armed: AtomicBool,
     }
 
     /// Clones a strong `Rc<Win32PacerCtx>` from `GWLP_USERDATA` on the owning UI thread so
@@ -323,23 +856,36 @@ mod imp {
             WM_APP_VBLANK => {
                 // SAFETY: Called on the owning UI thread where `GWLP_USERDATA` is managed.
                 if let Some(ctx) = unsafe { retain_pacer_ctx(hwnd) } {
-                    ctx.signal.vblank_pending.store(false, Ordering::Release);
-                    if !ctx.signal.stop.load(Ordering::Acquire) {
-                        (ctx.on_tick)();
+                    let msg_token = unpack_token(wparam, lparam);
+                    if msg_token == ctx.signal.token {
+                        ctx.signal.vblank_pending.store(false, Ordering::Release);
+                        if !ctx.signal.stop.load(Ordering::Acquire) {
+                            (ctx.on_tick)();
+                        }
                     }
                 }
                 0
             }
             WM_APP_FALLBACK_TIMER => {
                 // SAFETY: Called on the owning UI thread where `GWLP_USERDATA` is managed.
-                if let Some(ctx) = unsafe { retain_pacer_ctx(hwnd) }
-                    && !ctx.signal.stop.load(Ordering::Acquire)
-                    && !ctx.fallback_armed.swap(true, Ordering::AcqRel)
-                {
-                    // SAFETY: `hwnd` is live on this owning thread; arm `USER_TIMER_MINIMUM`.
-                    unsafe { SetTimer(hwnd, FALLBACK_TIMER_ID, FALLBACK_TIMER_MS, None) };
-                    crate::diagnostics::record_pacer_mode("SetTimer10ms");
-                    (ctx.on_tick)();
+                if let Some(ctx) = unsafe { retain_pacer_ctx(hwnd) } {
+                    handle_fallback_timer_message(
+                        unpack_token(wparam, lparam),
+                        &ctx.signal,
+                        || {
+                            // SAFETY: `hwnd` is live on this owning thread; arm `USER_TIMER_MINIMUM`.
+                            unsafe {
+                                SetTimer(hwnd, FALLBACK_TIMER_ID, FALLBACK_TIMER_MS, None) != 0
+                            }
+                        },
+                        || {
+                            if ctx.signal.token != 0 {
+                                shared_hub().ack_fallback(ctx.signal.token);
+                            }
+                            crate::diagnostics::record_pacer_mode("SetTimer10ms");
+                            (ctx.on_tick)();
+                        },
+                    );
                 }
                 0
             }
@@ -443,6 +989,7 @@ mod imp {
         module: *mut c_void,
         thread: std::thread::ThreadId,
         signal: Arc<PacerSignal>,
+        subscribed: bool,
     }
 
     // SAFETY: `signal` is atomic; `DestroyWindow` runs on the owning thread directly or via
@@ -494,56 +1041,73 @@ mod imp {
                 return None;
             }
 
-            let signal = Arc::new(PacerSignal::new());
+            // Probe `dwmapi.dll!DwmFlush` BEFORE touching the shared hub so
+            // DWM-less systems never touch worker state or register a token.
+            let dwm_flush = load_dwm_flush();
+            let signal = if dwm_flush.is_some() {
+                shared_hub().alloc_signal()
+            } else {
+                Arc::new(PacerSignal::new(0))
+            };
             let ctx = std::rc::Rc::into_raw(std::rc::Rc::new(Win32PacerCtx {
                 on_tick: Box::new(on_tick),
                 signal: Arc::clone(&signal),
-                fallback_armed: AtomicBool::new(false),
             }));
             // SAFETY: `hwnd` was just created on this thread; `WM_NCDESTROY` reclaims `ctx`.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize) };
 
-            let started_vblank = if let Some(flush) = load_dwm_flush() {
-                crate::tasks::pin_module_for_shared_workers();
-                let hwnd_raw = hwnd as usize;
-                let bg_signal = Arc::clone(&signal);
-                std::thread::Builder::new()
-                    .name("moose-vblank".into())
-                    .spawn(move || {
-                        run_vblank_loop(
-                            &bg_signal,
-                            || {
-                                let start = Instant::now();
-                                // SAFETY: `flush` is the system `dwmapi.dll!DwmFlush` entry point.
-                                let hr = unsafe { flush() };
-                                (hr, start.elapsed())
-                            },
-                            || {
-                                // SAFETY: `PostMessageW` is thread-safe and returns 0 if `hwnd`
-                                // was destroyed.
-                                unsafe {
-                                    PostMessageW(hwnd_raw as *mut c_void, WM_APP_VBLANK, 0, 0) != 0
-                                }
-                            },
-                            || {
-                                // SAFETY: `PostMessageW` is thread-safe and returns 0 if `hwnd`
-                                // was destroyed or the queue is transiently full.
-                                unsafe {
-                                    PostMessageW(
-                                        hwnd_raw as *mut c_void,
-                                        WM_APP_FALLBACK_TIMER,
-                                        0,
-                                        0,
-                                    ) != 0
-                                }
-                            },
-                            || {
-                                // SAFETY: `IsWindow` is thread-safe for validity checks.
-                                unsafe { IsWindow(hwnd_raw as *mut c_void) != 0 }
-                            },
-                        );
-                    })
-                    .is_ok()
+            let started_vblank = if let Some(flush) = dwm_flush {
+                shared_hub().subscribe_and_ensure_worker(
+                    hwnd as usize,
+                    Arc::clone(&signal),
+                    |worker_hub| {
+                        crate::tasks::pin_module_for_shared_workers();
+                        std::thread::Builder::new()
+                            .name("moose-dwm-pacer".into())
+                            .spawn(move || {
+                                run_shared_vblank_loop(
+                                    &worker_hub,
+                                    || {
+                                        let start = Instant::now();
+                                        // SAFETY: `flush` is the system `dwmapi.dll!DwmFlush` entry point.
+                                        let hr = unsafe { flush() };
+                                        (hr, start.elapsed())
+                                    },
+                                    |hwnd_raw, token| {
+                                        let (wparam, lparam) = pack_token(token);
+                                        // SAFETY: `PostMessageW` is thread-safe and returns 0 if `hwnd`
+                                        // was destroyed.
+                                        unsafe {
+                                            PostMessageW(
+                                                hwnd_raw as *mut c_void,
+                                                WM_APP_VBLANK,
+                                                wparam,
+                                                lparam,
+                                            ) != 0
+                                        }
+                                    },
+                                    |hwnd_raw, token| {
+                                        let (wparam, lparam) = pack_token(token);
+                                        // SAFETY: `PostMessageW` is thread-safe and returns 0 if `hwnd`
+                                        // was destroyed or the queue is transiently full.
+                                        unsafe {
+                                            PostMessageW(
+                                                hwnd_raw as *mut c_void,
+                                                WM_APP_FALLBACK_TIMER,
+                                                wparam,
+                                                lparam,
+                                            ) != 0
+                                        }
+                                    },
+                                    |hwnd_raw| {
+                                        // SAFETY: `IsWindow` is thread-safe for validity checks.
+                                        unsafe { IsWindow(hwnd_raw as *mut c_void) != 0 }
+                                    },
+                                );
+                            })
+                            .is_ok()
+                    },
+                )
             } else {
                 false
             };
@@ -553,13 +1117,13 @@ mod imp {
             } else {
                 // SAFETY: `hwnd` is live on this owning UI thread; arm `USER_TIMER_MINIMUM` fallback.
                 if unsafe { SetTimer(hwnd, FALLBACK_TIMER_ID, FALLBACK_TIMER_MS, None) } == 0 {
+                    signal.stop.store(true, Ordering::Release);
                     // SAFETY: Destroying `hwnd` on its owning thread reclaims `ctx` in `WM_NCDESTROY`.
                     unsafe { DestroyWindow(hwnd) };
                     release_class_and_module(hinst);
                     return None;
                 }
-                // SAFETY: `ctx` is still live because `hwnd` has not been destroyed.
-                unsafe { (*ctx).fallback_armed.store(true, Ordering::Release) };
+                signal.fallback_armed.store(true, Ordering::Release);
                 crate::diagnostics::record_pacer_mode("SetTimer10ms");
             }
 
@@ -568,6 +1132,7 @@ mod imp {
                 module: hinst,
                 thread: std::thread::current().id(),
                 signal,
+                subscribed: started_vblank,
             })
         }
     }
@@ -575,6 +1140,9 @@ mod imp {
     impl Drop for Win32EditorPacer {
         fn drop(&mut self) {
             self.signal.stop.store(true, Ordering::Release);
+            if self.subscribed {
+                shared_hub().unregister(self.signal.token);
+            }
             let on_owner = std::thread::current().id() == self.thread;
             let destroyed = if on_owner {
                 // SAFETY: Owning UI thread may kill any fallback timer and destroy `hwnd` directly.
@@ -621,36 +1189,180 @@ mod tests {
     }
 
     #[test]
+    fn generation_token_round_trips_through_wparam_lparam() {
+        for token in [
+            1u64,
+            0xFFFF_FFFF,
+            0x0000_0001_0000_0000,
+            0xDEAD_BEEF_CAFE_BABE,
+            u64::MAX,
+        ] {
+            let (wparam, lparam) = pack_token(token);
+            assert_eq!(unpack_token(wparam, lparam), token);
+        }
+    }
+
+    fn test_subscribe(hub: &Arc<SharedPacerHub>, hwnd: usize) -> (Arc<PacerSignal>, bool) {
+        let signal = hub.alloc_signal();
+        let active = hub.subscribe_and_ensure_worker(hwnd, Arc::clone(&signal), |_| true);
+        (signal, active)
+    }
+
+    #[test]
+    fn shared_hub_spawns_single_worker_for_sixteen_instances_and_assigns_monotonic_tokens() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let mut signals = Vec::new();
+        let mut spawn_requests = 0usize;
+        let mut prev_token = 0u64;
+
+        for idx in 1..=16usize {
+            let signal = hub.alloc_signal();
+            let active = hub.subscribe_and_ensure_worker(idx * 0x100, Arc::clone(&signal), |_| {
+                spawn_requests += 1;
+                true
+            });
+            assert!(active);
+            assert!(
+                signal.token > prev_token,
+                "tokens must be strictly monotonic"
+            );
+            prev_token = signal.token;
+            signals.push(signal);
+        }
+
+        assert_eq!(
+            spawn_requests, 1,
+            "16 instances must share exactly one DwmFlush worker thread"
+        );
+        assert_eq!(hub.subscriber_count(), 16);
+
+        // Fan out one VBlank across all 16 windows while window #1 stays busy on VBlank #2.
+        let mut flush_calls = 0u32;
+        let mut posted: Vec<(usize, u64)> = Vec::new();
+        run_shared_vblank_loop(
+            &hub,
+            || {
+                flush_calls += 1;
+                if flush_calls == 2 {
+                    // Drain windows 2..=16, leaving window 1 pending so only window 1 coalesces.
+                    for sig in &signals[1..] {
+                        sig.vblank_pending.store(false, Ordering::Release);
+                    }
+                } else if flush_calls == 3 {
+                    hub.shutdown();
+                }
+                (0, Duration::from_millis(8))
+            },
+            |hwnd, token| {
+                posted.push((hwnd, token));
+                true
+            },
+            |_, _| true,
+            |_| true,
+        );
+
+        assert_eq!(flush_calls, 3);
+        // VBlank #1: all 16 posted. VBlank #2: 15 posted (window 1 coalesced). VBlank #3: shutdown.
+        assert_eq!(posted.len(), 31);
+        let win1_posts = posted
+            .iter()
+            .filter(|&&(hwnd, token)| hwnd == 0x100 && token == signals[0].token)
+            .count();
+        assert_eq!(win1_posts, 1, "busy window 1 must coalesce independently");
+    }
+
+    #[test]
+    fn shared_hub_callbacks_never_hold_registry_lock_under_reentrancy() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig1, active1) = test_subscribe(&hub, 0x1000);
+        let (sig2, active2) = test_subscribe(&hub, 0x2000);
+        assert!(active1 && active2);
+        let mut dynamic_token = None;
+        let mut flush_calls = 0u32;
+        let mut seen_tokens: Vec<u64> = Vec::new();
+
+        run_shared_vblank_loop(
+            &hub,
+            || {
+                flush_calls += 1;
+                if flush_calls == 2 {
+                    sig1.vblank_pending.store(false, Ordering::Release);
+                    sig2.vblank_pending.store(false, Ordering::Release);
+                } else if flush_calls == 3 {
+                    hub.shutdown();
+                }
+                (0, Duration::from_millis(8))
+            },
+            |_hwnd, token| {
+                seen_tokens.push(token);
+                // Re-entrantly mutate the registry from inside the dispatch callback:
+                // this would deadlock immediately if the registry lock were held.
+                if token == sig1.token && dynamic_token.is_none() {
+                    hub.unregister(sig2.token);
+                    let sig3 = hub.alloc_signal();
+                    let mut spawned_again = false;
+                    let active3 =
+                        hub.subscribe_and_ensure_worker(0x3000, Arc::clone(&sig3), |_| {
+                            spawned_again = true;
+                            true
+                        });
+                    assert!(active3);
+                    assert!(!spawned_again);
+                    assert!(sig3.token > sig2.token);
+                    dynamic_token = Some(sig3.token);
+                }
+                true
+            },
+            |_, _| true,
+            |_| true,
+        );
+
+        let reg3_token = dynamic_token.expect("re-entrant registration must succeed");
+        // VBlank #1 snapshotted [sig1, sig2]; VBlank #2 snapshotted [sig1, sig3].
+        assert!(seen_tokens.contains(&sig1.token));
+        assert!(seen_tokens.contains(&reg3_token));
+        assert_eq!(
+            seen_tokens.iter().filter(|&&t| t == sig2.token).count(),
+            1,
+            "unregistered sig2 must not receive VBlank #2"
+        );
+    }
+
+    #[test]
     fn vblank_loop_paces_coalesces_and_stops_cleanly() {
-        let signal = PacerSignal::new();
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
         let mut flush_calls = 0u32;
         let mut vblanks = 0u32;
         let mut fallbacks = 0u32;
 
-        run_vblank_loop(
-            &signal,
+        run_shared_vblank_loop(
+            &hub,
             || {
                 flush_calls += 1;
                 if flush_calls == 2 {
                     // Simulate UI thread still busy from VBlank #1: vblank_pending stays true.
-                    assert!(signal.vblank_pending.load(Ordering::Acquire));
+                    assert!(sig.vblank_pending.load(Ordering::Acquire));
                 } else if flush_calls == 3 {
                     // UI thread drained VBlank #1 before VBlank #3 arrives.
-                    signal.vblank_pending.store(false, Ordering::Release);
+                    sig.vblank_pending.store(false, Ordering::Release);
                 } else if flush_calls == 4 {
-                    signal.stop.store(true, Ordering::Release);
+                    sig.stop.store(true, Ordering::Release);
+                    hub.shutdown();
                 }
                 (0, Duration::from_millis(8))
             },
-            || {
+            |_hwnd, token| {
+                assert_eq!(token, sig.token);
                 vblanks += 1;
                 true
             },
-            || {
+            |_, _| {
                 fallbacks += 1;
                 true
             },
-            || true,
+            |_| true,
         );
 
         assert_eq!(flush_calls, 4);
@@ -659,109 +1371,319 @@ mod tests {
     }
 
     #[test]
-    fn vblank_loop_falls_back_immediately_on_dwm_error_hresult() {
-        let signal = PacerSignal::new();
+    fn vblank_loop_falls_back_immediately_on_dwm_error_hresult_for_all_and_future_subscribers() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig1, active1) = test_subscribe(&hub, 0x10);
+        let (sig2, active2) = test_subscribe(&hub, 0x20);
+        assert!(active1 && active2);
         let mut flush_calls = 0u32;
         let mut vblanks = 0u32;
-        let mut fallbacks = 0u32;
+        let mut fallbacks: Vec<(usize, u64)> = Vec::new();
 
         // DWM_E_COMPOSITIONDISABLED = 0x80263001 (negative i32)
         let dwm_disabled = i32::from_ne_bytes(0x8026_3001u32.to_ne_bytes());
-        run_vblank_loop(
-            &signal,
+        run_shared_vblank_loop_with_backoff(
+            &hub,
+            Duration::ZERO,
+            Duration::ZERO,
             || {
                 flush_calls += 1;
                 (dwm_disabled, Duration::from_micros(50))
             },
-            || {
+            |_, _| {
                 vblanks += 1;
                 true
             },
-            || {
-                fallbacks += 1;
+            |hwnd, token| {
+                fallbacks.push((hwnd, token));
+                if token == sig1.token {
+                    sig1.fallback_armed.store(true, Ordering::Release);
+                } else if token == sig2.token {
+                    sig2.fallback_armed.store(true, Ordering::Release);
+                }
                 true
             },
-            || true,
+            |_| true,
         );
 
         assert_eq!(flush_calls, 1);
         assert_eq!(vblanks, 0);
-        assert_eq!(fallbacks, 1);
+        assert_eq!(fallbacks, vec![(0x10, sig1.token), (0x20, sig2.token)]);
+        assert_eq!(hub.pending_fallback_count(), 0);
+
+        // Any future window sees `dwm_failed == true` immediately and arms fallback directly.
+        let sig3 = hub.alloc_signal();
+        let mut spawned = false;
+        let active3 = hub.subscribe_and_ensure_worker(0x30, sig3, |_| {
+            spawned = true;
+            true
+        });
+        assert!(!active3);
+        assert!(!spawned);
     }
 
     #[test]
     fn vblank_loop_retries_transient_fallback_post_failure() {
-        let signal = PacerSignal::new();
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
         let mut attempts = 0u32;
 
         let dwm_disabled = i32::from_ne_bytes(0x8026_3001u32.to_ne_bytes());
-        run_vblank_loop(
-            &signal,
+        run_shared_vblank_loop_with_backoff(
+            &hub,
+            Duration::ZERO,
+            Duration::ZERO,
             || (dwm_disabled, Duration::from_micros(50)),
-            || true,
-            || {
+            |_, _| true,
+            |_, token| {
                 attempts += 1;
                 attempts >= 2
+                    && handle_fallback_timer_message(
+                        token,
+                        &sig,
+                        || true,
+                        || hub.ack_fallback(token),
+                    )
             },
-            || true,
+            |_| true,
         );
 
         assert_eq!(
             attempts, 2,
             "transient fallback PostMessageW failure must retry"
         );
+        assert!(sig.fallback_armed.load(Ordering::Acquire));
+        assert_eq!(hub.pending_fallback_count(), 0);
+    }
+
+    #[test]
+    fn vblank_loop_retries_fallback_past_five_failures_until_live_window_recovers() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
+        let mut attempts = 0u32;
+        let mut armed_ticks = 0u32;
+
+        // Simulate a live HWND whose message queue is full for 8 consecutive attempts
+        // (> old 5-attempt cap) before recovering on attempt 9.
+        let dwm_disabled = i32::from_ne_bytes(0x8026_3001u32.to_ne_bytes());
+        run_shared_vblank_loop_with_backoff(
+            &hub,
+            Duration::ZERO,
+            Duration::ZERO,
+            || (dwm_disabled, Duration::from_micros(50)),
+            |_, _| true,
+            |_, token| {
+                attempts += 1;
+                if attempts <= 8 {
+                    return false;
+                }
+                assert!(handle_fallback_timer_message(
+                    token,
+                    &sig,
+                    || true,
+                    || {
+                        hub.ack_fallback(token);
+                        armed_ticks += 1;
+                    },
+                ));
+                true
+            },
+            |_| true,
+        );
+
+        assert_eq!(
+            attempts, 9,
+            "live HWND must keep retrying past 5 full-queue failures until delivered"
+        );
+        assert!(sig.fallback_armed.load(Ordering::Acquire));
+        assert_eq!(armed_ticks, 1);
+        assert_eq!(hub.pending_fallback_count(), 0);
+    }
+
+    #[test]
+    fn fallback_timer_retries_when_set_timer_fails_transiently() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
+
+        // Stale token must be ignored without touching `SetTimer` or `fallback_armed`.
+        let mut stale_called = false;
+        assert!(!handle_fallback_timer_message(
+            sig.token.wrapping_add(99),
+            &sig,
+            || {
+                stale_called = true;
+                true
+            },
+            || {},
+        ));
+        assert!(!stale_called);
+        assert!(!sig.fallback_armed.load(Ordering::Acquire));
+
+        let mut post_attempts = 0u32;
+        let mut set_timer_calls = 0u32;
+        let mut on_armed_calls = 0u32;
+
+        // `PostMessageW` succeeds every pass, but `SetTimer` transiently returns 0
+        // on the first two deliveries and succeeds on the third.
+        let dwm_disabled = i32::from_ne_bytes(0x8026_3001u32.to_ne_bytes());
+        run_shared_vblank_loop_with_backoff(
+            &hub,
+            Duration::ZERO,
+            Duration::ZERO,
+            || (dwm_disabled, Duration::from_micros(50)),
+            |_, _| true,
+            |_, token| {
+                post_attempts += 1;
+                let armed = handle_fallback_timer_message(
+                    token,
+                    &sig,
+                    || {
+                        set_timer_calls += 1;
+                        set_timer_calls >= 3
+                    },
+                    || {
+                        hub.ack_fallback(token);
+                        on_armed_calls += 1;
+                    },
+                );
+                if set_timer_calls < 3 {
+                    assert!(
+                        !armed && !sig.fallback_armed.load(Ordering::Acquire),
+                        "failed SetTimer must leave fallback unacknowledged for retry"
+                    );
+                } else {
+                    assert!(armed && sig.fallback_armed.load(Ordering::Acquire));
+                }
+                true
+            },
+            |_| true,
+        );
+
+        assert_eq!(post_attempts, 3);
+        assert_eq!(set_timer_calls, 3);
+        assert_eq!(on_armed_calls, 1);
+        assert_eq!(hub.pending_fallback_count(), 0);
+
+        // Duplicate delivery after arming is a strict no-op (no double SetTimer/tick).
+        assert!(!handle_fallback_timer_message(
+            sig.token,
+            &sig,
+            || {
+                set_timer_calls += 1;
+                true
+            },
+            || {
+                on_armed_calls += 1;
+            },
+        ));
+        assert_eq!(set_timer_calls, 3);
+        assert_eq!(on_armed_calls, 1);
+    }
+
+    #[test]
+    fn pending_fallback_prunes_closed_or_destroyed_windows_without_hanging() {
+        use std::sync::atomic::AtomicU32;
+
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig_unreg, active1) = test_subscribe(&hub, 0x10);
+        let (_sig_dead, active2) = test_subscribe(&hub, 0x20);
+        assert!(active1 && active2);
+
+        let mut passes_10 = 0u32;
+        let passes_20 = AtomicU32::new(0);
+        let dwm_disabled = i32::from_ne_bytes(0x8026_3001u32.to_ne_bytes());
+        run_shared_vblank_loop_with_backoff(
+            &hub,
+            Duration::ZERO,
+            Duration::ZERO,
+            || (dwm_disabled, Duration::from_micros(50)),
+            |_, _| true,
+            |hwnd, token| {
+                if hwnd == 0x10 {
+                    passes_10 += 1;
+                    if passes_10 == 3 {
+                        // Simulate editor dropping mid-retry while queue is still full.
+                        sig_unreg.stop.store(true, Ordering::Release);
+                        hub.unregister(token);
+                    }
+                } else if hwnd == 0x20 {
+                    passes_20.fetch_add(1, Ordering::AcqRel);
+                }
+                false
+            },
+            |hwnd| {
+                // Window 0x20 is destroyed externally after 4 failed post attempts.
+                !(hwnd == 0x20 && passes_20.load(Ordering::Acquire) >= 4)
+            },
+        );
+
+        assert_eq!(passes_10, 3);
+        assert_eq!(passes_20.load(Ordering::Acquire), 4);
+        assert_eq!(hub.pending_fallback_count(), 0);
+        assert_eq!(hub.subscriber_count(), 0);
     }
 
     #[test]
     fn vblank_loop_falls_back_after_four_consecutive_sub_ms_returns() {
-        let signal = PacerSignal::new();
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
         let mut flush_calls = 0u32;
         let mut fallbacks = 0u32;
 
-        run_vblank_loop(
-            &signal,
+        run_shared_vblank_loop_with_backoff(
+            &hub,
+            Duration::ZERO,
+            Duration::ZERO,
             || {
                 flush_calls += 1;
                 (0, Duration::from_micros(100))
             },
-            || true,
-            || {
+            |_, _| true,
+            |_, token| {
                 fallbacks += 1;
-                true
+                handle_fallback_timer_message(token, &sig, || true, || hub.ack_fallback(token))
             },
-            || true,
+            |_| true,
         );
 
         assert_eq!(flush_calls, FAST_RETURN_LIMIT);
         assert_eq!(fallbacks, 1);
+        assert_eq!(hub.pending_fallback_count(), 0);
     }
 
     #[test]
     fn vblank_loop_resets_fast_return_streak_on_normal_vblank() {
-        let signal = PacerSignal::new();
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
         let mut flush_calls = 0u32;
         let mut fallbacks = 0u32;
 
         // 3 fast returns, 1 normal VBlank (resets streak), 3 fast returns, then stop: no fallback.
-        run_vblank_loop(
-            &signal,
+        run_shared_vblank_loop(
+            &hub,
             || {
                 flush_calls += 1;
                 match flush_calls {
                     1..=3 | 5..=7 => (0, Duration::from_micros(200)),
                     4 => (0, Duration::from_millis(6)),
                     _ => {
-                        signal.stop.store(true, Ordering::Release);
+                        sig.stop.store(true, Ordering::Release);
+                        hub.shutdown();
                         (0, Duration::from_millis(6))
                     }
                 }
             },
-            || true,
-            || {
+            |_, _| true,
+            |_, _| {
                 fallbacks += 1;
                 true
             },
-            || true,
+            |_| true,
         );
 
         assert_eq!(fallbacks, 0);
@@ -769,27 +1691,139 @@ mod tests {
     }
 
     #[test]
-    fn vblank_loop_exits_when_window_destroyed_during_post() {
-        let signal = PacerSignal::new();
+    fn vblank_loop_prunes_window_destroyed_during_post() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let (sig, active) = test_subscribe(&hub, 0x10);
+        assert!(active);
         let mut flush_calls = 0u32;
         let mut fallbacks = 0u32;
 
-        run_vblank_loop(
-            &signal,
+        run_shared_vblank_loop(
+            &hub,
             || {
                 flush_calls += 1;
                 (0, Duration::from_millis(8))
             },
-            || false,
-            || {
+            |_, _| false,
+            |_, _| {
                 fallbacks += 1;
                 true
             },
-            || false,
+            |_| {
+                hub.shutdown();
+                false
+            },
         );
 
         assert_eq!(flush_calls, 1);
         assert_eq!(fallbacks, 0);
-        assert!(!signal.vblank_pending.load(Ordering::Acquire));
+        assert!(!sig.vblank_pending.load(Ordering::Acquire));
+        assert_eq!(hub.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_subscribers_across_failed_worker_spawn_are_never_stranded() {
+        use std::sync::mpsc;
+
+        // Case 1: Subscriber 1 fails to spawn while Subscriber 2 arrives concurrently.
+        // Subscriber 2 must block until Subscriber 1's spawn settles, then attempt its
+        // own spawn (and succeed) rather than observing a phantom worker.
+        let hub = Arc::new(SharedPacerHub::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (sub2_done_tx, sub2_done_rx) = mpsc::channel();
+        let sub2_spawned = Arc::new(AtomicBool::new(false));
+
+        let hub1 = Arc::clone(&hub);
+        let t1 = std::thread::spawn(move || {
+            let sig1 = hub1.alloc_signal();
+            hub1.subscribe_and_ensure_worker(0x100, sig1, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                false
+            })
+        });
+
+        // Wait until Thread 1 has entered `WorkerState::Spawning`.
+        entered_rx.recv().unwrap();
+
+        let hub2 = Arc::clone(&hub);
+        let sub2_spawned_clone = Arc::clone(&sub2_spawned);
+        let t2 = std::thread::spawn(move || {
+            let sig2 = hub2.alloc_signal();
+            let active = hub2.subscribe_and_ensure_worker(0x200, sig2, |_| {
+                sub2_spawned_clone.store(true, Ordering::Release);
+                true
+            });
+            sub2_done_tx.send(active).unwrap();
+            active
+        });
+
+        // While Thread 1 is mid-spawn, Thread 2 MUST NOT return early assuming a worker exists.
+        assert!(
+            matches!(
+                sub2_done_rx.recv_timeout(Duration::from_millis(30)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "concurrent subscriber must wait for in-flight spawn to resolve"
+        );
+
+        // Fail Thread 1's spawn.
+        release_tx.send(()).unwrap();
+        assert!(
+            !t1.join().unwrap(),
+            "failed spawner must receive false and arm SetTimer fallback"
+        );
+        assert!(
+            t2.join().unwrap(),
+            "waiting subscriber must take over spawn after failure and succeed"
+        );
+        assert!(
+            sub2_spawned.load(Ordering::Acquire),
+            "waiting subscriber must actually spawn the worker once state returns to Idle"
+        );
+        assert_eq!(
+            hub.subscriber_count(),
+            1,
+            "failed spawner must not remain registered; only the active subscriber is tracked"
+        );
+
+        // Case 2: Both concurrent subscribers fail to spawn -> neither is stranded,
+        // both get `false` (arm SetTimer), subscriber count is 0, and a later subscriber
+        // can still spawn cleanly.
+        let hub_both_fail = Arc::new(SharedPacerHub::new());
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+
+        let hf1 = Arc::clone(&hub_both_fail);
+        let f1 = std::thread::spawn(move || {
+            let sig = hf1.alloc_signal();
+            hf1.subscribe_and_ensure_worker(0x300, sig, |_| {
+                entered2_tx.send(()).unwrap();
+                release2_rx.recv().unwrap();
+                false
+            })
+        });
+        entered2_rx.recv().unwrap();
+
+        let hf2 = Arc::clone(&hub_both_fail);
+        let f2 = std::thread::spawn(move || {
+            let sig = hf2.alloc_signal();
+            hf2.subscribe_and_ensure_worker(0x400, sig, |_| false)
+        });
+
+        release2_tx.send(()).unwrap();
+        assert!(!f1.join().unwrap());
+        assert!(!f2.join().unwrap());
+        assert_eq!(hub_both_fail.subscriber_count(), 0);
+
+        let sig3 = hub_both_fail.alloc_signal();
+        let mut third_spawned = false;
+        assert!(hub_both_fail.subscribe_and_ensure_worker(0x500, sig3, |_| {
+            third_spawned = true;
+            true
+        }));
+        assert!(third_spawned);
+        assert_eq!(hub_both_fail.subscriber_count(), 1);
     }
 }

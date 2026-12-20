@@ -1,0 +1,24 @@
+# Workspace cargo-nextest configuration for frameworks/moose.
+# Keeps the monorepo hang limits while isolating tight wall-clock handshake
+# latency tests from sibling CPU-bound test processes on shared CI hosts.
+
+[profile.default]
+fail-fast = false
+failure-output = "immediate-final"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Wall-clock <35 ms audio-handshake latency tests: run exclusively inside
+# nextest so sibling CPU-bound tests do not preempt the mock audio thread.
+[[profile.default.overrides]]
+filter = """
+test(=wrapper::state_handshake_tests::sleeping_host_does_not_stall_50ms_on_load_or_save)
+| test(=wrapper::state_handshake_tests::live_audio_thread_handshake_wakes_immediately_without_50ms_wait)
+| test(=wrapper::state_handshake_tests::queued_load_reuses_original_snapshot_ticket_without_extra_block)
+"""
+threads-required = "num-test-threads"
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 4 }

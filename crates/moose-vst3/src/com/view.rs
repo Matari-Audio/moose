@@ -8,7 +8,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use moose_core::{HostKeyEvent, HostKeyModifiers, HostVirtualKey};
+use moose_core::{HostKeyEvent, HostKeyModifiers, HostViewEvent, HostVirtualKey};
 use vst3::Steinberg::IPlugViewContentScaleSupport_::ScaleFactor;
 use vst3::Steinberg::Vst::{IParameterFinder, IParameterFinderTrait, ParamID};
 use vst3::Steinberg::*;
@@ -76,6 +76,48 @@ fn platform_type() -> Option<&'static CStr> {
     // SAFETY: The `kPlatformType*` constants are static NUL-terminated strings from the SDK
     // bindings.
     Some(unsafe { CStr::from_ptr(t) })
+}
+
+/// Outcome of validating a host-supplied [`ViewRect`] in `i64` arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewRectExtent {
+    /// Positive width and height (up to `i64::from(i32::MAX) - i64::from(i32::MIN) == u32::MAX`).
+    Positive(u32, u32),
+    /// Non-inverted but zero-area rectangle (`right == left` or `bottom == top`).
+    Empty,
+    /// Invalid / inverted rectangle (`right < left` or `bottom < top`).
+    Inverted,
+}
+
+fn view_rect_extent(r: &ViewRect) -> ViewRectExtent {
+    let w = i64::from(r.right) - i64::from(r.left);
+    let h = i64::from(r.bottom) - i64::from(r.top);
+    if w < 0 || h < 0 {
+        return ViewRectExtent::Inverted;
+    }
+    if w == 0 || h == 0 {
+        return ViewRectExtent::Empty;
+    }
+    ViewRectExtent::Positive(
+        u32::try_from(w).unwrap_or(u32::MAX),
+        u32::try_from(h).unwrap_or(u32::MAX),
+    )
+}
+
+fn view_rect_from_size(w: u32, h: u32) -> ViewRect {
+    ViewRect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(h).unwrap_or(i32::MAX),
+    }
+}
+
+fn apply_constrained_extent(r: &mut ViewRect, w: u32, h: u32) {
+    let right = (i64::from(r.left) + i64::from(w)).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let bottom = (i64::from(r.top) + i64::from(h)).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    r.right = i32::try_from(right).unwrap_or(i32::MAX);
+    r.bottom = i32::try_from(bottom).unwrap_or(i32::MAX);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,13 +296,26 @@ impl View {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn start_editor_timer(&self) {
+    unsafe fn start_editor_timer(&self, parent: *mut c_void) {
         let frame = self
             .frame
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let timer = super::wake::EditorTimer::start(frame.as_ref(), Arc::downgrade(&self.host));
+        let host = Arc::downgrade(&self.host);
+        #[cfg(target_os = "macos")]
+        let timer = if self.host.backend().gui_uses_native_view() {
+            // SAFETY: The host keeps the native `NSView` alive on the UI thread until `removed()`.
+            unsafe { super::wake::EditorTimer::for_view(host.clone(), parent) }
+        } else {
+            None
+        }
+        .or_else(|| super::wake::EditorTimer::start(frame.as_ref(), host));
+        #[cfg(target_os = "windows")]
+        let timer = {
+            let _ = parent;
+            super::wake::EditorTimer::start(frame.as_ref(), host)
+        };
         let old = {
             let mut slot = self
                 .editor_timer
@@ -422,7 +477,10 @@ impl IPlugViewTrait for View {
             }
             self.attached.store(true, Ordering::Release);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.start_editor_timer();
+            // SAFETY: Native attachment succeeded and `parent` stays live until `removed()`.
+            unsafe {
+                self.start_editor_timer(parent);
+            }
             kResultOk
         })
     }
@@ -434,9 +492,26 @@ impl IPlugViewTrait for View {
         })
     }
 
-    unsafe fn onWheel(&self, _distance: f32) -> tresult {
+    unsafe fn onWheel(&self, distance: f32) -> tresult {
         com_guard(&self.host.com_latch, "onWheel", kInternalError, || {
-            kResultFalse
+            // `IPlugView::onWheel` carries no pointer coordinates. Only return
+            // `kResultTrue` when the editor explicitly reports consuming the
+            // wheel over an active scrollable target; returning `kResultFalse`
+            // lets the host scroll and prevents double delivery with native
+            // window scroll events.
+            if distance.is_finite()
+                && distance != 0.0
+                && self.attached.load(Ordering::Acquire)
+                && self.host.is_current_view(self.id())
+                && self
+                    .host
+                    .backend()
+                    .gui_view_event(HostViewEvent::Wheel(distance))
+            {
+                kResultTrue
+            } else {
+                kResultFalse
+            }
         })
     }
 
@@ -460,12 +535,7 @@ impl IPlugViewTrait for View {
                 return kResultFalse;
             };
             let (w, h) = self.host.backend().gui_get_size();
-            *r = ViewRect {
-                left: 0,
-                top: 0,
-                right: w as i32,
-                bottom: h as i32,
-            };
+            *r = view_rect_from_size(w, h);
             kResultOk
         })
     }
@@ -475,20 +545,23 @@ impl IPlugViewTrait for View {
             // SAFETY: The host passes `size` as null or a readable `ViewRect`; `as_ref` maps null to
             // `None`.
             if let Some(r) = unsafe { size.as_ref() } {
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                if w > 0 && h > 0 {
-                    let backend = self.host.backend();
-                    #[cfg(target_os = "linux")]
-                    let wayland = self.is_wayland_attached();
-                    #[cfg(not(target_os = "linux"))]
-                    let wayland = false;
-                    if wayland {
-                        backend.gui_wayland_set_sync(true);
-                    }
-                    backend.gui_set_size(w as u32, h as u32);
-                    if wayland {
-                        backend.gui_on_fd();
-                        backend.gui_wayland_set_sync(false);
+                match view_rect_extent(r) {
+                    ViewRectExtent::Inverted => return kInvalidArgument,
+                    ViewRectExtent::Empty => {}
+                    ViewRectExtent::Positive(w, h) => {
+                        let backend = self.host.backend();
+                        #[cfg(target_os = "linux")]
+                        let wayland = self.is_wayland_attached();
+                        #[cfg(not(target_os = "linux"))]
+                        let wayland = false;
+                        if wayland {
+                            backend.gui_wayland_set_sync(true);
+                        }
+                        backend.gui_set_size(w, h);
+                        if wayland {
+                            backend.gui_on_fd();
+                            backend.gui_wayland_set_sync(false);
+                        }
                     }
                 }
             }
@@ -496,8 +569,14 @@ impl IPlugViewTrait for View {
         })
     }
 
-    unsafe fn onFocus(&self, _state: TBool) -> tresult {
+    unsafe fn onFocus(&self, state: TBool) -> tresult {
         com_guard(&self.host.com_latch, "onFocus", kInternalError, || {
+            if self.attached.load(Ordering::Acquire) && self.host.is_current_view(self.id()) {
+                let _ = self
+                    .host
+                    .backend()
+                    .gui_view_event(HostViewEvent::Focus(state != 0));
+            }
             kResultOk
         })
     }
@@ -538,14 +617,13 @@ impl IPlugViewTrait for View {
                 // SAFETY: The host passes `rect` as null or a read-write `ViewRect`; `as_mut` maps null to
                 // `None`.
                 if let Some(r) = unsafe { rect.as_mut() } {
-                    let (w, h) = (r.right - r.left, r.bottom - r.top);
-                    if w > 0 && h > 0 {
-                        let (w, h) = self
-                            .host
-                            .backend()
-                            .gui_check_size_constraint(w as u32, h as u32);
-                        r.right = r.left + w as i32;
-                        r.bottom = r.top + h as i32;
+                    match view_rect_extent(r) {
+                        ViewRectExtent::Inverted => return kInvalidArgument,
+                        ViewRectExtent::Empty => {}
+                        ViewRectExtent::Positive(w, h) => {
+                            let (cw, ch) = self.host.backend().gui_check_size_constraint(w, h);
+                            apply_constrained_extent(r, cw, ch);
+                        }
                     }
                 }
                 kResultOk
@@ -860,5 +938,245 @@ mod key_tests {
         let ev = vst3_key_to_host_event(u16::from(b' '), 0, 0, true);
         assert_eq!(ev.character, Some(' '));
         assert_eq!(ev.virtual_key, Some(HostVirtualKey::Space));
+    }
+
+    #[test]
+    fn on_wheel_consume_vs_passthrough_and_on_focus_forwarding() {
+        struct ViewEventBackend {
+            events: Arc<Mutex<Vec<HostViewEvent>>>,
+            scrollable_hit: Arc<AtomicBool>,
+        }
+
+        impl Vst3Backend for ViewEventBackend {
+            fn gui_has_editor(&self) -> bool {
+                true
+            }
+
+            fn gui_view_event(&self, event: HostViewEvent) -> bool {
+                self.events.lock().unwrap().push(event);
+                match event {
+                    HostViewEvent::Wheel(_) => self.scrollable_hit.load(Ordering::SeqCst),
+                    HostViewEvent::Focus(_) => true,
+                    _ => false,
+                }
+            }
+        }
+
+        struct ViewEventFactory {
+            events: Arc<Mutex<Vec<HostViewEvent>>>,
+            scrollable_hit: Arc<AtomicBool>,
+        }
+
+        impl Vst3FactoryBackend for ViewEventFactory {
+            fn create(
+                &self,
+                _host: &moose_core::info::HostIdentity,
+            ) -> Option<Box<dyn Vst3Backend>> {
+                Some(Box::new(ViewEventBackend {
+                    events: Arc::clone(&self.events),
+                    scrollable_hit: Arc::clone(&self.scrollable_hit),
+                }))
+            }
+
+            fn layout_bus_channels(&self, _layout: u32, _is_output: bool, _bus: u32) -> u32 {
+                0
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let scrollable_hit = Arc::new(AtomicBool::new(false));
+        let reg: &'static Registration = Box::leak(Box::new(Registration {
+            desc: PluginDescriptor::default(),
+            factory: Box::new(ViewEventFactory {
+                events: Arc::clone(&events),
+                scrollable_hit: Arc::clone(&scrollable_hit),
+            }),
+            params: Vec::new(),
+        }));
+        let host = Host::new(reg, None, None).expect("host");
+        assert!(!host.backend().gui_uses_native_view());
+
+        let view_ptr = View::create(&host);
+        assert!(!view_ptr.is_null());
+        // SAFETY: `View::create` returned a live owned `IPlugView` pointer.
+        let view = unsafe { ComPtr::from_raw(view_ptr).unwrap() };
+
+        // Detached: neither wheel nor focus is dispatched.
+        // SAFETY: `view` is live.
+        unsafe {
+            assert_eq!(view.onWheel(1.0), kResultFalse);
+            assert_eq!(view.onFocus(1), kResultOk);
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        let mut fake_parent: u8 = 0;
+        let plat = platform_type().expect("platform");
+        assert_eq!(
+            // SAFETY: `fake_parent` is non-null and `plat` is a static NUL-terminated FIDString.
+            unsafe { view.attached((&raw mut fake_parent).cast(), plat.as_ptr()) },
+            kResultOk
+        );
+
+        // SAFETY: `view` is attached and live throughout these calls.
+        unsafe {
+            // No scrollable target under pointer -> pass through (`kResultFalse`) to DAW.
+            assert_eq!(view.onWheel(0.5), kResultFalse);
+            // Active pointer over scrollable target -> consume (`kResultTrue`).
+            scrollable_hit.store(true, Ordering::SeqCst);
+            assert_eq!(view.onWheel(-1.5), kResultTrue);
+            // Non-finite and zero wheel values are rejected before reaching the editor.
+            assert_eq!(view.onWheel(0.0), kResultFalse);
+            assert_eq!(view.onWheel(f32::NAN), kResultFalse);
+            assert_eq!(view.onWheel(f32::INFINITY), kResultFalse);
+            // Focus gain / loss forwarded cleanly.
+            assert_eq!(view.onFocus(1), kResultOk);
+            assert_eq!(view.onFocus(0), kResultOk);
+            assert_eq!(view.removed(), kResultOk);
+        }
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                HostViewEvent::Wheel(0.5),
+                HostViewEvent::Wheel(-1.5),
+                HostViewEvent::Focus(true),
+                HostViewEvent::Focus(false),
+            ]
+        );
+    }
+
+    #[test]
+    fn view_rect_math_saturates_extremes_and_rejects_inverted_rects() {
+        struct RectBackend {
+            reported_size: (u32, u32),
+            sized: Arc<Mutex<Vec<(u32, u32)>>>,
+            constrained: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+
+        impl Vst3Backend for RectBackend {
+            fn gui_has_editor(&self) -> bool {
+                true
+            }
+
+            fn gui_get_size(&self) -> (u32, u32) {
+                self.reported_size
+            }
+
+            fn gui_set_size(&self, w: u32, h: u32) {
+                self.sized.lock().unwrap().push((w, h));
+            }
+
+            fn gui_check_size_constraint(&self, w: u32, h: u32) -> (u32, u32) {
+                self.constrained.lock().unwrap().push((w, h));
+                (w, h)
+            }
+        }
+
+        struct RectFactory {
+            reported_size: (u32, u32),
+            sized: Arc<Mutex<Vec<(u32, u32)>>>,
+            constrained: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+
+        impl Vst3FactoryBackend for RectFactory {
+            fn create(
+                &self,
+                _host: &moose_core::info::HostIdentity,
+            ) -> Option<Box<dyn Vst3Backend>> {
+                Some(Box::new(RectBackend {
+                    reported_size: self.reported_size,
+                    sized: Arc::clone(&self.sized),
+                    constrained: Arc::clone(&self.constrained),
+                }))
+            }
+
+            fn layout_bus_channels(&self, _layout: u32, _is_output: bool, _bus: u32) -> u32 {
+                0
+            }
+        }
+
+        let sized = Arc::new(Mutex::new(Vec::new()));
+        let constrained = Arc::new(Mutex::new(Vec::new()));
+        let reg: &'static Registration = Box::leak(Box::new(Registration {
+            desc: PluginDescriptor::default(),
+            factory: Box::new(RectFactory {
+                reported_size: (u32::MAX, u32::MAX),
+                sized: Arc::clone(&sized),
+                constrained: Arc::clone(&constrained),
+            }),
+            params: Vec::new(),
+        }));
+        let host = Host::new(reg, None, None).expect("host");
+        let view_ptr = View::create(&host);
+        assert!(!view_ptr.is_null());
+        // SAFETY: `View::create` returned a live owned `IPlugView` pointer.
+        let view = unsafe { ComPtr::from_raw(view_ptr).unwrap() };
+
+        // SAFETY: All `ViewRect` locals are live for the duration of each call.
+        unsafe {
+            // `getSize` saturates `u32::MAX` to `i32::MAX` instead of wrapping negative.
+            let mut got = ViewRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            assert_eq!(view.getSize(&raw mut got), kResultOk);
+            assert_eq!(
+                (got.left, got.top, got.right, got.bottom),
+                (0, 0, i32::MAX, i32::MAX)
+            );
+
+            // Extreme `i32::MIN..=i32::MAX` span computes full `u32::MAX` extent without overflow.
+            let mut extreme = ViewRect {
+                left: i32::MIN,
+                top: i32::MIN,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            };
+            assert_eq!(view.onSize(&raw mut extreme), kResultOk);
+            assert_eq!(view.checkSizeConstraint(&raw mut extreme), kResultOk);
+            assert_eq!((extreme.right, extreme.bottom), (i32::MAX, i32::MAX));
+
+            // Output saturation when `left + constrained_width > i32::MAX`.
+            let mut high_origin = ViewRect {
+                left: i32::MAX - 10,
+                top: i32::MAX - 5,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            };
+            assert_eq!(view.checkSizeConstraint(&raw mut high_origin), kResultOk);
+            assert_eq!(
+                (high_origin.right, high_origin.bottom),
+                (i32::MAX, i32::MAX)
+            );
+
+            // Inverted rects (`right < left` or `bottom < top`) are rejected and left untouched.
+            let mut inv_x = ViewRect {
+                left: 100,
+                top: 10,
+                right: 50,
+                bottom: 200,
+            };
+            assert_eq!(view.onSize(&raw mut inv_x), kInvalidArgument);
+            assert_eq!(view.checkSizeConstraint(&raw mut inv_x), kInvalidArgument);
+            assert_eq!((inv_x.left, inv_x.right), (100, 50));
+
+            let mut inv_y = ViewRect {
+                left: 10,
+                top: i32::MAX,
+                right: 200,
+                bottom: i32::MIN,
+            };
+            assert_eq!(view.onSize(&raw mut inv_y), kInvalidArgument);
+            assert_eq!(view.checkSizeConstraint(&raw mut inv_y), kInvalidArgument);
+            assert_eq!((inv_y.top, inv_y.bottom), (i32::MAX, i32::MIN));
+        }
+
+        assert_eq!(*sized.lock().unwrap(), vec![(u32::MAX, u32::MAX)]);
+        assert_eq!(
+            *constrained.lock().unwrap(),
+            vec![(u32::MAX, u32::MAX), (10, 5)]
+        );
     }
 }

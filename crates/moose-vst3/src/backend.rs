@@ -416,6 +416,17 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
         false
     }
 
+    fn gui_view_event(&self, _event: moose_core::HostViewEvent) -> bool {
+        false
+    }
+
+    /// Whether `gui_open` attaches to a real OS native view handle (true for
+    /// real plugin instances with an editor; false for synthetic mock backends).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn gui_uses_native_view(&self) -> bool {
+        false
+    }
+
     fn gui_wayland_set_sync(&self, _sync: bool) {}
 
     // --- MIDI, Persistence & Main-Thread Hooks ---

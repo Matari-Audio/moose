@@ -61,9 +61,12 @@
 //      AuParamDescriptor (moose_au_register_v3), removed legacy create(), and
 //      dropped redundant param_feedback_available from begin_output_events_v14
 //      (MooseAuHostSink::set_param is the sole authority).
+// v15: appended `gui_set_visible` for AUv2 hide-vs-close lifecycle parity
+//      (hiding/removing from superview pauses timers and preserves editor state
+//      without tearing down the editor until actual close/dealloc).
 #define MOOSE_AU_ABI_MAGIC_MASK 0xFFFFFF00u
 #define MOOSE_AU_ABI_MAGIC 0x4D417500u
-#define MOOSE_AU_ABI_VERSION 0x4D41750Eu
+#define MOOSE_AU_ABI_VERSION 0x4D41750Fu
 
 typedef struct {
     uint8_t component_type[4];
@@ -546,6 +549,11 @@ typedef struct {
                                    uint32_t num_param_events,
                                    uint32_t param_overflow,
                                    const AuTransportSnapshot *transport);
+    /* v15: hide/show without closing or tearing down editor state.
+     * `visible == 0` hides and pauses the frame timer; `visible != 0` restores
+     * visibility and resumes the timer. Returns 1 if the editor natively
+     * handled the visibility change, 0 otherwise. */
+    int32_t (*gui_set_visible)(void *ctx, int32_t visible);
 } AuCallbacks;
 
 // Globals shared between v2 and v3 shims.

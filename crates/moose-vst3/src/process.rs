@@ -76,6 +76,9 @@ impl<P: PluginExport> Vst3Instance<P> {
 
             let _rt = RtSection::enter();
             let scr = &mut *audio;
+            let _block_timing = self
+                .panic_latch
+                .begin_audio_block_timing(num_frames, scr.sample_rate);
 
             debug_assert_eq!(scr.input_num_frames as usize, num_frames);
             debug_assert!(

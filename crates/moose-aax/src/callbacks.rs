@@ -520,6 +520,9 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
             audio.staging_status = MOOSE_AAX_EVENT_INVALID;
             return MOOSE_AAX_EVENT_INVALID;
         }
+        let _block_timing = inst
+            .panic_latch
+            .begin_audio_block_timing(nf, audio.sample_rate);
 
         audio.event_list.clear();
         audio.output_events.clear();

@@ -47,6 +47,10 @@ pub(crate) fn make_extension<P: PluginExport>() -> clap_plugin_timer_support {
 #[derive(Default)]
 pub(crate) struct EditorTimer {
     host_id: Option<clap_id>,
+    /// Native parent view handle recorded at `gui_set_parent` and cleared at
+    /// `gui_destroy` so macOS editors can attach `CADisplayLink` to the hosting
+    /// `NSView` / window.
+    parent_view: usize,
     #[cfg(target_os = "windows")]
     fallback: Option<windows::Win32EditorTimer>,
     #[cfg(target_os = "macos")]
@@ -58,9 +62,20 @@ impl EditorTimer {
     pub(crate) const fn new() -> Self {
         Self {
             host_id: None,
+            parent_view: 0,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             fallback: None,
         }
+    }
+
+    pub(crate) fn set_parent_view(&mut self, parent_view: usize) {
+        self.parent_view = parent_view;
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    #[must_use]
+    pub(crate) const fn parent_view(&self) -> usize {
+        self.parent_view
     }
 
     #[must_use]
@@ -109,8 +124,10 @@ impl EditorTimer {
         }
         #[cfg(target_os = "macos")]
         {
-            // SAFETY: `plugin` stays alive until `Self::stop` drops the macOS pacer.
-            self.fallback = unsafe { macos::MacOsEditorTimer::new(plugin, tick_editor::<P>) };
+            // SAFETY: `plugin` and any nonzero `parent_view` stay alive until
+            // `Self::stop` drops the macOS pacer on the main thread.
+            self.fallback =
+                unsafe { macos::MacOsEditorTimer::new(plugin, tick_editor::<P>, self.parent_view) };
             if self.fallback.is_some() {
                 return true;
             }
@@ -245,10 +262,12 @@ mod macos {
 
     impl MacOsEditorTimer {
         /// # Safety
-        /// `plugin` must remain live until this timer is dropped on the main thread.
+        /// `plugin` and any nonzero `parent_view` (`NSView*`) must remain live
+        /// until this timer is dropped on the main thread.
         pub(super) unsafe fn new(
             plugin: *const clap_plugin,
             tick: unsafe extern "C" fn(*const clap_plugin),
+            parent_view: usize,
         ) -> Option<Self> {
             if plugin.is_null() {
                 return None;
@@ -258,8 +277,10 @@ mod macos {
                 // alive; `EditorTimer::stop` drops this timer before `plugin` is destroyed.
                 unsafe { tick(plugin) };
             };
-            // SAFETY: Called on the host main thread; `ns_view` is `None`.
-            let pacer = unsafe { MacOsEditorPacer::start(None, on_tick) }?;
+            let view = (parent_view != 0).then_some(parent_view as *mut std::ffi::c_void);
+            // SAFETY: Called on the host main thread; `view` is either `None` or the live
+            // hosting `NSView` supplied by `gui_set_parent` until `gui_destroy`.
+            let pacer = unsafe { MacOsEditorPacer::start(view, on_tick) }?;
             Some(Self(pacer))
         }
     }

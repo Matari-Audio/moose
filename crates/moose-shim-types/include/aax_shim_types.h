@@ -19,7 +19,7 @@ extern "C" {
  * ========================================================================= */
 
 #define MOOSE_AAX_ABI_MAGIC   0x4D417800u
-#define MOOSE_AAX_ABI_VERSION 0x4D417801u
+#define MOOSE_AAX_ABI_VERSION 0x4D417802u
 
 /* Parameter taper hints matching moose_params::ParamRange. */
 #define MOOSE_AAX_RANGE_LINEAR   0u
@@ -204,7 +204,37 @@ typedef struct MooseAaxCallbacks {
     int32_t (*editor_open)(void* ctx, void* parent_view, int32_t platform);
     void (*editor_close)(void* ctx);
     void (*editor_idle)(void* ctx);
+    int32_t (*editor_can_resize)(void* ctx);
+    int32_t (*editor_set_size)(void* ctx, uint32_t width, uint32_t height);
+    int32_t (*editor_set_scale)(void* ctx, double scale);
 } MooseAaxCallbacks;
+
+/* Compile-time ABI layout verification (64-bit) shared across C11 and C++11+. */
+#if defined(__cplusplus)
+#define MOOSE_AAX_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#define MOOSE_AAX_ALIGNOF(T) alignof(T)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define MOOSE_AAX_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#define MOOSE_AAX_ALIGNOF(T) _Alignof(T)
+#endif
+
+#if defined(MOOSE_AAX_STATIC_ASSERT) && UINTPTR_MAX == UINT64_MAX
+MOOSE_AAX_STATIC_ASSERT(sizeof(MooseAaxCallbacks) == 264, "MooseAaxCallbacks size mismatch");
+MOOSE_AAX_STATIC_ASSERT(MOOSE_AAX_ALIGNOF(MooseAaxCallbacks) == 8, "MooseAaxCallbacks align mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_has) == 200, "editor_has offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_get_size) == 208, "editor_get_size offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_open) == 216, "editor_open offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_close) == 224, "editor_close offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_idle) == 232, "editor_idle offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_can_resize) == 240, "editor_can_resize offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_set_size) == 248, "editor_set_size offset mismatch");
+MOOSE_AAX_STATIC_ASSERT(offsetof(MooseAaxCallbacks, editor_set_scale) == 256, "editor_set_scale offset mismatch");
+#endif
+
+#ifdef MOOSE_AAX_STATIC_ASSERT
+#undef MOOSE_AAX_STATIC_ASSERT
+#undef MOOSE_AAX_ALIGNOF
+#endif
 
 /* Static-linked entry points exported by moose_aax::export_aax!(). */
 extern uint32_t moose_aax_abi_version(void);

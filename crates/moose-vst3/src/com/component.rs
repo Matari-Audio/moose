@@ -1576,8 +1576,8 @@ impl Host {
         let mut rect = ViewRect {
             left: 0,
             top: 0,
-            right: w as i32,
-            bottom: h as i32,
+            right: i32::try_from(w).unwrap_or(i32::MAX),
+            bottom: i32::try_from(h).unwrap_or(i32::MAX),
         };
         // SAFETY: `frame` is a retained `IPlugFrame`; `view` is the current view, which unregisters
         // itself in `forget_view` (UI thread) before it is destroyed, and this also runs on the UI

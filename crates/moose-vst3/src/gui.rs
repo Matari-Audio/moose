@@ -573,6 +573,17 @@ impl<P: PluginExport> Vst3Instance<P> {
         })
     }
 
+    pub(crate) fn gui_view_event_impl(&self, event: moose_core::HostViewEvent) -> bool {
+        run_extern_callback_with::<P, bool>("vst3", "gui_view_event", false, || {
+            let Some(mut gui) = self.gui.try_enter() else {
+                return false;
+            };
+            gui.editor
+                .as_mut()
+                .is_some_and(|editor| editor.on_host_view_event(event))
+        })
+    }
+
     pub(crate) fn gui_wayland_set_sync_impl(&self, sync: bool) {
         run_extern_callback_with::<P, ()>("vst3", "gui_wayland_set_sync", (), || {
             if let Some(mut gui) = self.gui.try_enter()
@@ -879,5 +890,52 @@ mod tests {
         // Re-entrant host key call while `gui` is held must return false without panicking.
         let _held = inst.gui.enter();
         assert!(!inst.gui_on_key_impl(space_down));
+    }
+
+    #[test]
+    fn gui_uses_native_view_and_view_events_forward_to_editor() {
+        use crate::backend::Vst3Backend as _;
+        use moose_core::HostViewEvent;
+
+        struct ViewEventEditor {
+            seen: Arc<Mutex<Vec<HostViewEvent>>>,
+        }
+        impl Editor for ViewEventEditor {
+            fn size(&self) -> (u32, u32) {
+                (300, 200)
+            }
+            fn open(&mut self, _: RawWindowHandle, _: PluginContext) {}
+            fn close(&mut self) {}
+            fn on_host_view_event(&mut self, event: HostViewEvent) -> bool {
+                self.seen.lock().unwrap().push(event);
+                matches!(event, HostViewEvent::Wheel(d) if d > 0.0)
+            }
+        }
+
+        let inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        // Headless TestPlugin reports no native view until an editor exists.
+        assert!(!inst.gui_uses_native_view());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        inst.gui.enter().editor = Some(Box::new(ViewEventEditor {
+            seen: Arc::clone(&seen),
+        }));
+        assert!(inst.gui_uses_native_view());
+
+        assert!(inst.gui_view_event(HostViewEvent::Wheel(1.0)));
+        assert!(!inst.gui_view_event(HostViewEvent::Wheel(-1.0)));
+        assert!(!inst.gui_view_event(HostViewEvent::Focus(true)));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                HostViewEvent::Wheel(1.0),
+                HostViewEvent::Wheel(-1.0),
+                HostViewEvent::Focus(true),
+            ]
+        );
+
+        let _held = inst.gui.enter();
+        assert!(!inst.gui_view_event(HostViewEvent::Wheel(1.0)));
     }
 }

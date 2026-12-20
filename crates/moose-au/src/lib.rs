@@ -34,6 +34,7 @@ use crate::gui::cb_gui_get_size;
 use crate::gui::cb_gui_has_editor;
 use crate::gui::cb_gui_open;
 use crate::gui::cb_gui_set_size;
+use crate::gui::cb_gui_set_visible;
 use crate::output_events::cb_au_push_sysex_input;
 use crate::output_events::cb_au_push_sysex_input_native;
 use crate::output_events::cb_begin_output_events;
@@ -66,6 +67,8 @@ pub mod ffi;
 mod gui;
 mod host_drain;
 mod instance;
+#[cfg_attr(not(test), allow(dead_code))]
+mod objc_names;
 mod output_events;
 mod presets;
 
@@ -190,6 +193,7 @@ pub fn callbacks<P: PluginExport>() -> ffi::AuCallbacks {
         param_info_by_id: cb_param_info_by_id::<P>,
         param_clump_name: cb_param_clump_name::<P>,
         process_native_v13: cb_process_native_v13::<P>,
+        gui_set_visible: cb_gui_set_visible::<P>,
     }
 }
 

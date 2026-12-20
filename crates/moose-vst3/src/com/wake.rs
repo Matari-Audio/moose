@@ -140,6 +140,20 @@ enum EditorTimerKind {
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl EditorTimer {
+    /// Attach the macOS `CADisplayLink` pacer directly to the host's `NSView`.
+    ///
+    /// # Safety
+    /// The host owns the attached `NSView` on the UI thread until `removed()`.
+    #[cfg(target_os = "macos")]
+    pub(super) unsafe fn for_view(
+        host: std::sync::Weak<super::Host>,
+        parent: *mut std::ffi::c_void,
+    ) -> Option<Self> {
+        // SAFETY: Forwarded from the native `attached()` callback on the UI thread.
+        unsafe { macos::MacOsEditorTimer::new(host, Some(parent)) }
+            .map(|timer| Self(EditorTimerKind::MacOs(timer)))
+    }
+
     pub(super) fn from_run_loop(timer: RunLoopEditorTimer) -> Self {
         Self(EditorTimerKind::RunLoop(timer))
     }
@@ -191,7 +205,9 @@ impl EditorTimer {
         }
         #[cfg(target_os = "macos")]
         {
-            macos::MacOsEditorTimer::new(host).map(|t| Self(EditorTimerKind::MacOs(t)))
+            // SAFETY: No host `NSView` is passed during run-loop fallback replacement.
+            unsafe { macos::MacOsEditorTimer::new(host, None) }
+                .map(|t| Self(EditorTimerKind::MacOs(t)))
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
@@ -552,10 +568,17 @@ pub(super) mod macos {
     );
 
     impl MacOsEditorTimer {
-        pub(super) fn new(host: std::sync::Weak<super::super::Host>) -> Option<Self> {
-            // SAFETY: Called on the host UI/main thread; `ns_view` is `None`.
+        /// # Safety
+        /// Any `Some(view)` must point to a live host `NSView` on the main thread
+        /// until this timer is dropped.
+        pub(super) unsafe fn new(
+            host: std::sync::Weak<super::super::Host>,
+            view: Option<*mut std::ffi::c_void>,
+        ) -> Option<Self> {
+            // SAFETY: Called on the host UI/main thread; `view` is either `None` or a live
+            // attached host `NSView`.
             let pacer = unsafe {
-                moose_core::macos_pacer::MacOsEditorPacer::start(None, move || {
+                moose_core::macos_pacer::MacOsEditorPacer::start(view, move || {
                     if let Some(host) = host.upgrade() {
                         super::super::com_guard(&host.com_latch, "macosEditorTimer", (), || {
                             host.backend().gui_on_timer();

@@ -50,8 +50,9 @@ pub use bus_routing::{
 };
 pub use config::{AudioConfig, ProcessMode};
 pub use editor::{
-    Editor, EditorBuilder, EditorFeedback, HostContext, HostKeyEvent, HostKeyModifiers,
-    HostVirtualKey, IntoEditor, NoEditor, ParamModulation, PluginContext,
+    Editor, EditorBuilder, EditorFeedback, EditorLifecycle, HostContext, HostKeyEvent,
+    HostKeyModifiers, HostViewEvent, HostVirtualKey, IntoEditor, NoEditor, ParamModulation,
+    PluginContext,
 };
 pub use events::{
     AuEventMetadata, Event, EventBody, EventList, ExactAddress, ExactEvent, ExactEventBody,

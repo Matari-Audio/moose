@@ -376,6 +376,7 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             let _ = data.host_queue.take(HostSignal::FLOATING_CLOSED);
             gui.visible = false;
             gui.gui_created = false;
+            gui.editor_timer.set_parent_view(0);
             // SAFETY: `data.host` is live for the instance's lifetime on the main thread.
             unsafe {
                 gui.editor_timer.stop(data.host.as_ptr());
@@ -587,6 +588,7 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         gui.editor_timer.stop(data.host.as_ptr());
+        gui.editor_timer.set_parent_view(0);
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
@@ -621,6 +623,7 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         });
         // `set_parent` "returns true on success": no window, no success.
         if !editor.is_open() {
+            gui.editor_timer.set_parent_view(0);
             return false;
         }
         // Discover the monitor DPI right after `editor.open()`, replay any
@@ -642,6 +645,7 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         data.scale.store_last_phys_size(pw, ph);
         let view_scale = data.scale.view_rect_scale();
         gui.visible = true;
+        gui.editor_timer.set_parent_view(parent_ptr as usize);
         // Embedded macOS/Windows editors run on the host main thread and need a
         // ~60 Hz timer pump (host `clap.timer-support`, or OS fallback).
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -800,6 +804,11 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
             return false;
         }
         if matches!(gui.mode, GuiMode::Embedded | GuiMode::WaylandNested) {
+            if !gui.visible
+                && let Some(editor) = gui.editor.as_mut()
+            {
+                let _ = editor.set_visible(true);
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if gui.mode == GuiMode::Embedded
                 && !gui.visible
@@ -820,6 +829,11 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
+        if editor.is_open() && editor.set_visible(true) {
+            data.floating_visible.store(true, Ordering::Release);
+            gui.visible = true;
+            return true;
+        }
         let visible = data.floating_visible.clone();
         let queue = Arc::clone(&data.host_queue);
         visible.store(true, Ordering::Release);
@@ -866,24 +880,31 @@ pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_pl
         if !gui.gui_created {
             return false;
         }
-        if matches!(gui.mode, GuiMode::FloatingX11 | GuiMode::FloatingWayland) {
+        let floating = matches!(gui.mode, GuiMode::FloatingX11 | GuiMode::FloatingWayland);
+        if floating {
             data.floating_visible.store(false, Ordering::Release);
-            if let Some(editor) = gui.editor.as_mut() {
-                let diag = data.diagnostics.handle();
-                moose_core::diagnostics::with_active_session(&diag, || {
-                    editor.close();
-                });
-                data.diagnostics.record_editor_close_ok();
-            }
-            gui.visible = false;
-        } else if gui.mode == GuiMode::Embedded {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+        }
+        if let Some(editor) = gui.editor.as_mut()
+            && !editor.set_visible(false)
+            && floating
+            && editor.is_open()
+        {
+            // Legacy floating editors that do not implement native `set_visible`
+            // only support closing on hide and reopening on show.
+            let diag = data.diagnostics.handle();
+            moose_core::diagnostics::with_active_session(&diag, || {
+                editor.close();
+            });
+            data.diagnostics.record_editor_close_ok();
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if gui.mode == GuiMode::Embedded {
             // SAFETY: `data.host` is live on the main thread.
             unsafe {
                 gui.editor_timer.stop(data.host.as_ptr());
             }
-            gui.visible = false;
         }
+        gui.visible = false;
         true
     })
 }
@@ -929,14 +950,86 @@ pub(crate) unsafe extern "C" fn gui_get_resize_hints<P: PluginExport>(
     })
 }
 
-/// CLAP defines no exported Wayland parent token/connection. A host-owned
-/// `wl_surface` cannot be used on our independent display connection. Return false
-/// rather than treating a foreign proxy pointer as our own Wayland object.
+/// Forward a platform transient parent window handle to the editor.
+///
+/// CLAP defines no exported Wayland display connection or xdg-foreign token for
+/// `CLAP_WINDOW_API_WAYLAND`, so raw Wayland transient handles are rejected
+/// (`false`) rather than treating a foreign `wl_surface*` as our own object.
 pub(crate) unsafe extern "C" fn gui_set_transient<P: PluginExport>(
-    _plugin: *const clap_plugin,
-    _window: *const clap_window,
+    plugin: *const clap_plugin,
+    window: *const clap_window,
 ) -> bool {
-    false
+    if window.is_null() {
+        return false;
+    }
+    // SAFETY: `plugin` is null or our live instance.
+    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
+        return false;
+    };
+    run_latched_main_callback::<P, bool>(data, "gui_set_transient", false, || {
+        // SAFETY: `window` was checked non-null above and is live for this call per CLAP.
+        let win = unsafe { &*window };
+        if win.api.is_null() {
+            return false;
+        }
+        // SAFETY: `win.api` is non-null and NUL-terminated per CLAP.
+        let api = unsafe { CStr::from_ptr(win.api) };
+
+        let handle = {
+            #[cfg(target_os = "macos")]
+            {
+                if api == CLAP_WINDOW_API_COCOA {
+                    // SAFETY: `api` matched Cocoa, so `specific.cocoa` is the active union field.
+                    let ptr = unsafe { win.specific.cocoa };
+                    (!ptr.is_null()).then_some(RawWindowHandle::AppKit(ptr))
+                } else {
+                    None
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if api == CLAP_WINDOW_API_WIN32 {
+                    // SAFETY: `api` matched Win32, so `specific.win32` is the active union field.
+                    let ptr = unsafe { win.specific.win32 };
+                    (!ptr.is_null()).then_some(RawWindowHandle::Win32(ptr))
+                } else {
+                    None
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if api == CLAP_WINDOW_API_X11 {
+                    // SAFETY: `api` matched X11, so reading the pointer-sized union slot yields
+                    // the X11 Window ID without relying on target-dependent `c_ulong` width.
+                    let ptr = unsafe { win.specific.ptr };
+                    (!ptr.is_null()).then_some(RawWindowHandle::X11(ptr as u64))
+                } else {
+                    // CLAP's `wayland` API carries a foreign `wl_surface*` on the host's
+                    // connection; refuse it here (xdg-foreign uses `clap.gui-xdg-foreign-v2`).
+                    let _ = CLAP_WINDOW_API_WAYLAND;
+                    None
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            {
+                let _ = api;
+                None
+            }
+        };
+
+        let Some(handle) = handle else {
+            return false;
+        };
+        let Some(mut gui) = data.gui.try_enter() else {
+            return false;
+        };
+        if !gui.gui_created {
+            return false;
+        }
+        gui.editor
+            .as_mut()
+            .is_some_and(|editor| editor.set_transient(handle))
+    })
 }
 
 /// Retain a floating title before show and apply changes to an open toplevel.
@@ -2231,5 +2324,277 @@ mod silent_resize_and_anchor_tests {
         let (y_flipped, mask_flipped) = top_anchor_y_and_mask(600.0, 400.0, true);
         assert!(y_flipped.abs() < f64::EPSILON);
         assert_eq!(mask_flipped, 32 | 4);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn clap_gui_hide_resize_show_destroy_double_close_and_transient() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct LifecycleEditor {
+            open: bool,
+            size: (u32, u32),
+            vis_log: Arc<Mutex<Vec<bool>>>,
+            close_count: Arc<AtomicUsize>,
+            state_preserved: Arc<AtomicBool>,
+            transient_count: Arc<AtomicUsize>,
+        }
+
+        impl Editor for LifecycleEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _ctx: moose_core::editor::PluginContext) {
+                self.open = true;
+            }
+
+            fn is_open(&self) -> bool {
+                self.open
+            }
+
+            fn can_resize(&self) -> bool {
+                true
+            }
+
+            fn set_size(&mut self, width: u32, height: u32) -> bool {
+                self.size = (width, height);
+                true
+            }
+
+            fn set_visible(&mut self, visible: bool) -> bool {
+                self.vis_log.lock().unwrap().push(visible);
+                true
+            }
+
+            fn set_transient(&mut self, _parent: RawWindowHandle) -> bool {
+                self.transient_count.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+
+            fn close(&mut self) {
+                self.open = false;
+                self.state_preserved.store(false, Ordering::SeqCst);
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let vis_log = Arc::new(Mutex::new(Vec::new()));
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let state_preserved = Arc::new(AtomicBool::new(true));
+        let transient_count = Arc::new(AtomicUsize::new(0));
+
+        let host = clap_host {
+            clap_version: clap_sys::version::CLAP_VERSION,
+            host_data: ptr::null_mut(),
+            name: c"test".as_ptr(),
+            vendor: c"test".as_ptr(),
+            url: c"https://example.invalid".as_ptr(),
+            version: c"1.0".as_ptr(),
+            get_extension: None,
+            request_restart: None,
+            request_process: None,
+            request_callback: None,
+        };
+
+        let descriptor = DescriptorHolder::new(&TestPlugin::info());
+        // SAFETY: `descriptor` and `host` outlive `plugin`, which is destroyed once at the end.
+        unsafe {
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+            let data = try_data_from_plugin::<TestPlugin>(plugin).unwrap();
+            {
+                let mut gui = data.gui.enter();
+                gui.editor = Some(Box::new(LifecycleEditor {
+                    open: false,
+                    size: (600, 400),
+                    vis_log: Arc::clone(&vis_log),
+                    close_count: Arc::clone(&close_count),
+                    state_preserved: Arc::clone(&state_preserved),
+                    transient_count: Arc::clone(&transient_count),
+                }));
+            }
+
+            #[cfg(target_os = "linux")]
+            let api = CLAP_WINDOW_API_X11.as_ptr();
+            #[cfg(target_os = "macos")]
+            let api = CLAP_WINDOW_API_COCOA.as_ptr();
+            #[cfg(target_os = "windows")]
+            let api = CLAP_WINDOW_API_WIN32.as_ptr();
+
+            assert!(gui_create::<TestPlugin>(plugin, api, false));
+
+            // Attach parent window and verify `parent_view` is tracked.
+            let mut parent_token: u8 = 0;
+            let parent_ptr = (&raw mut parent_token).cast::<c_void>();
+            let mut win: clap_window = std::mem::zeroed();
+            win.api = api;
+            #[cfg(target_os = "linux")]
+            {
+                win.specific.ptr = parent_ptr;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                win.specific.cocoa = parent_ptr;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                win.specific.win32 = parent_ptr;
+            }
+            assert!(gui_set_parent::<TestPlugin>(plugin, &raw const win));
+            assert_eq!(
+                data.gui.enter().editor_timer.parent_view(),
+                parent_ptr as usize
+            );
+
+            // `gui_set_transient` forwards valid platform window handle and rejects null/Wayland.
+            assert!(gui_set_transient::<TestPlugin>(plugin, &raw const win));
+            assert_eq!(transient_count.load(Ordering::SeqCst), 1);
+            assert!(!gui_set_transient::<TestPlugin>(plugin, ptr::null()));
+            #[cfg(target_os = "linux")]
+            {
+                let mut wl_win: clap_window = std::mem::zeroed();
+                wl_win.api = CLAP_WINDOW_API_WAYLAND.as_ptr();
+                wl_win.specific.ptr = parent_ptr;
+                assert!(!gui_set_transient::<TestPlugin>(plugin, &raw const wl_win));
+            }
+
+            // Hide preserves editor state and calls `set_visible(false)` without closing.
+            assert!(gui_hide::<TestPlugin>(plugin));
+            assert_eq!(*vis_log.lock().unwrap(), vec![false]);
+            assert_eq!(close_count.load(Ordering::SeqCst), 0);
+            assert!(state_preserved.load(Ordering::SeqCst));
+
+            // Resize while hidden succeeds and persists.
+            assert!(gui_set_size::<TestPlugin>(plugin, 900, 600));
+            let (mut w, mut h) = (0u32, 0u32);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!((w, h), (900, 600));
+
+            // Show restores visibility via `set_visible(true)` with preserved state + new size.
+            assert!(gui_show::<TestPlugin>(plugin));
+            assert_eq!(*vis_log.lock().unwrap(), vec![false, true]);
+            assert_eq!(close_count.load(Ordering::SeqCst), 0);
+            assert!(state_preserved.load(Ordering::SeqCst));
+
+            // Destroy closes once and clears `parent_view`; second destroy is idempotent.
+            gui_destroy::<TestPlugin>(plugin);
+            assert_eq!(close_count.load(Ordering::SeqCst), 1);
+            assert_eq!(data.gui.enter().editor_timer.parent_view(), 0);
+            gui_destroy::<TestPlugin>(plugin);
+            assert_eq!(close_count.load(Ordering::SeqCst), 1);
+
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn clap_gui_set_parent_clears_stale_parent_view_on_failed_reparent() {
+        struct SimpleEditor {
+            open: bool,
+        }
+
+        impl Editor for SimpleEditor {
+            fn size(&self) -> (u32, u32) {
+                (600, 400)
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _ctx: moose_core::editor::PluginContext) {
+                self.open = true;
+            }
+
+            fn is_open(&self) -> bool {
+                self.open
+            }
+
+            fn close(&mut self) {
+                self.open = false;
+            }
+        }
+
+        let host = clap_host {
+            clap_version: clap_sys::version::CLAP_VERSION,
+            host_data: ptr::null_mut(),
+            name: c"test".as_ptr(),
+            vendor: c"test".as_ptr(),
+            url: c"https://example.invalid".as_ptr(),
+            version: c"1.0".as_ptr(),
+            get_extension: None,
+            request_restart: None,
+            request_process: None,
+            request_callback: None,
+        };
+
+        let descriptor = DescriptorHolder::new(&TestPlugin::info());
+        // SAFETY: `descriptor` and `host` outlive `plugin`, which is destroyed once at the end.
+        unsafe {
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+            let data = try_data_from_plugin::<TestPlugin>(plugin).unwrap();
+            data.gui.enter().editor = Some(Box::new(SimpleEditor { open: false }));
+
+            #[cfg(target_os = "linux")]
+            let api = CLAP_WINDOW_API_X11.as_ptr();
+            #[cfg(target_os = "windows")]
+            let api = CLAP_WINDOW_API_WIN32.as_ptr();
+
+            assert!(gui_create::<TestPlugin>(plugin, api, false));
+
+            // Initial parenting succeeds and records `parent_view`.
+            let mut parent_token: u8 = 0;
+            let parent_ptr = (&raw mut parent_token).cast::<c_void>();
+            let mut win: clap_window = std::mem::zeroed();
+            win.api = api;
+            #[cfg(target_os = "linux")]
+            {
+                win.specific.ptr = parent_ptr;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                win.specific.win32 = parent_ptr;
+            }
+            assert!(gui_set_parent::<TestPlugin>(plugin, &raw const win));
+            assert_eq!(
+                data.gui.enter().editor_timer.parent_view(),
+                parent_ptr as usize
+            );
+
+            // Failed re-parenting with a null platform handle must clear stale `parent_view`.
+            let mut null_win: clap_window = std::mem::zeroed();
+            null_win.api = api;
+            assert!(!gui_set_parent::<TestPlugin>(plugin, &raw const null_win));
+            assert_eq!(
+                data.gui.enter().editor_timer.parent_view(),
+                0,
+                "failed re-parenting must clear stale parent_view"
+            );
+
+            // Re-parent cleanly, drop `gui.editor`, and verify early `editor.is_none()` return also clears `parent_view`.
+            assert!(gui_set_parent::<TestPlugin>(plugin, &raw const win));
+            assert_eq!(
+                data.gui.enter().editor_timer.parent_view(),
+                parent_ptr as usize
+            );
+            data.gui.enter().editor = None;
+            assert!(!gui_set_parent::<TestPlugin>(plugin, &raw const win));
+            assert_eq!(
+                data.gui.enter().editor_timer.parent_view(),
+                0,
+                "early return on missing editor must clear stale parent_view"
+            );
+
+            gui_destroy::<TestPlugin>(plugin);
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
     }
 }
