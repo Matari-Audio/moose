@@ -59,6 +59,7 @@ pub mod draft;
 #[cfg(feature = "clap-draft")]
 mod draft_ext;
 mod events;
+mod gesture_queue;
 mod gui;
 mod host_context;
 mod host_handle;
@@ -726,6 +727,362 @@ mod host_value_tests {
             drop(context);
             clap_plugin_destroy::<TestPlugin>(a);
             clap_plugin_destroy::<TestPlugin>(b);
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum CapturedClapEvent {
+        Begin(u32),
+        Value(u32, f64),
+        End(u32),
+    }
+
+    struct BackpressureSink {
+        reject_remaining: u32,
+        events: Vec<CapturedClapEvent>,
+    }
+
+    unsafe extern "C" fn capture_with_backpressure(
+        out: *const clap_output_events,
+        header: *const clap_event_header,
+    ) -> bool {
+        use clap_sys::events::{
+            CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE,
+            clap_event_param_gesture, clap_event_param_value,
+        };
+        // SAFETY: `out` and `header` are live for the duration of `flush_gui_changes`,
+        // and `ctx` points to the test-owned `BackpressureSink`.
+        let sink = unsafe { &mut *((*out).ctx.cast::<BackpressureSink>()) };
+        if sink.reject_remaining > 0 {
+            sink.reject_remaining -= 1;
+            return false;
+        }
+        // SAFETY: `header` is a live CLAP event emitted by `flush_gui_changes`.
+        let hdr = unsafe { &*header };
+        match hdr.type_ {
+            CLAP_EVENT_PARAM_GESTURE_BEGIN => {
+                // SAFETY: `type_` matches `clap_event_param_gesture`.
+                let ev = unsafe { &*header.cast::<clap_event_param_gesture>() };
+                sink.events.push(CapturedClapEvent::Begin(ev.param_id));
+            }
+            CLAP_EVENT_PARAM_VALUE => {
+                // SAFETY: `type_` matches `clap_event_param_value`.
+                let ev = unsafe { &*header.cast::<clap_event_param_value>() };
+                sink.events
+                    .push(CapturedClapEvent::Value(ev.param_id, ev.value));
+            }
+            CLAP_EVENT_PARAM_GESTURE_END => {
+                // SAFETY: `type_` matches `clap_event_param_gesture`.
+                let ev = unsafe { &*header.cast::<clap_event_param_gesture>() };
+                sink.events.push(CapturedClapEvent::End(ev.param_id));
+            }
+            other => panic!("unexpected CLAP event type: {other}"),
+        }
+        true
+    }
+
+    #[test]
+    fn host_backpressure_retains_gesture_brackets_and_values_without_loss() {
+        // SAFETY: host, descriptor, plugin, and BackpressureSink outlive every call.
+        unsafe {
+            let rescans = AtomicU32::new(0);
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const rescans).cast_mut().cast();
+            host.get_extension = Some(extension);
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            let context = crate::host_context::editor_context::<TestPlugin>(plugin);
+
+            context.begin_edit(1_u32);
+            context.set_param(1_u32, 0.25);
+            context.set_param(1_u32, 0.75);
+            context.end_edit(1_u32);
+
+            let mut sink = BackpressureSink {
+                reject_remaining: 3,
+                events: Vec::new(),
+            };
+            let out = clap_output_events {
+                ctx: (&raw mut sink).cast(),
+                try_push: Some(capture_with_backpressure),
+            };
+            // First 3 flushes refuse `try_push`; the 4th succeeds and drains all 4 events.
+            assert!(!flush_gui_changes::<TestPlugin>(data, &raw const out));
+            assert!(!flush_gui_changes::<TestPlugin>(data, &raw const out));
+            assert!(!flush_gui_changes::<TestPlugin>(data, &raw const out));
+            assert!(flush_gui_changes::<TestPlugin>(data, &raw const out));
+
+            assert_eq!(
+                sink.events,
+                vec![
+                    CapturedClapEvent::Begin(1),
+                    CapturedClapEvent::Value(1, 0.25),
+                    CapturedClapEvent::Value(1, 0.75),
+                    CapturedClapEvent::End(1),
+                ],
+                "host backpressure must never drop GestureBegin, Value, or GestureEnd"
+            );
+
+            drop(context);
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "exact binary fractions 0.875 and 0.625")]
+    fn queue_saturation_preserves_gesture_brackets_and_latest_value() {
+        // SAFETY: host, descriptor, plugin, and BackpressureSink outlive every call.
+        unsafe {
+            let rescans = AtomicU32::new(0);
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const rescans).cast_mut().cast();
+            host.get_extension = Some(extension);
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            let context = crate::host_context::editor_context::<TestPlugin>(plugin);
+
+            // Gesture 1 overflows GUI_QUEUE_CAPACITY with heavy scrubbing before end_edit.
+            context.begin_edit(1_u32);
+            for i in 0..(GUI_QUEUE_CAPACITY + 64) {
+                let frac = f64::from(u32::try_from(i % 16).unwrap()) / 16.0;
+                context.set_param(1_u32, frac);
+            }
+            context.set_param(1_u32, 0.875);
+            context.end_edit(1_u32);
+
+            // Gesture 2 arrives while STILL saturated before any flush runs.
+            context.begin_edit(1_u32);
+            context.set_param(1_u32, 0.625);
+            context.end_edit(1_u32);
+
+            let mut sink = BackpressureSink {
+                reject_remaining: 5,
+                events: Vec::new(),
+            };
+            let out = clap_output_events {
+                ctx: (&raw mut sink).cast(),
+                try_push: Some(capture_with_backpressure),
+            };
+            let mut flushes = 0;
+            while !flush_gui_changes::<TestPlugin>(data, &raw const out) {
+                flushes += 1;
+                assert!(flushes <= 10, "flush must make progress once host accepts");
+            }
+            assert_eq!(flushes, 5);
+
+            let mut depth = 0_i32;
+            let mut begins = 0_u32;
+            let mut ends = 0_u32;
+            let mut last_value = None;
+            for ev in &sink.events {
+                match *ev {
+                    CapturedClapEvent::Begin(1) => {
+                        assert_eq!(depth, 0, "duplicate GestureBegin while already open");
+                        depth += 1;
+                        begins += 1;
+                    }
+                    CapturedClapEvent::Value(1, v) => {
+                        last_value = Some(v);
+                    }
+                    CapturedClapEvent::End(1) => {
+                        assert_eq!(depth, 1, "unmatched GestureEnd / negative depth");
+                        depth -= 1;
+                        ends += 1;
+                    }
+                    _ => panic!("unexpected event: {ev:?}"),
+                }
+            }
+            assert_eq!(depth, 0, "unclosed gesture left open after drain");
+            assert_eq!(begins, 2, "must not drop GestureBegin under saturation");
+            assert_eq!(ends, 2, "must not drop GestureEnd under saturation");
+            assert_eq!(
+                last_value,
+                Some(0.625),
+                "final emitted value must match last written value"
+            );
+
+            drop(context);
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    fn inactive_overflow_backpressure_wakes_main_thread_and_requests_retry_flush() {
+        #[derive(Default)]
+        struct Calls {
+            callbacks: AtomicU32,
+            flushes: AtomicU32,
+        }
+        struct RefuseAtOverflow {
+            accept_fifo: usize,
+            events: Vec<CapturedClapEvent>,
+        }
+        unsafe extern "C" fn on_callback(host: *const clap_host) {
+            // SAFETY: host_data points to the live test-owned `Calls`.
+            unsafe { &*((*host).host_data.cast::<Calls>()) }
+                .callbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_request_flush(host: *const clap_host) {
+            // SAFETY: host_data points to the live test-owned `Calls`.
+            unsafe { &*((*host).host_data.cast::<Calls>()) }
+                .flushes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn get_ext(_: *const clap_host, id: *const c_char) -> *const c_void {
+            static PARAMS: clap_host_params = clap_host_params {
+                rescan: None,
+                clear: None,
+                request_flush: Some(on_request_flush),
+            };
+            // SAFETY: CLAP passes NUL-terminated extension ids.
+            if unsafe { CStr::from_ptr(id) } == CLAP_EXT_PARAMS {
+                (&raw const PARAMS).cast()
+            } else {
+                ptr::null()
+            }
+        }
+        unsafe extern "C" fn push_cb(
+            out: *const clap_output_events,
+            header: *const clap_event_header,
+        ) -> bool {
+            use clap_sys::events::{
+                CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END,
+                CLAP_EVENT_PARAM_VALUE, clap_event_param_gesture, clap_event_param_value,
+            };
+            // SAFETY: ctx points to live `RefuseAtOverflow`.
+            let state = unsafe { &mut *((*out).ctx.cast::<RefuseAtOverflow>()) };
+            if state.accept_fifo > 0 {
+                state.accept_fifo -= 1;
+                return true;
+            }
+            // SAFETY: `header` is live for the duration of `try_push`.
+            let hdr = unsafe { &*header };
+            match hdr.type_ {
+                CLAP_EVENT_PARAM_GESTURE_BEGIN => {
+                    // SAFETY: matching gesture event type.
+                    let ev = unsafe { &*header.cast::<clap_event_param_gesture>() };
+                    state.events.push(CapturedClapEvent::Begin(ev.param_id));
+                }
+                CLAP_EVENT_PARAM_VALUE => {
+                    // SAFETY: matching value event type.
+                    let ev = unsafe { &*header.cast::<clap_event_param_value>() };
+                    state
+                        .events
+                        .push(CapturedClapEvent::Value(ev.param_id, ev.value));
+                }
+                CLAP_EVENT_PARAM_GESTURE_END => {
+                    // SAFETY: matching gesture event type.
+                    let ev = unsafe { &*header.cast::<clap_event_param_gesture>() };
+                    state.events.push(CapturedClapEvent::End(ev.param_id));
+                }
+                other => panic!("unexpected CLAP event type: {other}"),
+            }
+            true
+        }
+        unsafe extern "C" fn refuse_after_fifo(
+            out: *const clap_output_events,
+            _header: *const clap_event_header,
+        ) -> bool {
+            // SAFETY: ctx points to live `RefuseAtOverflow`.
+            let state = unsafe { &mut *((*out).ctx.cast::<RefuseAtOverflow>()) };
+            if state.accept_fifo > 0 {
+                state.accept_fifo -= 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        // SAFETY: host, descriptor, plugin, and RefuseAtOverflow outlive every call.
+        unsafe {
+            let calls = Calls::default();
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const calls).cast_mut().cast();
+            host.request_callback = Some(on_callback);
+            host.get_extension = Some(get_ext);
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            let context = crate::host_context::editor_context::<TestPlugin>(plugin);
+
+            // Saturate FIFO so GestureBegin(1) + End(1) spill into Phase 2 overflow.
+            for _ in 0..GUI_QUEUE_CAPACITY {
+                data.gui_changes
+                    .push(GuiParamChange::Value(0, 0.0))
+                    .unwrap_or_else(|_| panic!("queue full"));
+            }
+            context.begin_edit(1_u32);
+            context.end_edit(1_u32);
+
+            calls.callbacks.store(0, Ordering::Relaxed);
+            calls.flushes.store(0, Ordering::Relaxed);
+            let mut sink = RefuseAtOverflow {
+                accept_fifo: GUI_QUEUE_CAPACITY,
+                events: Vec::new(),
+            };
+            let refusing_out = clap_output_events {
+                ctx: (&raw mut sink).cast(),
+                try_push: Some(refuse_after_fifo),
+            };
+            // Refuse overflow event twice: callbacks must coalesce to 1, and
+            // `has_pending_retry()` must be true even though `self.retry` is empty!
+            assert!(!flush_gui_changes::<TestPlugin>(
+                data,
+                &raw const refusing_out
+            ));
+            assert!(!flush_gui_changes::<TestPlugin>(
+                data,
+                &raw const refusing_out
+            ));
+            assert!(data.gui_changes.has_pending_retry());
+            assert_eq!(
+                calls.callbacks.load(Ordering::Relaxed),
+                1,
+                "overflow backpressure wakeups must coalesce via HostQueue"
+            );
+
+            // Inactive plugin `on_main_thread` must schedule a retry flush!
+            clap_plugin_on_main_thread::<TestPlugin>(plugin);
+            assert_eq!(
+                calls.flushes.load(Ordering::Relaxed),
+                1,
+                "on_main_thread must request_flush for stranded Phase 2 overflow events"
+            );
+
+            // Now accept and verify both Begin(1) and End(1) drain cleanly.
+            let accepting_out = clap_output_events {
+                ctx: (&raw mut sink).cast(),
+                try_push: Some(push_cb),
+            };
+            assert!(flush_gui_changes::<TestPlugin>(
+                data,
+                &raw const accepting_out
+            ));
+            assert_eq!(
+                sink.events,
+                vec![CapturedClapEvent::Begin(1), CapturedClapEvent::End(1)]
+            );
+
+            drop(context);
+            clap_plugin_destroy::<TestPlugin>(plugin);
         }
     }
 }

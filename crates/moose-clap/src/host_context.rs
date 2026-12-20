@@ -24,8 +24,9 @@ use moose_core::transport::TransportSlot;
 use moose_core::wrapper::custom_state_view;
 use moose_params::Params;
 
-use crate::data::{GuiChangeQueue, GuiParamChange, StateLoadQueue};
+use crate::data::{GuiChangeQueue, StateLoadQueue};
 use crate::data_from_plugin;
+use crate::gesture_queue::EnqueueOutcome;
 use crate::gui::request_host_resize_for_data;
 use crate::host_handle::{Any, HostHandle, HostParamsHandle};
 
@@ -101,27 +102,30 @@ impl<P: PluginExport> ClapHost<P> {
 
     #[cfg(feature = "clap-draft")]
     fn enqueue_undo(&self, op: crate::draft_ext::UndoOp, label: Option<&str>) {
-        if self.undo_groups.enqueue(op, label, |staged| {
-            moose_core::wrapper::run_extern_callback_with::<P, _>(
-                "CLAP",
-                "capture undo state",
-                Err(()),
-                || {
-                    let extra = staged.unwrap_or_else(|| self.get_state());
-                    let mut bytes = Vec::new();
-                    let ok = crate::state_ext::write_snapshot::<P>(
-                        state::hash_plugin_id(P::info().clap_id),
-                        &self.params,
-                        &extra,
-                        |chunk| {
-                            bytes.extend_from_slice(chunk);
-                            i64::try_from(chunk.len()).unwrap_or(-1)
-                        },
-                    );
-                    ok.then(|| Arc::new(bytes)).ok_or(())
-                },
-            )
-        }) {
+        if self
+            .undo_groups
+            .enqueue(op, label, &self.gui_changes, |staged| {
+                moose_core::wrapper::run_extern_callback_with::<P, _>(
+                    "CLAP",
+                    "capture undo state",
+                    Err(()),
+                    || {
+                        let extra = staged.unwrap_or_else(|| self.get_state());
+                        let mut bytes = Vec::new();
+                        let ok = crate::state_ext::write_snapshot::<P>(
+                            state::hash_plugin_id(P::info().clap_id),
+                            &self.params,
+                            &extra,
+                            |chunk| {
+                                bytes.extend_from_slice(chunk);
+                                i64::try_from(chunk.len()).unwrap_or(-1)
+                            },
+                        );
+                        ok.then(|| Arc::new(bytes)).ok_or(())
+                    },
+                )
+            })
+        {
             self.queue.signal(HostSignal::UNDO_GROUP);
         }
     }
@@ -136,42 +140,44 @@ impl<P: PluginExport> ClapHost<P> {
         });
     }
 
-    /// Queue a gesture for the audio thread and poke the host.
+    /// Queue a gesture edge or parameter value for the audio thread and poke
+    /// the host.
     #[cfg(feature = "clap-draft")]
-    fn push(&self, change: impl FnOnce() -> GuiParamChange) -> crate::draft_ext::GuiPushStatus {
-        let status = self
-            .undo_groups
-            .push_gui(|| self.gui_changes.push(change()).is_ok());
+    fn push_gesture_op(
+        &self,
+        op: impl FnOnce() -> crate::data::GuiParamChange,
+    ) -> (crate::draft_ext::GuiPushStatus, Option<EnqueueOutcome>) {
+        let (status, outcome) = self.undo_groups.push_gui_change(&self.gui_changes, op);
         if status != crate::draft_ext::GuiPushStatus::Suppressed {
             self.request_flush();
         }
-        status
+        (status, outcome)
     }
 
-    /// Queue a gesture for the audio thread and poke the host. `false` when
-    /// the queue was full.
+    /// Queue a gesture edge or parameter value for the audio thread and poke
+    /// the host.
     #[cfg(not(feature = "clap-draft"))]
-    fn push(&self, change: impl FnOnce() -> GuiParamChange) -> bool {
-        let queued = self.gui_changes.push(change()).is_ok();
+    fn push_gesture_op(&self, enqueue: impl FnOnce() -> EnqueueOutcome) -> EnqueueOutcome {
+        let outcome = enqueue();
         self.request_flush();
-        queued
+        outcome
     }
 }
 
 impl<P: PluginExport> EditorBridge for ClapHost<P> {
     fn begin_edit(&self, id: u32) {
-        // The queue drops a gesture only if the audio thread hasn't drained
-        // `GUI_QUEUE_CAPACITY` of them; values still reach the host through
-        // the rescan fallback in `set_param`.
-        let _ = self.push(|| GuiParamChange::GestureBegin(id));
+        #[cfg(feature = "clap-draft")]
+        let _ = self.push_gesture_op(|| crate::data::GuiParamChange::GestureBegin(id));
+        #[cfg(not(feature = "clap-draft"))]
+        let _ = self.push_gesture_op(|| self.gui_changes.begin_edit(id));
     }
 
     fn set_param(&self, id: u32, normalized: f64) {
         #[cfg(feature = "clap-draft")]
         {
-            let status = self.push(|| {
+            let (status, recorded) = self.push_gesture_op(|| {
                 let plain = self.params.set_normalized_returning_plain(id, normalized);
-                GuiParamChange::Value(id, plain)
+                crate::data::GuiParamChange::Value(id, plain)
             });
             match status {
                 crate::draft_ext::GuiPushStatus::Suppressed => {
@@ -182,11 +188,13 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
                 }
                 crate::draft_ext::GuiPushStatus::Queued => {}
                 crate::draft_ext::GuiPushStatus::Overflow { in_undo_group } => {
-                    self.gui_overflow.store(true, Ordering::Release);
-                    if !in_undo_group {
-                        self.queue.signal(HostSignal::PARAM_RESCAN);
+                    if recorded.is_some_and(EnqueueOutcome::is_overflow) {
+                        self.gui_overflow.store(true, Ordering::Release);
+                        if !in_undo_group {
+                            self.queue.signal(HostSignal::PARAM_RESCAN);
+                        }
+                        self.request_flush();
                     }
-                    self.request_flush();
                 }
             }
             if self.params.parameter_affects_presentation(id) {
@@ -195,18 +203,18 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
         }
         #[cfg(not(feature = "clap-draft"))]
         {
-            let queued = self.push(|| {
+            let outcome = self.push_gesture_op(|| {
                 let plain = self.params.set_normalized_returning_plain(id, normalized);
-                GuiParamChange::Value(id, plain)
+                self.gui_changes.set_value(id, plain)
             });
             if self.params.parameter_affects_presentation(id) {
                 self.queue.signal(HostSignal::PRESENTATION);
             }
             // The queued PARAM_VALUE event is how the host hears this edit. A
             // values rescan per drag frame made hosts (Bitwig) re-read every
-            // parameter mid-gesture, so it is only the fallback for a value the
-            // full queue dropped.
-            if !queued {
+            // parameter mid-gesture, so it is only the fallback when the FIFO
+            // saturated.
+            if outcome.is_overflow() {
                 self.gui_overflow.store(true, Ordering::Release);
                 self.queue.signal(HostSignal::PARAM_RESCAN);
                 self.request_flush();
@@ -215,7 +223,10 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
     }
 
     fn end_edit(&self, id: u32) {
-        let _ = self.push(|| GuiParamChange::GestureEnd(id));
+        #[cfg(feature = "clap-draft")]
+        let _ = self.push_gesture_op(|| crate::data::GuiParamChange::GestureEnd(id));
+        #[cfg(not(feature = "clap-draft"))]
+        let _ = self.push_gesture_op(|| self.gui_changes.end_edit(id));
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {

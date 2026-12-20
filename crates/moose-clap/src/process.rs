@@ -19,6 +19,7 @@ use crate::events::is_portless_output_body;
 use crate::events::outbound_note_end_pattern;
 use crate::events::preflight_clap_output;
 use crate::events::typed_output_body_is_valid;
+use crate::gesture_queue::FlushStop;
 use crate::params_ext::params_flush;
 use crate::state_ext::request_changed_presentation;
 use crate::state_ext::request_value_rescan;
@@ -84,27 +85,34 @@ pub(crate) unsafe fn flush_gui_changes<P: PluginExport>(
         // Take a bounded snapshot before reading the gate. A later producer
         // cannot substitute its new event for one in this FIFO prefix.
         #[cfg(feature = "clap-draft")]
-        let limit = data.undo_groups.gui_drained()
-            + (data.undo_groups.retry_gui_change.len() + data.gui_changes.len()) as u64;
-        #[cfg(feature = "clap-draft")]
-        let limit = limit.min(data.undo_groups.begin_gate());
-        loop {
-            #[cfg(feature = "clap-draft")]
-            if data.undo_groups.gui_drained() >= limit {
-                break;
-            }
-            #[cfg(feature = "clap-draft")]
-            let next = data
-                .undo_groups
-                .retry_gui_change
-                .pop()
-                .or_else(|| data.gui_changes.pop());
-            #[cfg(not(feature = "clap-draft"))]
-            let next = data.gui_changes.pop();
-            let Some(change) = next else {
-                break;
-            };
-            let accepted = match change {
+        let (drained_start, fifo_limit) = {
+            let drained = data.undo_groups.gui_drained();
+            let pending_fifo = data.gui_changes.fifo_and_retry_len() as u64;
+            let gate = data.undo_groups.begin_gate();
+            let max_fifo_u64 = gate.saturating_sub(drained).min(pending_fifo);
+            let fifo_limit = Some(usize::try_from(max_fifo_u64).unwrap_or(usize::MAX));
+            (drained, fifo_limit)
+        };
+        #[cfg(not(feature = "clap-draft"))]
+        let fifo_limit = None;
+
+        let total_budget = Some(crate::gesture_queue::MAX_EVENTS_PER_FLUSH);
+        let outcome = data.gui_changes.flush_with_limit(
+            fifo_limit,
+            |fifo_drained_this_call| {
+                #[cfg(feature = "clap-draft")]
+                {
+                    let cur = drained_start.saturating_add(fifo_drained_this_call as u64);
+                    !data.undo_groups.is_begin_gate_blocking(cur)
+                }
+                #[cfg(not(feature = "clap-draft"))]
+                {
+                    let _ = fifo_drained_this_call;
+                    true
+                }
+            },
+            total_budget,
+            |change| match change {
                 GuiParamChange::GestureBegin(id) => {
                     let event = clap_event_param_gesture {
                         header: clap_event_header {
@@ -155,18 +163,18 @@ pub(crate) unsafe fn flush_gui_changes<P: PluginExport>(
                     };
                     try_push(out_events, &raw const event.header)
                 }
-            };
-            if !accepted {
-                #[cfg(feature = "clap-draft")]
-                {
-                    // Only this consumer accesses the retry slot. Keep the refused event first.
-                    let _ = data.undo_groups.retry_gui_change.push(change);
-                    data.host_queue.signal(HostSignal::UNDO_GROUP);
-                }
-                return false;
-            }
-            #[cfg(feature = "clap-draft")]
-            data.undo_groups.note_gui_drained();
+            },
+        );
+
+        #[cfg(feature = "clap-draft")]
+        data.undo_groups
+            .note_gui_drained_n(outcome.fifo_drained as u64);
+
+        if outcome.stop != FlushStop::Drained {
+            // Coalesce main-thread wakeups through `host_queue` so `on_main_thread`
+            // schedules a retry flush without spamming `request_callback` per block.
+            data.host_queue.signal(HostSignal::UNDO_GROUP);
+            return false;
         }
         #[cfg(feature = "clap-draft")]
         if data.undo_groups.should_wake_main_thread() {
@@ -177,9 +185,7 @@ pub(crate) unsafe fn flush_gui_changes<P: PluginExport>(
         // the undo transaction; `UndoGroupQueue::drain_main_thread` flushes
         // deferred overflow rescans inside the enclosing group bracket instead.
         #[cfg(feature = "clap-draft")]
-        let overflow_ready = data.gui_changes.is_empty()
-            && data.undo_groups.retry_gui_change.is_empty()
-            && !data.undo_groups.has_group_activity();
+        let overflow_ready = data.gui_changes.is_empty() && !data.undo_groups.has_group_activity();
         #[cfg(not(feature = "clap-draft"))]
         let overflow_ready = data.gui_changes.is_empty();
         if overflow_ready && data.gui_overflow.swap(false, Ordering::AcqRel) {
