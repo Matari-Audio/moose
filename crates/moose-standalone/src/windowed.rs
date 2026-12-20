@@ -76,7 +76,7 @@ where
     let diag_handle = diagnostics.handle();
 
     #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
-    let mut audio_handles = match audio::start_audio::<P>(opts) {
+    let mut audio_handles = match audio::start_audio_with_diagnostics::<P>(opts, &diag_handle) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("Error: {e}");

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::info::HostFormat;
 
@@ -19,6 +19,35 @@ use super::{
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Serializes tests that mutate process-global diagnostics state (`REPORT_HANDLER` or
+/// `AUTO_UPLOAD_STATE`) against parallel tests that read it under `cargo test`.
+fn global_state_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
+fn read_global_state() -> RwLockReadGuard<'static, ()> {
+    global_state_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_global_state() -> RwLockWriteGuard<'static, ()> {
+    global_state_lock()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ClearHandlerGuard;
+
+impl Drop for ClearHandlerGuard {
+    fn drop(&mut self) {
+        *super::REPORT_HANDLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
 
 struct TempDir(PathBuf);
 
@@ -55,17 +84,19 @@ fn sample_info(plugin_id: &str) -> SessionInfo {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
+    let _global = read_global_state();
     let tmp = TempDir::new("clean");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.demo"));
     let sentinel = guard.sentinel_path().to_path_buf();
     assert!(
-        sentinel.exists(),
-        "active sentinel must be created on plugin_create"
+        !sentinel.exists(),
+        "bare plugin_create must not arm the freeze sentinel"
     );
 
     let handle = guard.handle();
     with_active_session(&handle, || {
         record_milestone(Milestone::EditorOpenEnter, "embedded");
+        assert!(sentinel.exists(), "EditorOpenEnter must arm the sentinel");
         record_milestone(Milestone::WindowCreateEnter, "1200x800");
         record_milestone(Milestone::WindowCreateOk, "win32");
         record_milestone(Milestone::GpuProbeEnter, "d3d11");
@@ -112,6 +143,7 @@ fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milestone() {
+    let _global = read_global_state();
     let tmp = TempDir::new("freeze");
     let plugin_dir = tmp.0.join("com.example.freeze");
     fs::create_dir_all(&plugin_dir).expect("create plugin dir");
@@ -132,6 +164,7 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
         host_name: "Bitwig Studio".to_owned(),
         host_process: "Bitwig Studio.exe".to_owned(),
         pid: stale_pid,
+        process_start_id: 0,
         instance_id: 7,
         os: "windows".to_owned(),
         os_version: "Windows 10.0.26100".to_owned(),
@@ -222,6 +255,7 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn live_pid_sentinel_is_not_promoted() {
+    let _global = read_global_state();
     let tmp = TempDir::new("live");
     let _guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.live"));
     let pending = take_pending_crash_reports_in(&tmp.0, "com.example.live");
@@ -234,6 +268,7 @@ fn live_pid_sentinel_is_not_promoted() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn panic_capture_persists_message_location_breadcrumbs_and_survives_clean_drop() {
+    let _global = read_global_state();
     let tmp = TempDir::new("panic");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.panic"));
     let handle = guard.handle();
@@ -275,6 +310,7 @@ fn panic_capture_persists_message_location_breadcrumbs_and_survives_clean_drop()
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn breadcrumb_ring_and_pending_report_rotation_stay_bounded() {
+    let _global = read_global_state();
     let tmp = TempDir::new("bounded");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.bounded"));
     for i in 0..50 {
@@ -383,6 +419,8 @@ fn windows_rva_veh_module_guard_and_zero_alloc_json_roundtrip() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn corrupt_sentinel_is_discarded_and_uploader_hook_dispatches_reports() {
+    let _global = write_global_state();
+    let _clear_handler = ClearHandlerGuard;
     let tmp = TempDir::new("corrupt");
     let plugin_dir = tmp.0.join("com.example.hook");
     fs::create_dir_all(&plugin_dir).expect("create dir");
@@ -418,6 +456,7 @@ fn corrupt_sentinel_is_discarded_and_uploader_hook_dispatches_reports() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn gpu_failure_is_persisted_deduped_and_redacted() {
+    let _global = read_global_state();
     let tmp = TempDir::new("gpu-fail");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpufail"));
     guard.set_gpu_info("D3d11", "GTX 750", "31.0.15.3623");
@@ -501,6 +540,7 @@ fn transport_sha256_redaction_and_v2_envelope_contract() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn software_render_is_persisted_deduped_redacted_and_roundtrips() {
+    let _global = read_global_state();
     let tmp = TempDir::new("sw-render");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.swrender"));
     let handle = guard.handle();
@@ -560,11 +600,13 @@ fn software_render_is_persisted_deduped_redacted_and_roundtrips() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn hardware_display_and_pacer_fields_roundtrip_and_legacy_json_parses_with_defaults() {
+    let _global = read_global_state();
     let tmp = TempDir::new("hw-fields");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.hwfields"));
     let handle = guard.handle();
 
     with_active_session(&handle, || {
+        record_milestone(Milestone::EditorOpenEnter, "open");
         record_gpu_info("D3D11", "NVIDIA RTX 4090", "566.03");
         record_gpu_details(24_576, 32_768, 0x10DE, 0x2684);
         record_display_info("FlipDiscard", 240, 150);
@@ -624,6 +666,7 @@ fn hardware_display_and_pacer_fields_roundtrip_and_legacy_json_parses_with_defau
 #[test]
 #[cfg_attr(miri, ignore = "host hardware queries disabled under miri")]
 fn platform_hardware_specs_populate_non_empty_values_on_host() {
+    let _global = read_global_state();
     let model = super::platform::cpu_model();
     let cores = super::platform::cpu_cores();
     let ram = super::platform::ram_mb();
@@ -666,11 +709,15 @@ fn veh_lock_free_module_range_and_pe_size_of_image() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
+    let _global = read_global_state();
     let tmp = TempDir::new("first-frame-disarm");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.firstframe"));
     let sentinel = guard.sentinel_path().to_path_buf();
     let handle = guard.handle();
-    assert!(sentinel.exists(), "sentinel armed on plugin_create");
+    assert!(
+        !sentinel.exists(),
+        "bare plugin_create must not arm freeze sentinel"
+    );
 
     with_active_session(&handle, || {
         record_milestone(Milestone::EditorOpenEnter, "vst3");
@@ -729,6 +776,7 @@ fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn git_sha_compile_time_fallback_and_late_set_build_git_sha_backfill() {
+    let _global = read_global_state();
     // Compile-time fallback from `build.rs` must populate a non-empty git SHA in a git checkout.
     let compiled = super::compiled_git_sha();
     assert!(
@@ -769,6 +817,7 @@ fn git_sha_compile_time_fallback_and_late_set_build_git_sha_backfill() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn gpu_fallback_chain_deduplicates_to_single_incident_per_process() {
+    let _global = read_global_state();
     let tmp = TempDir::new("gpu-chain");
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpuchain"));
     let handle = guard.handle();
@@ -813,4 +862,609 @@ fn gpu_fallback_chain_deduplicates_to_single_incident_per_process() {
     let other_pending = take_pending_crash_reports_in(&tmp.0, "com.example.gpuchain.other");
     assert_eq!(other_pending.len(), 1);
     assert_eq!(other_pending[0].report.kind, ReportKind::SoftwareRender);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn multi_instance_hang_attribution_routes_strictly_to_stalled_session() {
+    let _global = read_global_state();
+    let _scan_guard = super::watchdog::scan_lock();
+    let tmp = TempDir::new("hang-attrib");
+
+    // Create A first, then B so PROCESS_ACTIVE_SESSION points at B.
+    let guard_a = SessionGuard::begin_in(&tmp.0, sample_info("com.example.hang.a"));
+    let handle_a = guard_a.handle();
+    let _guard_b = SessionGuard::begin_in(&tmp.0, sample_info("com.example.hang.b"));
+
+    let probe_a = super::HangProbe::new_for_session("audio.process", 1_000, &handle_a);
+    let _busy = probe_a.enter();
+    let _stage = probe_a.enter_stage("audio.fft");
+
+    let mut fired = Vec::new();
+    for _ in 0..3 {
+        fired.extend(
+            super::watchdog::scan_entries(500, false)
+                .into_iter()
+                .filter(|h| {
+                    h.session
+                        .as_ref()
+                        .is_some_and(|s| s.snapshot().plugin_id == "com.example.hang.a")
+                }),
+        );
+    }
+    assert_eq!(fired.len(), 1, "expected exactly one hang fire for A");
+    super::watchdog::dispatch_fired(fired);
+
+    let pending_a: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.hang.a")
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::Hang)
+        .collect();
+    let pending_b: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.hang.b")
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::Hang)
+        .collect();
+    assert_eq!(
+        pending_a.len(),
+        1,
+        "stalled probe A must report against session A"
+    );
+    assert!(
+        pending_b.is_empty(),
+        "unrelated newer session B must receive zero hang reports"
+    );
+    assert_eq!(pending_a[0].report.kind, ReportKind::Hang);
+    assert_eq!(pending_a[0].report.last_milestone, "hang:audio.process");
+    let detail = &pending_a[0]
+        .report
+        .breadcrumbs
+        .last()
+        .expect("hang breadcrumb")
+        .detail;
+    assert!(
+        detail.contains("audio.process") && detail.contains("substage=audio.fft"),
+        "hang detail must include stage and substage: {detail}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn validator_exclusion_gate_blocks_persistence_handlers_and_discards_legacy_files() {
+    let _global = write_global_state();
+    let _clear_handler = ClearHandlerGuard;
+    let tmp = TempDir::new("validator-gate");
+    let hits = Arc::new(AtomicU64::new(0));
+    let hits_cb = Arc::clone(&hits);
+    install_report_handler(move |pending| {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+        let _ = pending.mark_submitted();
+    });
+
+    for (idx, host) in [
+        "vst3-validator",
+        "minihost",
+        "minihost_cpp.exe",
+        "validator64",
+        "clap-validator",
+        "pluginval",
+        "cargo-moose",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plugin_id = format!("com.example.val.{idx}");
+        let guard = SessionGuard::begin_in_for_host(&tmp.0, sample_info(&plugin_id), host);
+        guard.milestone(Milestone::EditorOpenEnter, "open");
+        guard.record_panic("open", "src/lib.rs:1:1", "panic", "bt");
+        guard.record_gpu_failure("gpu.probe", "fail");
+        guard.record_software_render("cpu", "fallback");
+
+        let dir = tmp.0.join(&plugin_id);
+        assert!(
+            !dir.exists() || fs::read_dir(&dir).unwrap().next().is_none(),
+            "dev-tool host {host} must write zero files to disk"
+        );
+
+        // Pre-seed a legacy validator report and sentinel on disk; auto-dispatch must NOT
+        // invoke the handler and pending load must discard both legacy files.
+        fs::create_dir_all(&dir).expect("create dir");
+        let mut legacy = guard.handle().snapshot();
+        legacy.kind = ReportKind::Panic;
+        legacy.report_id = format!("panic-legacy-{idx}");
+        let legacy_path = dir.join(format!("{}.json", legacy.report_id));
+        fs::write(&legacy_path, legacy.to_json()).expect("write legacy report");
+        let sentinel_path = dir.join(format!("active-999999995-{idx}.json"));
+        let mut sentinel = legacy.clone();
+        sentinel.kind = ReportKind::FreezeOrCrash;
+        sentinel.pid = 999_999_995;
+        fs::write(&sentinel_path, sentinel.to_json()).expect("write legacy sentinel");
+
+        super::auto_dispatch_pending_reports_impl(&tmp.0, &plugin_id, host, true, false);
+        super::dispatch_live_report_inner(&legacy_path, &legacy, true, true);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "dev-tool host {host} must invoke REPORT_HANDLER zero times"
+        );
+
+        // Loading under a normal host discards the legacy validator files instead of
+        // returning them or letting them evict real user reports.
+        assert!(
+            take_pending_crash_reports_in(&tmp.0, &plugin_id).is_empty(),
+            "legacy validator files must be discarded"
+        );
+        assert!(
+            !legacy_path.exists(),
+            "legacy validator report must be deleted"
+        );
+        assert!(
+            !sentinel_path.exists(),
+            "legacy validator sentinel must be deleted"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn panic_latch_captures_non_empty_location_and_backtrace() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("panic-latch");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.latch"));
+    let handle = guard.handle();
+    let latch = crate::wrapper::PanicLatch::new();
+    latch.bind_session(&handle);
+
+    let res = crate::wrapper::run_audio_block_latched::<(), ()>(&latch, "CLAP", || {
+        panic!("simulated audio panic");
+    });
+    assert!(res.is_none());
+
+    let mut seen = String::new();
+    with_active_session(&handle, || {
+        latch.report_with(|msg| {
+            seen.push_str(msg);
+        });
+    });
+    assert!(seen.contains("simulated audio panic"));
+    drop(guard);
+
+    let pending: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.latch")
+        .into_iter()
+        .filter(|p| {
+            p.report
+                .panic
+                .as_ref()
+                .is_some_and(|d| d.action == "panic_latch")
+        })
+        .collect();
+    assert_eq!(pending.len(), 1);
+    let panic = pending[0]
+        .report
+        .panic
+        .as_ref()
+        .expect("panic detail present");
+    assert_eq!(panic.action, "panic_latch");
+    assert!(
+        !panic.location.is_empty() && panic.location.contains("tests.rs:"),
+        "expected source location in PanicLatch report, got {:?}",
+        panic.location
+    );
+    assert!(
+        !panic.backtrace.is_empty(),
+        "expected non-empty backtrace in PanicLatch report"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn auto_upload_opt_out_persists_and_suppresses_reports() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            super::set_auto_upload_enabled(self.0);
+        }
+    }
+
+    let _global = write_global_state();
+    let _clear_handler = ClearHandlerGuard;
+
+    let tmp = TempDir::new("opt-out");
+    // Opt-out defaults to true when no config file exists.
+    assert!(super::transport::load_auto_upload_enabled_in(&tmp.0));
+    super::transport::set_auto_upload_enabled_in(&tmp.0, false);
+    assert!(!super::transport::load_auto_upload_enabled_in(&tmp.0));
+    super::transport::set_auto_upload_enabled_in(&tmp.0, true);
+    assert!(super::transport::load_auto_upload_enabled_in(&tmp.0));
+
+    // Pure gate matrix.
+    assert!(super::report_allowed_eval("reaper", false, false, true));
+    assert!(!super::report_allowed_eval("reaper", false, false, false));
+    assert!(!super::report_allowed_eval("reaper", true, false, true));
+    assert!(!super::report_allowed_eval("reaper", false, true, true));
+    assert!(!super::report_allowed_eval(
+        "vst3-validator",
+        false,
+        false,
+        true
+    ));
+
+    let prev = super::is_auto_upload_enabled();
+    let _restore = Restore(prev);
+    let hits = Arc::new(AtomicU64::new(0));
+    let hits_cb = Arc::clone(&hits);
+    install_report_handler(move |pending| {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+        let _ = pending.mark_submitted();
+    });
+
+    super::set_auto_upload_enabled(false);
+    assert!(!super::is_auto_upload_enabled());
+    assert!(!super::auto_upload_enabled());
+
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.optout"));
+    guard.milestone(Milestone::EditorOpenEnter, "open");
+    guard.record_panic("open", "src/lib.rs:1:1", "suppressed", "bt");
+    super::auto_dispatch_pending_reports_impl(&tmp.0, "com.example.optout", "reaper", true, false);
+    assert!(!guard.sentinel_path().exists());
+    assert_eq!(
+        take_pending_crash_reports_in(&tmp.0, "com.example.optout"),
+        []
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        super::dispatch_pending_crash_reports("com.example.optout"),
+        0
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn pid_reuse_with_mismatched_start_id_promotes_sentinel_and_audio_enter_arms_sentinel() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("pid-reuse");
+    let live_pid = super::platform::current_pid();
+    let live_start = super::platform::current_process_start_id();
+    assert!(
+        live_start > 0,
+        "process_start_time_id must return non-zero on host OS"
+    );
+    assert!(super::platform::process_is_alive(live_pid, live_start));
+    assert!(!super::platform::process_is_alive(
+        live_pid,
+        live_start ^ 0xDEAD_BEEF
+    ));
+
+    let plugin_dir = tmp.0.join("com.example.reuse");
+    fs::create_dir_all(&plugin_dir).expect("create dir");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.reuse"));
+    let sentinel = guard.sentinel_path().to_path_buf();
+    assert!(!sentinel.exists(), "plugin_create must not arm sentinel");
+    guard.milestone(Milestone::AudioProcessEnter, "activate");
+    assert!(sentinel.exists(), "AudioProcessEnter must arm sentinel");
+    drop(guard);
+    assert!(!sentinel.exists(), "drop must clear armed sentinel");
+
+    // Seed a sentinel whose PID equals our live PID but with a mismatched start ID.
+    let mut reused = SessionGuard::begin_in(&tmp.0, sample_info("com.example.reuse"))
+        .handle()
+        .snapshot();
+    reused.pid = live_pid;
+    reused.process_start_id = live_start ^ 0xDEAD_BEEF;
+    reused.last_milestone = Milestone::AudioProcessEnter.as_str().to_owned();
+    let path = plugin_dir.join(format!("active-{live_pid}-999.json"));
+    fs::write(&path, reused.to_json()).expect("write reused sentinel");
+
+    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.reuse");
+    assert_eq!(pending.len(), 1, "reused PID sentinel must be promoted");
+    assert!(!path.exists());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn repeated_idle_visit_is_per_instance_and_emits_breadcrumb() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("idle-visit");
+    let guard_a = SessionGuard::begin_in(&tmp.0, sample_info("com.example.idle.a"));
+    let guard_b = SessionGuard::begin_in(&tmp.0, sample_info("com.example.idle.b"));
+    let handle_a = guard_a.handle();
+    let handle_b = guard_b.handle();
+
+    handle_a.record_editor_visit(5_000, 0);
+    handle_b.record_editor_visit(5_000, 0);
+    // Neither instance has seen two idle visits on its own yet.
+    assert!(
+        !handle_a
+            .snapshot()
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "repeated_idle_visit")
+    );
+    assert!(
+        !handle_b
+            .snapshot()
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "repeated_idle_visit")
+    );
+
+    // Second idle visit on A emits the breadcrumb strictly on A, with zero pending reports.
+    handle_a.record_editor_visit(5_000, 0);
+    assert!(
+        handle_a
+            .snapshot()
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "repeated_idle_visit")
+    );
+    assert!(
+        !handle_b
+            .snapshot()
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "repeated_idle_visit")
+    );
+    let is_unrelated_thread_panic = |p: &super::PendingCrashReport| {
+        p.report
+            .panic
+            .as_ref()
+            .is_some_and(|d| d.action == "thread_panic")
+    };
+    assert_eq!(
+        take_pending_crash_reports_in(&tmp.0, "com.example.idle.a")
+            .into_iter()
+            .filter(|p| !is_unrelated_thread_panic(p))
+            .collect::<Vec<_>>(),
+        []
+    );
+    assert_eq!(
+        take_pending_crash_reports_in(&tmp.0, "com.example.idle.b")
+            .into_iter()
+            .filter(|p| !is_unrelated_thread_panic(p))
+            .collect::<Vec<_>>(),
+        []
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn validator_reports_are_purged_before_pruning_so_real_reports_survive() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("purge-before-prune");
+    let plugin_id = "com.example.evict";
+    let dir = tmp.0.join(plugin_id);
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let base = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id))
+        .handle()
+        .snapshot();
+    // Seed 2 older real user reports.
+    for i in 0..2 {
+        let mut real = base.clone();
+        real.kind = ReportKind::Panic;
+        real.host_process = "reaper".to_owned();
+        real.detected_at_ms = 1_000 + i;
+        real.report_id = format!("panic-real-{i}");
+        fs::write(dir.join(format!("{}.json", real.report_id)), real.to_json())
+            .expect("write real report");
+    }
+    // Sleep slightly so validator files have strictly newer mtimes than the real reports.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    for i in 0..MAX_PENDING_REPORTS {
+        let mut val = base.clone();
+        val.kind = ReportKind::Panic;
+        val.host_process = "minihost-cli.exe".to_owned();
+        val.detected_at_ms = 2_000 + i as u64;
+        val.report_id = format!("panic-val-{i}");
+        fs::write(dir.join(format!("{}.json", val.report_id)), val.to_json())
+            .expect("write validator report");
+    }
+
+    let pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert_eq!(
+        pending.len(),
+        2,
+        "validator reports must be purged before MAX_PENDING_REPORTS pruning so real reports survive"
+    );
+    assert!(
+        pending.iter().all(|p| p.report.host_process == "reaper"),
+        "only real user reports should remain"
+    );
+    for i in 0..MAX_PENDING_REPORTS {
+        assert!(!dir.join(format!("panic-val-{i}.json")).exists());
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn two_instance_panic_latch_routes_strictly_to_bound_session() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("latch-two-inst");
+
+    let guard_a = SessionGuard::begin_in(&tmp.0, sample_info("com.example.latch.a"));
+    let handle_a = guard_a.handle();
+    let _guard_b = SessionGuard::begin_in(&tmp.0, sample_info("com.example.latch.b"));
+
+    let latch_a = crate::wrapper::PanicLatch::new();
+    latch_a.bind_session(&handle_a);
+
+    let res = crate::wrapper::run_audio_block_latched::<(), ()>(&latch_a, "CLAP", || {
+        panic!("panic in instance A");
+    });
+    assert!(res.is_none());
+    // Intentionally do NOT wrap in `with_active_session`: PROCESS_ACTIVE_SESSION points at B!
+    latch_a.report_with(|_| {});
+
+    // Filter to `panic_latch` reports so an unrelated parallel test's global-hook
+    // `thread_panic` landing on PROCESS_ACTIVE_SESSION (B) cannot flake this check.
+    let is_this_latch_panic = |p: &super::PendingCrashReport| {
+        p.report
+            .panic
+            .as_ref()
+            .is_some_and(|d| d.action == "panic_latch")
+    };
+    let pending_a: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.latch.a")
+        .into_iter()
+        .filter(is_this_latch_panic)
+        .collect();
+    let pending_b: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.latch.b")
+        .into_iter()
+        .filter(is_this_latch_panic)
+        .collect();
+    assert_eq!(pending_a.len(), 1, "bound latch must route panic to A");
+    assert_eq!(pending_b, [], "unrelated newer session B must receive 0");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn host_callback_probe_uses_tls_session_and_hang_probe_new_autobinds_tls() {
+    let _global = read_global_state();
+    let _scan_guard = super::watchdog::scan_lock();
+    let tmp = TempDir::new("tls-probe");
+
+    let guard_a = SessionGuard::begin_in(&tmp.0, sample_info("com.example.tls.a"));
+    let handle_a = guard_a.handle();
+    let _guard_b = SessionGuard::begin_in(&tmp.0, sample_info("com.example.tls.b"));
+
+    let ui_probe = with_active_session(&handle_a, || super::HangProbe::new("ui.frame.tls", 1_000));
+    let _ui_busy = ui_probe.enter();
+
+    let cb_fired = with_active_session(&handle_a, || {
+        let _cb = super::enter_host_callback_probe();
+        let mut fired = Vec::new();
+        for _ in 0..22 {
+            fired.extend(
+                super::watchdog::scan_entries(500, false)
+                    .into_iter()
+                    .filter(|h| matches!(h.stage, "ui.frame.tls" | "host.callback")),
+            );
+        }
+        fired
+    });
+
+    assert!(
+        cb_fired.iter().any(|h| h.stage == "ui.frame.tls"
+            && h.session
+                .as_ref()
+                .is_some_and(|s| s.snapshot().plugin_id == "com.example.tls.a")),
+        "HangProbe::new must auto-bind TLS active session A"
+    );
+    assert!(
+        cb_fired.iter().any(|h| h.stage == "host.callback"
+            && h.session
+                .as_ref()
+                .is_some_and(|s| s.snapshot().plugin_id == "com.example.tls.a")),
+        "enter_host_callback_probe must attribute via instance A's own probe, never B"
+    );
+    assert!(
+        cb_fired.iter().all(|h| h
+            .session
+            .as_ref()
+            .is_none_or(|s| s.snapshot().plugin_id != "com.example.tls.b")),
+        "unrelated newer session B must never receive TLS-attributed hangs"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn concurrent_host_callbacks_isolate_stalled_instance_from_active_instance() {
+    let _global = read_global_state();
+    let _scan_guard = super::watchdog::scan_lock();
+    let tmp = TempDir::new("concurrent-host-cb");
+
+    // Create A first, then B so PROCESS_ACTIVE_SESSION points at B.
+    let guard_a = SessionGuard::begin_in(&tmp.0, sample_info("com.example.cb.a"));
+    let handle_a = guard_a.handle();
+    let guard_b = SessionGuard::begin_in(&tmp.0, sample_info("com.example.cb.b"));
+    let handle_b = guard_b.handle();
+
+    let (a_entered_tx, a_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (a_release_tx, a_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (b_tick_tx, b_tick_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (b_done_tx, b_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (b_stop_tx, b_stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    let thread_a = std::thread::spawn(move || {
+        with_active_session(&handle_a, || {
+            let _stalled = super::enter_host_callback_probe();
+            a_entered_tx.send(()).expect("signal A entered");
+            a_release_rx.recv().expect("wait for release");
+        });
+    });
+    let thread_b = std::thread::spawn(move || {
+        with_active_session(&handle_b, || {
+            loop {
+                // Execute a healthy host callback on B between every watchdog tick.
+                let healthy = super::enter_host_callback_probe();
+                drop(healthy);
+                b_done_tx.send(()).expect("ack B callback");
+                if b_stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                if b_tick_rx.recv().is_err() {
+                    break;
+                }
+            }
+        });
+    });
+
+    a_entered_rx.recv().expect("A entered host callback");
+    let mut fired = Vec::new();
+    let ticks = super::HOST_CALLBACK_HANG_MS / 500;
+    for _ in 0..=ticks {
+        b_done_rx.recv().expect("B ran callback");
+        fired.extend(
+            super::watchdog::scan_entries(500, false)
+                .into_iter()
+                .filter(|h| {
+                    h.stage == "host.callback"
+                        && h.session.as_ref().is_some_and(|s| {
+                            matches!(
+                                s.snapshot().plugin_id.as_str(),
+                                "com.example.cb.a" | "com.example.cb.b"
+                            )
+                        })
+                }),
+        );
+        let _ = b_tick_tx.send(());
+    }
+    let _ = b_stop_tx.send(());
+    drop(b_tick_tx);
+    a_release_tx.send(()).expect("release A");
+    thread_a.join().expect("join thread A");
+    thread_b.join().expect("join thread B");
+
+    assert_eq!(
+        fired.len(),
+        1,
+        "activity on B must not reset A's stalled host.callback timer (expected exactly 1 hang)"
+    );
+    super::watchdog::dispatch_fired(fired);
+
+    let hangs_a: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.cb.a")
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::Hang)
+        .collect();
+    let hangs_b: Vec<_> = take_pending_crash_reports_in(&tmp.0, "com.example.cb.b")
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::Hang)
+        .collect();
+    assert_eq!(hangs_a.len(), 1, "stalled callback on A must report to A");
+    assert_eq!(hangs_a[0].report.last_milestone, "hang:host.callback");
+    assert_eq!(hangs_b, [], "active instance B must receive zero hangs");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn audio_process_enter_arms_sentinel_once_and_does_not_resurrect_after_first_frame() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("audio-once");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.audioonce"));
+    let sentinel = guard.sentinel_path().to_path_buf();
+    assert!(!sentinel.exists());
+    guard.milestone(Milestone::AudioProcessEnter, "first");
+    assert!(sentinel.exists());
+    guard.milestone(Milestone::FirstFramePresentOk, "present");
+    assert!(!sentinel.exists());
+    // Subsequent audio reactivations must not resurrect the startup sentinel.
+    guard.milestone(Milestone::AudioProcessEnter, "reactivate");
+    assert!(!sentinel.exists());
 }

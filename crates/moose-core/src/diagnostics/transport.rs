@@ -10,26 +10,88 @@
 //!   permitted), CI/harness environments, and whenever `MOOSE_DIAGNOSTICS_DISABLE` or
 //!   `MOOSE_DIAGNOSTICS_UPLOAD_DISABLE` is truthy.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::DiagnosticsReport;
 
 /// Maximum serialized report JSON payload accepted by the server (64 KiB).
 pub(crate) const MAX_REPORT_JSON_BYTES: usize = 64 * 1024;
 
-static AUTO_UPLOAD_ENABLED: AtomicBool = AtomicBool::new(true);
+const CONFIG_FILENAME: &str = "config.json";
+/// `0` = uninitialized (read from disk on first query), `1` = disabled, `2` = enabled.
+static AUTO_UPLOAD_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Enables or disables automatic background upload of pending diagnostic reports.
-///
-/// Local crash/freeze files are still recorded unless `MOOSE_DIAGNOSTICS_DISABLE=1`.
-pub fn set_auto_upload_enabled(enabled: bool) {
-    AUTO_UPLOAD_ENABLED.store(enabled, Ordering::Release);
+fn parse_auto_upload_flag(bytes: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (_, rest) = text.split_once("\"auto_upload_enabled\"")?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
-/// Returns whether automatic background diagnostics upload is enabled via API.
+pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(base_dir.join(CONFIG_FILENAME)) else {
+        // Opt-out: enabled by default until the user explicitly turns it off.
+        return true;
+    };
+    parse_auto_upload_flag(&bytes).unwrap_or(true)
+}
+
+pub(crate) fn set_auto_upload_enabled_in(base_dir: &Path, enabled: bool) {
+    let payload = if enabled {
+        b"{\"auto_upload_enabled\":true}\n".as_slice()
+    } else {
+        b"{\"auto_upload_enabled\":false}\n".as_slice()
+    };
+    let _ = super::write_atomic(base_dir, &base_dir.join(CONFIG_FILENAME), payload);
+}
+
+/// Enables or disables automatic diagnostics reporting/upload and persists the choice
+/// under [`super::default_diagnostics_root`]. Defaults to `true` (opt-out).
+pub fn set_auto_upload_enabled(enabled: bool) {
+    let encoded = if enabled { 2 } else { 1 };
+    AUTO_UPLOAD_STATE.store(encoded, Ordering::Release);
+    if !cfg!(miri) && !super::diagnostics_disabled() {
+        set_auto_upload_enabled_in(&super::default_diagnostics_root(), enabled);
+    }
+}
+
+/// Returns whether automatic diagnostics reporting/upload is enabled (defaults to `true`).
+#[must_use]
+pub fn is_auto_upload_enabled() -> bool {
+    match AUTO_UPLOAD_STATE.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let loaded = if cfg!(miri) {
+                true
+            } else {
+                load_auto_upload_enabled_in(&super::default_diagnostics_root())
+            };
+            let encoded = if loaded { 2 } else { 1 };
+            match AUTO_UPLOAD_STATE.compare_exchange(
+                0,
+                encoded,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => loaded,
+                Err(existing) => existing != 1,
+            }
+        }
+    }
+}
+
+/// Backwards-compatible alias for [`is_auto_upload_enabled`].
 #[must_use]
 pub fn auto_upload_enabled() -> bool {
-    AUTO_UPLOAD_ENABLED.load(Ordering::Acquire)
+    is_auto_upload_enabled()
 }
 
 /// Resolves the diagnostics upload endpoint, if configured and valid (`https://`).
@@ -54,15 +116,13 @@ pub(crate) fn auto_upload_allowed() -> bool {
     if cfg!(any(test, miri)) {
         return false;
     }
-    if !AUTO_UPLOAD_ENABLED.load(Ordering::Acquire) {
+    if !super::report_allowed() {
         return false;
     }
     if cfg!(debug_assertions) && !env_is_truthy("MOOSE_DIAGNOSTICS_ALLOW_DEBUG_UPLOAD") {
         return false;
     }
-    if env_is_truthy("MOOSE_DIAGNOSTICS_DISABLE")
-        || env_is_truthy("MOOSE_DIAGNOSTICS_UPLOAD_DISABLE")
-    {
+    if env_is_truthy("MOOSE_DIAGNOSTICS_UPLOAD_DISABLE") {
         return false;
     }
     // Never hit the network when running under test harnesses or custom temp dirs.
@@ -80,7 +140,8 @@ pub(crate) fn auto_upload_allowed() -> bool {
 }
 
 /// Reports produced inside plugin validators and test hosts are developer noise, not user
-/// failures: they stay on disk but are never uploaded.
+/// failures: they are neither persisted nor dispatched/uploaded, and any legacy files found on
+/// disk are discarded.
 #[must_use]
 pub(crate) fn is_dev_tool_host(host_process: &str) -> bool {
     let name = host_process
@@ -94,12 +155,15 @@ pub(crate) fn is_dev_tool_host(host_process: &str) -> bool {
         "clap-validator"
             | "pluginval"
             | "validator"
+            | "validator64"
             | "vstvalidator"
+            | "vst3-validator"
             | "auval"
             | "auvaltool"
             | "aax-validator"
             | "dsh"
     ) || stem.starts_with("cargo-moose")
+        || stem.starts_with("minihost")
 }
 
 fn env_is_truthy(key: &str) -> bool {
@@ -630,6 +694,12 @@ mod dev_tool_tests {
             "clap-validator",
             "/usr/bin/pluginval",
             "C:\\x\\VSTValidator.exe",
+            "vst3-validator",
+            "minihost",
+            "minihost-cli",
+            "minihost_cpp.exe",
+            "minihost_vst3",
+            "validator64",
             "auvaltool",
         ] {
             assert!(super::is_dev_tool_host(host), "{host}");

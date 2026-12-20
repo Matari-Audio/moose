@@ -133,7 +133,11 @@ impl<P: PluginExport> Vst3Instance<P> {
                 midi_maps,
                 transport_slot: TransportSlot::new(),
                 pending_state,
-                panic_latch: moose_core::wrapper::PanicLatch::new(),
+                panic_latch: {
+                    let latch = moose_core::wrapper::PanicLatch::new();
+                    latch.bind_session(&diagnostics.handle());
+                    latch
+                },
                 delay,
                 midi_proxy_ids,
                 midi_proxy_values,
@@ -278,7 +282,12 @@ impl<P: PluginExport> Vst3Instance<P> {
         run_extern_callback_with::<P, ()>("vst3", "set_active", (), || {
             self.active.store(active, Ordering::Relaxed);
             self.processing.store(false, Ordering::Release);
-            if !active {
+            if active {
+                self.diagnostics.milestone(
+                    moose_core::diagnostics::Milestone::AudioProcessEnter,
+                    "vst3",
+                );
+            } else {
                 self.pending_state.mark_audio_inactive();
                 self.snapshot.mark_audio_inactive();
                 let mut plugin = enter_plugin(&self.plugin);

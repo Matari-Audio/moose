@@ -82,6 +82,12 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
     push_kv_str(&mut out, &mut first, "host_name", &report.host_name);
     push_kv_str(&mut out, &mut first, "host_process", &report.host_process);
     push_kv_u64(&mut out, &mut first, "pid", u64::from(report.pid));
+    push_kv_u64(
+        &mut out,
+        &mut first,
+        "process_start_id",
+        report.process_start_id,
+    );
     push_kv_u64(&mut out, &mut first, "instance_id", report.instance_id);
     push_kv_str(&mut out, &mut first, "os", &report.os);
     push_kv_str(&mut out, &mut first, "os_version", &report.os_version);
@@ -166,6 +172,12 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         report.elapsed_since_milestone_ms,
     );
 
+    push_detail_sections(&mut out, report);
+    out.push('}');
+    out
+}
+
+fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
     out.push_str(",\"breadcrumbs\":[");
     for (idx, crumb) in report.breadcrumbs.iter().take(MAX_BREADCRUMBS).enumerate() {
         if idx > 0 {
@@ -173,9 +185,9 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         }
         out.push('{');
         let mut cf = true;
-        push_kv_u64(&mut out, &mut cf, "ts_ms", crumb.ts_ms);
-        push_kv_str(&mut out, &mut cf, "milestone", &crumb.milestone);
-        push_kv_str(&mut out, &mut cf, "detail", &crumb.detail);
+        push_kv_u64(out, &mut cf, "ts_ms", crumb.ts_ms);
+        push_kv_str(out, &mut cf, "milestone", &crumb.milestone);
+        push_kv_str(out, &mut cf, "detail", &crumb.detail);
         out.push('}');
     }
     out.push(']');
@@ -183,11 +195,11 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
     if let Some(panic) = &report.panic {
         out.push_str(",\"panic\":{");
         let mut pf = true;
-        push_kv_str(&mut out, &mut pf, "action", &panic.action);
-        push_kv_str(&mut out, &mut pf, "thread", &panic.thread);
-        push_kv_str(&mut out, &mut pf, "location", &panic.location);
-        push_kv_str(&mut out, &mut pf, "message", &panic.message);
-        push_kv_str(&mut out, &mut pf, "backtrace", &panic.backtrace);
+        push_kv_str(out, &mut pf, "action", &panic.action);
+        push_kv_str(out, &mut pf, "thread", &panic.thread);
+        push_kv_str(out, &mut pf, "location", &panic.location);
+        push_kv_str(out, &mut pf, "message", &panic.message);
+        push_kv_str(out, &mut pf, "backtrace", &panic.backtrace);
         out.push('}');
     }
 
@@ -195,21 +207,18 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         out.push_str(",\"native_crash\":{");
         let mut nf = true;
         push_kv_u64(
-            &mut out,
+            out,
             &mut nf,
             "exception_code",
             u64::from(native.exception_code),
         );
-        push_kv_str(&mut out, &mut nf, "exception_name", &native.exception_name);
-        push_kv_u64(&mut out, &mut nf, "rva", native.rva);
-        push_kv_u64(&mut out, &mut nf, "module_base", native.module_base);
-        push_kv_u64(&mut out, &mut nf, "fault_address", native.fault_address);
-        push_kv_str(&mut out, &mut nf, "module_name", &native.module_name);
+        push_kv_str(out, &mut nf, "exception_name", &native.exception_name);
+        push_kv_u64(out, &mut nf, "rva", native.rva);
+        push_kv_u64(out, &mut nf, "module_base", native.module_base);
+        push_kv_u64(out, &mut nf, "fault_address", native.fault_address);
+        push_kv_str(out, &mut nf, "module_name", &native.module_name);
         out.push('}');
     }
-
-    out.push('}');
-    out
 }
 
 /// Parse a [`DiagnosticsReport`] from JSON bytes. Returns `None` on malformed,
@@ -242,6 +251,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         host_name: String::new(),
         host_process: String::new(),
         pid: 0,
+        process_start_id: 0,
         instance_id: 0,
         os: String::new(),
         os_version: String::new(),
@@ -287,6 +297,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "host_name" => report.host_name = value.into_string()?,
             "host_process" => report.host_process = value.into_string()?,
             "pid" => report.pid = u32::try_from(value.as_u64()?).ok()?,
+            "process_start_id" => report.process_start_id = value.as_u64()?,
             "instance_id" => report.instance_id = value.as_u64()?,
             "os" => report.os = value.into_string()?,
             "os_version" => report.os_version = value.into_string()?,

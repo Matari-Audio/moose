@@ -308,7 +308,11 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 pending_resize: AtomicU64::new(0),
                 transport_slot: TransportSlot::new(),
                 pending_state,
-                panic_latch: moose_core::wrapper::PanicLatch::new(),
+                panic_latch: {
+                    let latch = moose_core::wrapper::PanicLatch::new();
+                    latch.bind_session(&diagnostics.handle());
+                    latch
+                },
                 sysex_ready: sysex_ready_q,
                 sysex_free: sysex_free_q,
                 legacy_key_cstrings: info
@@ -633,6 +637,8 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 .store(max_frames, Ordering::Relaxed);
             inst.prepared_mode.store(mode_raw, Ordering::Relaxed);
             inst.prepared_flag.store(true, Ordering::Release);
+            inst.diagnostics
+                .milestone(moose_core::diagnostics::Milestone::AudioProcessEnter, "au");
         });
     }
 }

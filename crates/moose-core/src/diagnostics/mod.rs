@@ -50,9 +50,12 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::info::{HostFormat, HostIdentity, PluginInfo};
 
 pub use platform::default_diagnostics_root;
-pub use transport::{auto_upload_enabled, set_auto_upload_enabled};
-pub(crate) use watchdog::host_callback_probe;
-pub use watchdog::{AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, UI_HANG_MS};
+pub use transport::{auto_upload_enabled, is_auto_upload_enabled, set_auto_upload_enabled};
+pub(crate) use watchdog::enter_host_callback_probe;
+pub use watchdog::{
+    AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, StageScope, SuspendScope,
+    UI_HANG_MS,
+};
 
 /// Schema version of serialized [`DiagnosticsReport`] documents.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -77,14 +80,12 @@ static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new(
 static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-/// `(kind, plugin, stage)` keys already reported this process (hang / unresponsive / error).
+/// `(kind, plugin, stage)` keys already reported this process (hang / error).
 static EMITTED_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-/// Wall-clock ms when an editor last closed without ever receiving pointer input (0 = none).
-static LAST_DEAD_EDITOR_MS: AtomicU64 = AtomicU64::new(0);
 
 /// An editor open at least this long with zero pointer events counts as "input never arrived".
 const DEAD_EDITOR_MIN_OPEN_MS: u64 = 4_000;
-/// Two dead editor visits within this window raise one `unresponsive` report.
+/// Two dead editor visits within this window emit a `repeated_idle_visit` breadcrumb.
 const DEAD_EDITOR_WINDOW_MS: u64 = 120_000;
 
 fn in_flight_reports() -> &'static Mutex<HashSet<PathBuf>> {
@@ -155,6 +156,7 @@ fn current_git_sha(explicit: &str) -> String {
 #[non_exhaustive]
 pub enum Milestone {
     PluginCreate,
+    AudioProcessEnter,
     EditorOpenEnter,
     WindowCreateEnter,
     WindowCreateOk,
@@ -163,6 +165,7 @@ pub enum Milestone {
     SwapchainAttachEnter,
     SwapchainAttachOk,
     FirstFramePresentOk,
+    RepeatedIdleVisit,
     EditorCloseOk,
     PluginDestroyOk,
 }
@@ -173,6 +176,7 @@ impl Milestone {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PluginCreate => "plugin_create",
+            Self::AudioProcessEnter => "audio_process_enter",
             Self::EditorOpenEnter => "editor_open_enter",
             Self::WindowCreateEnter => "window_create_enter",
             Self::WindowCreateOk => "window_create_ok",
@@ -181,6 +185,7 @@ impl Milestone {
             Self::SwapchainAttachEnter => "swapchain_attach_enter",
             Self::SwapchainAttachOk => "swapchain_attach_ok",
             Self::FirstFramePresentOk => "first_frame_present_ok",
+            Self::RepeatedIdleVisit => "repeated_idle_visit",
             Self::EditorCloseOk => "editor_close_ok",
             Self::PluginDestroyOk => "plugin_destroy_ok",
         }
@@ -204,9 +209,6 @@ pub enum ReportKind {
     /// Our own code stopped making progress inside a probed scope (UI frame, audio block,
     /// host callback) for longer than its threshold. Reported live, during the stall.
     Hang,
-    /// The editor stayed open but pointer input never reached it, twice in a row (host or
-    /// window-system input routing failure, focus stealing).
-    Unresponsive,
     /// A recoverable framework or plugin error reported through [`record_error`].
     Error,
 }
@@ -222,7 +224,6 @@ impl ReportKind {
             Self::GpuFailure => "gpu_failure",
             Self::SoftwareRender => "software_render",
             Self::Hang => "hang",
-            Self::Unresponsive => "unresponsive",
             Self::Error => "error",
         }
     }
@@ -235,7 +236,6 @@ impl ReportKind {
             "gpu_failure" => Some(Self::GpuFailure),
             "software_render" => Some(Self::SoftwareRender),
             "hang" => Some(Self::Hang),
-            "unresponsive" => Some(Self::Unresponsive),
             "error" => Some(Self::Error),
             _ => None,
         }
@@ -286,6 +286,8 @@ pub struct DiagnosticsReport {
     pub host_name: String,
     pub host_process: String,
     pub pid: u32,
+    /// OS process creation/start identifier used to detect PID reuse (`0` if unavailable).
+    pub process_start_id: u64,
     pub instance_id: u64,
     pub os: String,
     pub os_version: String,
@@ -467,6 +469,7 @@ struct SessionState {
     report: DiagnosticsReport,
     breadcrumbs: VecDeque<Breadcrumb>,
     sentinel_armed: bool,
+    audio_enter_seen: bool,
     destroyed: bool,
 }
 
@@ -480,7 +483,11 @@ struct SessionInner {
     dir: PathBuf,
     sentinel_path: PathBuf,
     veh_crash_path: PathBuf,
+    host_process: String,
+    allow_test_harness: bool,
     enabled: bool,
+    last_idle_visit_ms: AtomicU64,
+    host_callback_probe: OnceLock<HangProbe>,
     state: Mutex<SessionState>,
 }
 
@@ -571,27 +578,31 @@ impl SessionHandle {
 
     /// Records how one editor visit went. Call once when the editor closes, with how long it
     /// was open and how many pointer events (move, button, wheel) reached it. Two visits in a
-    /// row of at least 4 s with zero pointer events raise one `unresponsive` report.
+    /// row on the same instance of at least 4 s with zero pointer events record a
+    /// [`Milestone::RepeatedIdleVisit`] breadcrumb.
     pub fn record_editor_visit(&self, open_ms: u64, pointer_events: u64) {
         if pointer_events > 0 || open_ms < DEAD_EDITOR_MIN_OPEN_MS {
-            LAST_DEAD_EDITOR_MS.store(0, Ordering::Relaxed);
+            self.0.last_idle_visit_ms.store(0, Ordering::Relaxed);
             return;
         }
         let now = platform::now_unix_ms();
-        let prev = LAST_DEAD_EDITOR_MS.swap(now, Ordering::Relaxed);
+        let prev = self.0.last_idle_visit_ms.swap(now, Ordering::Relaxed);
         if prev != 0 && now.saturating_sub(prev) <= DEAD_EDITOR_WINDOW_MS {
             let detail = format!(
                 "editor open {open_ms} ms twice in a row with no pointer input; {}",
                 platform::display_server()
             );
-            self.0.record_incident(
-                ReportKind::Unresponsive,
-                "unresponsive",
-                "ui.no_pointer_input",
-                &detail,
-                "ui.no_pointer_input",
-            );
+            self.0
+                .record_milestone(Milestone::RepeatedIdleVisit, &detail);
         }
+    }
+
+    /// Returns this session's lazily created `host.callback` probe, bound directly to this
+    /// session via `Weak<SessionInner>` (zero reference cycle).
+    pub(crate) fn host_callback_probe(&self) -> &HangProbe {
+        self.0.host_callback_probe.get_or_init(|| {
+            HangProbe::new_for_session("host.callback", HOST_CALLBACK_HANG_MS, self)
+        })
     }
 
     /// Returns a snapshot of the session's current [`DiagnosticsReport`] state.
@@ -602,7 +613,12 @@ impl SessionHandle {
 }
 
 impl SessionInner {
+    fn capture_allowed(&self) -> bool {
+        self.enabled && report_allowed_for_host(&self.host_process, self.allow_test_harness)
+    }
+
     fn backfill_git_sha(&self, sha: &str) {
+        let capture = self.capture_allowed();
         let compiled = compiled_git_sha();
         let (serialized, veh_meta) = {
             let mut st = self
@@ -616,7 +632,7 @@ impl SessionInner {
                 return;
             }
             sha.clone_into(&mut st.report.git_sha);
-            let body = if self.enabled && st.sentinel_armed {
+            let body = if capture && st.sentinel_armed {
                 Some(json::serialize_report(&st.report))
             } else {
                 None
@@ -626,7 +642,7 @@ impl SessionInner {
         if let Some(body) = serialized {
             let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
         }
-        if self.enabled {
+        if capture {
             self.publish_veh(&veh_meta);
         }
     }
@@ -641,6 +657,7 @@ impl SessionInner {
     }
 
     fn record_milestone(&self, milestone: Milestone, detail: &str) {
+        let capture = self.capture_allowed();
         let ts_ms = platform::now_unix_ms();
         let detail = truncate_str(detail, MAX_DETAIL_CHARS);
         let (sentinel_op, veh_meta) = {
@@ -675,8 +692,22 @@ impl SessionInner {
                         SentinelOp::None
                     }
                 }
+                Milestone::AudioProcessEnter => {
+                    // Arm at most once per session so later sample-rate reactivations do not
+                    // resurrect the startup sentinel after FirstFramePresentOk / EditorCloseOk.
+                    if st.audio_enter_seen {
+                        return;
+                    }
+                    st.audio_enter_seen = true;
+                    if !st.destroyed && capture {
+                        st.sentinel_armed = true;
+                        SentinelOp::Write(json::serialize_report(&st.report))
+                    } else {
+                        SentinelOp::None
+                    }
+                }
                 Milestone::EditorOpenEnter => {
-                    if !st.destroyed && self.enabled {
+                    if !st.destroyed && capture {
                         st.sentinel_armed = true;
                         SentinelOp::Write(json::serialize_report(&st.report))
                     } else {
@@ -684,7 +715,7 @@ impl SessionInner {
                     }
                 }
                 _ => {
-                    if self.enabled && st.sentinel_armed {
+                    if capture && st.sentinel_armed {
                         SentinelOp::Write(json::serialize_report(&st.report))
                     } else {
                         SentinelOp::None
@@ -703,12 +734,13 @@ impl SessionInner {
             }
             SentinelOp::None => {}
         }
-        if self.enabled {
+        if capture {
             self.publish_veh(&veh_meta);
         }
     }
 
     fn record_gpu_info(&self, backend: &str, adapter: &str, driver_version: &str) {
+        let capture = self.capture_allowed();
         let (serialized, veh_meta) = {
             let mut st = self
                 .state
@@ -717,7 +749,7 @@ impl SessionInner {
             st.report.gpu_backend = truncate_str(backend, 64);
             st.report.gpu_adapter = truncate_str(adapter, 128);
             st.report.gpu_driver_version = truncate_str(driver_version, 96);
-            let body = if self.enabled && st.sentinel_armed {
+            let body = if capture && st.sentinel_armed {
                 Some(json::serialize_report(&st.report))
             } else {
                 None
@@ -727,19 +759,20 @@ impl SessionInner {
         if let Some(body) = serialized {
             let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
         }
-        if self.enabled {
+        if capture {
             self.publish_veh(&veh_meta);
         }
     }
 
     fn update_metadata_and_flush(&self, mutate: impl FnOnce(&mut DiagnosticsReport)) {
+        let capture = self.capture_allowed();
         let serialized = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             mutate(&mut st.report);
-            if self.enabled && st.sentinel_armed {
+            if capture && st.sentinel_armed {
                 Some(json::serialize_report(&st.report))
             } else {
                 None
@@ -803,7 +836,7 @@ impl SessionInner {
     }
 
     fn record_panic(&self, action: &str, location: &str, message: &str, backtrace: &str) {
-        if !self.enabled {
+        if !self.capture_allowed() {
             return;
         }
         let now_ms = platform::now_unix_ms();
@@ -842,7 +875,7 @@ impl SessionInner {
     }
 
     fn record_gpu_failure(&self, stage: &str, detail: &str) {
-        if !self.enabled {
+        if !self.capture_allowed() {
             return;
         }
         let stage_clean = truncate_str(stage, 64);
@@ -889,12 +922,12 @@ impl SessionInner {
         let body = json::serialize_report(&report);
         if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
-            dispatch_live_report(&dst, &report);
+            dispatch_live_report(&dst, &report, self.allow_test_harness);
         }
     }
 
     fn record_software_render(&self, reason: &str, detail: &str) {
-        if !self.enabled {
+        if !self.capture_allowed() {
             return;
         }
         let reason_clean = truncate_str(reason, 64);
@@ -940,7 +973,7 @@ impl SessionInner {
         let body = json::serialize_report(&report);
         if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
-            dispatch_live_report(&dst, &report);
+            dispatch_live_report(&dst, &report, self.allow_test_harness);
         }
     }
 
@@ -955,7 +988,7 @@ impl SessionInner {
         detail: &str,
         dedup: &str,
     ) {
-        if !self.enabled {
+        if !self.capture_allowed() {
             return;
         }
         let stage_clean = truncate_str(stage, 64);
@@ -1000,7 +1033,7 @@ impl SessionInner {
         let body = json::serialize_report(&report);
         if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
-            dispatch_live_report(&dst, &report);
+            dispatch_live_report(&dst, &report, self.allow_test_harness);
         }
     }
 
@@ -1088,22 +1121,48 @@ impl std::fmt::Debug for SessionGuard {
 impl SessionGuard {
     /// Starts a diagnostics session under [`default_diagnostics_root`].
     ///
-    /// Disk persistence is skipped if `MOOSE_DIAGNOSTICS_DISABLE` is set to a truthy value
-    /// or under Miri.
+    /// Disk persistence is skipped whenever `report_allowed` is `false` (dev-tool host,
+    /// test harness, `MOOSE_DIAGNOSTICS_DISABLE`, user opt-out, or Miri).
     #[must_use]
     pub fn begin(info: SessionInfo) -> Self {
-        let enabled = !diagnostics_disabled();
-        Self::begin_with_mode(&default_diagnostics_root(), info, enabled)
+        let host_process = platform::host_process_name();
+        let enabled = report_allowed_for_host(&host_process, false);
+        Self::begin_with_mode(
+            &default_diagnostics_root(),
+            info,
+            host_process,
+            enabled,
+            false,
+        )
     }
 
     /// Starts a diagnostics session rooted at `base_dir` (for deterministic tests or custom paths).
     #[must_use]
     pub fn begin_in(base_dir: &Path, info: SessionInfo) -> Self {
-        Self::begin_with_mode(base_dir, info, true)
+        let host_process = platform::host_process_name();
+        let enabled = report_allowed_for_host(&host_process, true);
+        Self::begin_with_mode(base_dir, info, host_process, enabled, true)
     }
 
-    fn begin_with_mode(base_dir: &Path, info: SessionInfo, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn begin_in_for_host(
+        base_dir: &Path,
+        info: SessionInfo,
+        host_process: &str,
+    ) -> Self {
+        let enabled = report_allowed_for_host(host_process, true);
+        Self::begin_with_mode(base_dir, info, host_process.to_owned(), enabled, true)
+    }
+
+    fn begin_with_mode(
+        base_dir: &Path,
+        info: SessionInfo,
+        host_process: String,
+        enabled: bool,
+        allow_test_harness: bool,
+    ) -> Self {
         let pid = platform::current_pid();
+        let process_start_id = platform::current_process_start_id();
         let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let now_ms = platform::now_unix_ms();
         let plugin_id = platform::sanitize_plugin_id(&info.plugin_id);
@@ -1129,8 +1188,9 @@ impl SessionGuard {
             git_sha: current_git_sha(&info.git_sha),
             format: format_label(info.format).to_owned(),
             host_name: info.host_name,
-            host_process: platform::host_process_name(),
+            host_process: host_process.clone(),
             pid,
+            process_start_id,
             instance_id,
             os: std::env::consts::OS.to_owned(),
             os_version: platform::os_version_string(),
@@ -1159,22 +1219,31 @@ impl SessionGuard {
             native_crash: None,
         };
 
+        // Do NOT arm or write the freeze sentinel on bare `plugin_create`: DAW scanners
+        // and headless unloads otherwise flood `freeze_or_crash (plugin_create)` reports.
+        // The sentinel arms on `EditorOpenEnter` or `AudioProcessEnter`.
         let inner = Arc::new(SessionInner {
             dir,
             sentinel_path,
             veh_crash_path,
+            host_process,
+            allow_test_harness,
             enabled,
+            last_idle_visit_ms: AtomicU64::new(0),
+            host_callback_probe: OnceLock::new(),
             state: Mutex::new(SessionState {
                 report: report.clone(),
                 breadcrumbs,
-                sentinel_armed: enabled,
+                sentinel_armed: false,
+                audio_enter_seen: false,
                 destroyed: false,
             }),
         });
 
         if enabled {
-            let body = json::serialize_report(&report);
-            let _ = write_atomic(&inner.dir, &inner.sentinel_path, body.as_bytes());
+            // Ensure the plugin dir exists so POSIX/VEH crash handlers (which cannot call
+            // mkdir) can still write `native-crash-*.json` on faults during plugin_create.
+            let _ = fs::create_dir_all(&inner.dir);
             veh::acquire_veh();
             inner.publish_veh(&report);
         }
@@ -1301,11 +1370,16 @@ pub fn with_active_session<R>(session: &SessionHandle, f: impl FnOnce() -> R) ->
     f()
 }
 
+/// Returns only the calling thread's TLS active session (never `PROCESS_ACTIVE_SESSION`).
+pub(crate) fn tls_active_session() -> Option<SessionHandle> {
+    THREAD_ACTIVE_SESSION.with(|slot| slot.borrow().clone())
+}
+
 /// Returns the thread-local active session, falling back to the process's most recently
 /// created live session (if any).
 #[must_use]
 pub fn current_session() -> Option<SessionHandle> {
-    if let Some(handle) = THREAD_ACTIVE_SESSION.with(|slot| slot.borrow().clone()) {
+    if let Some(handle) = tls_active_session() {
         return Some(handle);
     }
     PROCESS_ACTIVE_SESSION
@@ -1396,18 +1470,32 @@ pub fn record_error(stage: &str, detail: &str) {
     }
 }
 
-/// Called by the watchdog thread when a probed scope has been stuck past its threshold.
-pub(crate) fn record_hang(stage: &str, stalled_ms: u64) {
-    let Some(session) = current_session() else {
-        return;
+/// Called by the watchdog thread strictly against the stalled probe's owning session.
+pub(crate) fn record_hang(
+    session: &SessionHandle,
+    stage: &str,
+    substage: Option<&str>,
+    stalled_ms: u64,
+) {
+    let (detail, dedup) = match substage {
+        Some(sub) if !sub.is_empty() => (
+            format!(
+                "no progress for {stalled_ms} ms inside {stage} (substage={sub}); {}",
+                platform::display_server()
+            ),
+            format!("{stage}:{sub}"),
+        ),
+        _ => (
+            format!(
+                "no progress for {stalled_ms} ms inside {stage}; {}",
+                platform::display_server()
+            ),
+            stage.to_owned(),
+        ),
     };
-    let detail = format!(
-        "no progress for {stalled_ms} ms inside {stage}; {}",
-        platform::display_server()
-    );
     session
         .0
-        .record_incident(ReportKind::Hang, "hang", stage, &detail, stage);
+        .record_incident(ReportKind::Hang, "hang", stage, &detail, &dedup);
 }
 
 /// Records a caught Rust panic against the currently active session (no-op if none).
@@ -1472,6 +1560,9 @@ pub fn take_pending_crash_reports(plugin_id: &str) -> Vec<PendingCrashReport> {
 pub fn take_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> Vec<PendingCrashReport> {
     let dir = base_dir.join(platform::sanitize_plugin_id(plugin_id));
     promote_stale_sentinels(&dir);
+    // Purge corrupt and dev-tool/validator reports BEFORE retention pruning so they can
+    // never evict older real user reports under MAX_PENDING_REPORTS.
+    purge_invalid_or_dev_tool_reports(&dir);
     prune_pending_reports(&dir);
     load_pending_reports(&dir)
 }
@@ -1480,12 +1571,18 @@ pub fn take_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> Vec<Pe
 /// [`install_report_handler`]. Returns the number of reports dispatched.
 #[must_use]
 pub fn dispatch_pending_crash_reports(plugin_id: &str) -> usize {
+    if !report_allowed() {
+        return 0;
+    }
     dispatch_pending_crash_reports_in(&default_diagnostics_root(), plugin_id)
 }
 
 /// Same as [`dispatch_pending_crash_reports`], operating inside `base_dir`.
 #[must_use]
 pub fn dispatch_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> usize {
+    if !report_allowed_for_host(&platform::host_process_name(), true) {
+        return 0;
+    }
     let handler = REPORT_HANDLER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1499,6 +1596,31 @@ pub fn dispatch_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> us
         handler(report);
     }
     count
+}
+
+fn purge_invalid_or_dev_tool_reports(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_pending_report_filename(name) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(report) = json::parse_report(&bytes) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        if transport::is_dev_tool_host(&report.host_process) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn has_json_extension(name: &str) -> bool {
@@ -1528,7 +1650,11 @@ fn promote_stale_sentinels(dir: &Path) {
             let _ = fs::remove_file(&path);
             continue;
         };
-        if platform::process_is_alive(report.pid) {
+        if transport::is_dev_tool_host(&report.host_process) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if platform::process_is_alive(report.pid, report.process_start_id) {
             continue;
         }
         report.kind = ReportKind::FreezeOrCrash;
@@ -1548,20 +1674,66 @@ fn promote_stale_sentinels(dir: &Path) {
     }
 }
 
+/// Single centralized gate governing whether diagnostics persistence, handler dispatch,
+/// or upload are permitted for `host_process`.
+pub(crate) fn report_allowed_eval(
+    host_process: &str,
+    diag_disabled: bool,
+    under_test_harness: bool,
+    auto_upload_on: bool,
+) -> bool {
+    !diag_disabled
+        && !transport::is_dev_tool_host(host_process)
+        && !under_test_harness
+        && auto_upload_on
+}
+
+pub(crate) fn report_allowed_for_host(host_process: &str, allow_test_harness: bool) -> bool {
+    let under_test = !allow_test_harness && platform::running_under_test_harness();
+    report_allowed_eval(
+        host_process,
+        diagnostics_disabled(),
+        under_test,
+        transport::is_auto_upload_enabled(),
+    )
+}
+
+pub(crate) fn report_allowed() -> bool {
+    report_allowed_for_host(&platform::host_process_name(), false)
+}
+
 /// Dispatches any pending crash, freeze, VEH, or GPU-failure reports for `plugin_id` at most
 /// once per process.
 ///
-/// If the plugin installed a custom handler via [`install_report_handler`] (e.g. a dedicated
-/// support uploader), reports are routed there. Otherwise, if a valid `https://` endpoint is
-/// configured via `MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT` (compile-time) or
-/// `MOOSE_DIAGNOSTICS_ENDPOINT` (runtime) and background uploads are permitted (release builds,
-/// non-test, non-CI, not disabled by env/API), a single pinned detached background thread POSTs
-/// redacted `schema: 2` envelopes and calls [`PendingCrashReport::mark_submitted`] only on HTTP 2xx.
+/// Enforces `report_allowed` before invoking either a custom [`install_report_handler`]
+/// callback or background HTTPS upload. Legacy validator/dev-tool reports found on disk are
+/// discarded so they never evict real user reports under [`MAX_PENDING_REPORTS`].
 ///
 /// Must only be called off the audio thread (e.g. right after `Plugin::create_for`).
 pub fn auto_dispatch_pending_reports(plugin_id: &str) {
-    let key = platform::sanitize_plugin_id(plugin_id);
-    {
+    let host_process = platform::host_process_name();
+    auto_dispatch_pending_reports_impl(
+        &default_diagnostics_root(),
+        plugin_id,
+        &host_process,
+        false,
+        true,
+    );
+}
+
+fn auto_dispatch_pending_reports_impl(
+    base_dir: &Path,
+    plugin_id: &str,
+    host_process: &str,
+    allow_test_harness: bool,
+    dedupe_once: bool,
+) {
+    if !report_allowed_for_host(host_process, allow_test_harness) {
+        return;
+    }
+
+    if dedupe_once {
+        let key = platform::sanitize_plugin_id(plugin_id);
         let mut dispatched = auto_dispatched_plugins()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1575,7 +1747,7 @@ pub fn auto_dispatch_pending_reports(plugin_id: &str) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some();
     if has_custom {
-        let _ = dispatch_pending_crash_reports(plugin_id);
+        let _ = dispatch_pending_crash_reports_in(base_dir, plugin_id);
         return;
     }
 
@@ -1585,7 +1757,7 @@ pub fn auto_dispatch_pending_reports(plugin_id: &str) {
     let Some(endpoint) = transport::resolved_endpoint() else {
         return;
     };
-    let pending = take_pending_crash_reports(plugin_id);
+    let pending = take_pending_crash_reports_in(base_dir, plugin_id);
     if pending.is_empty() {
         return;
     }
@@ -1598,6 +1770,7 @@ pub fn auto_dispatch_pending_reports(plugin_id: &str) {
         .spawn(move || {
             for item in pending {
                 if transport::is_dev_tool_host(&item.report.host_process) {
+                    let _ = item.discard();
                     continue;
                 }
                 let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
@@ -1610,8 +1783,22 @@ pub fn auto_dispatch_pending_reports(plugin_id: &str) {
         });
 }
 
-fn dispatch_live_report(path: &Path, report: &DiagnosticsReport) {
-    if cfg!(any(test, miri)) {
+fn dispatch_live_report(path: &Path, report: &DiagnosticsReport, allow_test_harness: bool) {
+    dispatch_live_report_inner(path, report, allow_test_harness, false);
+}
+
+fn dispatch_live_report_inner(
+    path: &Path,
+    report: &DiagnosticsReport,
+    allow_test_harness: bool,
+    allow_handler_in_test: bool,
+) {
+    // Enforce the centralized gate BEFORE reading REPORT_HANDLER so dev-tool hosts,
+    // test harnesses, and opted-out users never fire custom handlers or uploads.
+    if !report_allowed_for_host(&report.host_process, allow_test_harness) {
+        return;
+    }
+    if cfg!(miri) || (cfg!(test) && !allow_handler_in_test) {
         return;
     }
 
@@ -1631,7 +1818,7 @@ fn dispatch_live_report(path: &Path, report: &DiagnosticsReport) {
         return;
     }
 
-    if !transport::auto_upload_allowed() || transport::is_dev_tool_host(&report.host_process) {
+    if cfg!(test) || !transport::auto_upload_allowed() {
         return;
     }
     let Some(endpoint) = transport::resolved_endpoint() else {
@@ -1669,7 +1856,6 @@ fn is_pending_report_filename(name: &str) -> bool {
             || name.starts_with("gpu-failure-")
             || name.starts_with("software-render-")
             || name.starts_with("hang-")
-            || name.starts_with("unresponsive-")
             || name.starts_with("error-"))
 }
 
@@ -1696,6 +1882,10 @@ fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {
             let _ = fs::remove_file(&path);
             continue;
         };
+        if transport::is_dev_tool_host(&report.host_process) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         out.push(PendingCrashReport {
             report,
             path,

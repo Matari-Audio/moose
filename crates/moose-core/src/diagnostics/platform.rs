@@ -108,6 +108,11 @@ pub(crate) fn running_under_test_harness() -> bool {
     })
 }
 
+#[cfg(miri)]
+pub(crate) const fn running_under_test_harness() -> bool {
+    false
+}
+
 /// One-line description of the display stack for hang / input reports, e.g.
 /// `display=wayland (WAYLAND_DISPLAY, DISPLAY)`. Reads environment variables only.
 #[must_use]
@@ -364,7 +369,11 @@ fn query_cpu_model() -> String {
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::__cpuid;
 
-    let max_ext = __cpuid(0x8000_0000);
+    // `__cpuid` became safe on newer Rust; keep the unsafe block for MSRV 1.92.
+    #[allow(unused_unsafe)]
+    // SAFETY: CPUID with leaf 0x8000_0000 is unconditionally supported on x86/x86_64
+    // targets supported by Rust and has no memory side effects.
+    let max_ext = unsafe { __cpuid(0x8000_0000) };
     if max_ext.eax < 0x8000_0004 {
         return String::new();
     }
@@ -373,7 +382,9 @@ fn query_cpu_model() -> String {
         .into_iter()
         .enumerate()
     {
-        let res = __cpuid(leaf);
+        #[allow(unused_unsafe)]
+        // SAFETY: `max_ext.eax >= 0x8000_0004` guarantees extended brand leaves exist.
+        let res = unsafe { __cpuid(leaf) };
         let base = idx * 16;
         bytes[base..base + 4].copy_from_slice(&res.eax.to_le_bytes());
         bytes[base + 4..base + 8].copy_from_slice(&res.ebx.to_le_bytes());
@@ -545,19 +556,138 @@ fn query_ram_mb() -> u64 {
     0
 }
 
-/// Returns `true` if `pid` currently corresponds to a live OS process.
+/// Cached OS process creation/start identifier for the current process (`0` if unavailable).
+#[must_use]
+pub(crate) fn current_process_start_id() -> u64 {
+    #[cfg(miri)]
+    {
+        0
+    }
+    #[cfg(not(miri))]
+    {
+        static CACHED: OnceLock<u64> = OnceLock::new();
+        *CACHED.get_or_init(|| process_start_time_id(current_pid()))
+    }
+}
+
+/// OS process creation/start identifier for `pid` (`0` if unavailable or under Miri).
 ///
+/// Used together with `pid` in active session sentinels so a recycled PID belonging to a
+/// newer unrelated process is not mistaken for the crashed original process.
+#[must_use]
+pub(crate) fn process_start_time_id(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    process_start_time_id_os(pid)
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn process_start_time_id_os(pid: u32) -> u64 {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return 0;
+    };
+    // Skip past the closing `)` of `(comm)` (which may contain spaces or parentheses).
+    // The remainder starts at field 3 (`state`), so field 22 (`starttime`) is index 19.
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        return 0;
+    };
+    after_comm
+        .split_whitespace()
+        .nth(19)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+fn process_start_time_id_os(pid: u32) -> u64 {
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return 0;
+    };
+    // SAFETY: `proc_bsdinfo` is a plain C struct; zero-initializing it is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+    // SAFETY: `info` is writable for `size` bytes and `PROC_PIDTBSDINFO` writes a `proc_bsdinfo`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if rc == size {
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec)
+    } else {
+        0
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+fn process_start_time_id_os(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: `OpenProcess` handle is checked for null and closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return 0;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        );
+        let _ = CloseHandle(handle);
+        if ok != 0 {
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos", windows))))]
+fn process_start_time_id_os(_pid: u32) -> u64 {
+    0
+}
+
+/// Returns `true` if `pid` currently corresponds to the same live OS process.
+///
+/// When `expected_start_id` is non-zero (recorded in active sentinels), compares it against
+/// the live OS process start time so recycled PIDs are treated as dead and promoted.
 /// Conservative on permission errors (`EPERM` -> `true`) so we never falsely promote
 /// a still-running peer process's active sentinel.
 #[must_use]
-pub(crate) fn process_is_alive(pid: u32) -> bool {
+pub(crate) fn process_is_alive(pid: u32, expected_start_id: u64) -> bool {
     if pid == 0 {
         return false;
     }
     if pid == current_pid() {
-        return true;
+        return expected_start_id == 0 || expected_start_id == current_process_start_id();
     }
-    process_is_alive_os(pid)
+    if !process_is_alive_os(pid) {
+        return false;
+    }
+    if expected_start_id != 0 {
+        let live_start_id = process_start_time_id(pid);
+        if live_start_id != 0 && live_start_id != expected_start_id {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(all(unix, not(miri)))]

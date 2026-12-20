@@ -309,7 +309,11 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 pending_resize: AtomicU64::new(0),
                 transport_slot: TransportSlot::new(),
                 pending_state,
-                panic_latch: PanicLatch::new(),
+                panic_latch: {
+                    let latch = PanicLatch::new();
+                    latch.bind_session(&diagnostics.handle());
+                    latch
+                },
                 diagnostics,
                 host_sink,
             });
@@ -404,7 +408,11 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
             true
         });
     match prepared_ok {
-        Some(true) => inst.panic_latch.clear(),
+        Some(true) => {
+            inst.panic_latch.clear();
+            inst.diagnostics
+                .milestone(moose_core::diagnostics::Milestone::AudioProcessEnter, "aax");
+        }
         Some(false) => {}
         None => inst.panic_latch.report(),
     }

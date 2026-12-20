@@ -403,6 +403,25 @@ fn softplus_f64() {
         softplus_ref,
         SOFTPLUS_64
     );
+    for tier in Tier::available() {
+        with_tier(tier, || {
+            // Regression: `0xbff5_1b52_382d_8e7e` previously drifted -3 ULP below
+            // the correctly rounded value `0x3fce_53d7_be56_4794`, which
+            // combined with a +1 ULP libm `softplus` to exceed the 3 ULP bound.
+            let x = f64::from_bits(0xbff5_1b52_382d_8e7e);
+            let want = f64::from_bits(0x3fce_53d7_be56_4794);
+            let mut out = [0.0];
+            math64::softplus_block(&mut out, &[x]);
+            let d = ulps64(out[0], want);
+            assert!(
+                d <= 1,
+                "{tier:?} softplus({x:e}): got {:e} ({:#x}), want {want:e} ({:#x}), {d} ULP",
+                out[0],
+                out[0].to_bits(),
+                want.to_bits()
+            );
+        });
+    }
 }
 
 #[test]
@@ -864,6 +883,28 @@ fn tanh_f64() {
             math64::tanh_block(&mut out, &src);
             for (x, y) in src.iter().zip(out) {
                 assert_eq!(x.to_bits(), y.to_bits(), "{tier:?} tanh({x:e}) = {y:e}");
+            }
+            // Regression: `0x3fcb_8c49_7d51_2d26` previously drifted +2 ULP above
+            // the correctly rounded value `0x3fcb_2161_d3ae_84a1`, which combined
+            // with a -1 ULP libm `tanh` to exceed the 2 ULP contract.
+            let reg = [
+                f64::from_bits(0x3fcb_8c49_7d51_2d26),
+                -f64::from_bits(0x3fcb_8c49_7d51_2d26),
+            ];
+            let reg_want = [
+                f64::from_bits(0x3fcb_2161_d3ae_84a1),
+                -f64::from_bits(0x3fcb_2161_d3ae_84a1),
+            ];
+            let mut reg_out = [0.0; 2];
+            math64::tanh_block(&mut reg_out, &reg);
+            for ((x, got), want) in reg.iter().zip(reg_out).zip(reg_want) {
+                let d = ulps64(got, want);
+                assert!(
+                    d <= 1,
+                    "{tier:?} tanh({x:e}): got {got:e} ({:#x}), want {want:e} ({:#x}), {d} ULP",
+                    got.to_bits(),
+                    want.to_bits()
+                );
             }
         });
     }

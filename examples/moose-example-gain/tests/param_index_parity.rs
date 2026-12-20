@@ -4,7 +4,8 @@
 
 #[test]
 fn param_index_matches_main_sidecar_output() {
-    let expected = include_str!("fixtures/param_index.main.toml");
-    let actual = moose_params::param_index_toml::<moose_example_gain::GainParams>();
+    let expected = include_str!("fixtures/param_index.main.toml").replace("\r\n", "\n");
+    let actual =
+        moose_params::param_index_toml::<moose_example_gain::GainParams>().replace("\r\n", "\n");
     assert_eq!(actual, expected);
 }

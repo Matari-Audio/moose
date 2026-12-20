@@ -16,7 +16,7 @@
 //!    `10 ms` `CFRunLoopTimer` on `CFRunLoopGetMain()` in
 //!    `kCFRunLoopCommonModes`. Records `CFRunLoopTimer10ms`.
 //!
-//! Dropping [`MacOsEditorPacer`] from any thread immediately sets the atomic
+//! Dropping `MacOsEditorPacer` from any thread immediately sets the atomic
 //! stop flag and tears down the active backend while ensuring the `!Send`
 //! `on_tick` closure is always dropped strictly on the main thread.
 
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// virtual displays).
 pub const FALLBACK_TIMER_MS: u32 = 10;
 
-/// Active pacing tier selected by [`MacOsEditorPacer`].
+/// Active pacing tier selected by `MacOsEditorPacer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacerTier {
     /// macOS 14+ `-[NSView displayLinkWithTarget:selector:]` (`CADisplayLink`

@@ -734,6 +734,7 @@ const PANIC_MESSAGE_CAP: usize = 256;
 pub struct PanicLatch {
     failed: std::sync::atomic::AtomicBool,
     message: std::sync::Mutex<String>,
+    location: std::sync::Mutex<String>,
     /// Watchdog probe covering each audio block (`diagnostics` `hang` report on a stall).
     hang: crate::diagnostics::HangProbe,
 }
@@ -751,11 +752,18 @@ impl PanicLatch {
         Self {
             failed: std::sync::atomic::AtomicBool::new(false),
             message: std::sync::Mutex::new(String::with_capacity(PANIC_MESSAGE_CAP)),
+            location: std::sync::Mutex::new(String::with_capacity(quiet_panic_hook::LOCATION_CAP)),
             hang: crate::diagnostics::HangProbe::new(
                 "audio.process",
                 crate::diagnostics::AUDIO_HANG_MS,
             ),
         }
+    }
+
+    /// Binds this latch's audio hang probe to its owning plugin diagnostics session.
+    /// Cold path only.
+    pub fn bind_session(&self, session: &crate::diagnostics::SessionHandle) {
+        self.hang.bind_session(session);
     }
 
     /// The plugin panicked in `process` since the last prepare.
@@ -764,9 +772,9 @@ impl PanicLatch {
         self.failed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Audio thread: latch and keep the message without allocating
-    /// (`try_lock`, then truncated to the slot's capacity).
-    fn record(&self, parts: &[&str]) {
+    /// Audio thread: latch and keep the message and location without allocating
+    /// (`try_lock`, then truncated to each slot's preallocated capacity).
+    fn record(&self, location: &str, parts: &[&str]) {
         if let Ok(mut slot) = self.message.try_lock() {
             slot.clear();
             for part in parts {
@@ -777,6 +785,16 @@ impl PanicLatch {
                 }
                 slot.push_str(&part[..end]);
             }
+        }
+        if let Ok(mut loc_slot) = self.location.try_lock() {
+            loc_slot.clear();
+            let trimmed = location.trim();
+            let clean = trimmed.strip_prefix("at ").unwrap_or(trimmed);
+            let mut end = clean.len().min(loc_slot.capacity());
+            while !clean.is_char_boundary(end) {
+                end -= 1;
+            }
+            loc_slot.push_str(&clean[..end]);
         }
         self.failed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -803,9 +821,34 @@ impl PanicLatch {
                 out
             }
         };
+        let location = {
+            let mut loc_slot = self
+                .location
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if loc_slot.is_empty() {
+                String::new()
+            } else {
+                let out = loc_slot.clone();
+                loc_slot.clear();
+                out
+            }
+        };
         if !msg.is_empty() {
             #[cfg(not(miri))]
-            crate::diagnostics::record_caught_panic("panic_latch", "", &msg, "");
+            {
+                let bt = format!(
+                    "[audio-thread panic deferred; report-site backtrace]\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+                if let Some(session) = self.hang.bound_session() {
+                    session.record_panic("panic_latch", &location, &msg, &bt);
+                } else {
+                    crate::diagnostics::record_caught_panic("panic_latch", &location, &msg, &bt);
+                }
+            }
+            #[cfg(miri)]
+            let _ = location;
             f(&msg);
         }
     }
@@ -864,18 +907,21 @@ pub fn run_extern_callback_latched<P, R>(
         Ok(r) => Some(r),
         Err(payload) => {
             quiet_panic_hook::with_location(|location| {
-                latch.record(&[
-                    "[moose ",
-                    format,
-                    "] panic in ",
-                    action,
-                    " for ",
-                    type_name::<P>(),
+                latch.record(
                     location,
-                    ": ",
-                    extract_panic_msg(&payload),
-                    " (plugin silenced until the next activate)",
-                ]);
+                    &[
+                        "[moose ",
+                        format,
+                        "] panic in ",
+                        action,
+                        " for ",
+                        type_name::<P>(),
+                        location,
+                        ": ",
+                        extract_panic_msg(&payload),
+                        " (plugin silenced until the next activate)",
+                    ],
+                );
             });
             None
         }
@@ -899,7 +945,7 @@ pub(crate) mod quiet_panic_hook {
     use std::sync::Once;
 
     /// Bytes kept of `" at <file>:<line>:<col>"`; longer paths are cut.
-    const LOCATION_CAP: usize = 160;
+    pub(super) const LOCATION_CAP: usize = 160;
 
     /// A fixed-capacity, non-allocating text buffer.
     struct Location {
@@ -1022,7 +1068,7 @@ pub fn run_extern_callback_with<P, R>(
     fallback: R,
     body: impl FnOnce() -> R,
 ) -> R {
-    let _busy = crate::diagnostics::host_callback_probe().enter();
+    let _busy = crate::diagnostics::enter_host_callback_probe();
     // Silenced: this boundary records the panic itself, so the global hook must not.
     match quiet_panic_hook::silenced(|| catch_unwind(AssertUnwindSafe(body))) {
         Ok(r) => r,

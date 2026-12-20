@@ -352,7 +352,7 @@ impl SnapshotSlot {
     /// from a background thread (a task-pool handler, a loader worker) -
     /// **never the audio thread** - so the bytes are never copied under a
     /// real-time deadline. Takes read preference in [`Self::read`] while
-    /// its load generation matches the current [`Self::load_gen`].
+    /// its load generation matches the current `Self::load_gen`.
     pub fn store_arc(&self, bytes: Vec<u8>) {
         let generation = self.generation();
         let _ = self.store_arc_for_generation(bytes, generation);

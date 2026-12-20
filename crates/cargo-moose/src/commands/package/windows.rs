@@ -457,6 +457,9 @@ fn build_all_formats(
                     release_lib_for_target(root, &format!("{}_clap", p.dylib_stem()), Some(triple));
                 if src.exists() {
                     fs::copy(&src, &saved)?;
+                    if triple == moose_build::host_triple() {
+                        crate::param_index::write_param_index(root, p, &saved)?;
+                    }
                 }
             }
         }
@@ -481,6 +484,9 @@ fn build_all_formats(
                     release_lib_for_target(root, &format!("{}_vst3", p.dylib_stem()), Some(triple));
                 if src.exists() {
                     fs::copy(&src, &saved)?;
+                    if !has_clap && triple == moose_build::host_triple() {
+                        crate::param_index::write_param_index(root, p, &saved)?;
+                    }
                 }
             }
         }

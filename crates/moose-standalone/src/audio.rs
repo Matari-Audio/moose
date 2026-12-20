@@ -998,7 +998,26 @@ impl DeviceCache {
 /// configuration, a requested input can't open, or the plugin refuses
 /// preparation.
 pub fn start_audio<P: PluginExport>(opts: &Options) -> Result<AudioHandles<P>, BoxErr> {
-    match start_session::<P>(opts) {
+    start_audio_inner::<P>(opts, None)
+}
+
+/// Like [`start_audio`], binding the standalone `PanicLatch` hang probe to `diag` and
+/// emitting [`moose_core::diagnostics::Milestone::AudioProcessEnter`] before starting audio.
+///
+/// # Errors
+/// Returns an error for the same startup failures as [`start_audio`].
+pub fn start_audio_with_diagnostics<P: PluginExport>(
+    opts: &Options,
+    diag: &moose_core::diagnostics::SessionHandle,
+) -> Result<AudioHandles<P>, BoxErr> {
+    start_audio_inner::<P>(opts, Some(diag))
+}
+
+fn start_audio_inner<P: PluginExport>(
+    opts: &Options,
+    diag: Option<&moose_core::diagnostics::SessionHandle>,
+) -> Result<AudioHandles<P>, BoxErr> {
+    match start_session::<P>(opts, diag) {
         Ok((handles, opened)) => {
             notify_audio_opened(Ok(opened));
             Ok(handles)
@@ -1013,6 +1032,7 @@ pub fn start_audio<P: PluginExport>(opts: &Options) -> Result<AudioHandles<P>, B
 #[allow(clippy::too_many_lines)]
 fn start_session<P: PluginExport>(
     opts: &Options,
+    diag: Option<&moose_core::diagnostics::SessionHandle>,
 ) -> Result<(AudioHandles<P>, AudioOpened), String> {
     // Reserve first, so a concurrent second runner fails before it
     // touches devices or the registration of the running one.
@@ -1185,6 +1205,13 @@ fn start_session<P: PluginExport>(
         #[cfg(feature = "playback")]
         capture: capture.as_ref().map(super::playback::CaptureSink::pusher),
     };
+    if let Some(diag) = diag {
+        res.panic_latch.bind_session(diag);
+        diag.record_milestone(
+            moose_core::diagnostics::Milestone::AudioProcessEnter,
+            "standalone",
+        );
+    }
 
     let (tx, rx) = mpsc::channel::<EngineCmd>();
     let engine = Engine {
