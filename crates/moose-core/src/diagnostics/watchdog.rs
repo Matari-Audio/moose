@@ -16,7 +16,7 @@
 //! Synchronous modal OS dialogs invoked by plugin code (for example file pickers) can hold a
 //! [`SuspendScope`] from [`HangProbe::suspend`] to pause hang counting until they return.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -35,122 +35,80 @@ pub const HOST_CALLBACK_HANG_MS: u64 = 10_000;
 
 /// Maximum nested sub-stage tags retained per probe.
 const STAGE_STACK_CAP: usize = 4;
-/// Fixed process-wide intern table for wait-free `&'static str` stage tags.
-const MAX_INTERNED_STAGES: usize = 128;
 
-const SLOT_EMPTY: u8 = 0;
-const SLOT_WRITING: u8 = 1;
-const SLOT_READY: u8 = 2;
+/// Sentinel stored in `ProbeInner::stage_stack` when an external caller enters a
+/// custom `&'static str` label that is not a predefined [`WatchdogStage`].
+const CUSTOM_STAGE_ID: u16 = u16::MAX;
+/// Sentinel used if the custom label slot was contended on the probed thread.
+const CUSTOM_STAGE_FALLBACK_ID: u16 = u16::MAX - 1;
 
-struct StageSlot {
-    state: AtomicU8,
-    ptr: AtomicPtr<u8>,
-    len: AtomicU64,
+/// Predefined static watchdog sub-stage identifiers (`O(1)` lookup, zero runtime interning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
+#[non_exhaustive]
+pub enum WatchdogStage {
+    AudioProcess = 1,
+    AudioStateApply = 2,
+    AudioMidi = 3,
+    AudioDsp = 4,
+    AudioFft = 5,
+    UiFrame = 6,
+    UiLayout = 7,
+    UiRender = 8,
+    UiPresent = 9,
+    HostCallback = 10,
+    HostActivate = 11,
+    HostStateLoad = 12,
+    HostStateSave = 13,
+    PresetDialog = 14,
+    OsFilePicker = 15,
 }
 
-impl StageSlot {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(SLOT_EMPTY),
-            ptr: AtomicPtr::new(std::ptr::null_mut()),
-            len: AtomicU64::new(0),
+const WATCHDOG_STAGE_TABLE: [(WatchdogStage, &str); 15] = [
+    (WatchdogStage::AudioProcess, "audio.process"),
+    (WatchdogStage::AudioStateApply, "audio.state_apply"),
+    (WatchdogStage::AudioMidi, "audio.midi"),
+    (WatchdogStage::AudioDsp, "audio.dsp"),
+    (WatchdogStage::AudioFft, "audio.fft"),
+    (WatchdogStage::UiFrame, "ui.frame"),
+    (WatchdogStage::UiLayout, "ui.layout"),
+    (WatchdogStage::UiRender, "ui.render"),
+    (WatchdogStage::UiPresent, "ui.present"),
+    (WatchdogStage::HostCallback, "host.callback"),
+    (WatchdogStage::HostActivate, "host.activate"),
+    (WatchdogStage::HostStateLoad, "host.state_load"),
+    (WatchdogStage::HostStateSave, "host.state_save"),
+    (WatchdogStage::PresetDialog, "preset.dialog"),
+    (WatchdogStage::OsFilePicker, "os.file_picker"),
+];
+
+impl WatchdogStage {
+    /// Static human-readable label for this predefined stage.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        WATCHDOG_STAGE_TABLE[(self as usize) - 1].1
+    }
+
+    /// Resolves a numeric static stage ID back to its [`WatchdogStage`].
+    #[must_use]
+    pub const fn from_id(id: u16) -> Option<Self> {
+        let Some(idx) = id.checked_sub(1) else {
+            return None;
+        };
+        if (idx as usize) < WATCHDOG_STAGE_TABLE.len() {
+            Some(WATCHDOG_STAGE_TABLE[idx as usize].0)
+        } else {
+            None
         }
     }
-}
 
-static STAGE_TABLE: [StageSlot; MAX_INTERNED_STAGES] =
-    [const { StageSlot::new() }; MAX_INTERNED_STAGES];
-
-fn fnv1a_bytes(bytes: &[u8]) -> usize {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    /// Maps a known framework stage label to its static [`WatchdogStage`] ID.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        WATCHDOG_STAGE_TABLE
+            .iter()
+            .find_map(|&(stage, name)| (name == label).then_some(stage))
     }
-    #[cfg(target_pointer_width = "32")]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "folding 64-bit hash into 32-bit usize intentionally discards upper half"
-    )]
-    {
-        (hash ^ (hash >> 32)) as usize
-    }
-    #[cfg(not(target_pointer_width = "32"))]
-    {
-        usize::try_from(hash ^ (hash >> 32)).unwrap_or(0)
-    }
-}
-
-fn slot_matches(slot: &StageSlot, label: &'static str) -> bool {
-    let ptr = slot.ptr.load(Ordering::Acquire);
-    let Ok(len) = usize::try_from(slot.len.load(Ordering::Acquire)) else {
-        return false;
-    };
-    if len != label.len() {
-        return false;
-    }
-    if std::ptr::eq(ptr.cast_const(), label.as_ptr()) {
-        return true;
-    }
-    // SAFETY: Caller verified `slot.state == SLOT_READY`, so `ptr` and `len` were
-    // published from a live `&'static str` and never change again.
-    let stored = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
-    stored == label.as_bytes()
-}
-
-/// Wait-free, allocation-free interning of a `&'static str` sub-stage label.
-/// Returns a 1-based slot ID, or `0` if the table is full.
-fn intern_stage(label: &'static str) -> u32 {
-    if label.is_empty() {
-        return 0;
-    }
-    let start = fnv1a_bytes(label.as_bytes()) % MAX_INTERNED_STAGES;
-    for offset in 0..MAX_INTERNED_STAGES {
-        let idx = (start + offset) % MAX_INTERNED_STAGES;
-        let slot = &STAGE_TABLE[idx];
-        let state = slot.state.load(Ordering::Acquire);
-        if state == SLOT_READY {
-            if slot_matches(slot, label) {
-                return u32::try_from(idx + 1).unwrap_or(0);
-            }
-            continue;
-        }
-        if state == SLOT_EMPTY
-            && slot
-                .state
-                .compare_exchange(
-                    SLOT_EMPTY,
-                    SLOT_WRITING,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            slot.ptr.store(label.as_ptr().cast_mut(), Ordering::Relaxed);
-            slot.len
-                .store(u64::try_from(label.len()).unwrap_or(0), Ordering::Relaxed);
-            slot.state.store(SLOT_READY, Ordering::Release);
-            return u32::try_from(idx + 1).unwrap_or(0);
-        }
-    }
-    0
-}
-
-fn lookup_stage(id: u32) -> Option<&'static str> {
-    let idx = usize::try_from(id.checked_sub(1)?).ok()?;
-    let slot = STAGE_TABLE.get(idx)?;
-    if slot.state.load(Ordering::Acquire) != SLOT_READY {
-        return None;
-    }
-    let ptr = slot.ptr.load(Ordering::Acquire);
-    let len = usize::try_from(slot.len.load(Ordering::Acquire)).ok()?;
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `SLOT_READY` happens-after publishing `ptr` and `len` from a valid
-    // `&'static str`, and ready slots are immutable for the rest of the process.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
-    std::str::from_utf8(bytes).ok()
 }
 
 pub(crate) struct ProbeInner {
@@ -161,7 +119,8 @@ pub(crate) struct ProbeInner {
     reported: AtomicBool,
     suspended: AtomicU32,
     stage_depth: AtomicU32,
-    stage_stack: [AtomicU32; STAGE_STACK_CAP],
+    stage_stack: [AtomicU16; STAGE_STACK_CAP],
+    custom_stages: Mutex<[&'static str; STAGE_STACK_CAP]>,
     session: Mutex<Option<Weak<super::SessionInner>>>,
 }
 
@@ -269,7 +228,8 @@ impl HangProbe {
             reported: AtomicBool::new(false),
             suspended: AtomicU32::new(0),
             stage_depth: AtomicU32::new(0),
-            stage_stack: [const { AtomicU32::new(0) }; STAGE_STACK_CAP],
+            stage_stack: [const { AtomicU16::new(0) }; STAGE_STACK_CAP],
+            custom_stages: Mutex::new([""; STAGE_STACK_CAP]),
             session: Mutex::new(session),
         });
         register(&inner);
@@ -315,14 +275,39 @@ impl HangProbe {
         HangScope(&self.0)
     }
 
-    /// Pushes a lightweight sub-stage tag onto this probe's atomic stack. Wait-free; safe
-    /// on the audio thread. Included in hang report details if the probe stalls while held.
+    /// Pushes a predefined static [`WatchdogStage`] ID onto this probe's atomic stack.
+    /// Wait-free, `O(1)`, zero allocations; safe on the audio thread.
     #[inline]
-    pub fn enter_stage(&self, substage: &'static str) -> StageScope<'_> {
-        let id = intern_stage(substage);
+    pub fn enter_static_stage(&self, stage: WatchdogStage) -> StageScope<'_> {
         let slot = usize::try_from(self.0.stage_depth.fetch_add(1, Ordering::AcqRel))
             .unwrap_or(usize::MAX);
         if slot < STAGE_STACK_CAP {
+            self.0.stage_stack[slot].store(stage as u16, Ordering::Release);
+        }
+        self.0.seq.fetch_add(1, Ordering::Relaxed);
+        StageScope {
+            inner: &self.0,
+            slot,
+        }
+    }
+
+    /// Pushes a lightweight sub-stage tag onto this probe's atomic stack. Wait-free; safe
+    /// on the audio thread. Known framework labels map directly to static [`WatchdogStage`]
+    /// IDs with zero interning; custom `&'static str` labels use a safe non-blocking slot.
+    #[inline]
+    pub fn enter_stage(&self, substage: &'static str) -> StageScope<'_> {
+        if let Some(known) = WatchdogStage::from_label(substage) {
+            return self.enter_static_stage(known);
+        }
+        let slot = usize::try_from(self.0.stage_depth.fetch_add(1, Ordering::AcqRel))
+            .unwrap_or(usize::MAX);
+        if slot < STAGE_STACK_CAP && !substage.is_empty() {
+            let id = if let Ok(mut custom) = self.0.custom_stages.try_lock() {
+                custom[slot] = substage;
+                CUSTOM_STAGE_ID
+            } else {
+                CUSTOM_STAGE_FALLBACK_ID
+            };
             self.0.stage_stack[slot].store(id, Ordering::Release);
         }
         self.0.seq.fetch_add(1, Ordering::Relaxed);
@@ -368,10 +353,23 @@ impl ProbeInner {
             .min(STAGE_STACK_CAP);
         for slot in (0..depth).rev() {
             let id = self.stage_stack[slot].load(Ordering::Acquire);
-            if id != 0
-                && let Some(label) = lookup_stage(id)
-            {
-                return Some(label);
+            if id == 0 {
+                continue;
+            }
+            if let Some(stage) = WatchdogStage::from_id(id) {
+                return Some(stage.as_str());
+            }
+            if id == CUSTOM_STAGE_ID {
+                let label = self
+                    .custom_stages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[slot];
+                if !label.is_empty() {
+                    return Some(label);
+                }
+            }
+            if id == CUSTOM_STAGE_FALLBACK_ID {
+                return Some("custom");
             }
         }
         None
@@ -608,5 +606,32 @@ mod tests {
         assert_eq!(modal_fired[0].substage, Some("preset.dialog"));
         drop(outer);
         assert_eq!(modal.current_substage(), None);
+    }
+
+    #[test]
+    fn static_watchdog_stage_ids_and_custom_stage_fallback() {
+        for &(stage, label) in &WATCHDOG_STAGE_TABLE {
+            assert_eq!(stage.as_str(), label);
+            assert_eq!(WatchdogStage::from_id(stage as u16), Some(stage));
+            assert_eq!(WatchdogStage::from_label(label), Some(stage));
+        }
+        assert_eq!(WatchdogStage::from_id(0), None);
+        assert_eq!(WatchdogStage::from_id(u16::MAX), None);
+        assert_eq!(WatchdogStage::from_label("plugin.custom_stage"), None);
+
+        let probe = HangProbe::new("audio.process", 1_000);
+        assert_eq!(probe.current_substage(), None);
+        let s1 = probe.enter_static_stage(WatchdogStage::AudioDsp);
+        assert_eq!(probe.current_substage(), Some("audio.dsp"));
+        let s2 = probe.enter_stage("plugin.custom_convolver");
+        assert_eq!(probe.current_substage(), Some("plugin.custom_convolver"));
+        let s3 = probe.enter_stage("audio.fft");
+        assert_eq!(probe.current_substage(), Some("audio.fft"));
+        drop(s3);
+        assert_eq!(probe.current_substage(), Some("plugin.custom_convolver"));
+        drop(s2);
+        assert_eq!(probe.current_substage(), Some("audio.dsp"));
+        drop(s1);
+        assert_eq!(probe.current_substage(), None);
     }
 }

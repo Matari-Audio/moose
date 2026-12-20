@@ -11,17 +11,210 @@
 //!   `MOOSE_DIAGNOSTICS_UPLOAD_DISABLE` is truthy.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(not(miri))]
+use std::path::PathBuf;
+use std::sync::Mutex;
+#[cfg(not(miri))]
+use std::time::{Duration, SystemTime};
 
 use super::DiagnosticsReport;
 
 /// Maximum serialized report JSON payload accepted by the server (64 KiB).
 pub(crate) const MAX_REPORT_JSON_BYTES: usize = 64 * 1024;
 
+#[cfg(any(not(miri), test))]
 const CONFIG_FILENAME: &str = "config.json";
-/// `0` = uninitialized (read from disk on first query), `1` = disabled, `2` = enabled.
-static AUTO_UPLOAD_STATE: AtomicU8 = AtomicU8::new(0);
+/// Filesystem timestamps modified within this window are re-read to avoid coarse-mtime
+/// aliasing when another dylib overwrites `config.json` in the same tick.
+#[cfg(not(miri))]
+const COARSE_MTIME_WINDOW: Duration = Duration::from_secs(1);
 
+#[cfg(not(miri))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfigFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+#[cfg(not(miri))]
+impl ConfigFileStamp {
+    fn for_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime_sec: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+
+    fn may_alias_coarse_mtime(&self) -> bool {
+        let Some(modified) = self.modified else {
+            return true;
+        };
+        match SystemTime::now().duration_since(modified) {
+            Ok(age) => age < COARSE_MTIME_WINDOW,
+            // Future mtime (clock skew): re-read rather than trusting stale cache.
+            Err(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AutoUploadCacheEntry {
+    #[cfg(not(miri))]
+    base_dir: PathBuf,
+    #[cfg(not(miri))]
+    stamp: Option<ConfigFileStamp>,
+    enabled: bool,
+    /// `true` when `enabled` came from an in-memory fallback (e.g. `MOOSE_DIAGNOSTICS_DISABLE`
+    /// or a best-effort `set_auto_upload_enabled` whose disk write failed).
+    #[cfg(not(miri))]
+    in_memory_override: bool,
+}
+
+/// Per-dylib cache of the persisted `config.json` auto-upload preference that automatically
+/// invalidates whenever another plugin dylib updates or deletes `config.json`.
+pub(crate) struct AutoUploadPrefCache(Mutex<Option<AutoUploadCacheEntry>>);
+
+impl AutoUploadPrefCache {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn set_memory_only(&self, base_dir: &Path, enabled: bool) {
+        #[cfg(miri)]
+        let _ = base_dir;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AutoUploadCacheEntry {
+            #[cfg(not(miri))]
+            base_dir: base_dir.to_path_buf(),
+            #[cfg(not(miri))]
+            stamp: ConfigFileStamp::for_path(&base_dir.join(CONFIG_FILENAME)),
+            enabled,
+            #[cfg(not(miri))]
+            in_memory_override: true,
+        });
+    }
+
+    pub(crate) fn is_enabled_in(&self, base_dir: &Path) -> bool {
+        #[cfg(miri)]
+        {
+            let _ = base_dir;
+            let guard = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().is_none_or(|entry| entry.enabled)
+        }
+        #[cfg(not(miri))]
+        {
+            let config_path = base_dir.join(CONFIG_FILENAME);
+            let current_stamp = ConfigFileStamp::for_path(&config_path);
+            {
+                let guard = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = guard.as_ref()
+                    && entry.base_dir == base_dir
+                    && entry.stamp == current_stamp
+                {
+                    // If the file hasn't changed on disk:
+                    // - In-memory overrides stay active until disk changes.
+                    // - Absent file (`None`) stays cached as default ON.
+                    // - Stable older file (`!may_alias_coarse_mtime`) is a pure `stat` hit.
+                    if entry.in_memory_override
+                        || current_stamp
+                            .as_ref()
+                            .is_none_or(|s| !s.may_alias_coarse_mtime())
+                    {
+                        return entry.enabled;
+                    }
+                }
+            }
+
+            let loaded = load_auto_upload_enabled_in(base_dir);
+            let fresh_stamp = ConfigFileStamp::for_path(&config_path);
+            self.store_loaded_if_unmodified(base_dir, current_stamp.as_ref(), fresh_stamp, loaded);
+            loaded
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn store_loaded_if_unmodified(
+        &self,
+        base_dir: &Path,
+        before_stamp: Option<&ConfigFileStamp>,
+        after_stamp: Option<ConfigFileStamp>,
+        loaded: bool,
+    ) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if before_stamp == after_stamp.as_ref() {
+            *guard = Some(AutoUploadCacheEntry {
+                base_dir: base_dir.to_path_buf(),
+                stamp: after_stamp,
+                enabled: loaded,
+                in_memory_override: false,
+            });
+        } else {
+            // `config.json` changed mid-read (TOCTOU): invalidate rather than
+            // pairing a potentially stale read with a newer metadata stamp.
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn try_set_enabled_in(&self, base_dir: &Path, enabled: bool) -> std::io::Result<()> {
+        #[cfg(miri)]
+        {
+            self.set_memory_only(base_dir, enabled);
+            Ok(())
+        }
+        #[cfg(not(miri))]
+        {
+            write_auto_upload_config_in(base_dir, enabled)?;
+            // Invalidate rather than stamping `enabled` with a post-write `stat`,
+            // so a racing peer dylib's update can never be poisoned with our value.
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            Ok(())
+        }
+    }
+
+    pub(crate) fn set_enabled_in_best_effort(&self, base_dir: &Path, enabled: bool) {
+        if self.try_set_enabled_in(base_dir, enabled).is_err() {
+            self.set_memory_only(base_dir, enabled);
+        }
+    }
+}
+
+static AUTO_UPLOAD_CACHE: AutoUploadPrefCache = AutoUploadPrefCache::new();
+
+#[cfg(any(not(miri), test))]
 fn parse_auto_upload_flag(bytes: &[u8]) -> Option<bool> {
     let text = std::str::from_utf8(bytes).ok()?;
     let (_, rest) = text.split_once("\"auto_upload_enabled\"")?;
@@ -35,6 +228,17 @@ fn parse_auto_upload_flag(bytes: &[u8]) -> Option<bool> {
     }
 }
 
+#[cfg(not(miri))]
+fn write_auto_upload_config_in(base_dir: &Path, enabled: bool) -> std::io::Result<()> {
+    let payload = if enabled {
+        b"{\"auto_upload_enabled\":true}\n".as_slice()
+    } else {
+        b"{\"auto_upload_enabled\":false}\n".as_slice()
+    };
+    super::write_atomic(base_dir, &base_dir.join(CONFIG_FILENAME), payload)
+}
+
+#[cfg(any(not(miri), test))]
 pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
     let Ok(bytes) = std::fs::read(base_dir.join(CONFIG_FILENAME)) else {
         // Opt-out: enabled by default until the user explicitly turns it off.
@@ -43,49 +247,62 @@ pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
     parse_auto_upload_flag(&bytes).unwrap_or(true)
 }
 
+#[cfg(test)]
+pub(crate) fn is_auto_upload_enabled_in(base_dir: &Path) -> bool {
+    AUTO_UPLOAD_CACHE.is_enabled_in(base_dir)
+}
+
+#[cfg(test)]
+pub(crate) fn try_set_auto_upload_enabled_in(
+    base_dir: &Path,
+    enabled: bool,
+) -> std::io::Result<()> {
+    AUTO_UPLOAD_CACHE.try_set_enabled_in(base_dir, enabled)
+}
+
+#[cfg(test)]
 pub(crate) fn set_auto_upload_enabled_in(base_dir: &Path, enabled: bool) {
-    let payload = if enabled {
-        b"{\"auto_upload_enabled\":true}\n".as_slice()
-    } else {
-        b"{\"auto_upload_enabled\":false}\n".as_slice()
-    };
-    let _ = super::write_atomic(base_dir, &base_dir.join(CONFIG_FILENAME), payload);
+    let _ = try_set_auto_upload_enabled_in(base_dir, enabled);
+}
+
+/// Enables or disables automatic diagnostics reporting/upload and atomically persists
+/// the choice under [`super::default_diagnostics_root`], returning any filesystem error.
+///
+/// Defaults to `true` (opt-out) when `config.json` is absent.
+///
+/// # Errors
+/// Returns an [`std::io::Error`] if creating the diagnostics directory or atomically
+/// writing `config.json` fails.
+pub fn try_set_auto_upload_enabled(enabled: bool) -> std::io::Result<()> {
+    let root = super::default_diagnostics_root();
+    if cfg!(miri) || super::diagnostics_disabled() {
+        AUTO_UPLOAD_CACHE.set_memory_only(&root, enabled);
+        return Ok(());
+    }
+    AUTO_UPLOAD_CACHE.try_set_enabled_in(&root, enabled)
 }
 
 /// Enables or disables automatic diagnostics reporting/upload and persists the choice
 /// under [`super::default_diagnostics_root`]. Defaults to `true` (opt-out).
+///
+/// Unlike [`try_set_auto_upload_enabled`], disk write errors fall back to an in-process
+/// override rather than returning `Err`.
 pub fn set_auto_upload_enabled(enabled: bool) {
-    let encoded = if enabled { 2 } else { 1 };
-    AUTO_UPLOAD_STATE.store(encoded, Ordering::Release);
-    if !cfg!(miri) && !super::diagnostics_disabled() {
-        set_auto_upload_enabled_in(&super::default_diagnostics_root(), enabled);
+    let root = super::default_diagnostics_root();
+    if cfg!(miri) || super::diagnostics_disabled() {
+        AUTO_UPLOAD_CACHE.set_memory_only(&root, enabled);
+        return;
     }
+    AUTO_UPLOAD_CACHE.set_enabled_in_best_effort(&root, enabled);
 }
 
 /// Returns whether automatic diagnostics reporting/upload is enabled (defaults to `true`).
+///
+/// Revalidates `config.json` metadata so changes persisted by another plugin dylib in the
+/// same host process take effect immediately without restarting the DAW.
 #[must_use]
 pub fn is_auto_upload_enabled() -> bool {
-    match AUTO_UPLOAD_STATE.load(Ordering::Acquire) {
-        1 => false,
-        2 => true,
-        _ => {
-            let loaded = if cfg!(miri) {
-                true
-            } else {
-                load_auto_upload_enabled_in(&super::default_diagnostics_root())
-            };
-            let encoded = if loaded { 2 } else { 1 };
-            match AUTO_UPLOAD_STATE.compare_exchange(
-                0,
-                encoded,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => loaded,
-                Err(existing) => existing != 1,
-            }
-        }
-    }
+    AUTO_UPLOAD_CACHE.is_enabled_in(&super::default_diagnostics_root())
 }
 
 /// Backwards-compatible alias for [`is_auto_upload_enabled`].
@@ -713,6 +930,79 @@ mod dev_tool_tests {
         ] {
             assert!(!super::is_dev_tool_host(host), "{host}");
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod pref_cache_tests {
+    use super::{AutoUploadPrefCache, CONFIG_FILENAME, ConfigFileStamp};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let dir = std::env::temp_dir().join(format!(
+                "moose-pref-cache-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn toctou_mismatched_stamp_invalidates_instead_of_poisoning_cache() {
+        let tmp = TempDir::new("toctou");
+        let cfg_path = tmp.0.join(CONFIG_FILENAME);
+        let cache = AutoUploadPrefCache::new();
+
+        // Prime cache with `true` from disk (`len = 29`).
+        cache
+            .try_set_enabled_in(&tmp.0, true)
+            .expect("write initial true");
+        assert!(
+            cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "try_set_enabled_in must invalidate cache to avoid stamping a racing peer write"
+        );
+        assert!(cache.is_enabled_in(&tmp.0));
+        let before_stamp = ConfigFileStamp::for_path(&cfg_path);
+        assert!(before_stamp.is_some());
+
+        // Simulate a peer dylib atomically rewriting `config.json` to `false` (`len = 30`)
+        // in between our `stat` (`before_stamp`) and post-read `stat` (`after_stamp`).
+        super::write_auto_upload_config_in(&tmp.0, false).expect("peer write false");
+        let after_stamp = ConfigFileStamp::for_path(&cfg_path);
+        assert_ne!(before_stamp, after_stamp);
+
+        // Stale read `true` observed `before_stamp != after_stamp`: must invalidate (`None`),
+        // NOT pair `true` with `after_stamp`.
+        cache.store_loaded_if_unmodified(&tmp.0, before_stamp.as_ref(), after_stamp, true);
+        assert!(
+            cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "mismatched pre/post stamp must invalidate cache rather than poisoning it"
+        );
+
+        // The next query re-reads cleanly and observes the peer's `false`.
+        assert!(!cache.is_enabled_in(&tmp.0));
     }
 }
 

@@ -739,6 +739,27 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
             let mut gui = inst.gui.enter();
             // Stop any prior timer before re-opening so a failed re-open leaves no stale pump.
             gui.editor_timer = None;
+            if gui.editor.is_none() {
+                return 0;
+            }
+            let diag = inst.diagnostics.handle();
+            // If an editor is already open on a different host container view,
+            // explicitly close it before opening on the new container so
+            // third-party `Editor` impls that do not self-close inside `open()`
+            // tear down cleanly.
+            let replacing_view = gui
+                .view
+                .as_ref()
+                .is_some_and(|v| v.open && v.addr() != parent as usize);
+            if replacing_view {
+                gui.set_view_open(false);
+                if let Some(editor) = gui.editor.as_mut() {
+                    moose_core::diagnostics::with_active_session(&diag, || {
+                        editor.close();
+                    });
+                    inst.diagnostics.record_editor_close_ok();
+                }
+            }
             let Some(editor) = gui.editor.as_mut() else {
                 return 0;
             };
@@ -749,7 +770,6 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
             // No AU host exists elsewhere; unit tests drive this lifecycle with an opaque handle.
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let handle = RawWindowHandle::X11(parent as u64);
-            let diag = inst.diagnostics.handle();
             inst.diagnostics
                 .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "au");
             moose_core::diagnostics::with_active_session(&diag, || {
@@ -777,9 +797,49 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
     }
 }
 
-/// The host closed or hid the editor. The container view stays retained:
-/// a host may re-show it (Logic caches plugin views), and only
-/// `finalize_destroy` may detach and release it.
+/// Hide (`visible == 0`) or restore (`visible != 0`) the editor without
+/// destroying editor state.
+///
+/// Called by the `AUv2` view container when removed from / reattached to a
+/// window (`viewWillMoveToWindow:nil` -> `viewDidMoveToWindow`) or hidden via
+/// `setHidden:`, so transient host window/tab switches pause the frame timer
+/// and preserve editor state rather than closing the editor.
+pub(crate) unsafe extern "C" fn cb_gui_set_visible<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+    visible: i32,
+) -> i32 {
+    // SAFETY: `latched` null-checks `ctx`; the view container calls this on
+    // the main thread with its live instance.
+    unsafe {
+        latched::<P, i32>(ctx, "AU gui_set_visible", 0, |inst| {
+            let mut gui = inst.gui.enter();
+            let show = visible != 0;
+            if !show {
+                gui.editor_timer = None;
+            }
+            let handled = gui
+                .editor
+                .as_mut()
+                .is_some_and(|editor| editor.set_visible(show));
+            if show
+                && gui.editor_timer.is_none()
+                && gui.editor.as_ref().is_some_and(|e| e.is_open())
+                && let Some(view) = gui.view.as_ref().filter(|v| v.open)
+            {
+                let view_ptr = view.addr() as *mut c_void;
+                // SAFETY: `ctx` is live and gated by `inst.host_queue`; `view_ptr`
+                // is retained by `gui.view` on the main thread.
+                gui.editor_timer =
+                    EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, view_ptr);
+            }
+            i32::from(handled)
+        })
+    }
+}
+
+/// The host closed the editor (dealloc / explicit close). Double-close is
+/// idempotent. The container view stays retained until `finalize_destroy` so a
+/// host that cached the view (Logic) cannot call back into a freed instance.
 pub(crate) unsafe extern "C" fn cb_gui_close<P: PluginExport>(ctx: *mut std::ffi::c_void) {
     // SAFETY: `latched` null-checks `ctx`; the view container calls `gui_close` with its live
     // instance. The `gui` guard is the only access to the editor.
@@ -787,8 +847,9 @@ pub(crate) unsafe extern "C" fn cb_gui_close<P: PluginExport>(ctx: *mut std::ffi
         latched::<P, ()>(ctx, "AU gui_close", (), |inst| {
             let mut gui = inst.gui.enter();
             gui.editor_timer = None;
+            let was_open = gui.view.as_ref().is_some_and(|v| v.open);
             gui.set_view_open(false);
-            if let Some(editor) = gui.editor.as_mut() {
+            if was_open && let Some(editor) = gui.editor.as_mut() {
                 let diag = inst.diagnostics.handle();
                 moose_core::diagnostics::with_active_session(&diag, || {
                     editor.close();
@@ -1520,5 +1581,231 @@ mod tests {
             cb_destroy::<TestPlugin>(ctx);
             assert_eq!(take_view_log(), [Detach(VIEW), DetachRelease(VIEW)]);
         }
+    }
+
+    #[test]
+    fn au_v2_hide_preserves_state_allows_resize_and_destroys_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+        use view_ops::Op::{Detach, DetachRelease, Retain};
+
+        struct StatefulAuEditor {
+            open: bool,
+            size: (u32, u32),
+            vis_log: Arc<std::sync::Mutex<Vec<bool>>>,
+            close_count: Arc<AtomicUsize>,
+        }
+
+        impl Editor for StatefulAuEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+
+            fn open(&mut self, _: RawWindowHandle, _: PluginContext) {
+                self.open = true;
+            }
+
+            fn is_open(&self) -> bool {
+                self.open
+            }
+
+            fn can_resize(&self) -> bool {
+                true
+            }
+
+            fn set_size(&mut self, w: u32, h: u32) -> bool {
+                self.size = (w, h);
+                true
+            }
+
+            fn set_visible(&mut self, visible: bool) -> bool {
+                self.vis_log.lock().unwrap().push(visible);
+                true
+            }
+
+            fn close(&mut self) {
+                self.open = false;
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const VIEW: usize = 0xDEAD_BEEF;
+        let _ = take_view_log();
+
+        let vis_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let close_count = Arc::new(AtomicUsize::new(0));
+
+        // SAFETY: `ctx` is owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(StatefulAuEditor {
+                open: false,
+                size: (640, 480),
+                vis_log: Arc::clone(&vis_log),
+                close_count: Arc::clone(&close_count),
+            }));
+
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, VIEW as *mut _), 1);
+            assert_eq!(take_view_log(), [Retain(VIEW)]);
+
+            // Hide via `gui_set_visible(0)` -> preserves editor state, no `close()`.
+            assert_eq!(cb_gui_set_visible::<TestPlugin>(ctx, 0), 1);
+            assert_eq!(*vis_log.lock().unwrap(), vec![false]);
+            assert_eq!(close_count.load(Ordering::SeqCst), 0);
+
+            // Resize while hidden updates size cleanly.
+            cb_gui_set_size::<TestPlugin>(ctx, 1024, 768);
+            let (mut w, mut h) = (0u32, 0u32);
+            cb_gui_get_size::<TestPlugin>(ctx, &raw mut w, &raw mut h);
+            assert_eq!((w, h), (1024, 768));
+
+            // Reattach / show via `gui_set_visible(1)` restores visibility without re-open.
+            assert_eq!(cb_gui_set_visible::<TestPlugin>(ctx, 1), 1);
+            assert_eq!(*vis_log.lock().unwrap(), vec![false, true]);
+            assert_eq!(close_count.load(Ordering::SeqCst), 0);
+
+            // Hide again, then destroy instance directly: `finalize_destroy` closes once.
+            assert_eq!(cb_gui_set_visible::<TestPlugin>(ctx, 0), 1);
+            assert_eq!(close_count.load(Ordering::SeqCst), 0);
+            cb_destroy::<TestPlugin>(ctx);
+            assert_eq!(close_count.load(Ordering::SeqCst), 1);
+            assert_eq!(take_view_log(), [Detach(VIEW), DetachRelease(VIEW)]);
+        }
+    }
+
+    #[test]
+    fn au_v2_objc_class_names_are_version_and_hash_suffixed_and_shim_pins_dylib() {
+        let (f1, c1) = crate::objc_names::objc_class_names("com.acme.foo-bar", "7.1.0", b"v1");
+        let (f2, c2) = crate::objc_names::objc_class_names("com.acme.foo_bar", "7.1.0", b"v1");
+        let (f3, c3) = crate::objc_names::objc_class_names("com.acme.foo-bar", "7.2.0", b"v1");
+        let (f4, c4) = crate::objc_names::objc_class_names("com.acme.foo-bar", "7.1.0", b"v2");
+        let (fd, cd) = crate::objc_names::objc_class_names("", "7.1.0", b"v1");
+
+        // All distinct despite identical sanitized prefix (`com_acme_foo_bar`).
+        assert_ne!(f1, f2);
+        assert_ne!(c1, c2);
+        assert_ne!(f1, f3);
+        assert_ne!(c1, c3);
+        assert_ne!(f1, f4);
+        assert_ne!(c1, c4);
+        assert!(f1.contains("_v7_1_0_"));
+        assert!(f3.contains("_v7_2_0_"));
+        assert!(fd.starts_with("MooseAUCocoaViewProxy_default_v7_1_0_"));
+        assert!(cd.starts_with("MooseAuFixedContainer_default_v7_1_0_"));
+
+        for name in [&f1, &c1, &f2, &c2, &f3, &c3, &f4, &c4, &fd, &cd] {
+            assert!(
+                name.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+                "invalid ObjC identifier: {name}"
+            );
+        }
+
+        // Verify `au_v2_view.m` enforces dylib self-pin and hide-vs-close separation.
+        let view_m = include_str!("../shim/au_v2_view.m");
+        assert!(view_m.contains("RTLD_NOLOAD | RTLD_NODELETE"));
+        assert!(view_m.contains("viewWillMoveToWindow:"));
+        assert!(view_m.contains("gui_set_visible"));
+        assert!(view_m.contains("![self isHidden]"));
+    }
+
+    #[test]
+    fn default_is_open_editor_never_closes_without_open_and_closes_once_across_double_close_and_destroy()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        /// Editor relying on the default `Editor::is_open() -> true`.
+        struct DefaultIsOpenEditor {
+            open_count: Arc<AtomicUsize>,
+            close_count: Arc<AtomicUsize>,
+        }
+
+        impl Editor for DefaultIsOpenEditor {
+            fn size(&self) -> (u32, u32) {
+                (400, 300)
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open_count.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn close(&mut self) {
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const VIEW_A: usize = 0xAA01;
+        const VIEW_B: usize = 0xAA02;
+
+        // 1. Editor created (e.g. `gui_has_editor`) but never opened -> `cb_destroy` calls `close()` 0 times.
+        let _ = take_view_log();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        // SAFETY: `ctx` is owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(DefaultIsOpenEditor {
+                open_count: Arc::clone(&opens),
+                close_count: Arc::clone(&closes),
+            }));
+            assert_eq!(cb_gui_has_editor::<TestPlugin>(ctx), 1);
+            cb_gui_close::<TestPlugin>(ctx);
+            assert_eq!(closes.load(Ordering::SeqCst), 0);
+            cb_destroy::<TestPlugin>(ctx);
+            assert_eq!(closes.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. `open -> close -> close -> destroy` calls `close()` exactly once.
+        let _ = take_view_log();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        // SAFETY: `ctx` is owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(DefaultIsOpenEditor {
+                open_count: Arc::clone(&opens),
+                close_count: Arc::clone(&closes),
+            }));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, VIEW_A as *mut _), 1);
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+            cb_gui_close::<TestPlugin>(ctx);
+            cb_gui_close::<TestPlugin>(ctx);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+            cb_destroy::<TestPlugin>(ctx);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. `open(VIEW_A) -> open(VIEW_B) -> destroy` closes `VIEW_A` before opening `VIEW_B`,
+        //    then closes `VIEW_B` once on `destroy`.
+        let _ = take_view_log();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        // SAFETY: `ctx` is owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+            inst.gui.enter().editor = Some(Box::new(DefaultIsOpenEditor {
+                open_count: Arc::clone(&opens),
+                close_count: Arc::clone(&closes),
+            }));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, VIEW_A as *mut _), 1);
+            assert_eq!(closes.load(Ordering::SeqCst), 0);
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, VIEW_B as *mut _), 1);
+            assert_eq!(opens.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                closes.load(Ordering::SeqCst),
+                1,
+                "re-opening on a different container must close the prior editor first"
+            );
+            cb_destroy::<TestPlugin>(ctx);
+            assert_eq!(closes.load(Ordering::SeqCst), 2);
+        }
+        let _ = take_view_log();
     }
 }

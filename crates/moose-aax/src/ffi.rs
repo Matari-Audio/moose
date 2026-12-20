@@ -12,7 +12,31 @@ use std::os::raw::c_char;
 pub const MOOSE_AAX_ABI_MAGIC: u32 = 0x4D41_7800;
 
 /// Current modernized single-vtable AAX C ABI revision.
-pub const MOOSE_AAX_ABI_VERSION: u32 = MOOSE_AAX_ABI_MAGIC | 1;
+///
+/// v2 (`0x4D41_7802`): aligns Rust and C/C++ `MooseAaxCallbacks` at 264 bytes
+/// on 64-bit, adding `editor_can_resize`, `editor_set_size`, and
+/// `editor_set_scale`.
+pub const MOOSE_AAX_ABI_VERSION: u32 = MOOSE_AAX_ABI_MAGIC | 2;
+
+/// Validate that a reported ABI handshake word matches the current v2 bridge.
+#[must_use]
+pub const fn validate_abi_version(version: u32) -> bool {
+    version == MOOSE_AAX_ABI_VERSION
+}
+
+/// Validate both the reported ABI version and the descriptor's embedded
+/// `abi_version` field, mirroring `MooseAax_Descriptor()` in `MooseAAX_Bridge.h`.
+#[must_use]
+pub const fn validate_bridge_descriptor(reported_version: u32, desc: &MooseAaxDescriptor) -> bool {
+    validate_abi_version(reported_version) && desc.abi_version == MOOSE_AAX_ABI_VERSION
+}
+
+/// Validate both the reported ABI version and the callback table's embedded
+/// `abi_version` field, mirroring `MooseAax_Callbacks()` in `MooseAAX_Bridge.h`.
+#[must_use]
+pub const fn validate_bridge_callbacks(reported_version: u32, cbs: &MooseAaxCallbacks) -> bool {
+    validate_abi_version(reported_version) && cbs.abi_version == MOOSE_AAX_ABI_VERSION
+}
 
 // Parameter taper hints.
 pub const MOOSE_AAX_RANGE_LINEAR: u8 = 0;
@@ -57,6 +81,7 @@ pub struct MooseAaxBusLayout {
 
 /// Immutable plugin descriptor returned by `moose_aax_descriptor()`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MooseAaxDescriptor {
     pub abi_version: u32,
     pub _reserved: u32,
@@ -201,6 +226,7 @@ impl Default for MooseAaxHostSink {
 
 /// Single C callback vtable returned by `moose_aax_callbacks()`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MooseAaxCallbacks {
     pub abi_version: u32,
     pub _reserved: u32,
@@ -256,6 +282,20 @@ pub struct MooseAaxCallbacks {
     pub editor_set_size: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
     pub editor_set_scale: unsafe extern "C" fn(*mut c_void, f64) -> i32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<MooseAaxCallbacks>() == 264);
+    assert!(std::mem::align_of::<MooseAaxCallbacks>() == 8);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_has) == 200);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_get_size) == 208);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_open) == 216);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_close) == 224);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_idle) == 232);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_can_resize) == 240);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_set_size) == 248);
+    assert!(std::mem::offset_of!(MooseAaxCallbacks, editor_set_scale) == 256);
+};
 
 // SAFETY: Function pointers and integer fields only; immutable static vtable.
 unsafe impl Send for MooseAaxCallbacks {}

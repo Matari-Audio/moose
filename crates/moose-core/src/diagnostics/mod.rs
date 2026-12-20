@@ -50,11 +50,15 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::info::{HostFormat, HostIdentity, PluginInfo};
 
 pub use platform::default_diagnostics_root;
-pub use transport::{auto_upload_enabled, is_auto_upload_enabled, set_auto_upload_enabled};
+pub use ring::{AudioPerfSummary, AudioPerfTracker, DspPerfSnapshot, block_budget_us};
+pub use transport::{
+    auto_upload_enabled, is_auto_upload_enabled, set_auto_upload_enabled,
+    try_set_auto_upload_enabled,
+};
 pub(crate) use watchdog::enter_host_callback_probe;
 pub use watchdog::{
     AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, StageScope, SuspendScope,
-    UI_HANG_MS,
+    UI_HANG_MS, WatchdogStage,
 };
 
 /// Schema version of serialized [`DiagnosticsReport`] documents.
@@ -314,6 +318,7 @@ pub struct DiagnosticsReport {
     pub breadcrumbs: Vec<Breadcrumb>,
     pub panic: Option<PanicDetail>,
     pub native_crash: Option<NativeCrashDetail>,
+    pub audio_perf: Option<AudioPerfSummary>,
 }
 
 /// Alias for [`DiagnosticsReport`] for callers using bundle terminology.
@@ -488,6 +493,7 @@ struct SessionInner {
     enabled: bool,
     last_idle_visit_ms: AtomicU64,
     host_callback_probe: OnceLock<HangProbe>,
+    audio_perf: Mutex<Option<Arc<AudioPerfTracker>>>,
     state: Mutex<SessionState>,
 }
 
@@ -605,6 +611,28 @@ impl SessionHandle {
         })
     }
 
+    /// Attaches an instance's wait-free [`AudioPerfTracker`] to this session so diagnostic
+    /// snapshots and reports include callback deadline overruns and host xruns. Cold path only.
+    pub fn attach_audio_perf(&self, tracker: Arc<AudioPerfTracker>) {
+        *self
+            .0
+            .audio_perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tracker);
+    }
+
+    /// Captures a point-in-time [`DspPerfSnapshot`] from the attached [`AudioPerfTracker`],
+    /// if one has been bound to this session.
+    #[must_use]
+    pub fn dsp_perf_snapshot(&self) -> Option<DspPerfSnapshot> {
+        self.0
+            .audio_perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|t| t.snapshot())
+    }
+
     /// Returns a snapshot of the session's current [`DiagnosticsReport`] state.
     #[must_use]
     pub fn snapshot(&self) -> DiagnosticsReport {
@@ -613,6 +641,14 @@ impl SessionHandle {
 }
 
 impl SessionInner {
+    fn current_audio_perf_summary(&self) -> Option<AudioPerfSummary> {
+        self.audio_perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|t| t.summary())
+    }
+
     fn capture_allowed(&self) -> bool {
         self.enabled && report_allowed_for_host(&self.host_process, self.allow_test_harness)
     }
@@ -845,6 +881,7 @@ impl SessionInner {
             .name()
             .unwrap_or("unnamed")
             .to_owned();
+        let audio_perf = self.current_audio_perf_summary();
         let report = {
             let mut st = self
                 .state
@@ -857,6 +894,7 @@ impl SessionInner {
             r.detected_at_ms = now_ms;
             r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
             r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            r.audio_perf = audio_perf;
             r.panic = Some(PanicDetail {
                 action: truncate_str(action, 128),
                 thread: truncate_str(&thread_name, 128),
@@ -996,6 +1034,7 @@ impl SessionInner {
         let label = format!("{}:{stage_clean}", kind.as_str());
         let now_ms = platform::now_unix_ms();
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let audio_perf = self.current_audio_perf_summary();
         let report = {
             let mut st = self
                 .state
@@ -1027,6 +1066,7 @@ impl SessionInner {
             r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
             r.last_milestone = label;
             r.last_milestone_at_ms = now_ms;
+            r.audio_perf = audio_perf;
             r
         };
         let dst = self.dir.join(format!("{}.json", report.report_id));
@@ -1066,11 +1106,13 @@ impl SessionInner {
     }
 
     fn snapshot(&self) -> DiagnosticsReport {
+        let audio_perf = self.current_audio_perf_summary();
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::refresh_git_sha_if_default(&mut st.report);
+        st.report.audio_perf = audio_perf;
         st.report.clone()
     }
 
@@ -1217,6 +1259,7 @@ impl SessionGuard {
             breadcrumbs: vec![initial_crumb],
             panic: None,
             native_crash: None,
+            audio_perf: None,
         };
 
         // Do NOT arm or write the freeze sentinel on bare `plugin_create`: DAW scanners
@@ -1231,6 +1274,7 @@ impl SessionGuard {
             enabled,
             last_idle_visit_ms: AtomicU64::new(0),
             host_callback_probe: OnceLock::new(),
+            audio_perf: Mutex::new(None),
             state: Mutex::new(SessionState {
                 report: report.clone(),
                 breadcrumbs,

@@ -378,14 +378,28 @@ pub(crate) unsafe fn finalize_destroy<P: PluginExport>(raw: *mut AuInstance<P>) 
     // reach.
     unsafe {
         // Detach first so a host-cached container can never call back into
-        // this instance; drop our retain only after the editor (whose view
-        // lives inside the container) is gone.
-        let view = (*raw).gui.enter().take_view();
+        // this instance; close any editor that was hidden rather than closed,
+        // and drop our retain only after the editor (whose view lives inside
+        // the container) is gone.
+        let (view, editor) = {
+            let mut gui = (*raw).gui.enter();
+            let view = gui.take_view();
+            let editor = gui.editor.take();
+            (view, editor)
+        };
+        let was_open = view.as_ref().is_some_and(|v| v.open);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if was_open && let Some(mut editor) = editor {
+                let diag = (*raw).diagnostics.handle();
+                moose_core::diagnostics::with_active_session(&diag, || {
+                    editor.close();
+                });
+                (*raw).diagnostics.record_editor_close_ok();
+            }
             (*raw).host_queue.close();
-            // Dropping `AuInstance` tears down dispatch sources, editor,
-            // plugin, and finally `host_sink` (invoking `release_user_data`
-            // last, after every in-flight `with_open` has returned).
+            // Dropping `AuInstance` tears down dispatch sources, plugin, and
+            // finally `host_sink` (invoking `release_user_data` last, after
+            // every in-flight `with_open` has returned).
             drop(Box::from_raw(raw));
         }));
         // Detached above; drop the retain only now that the editor is gone.
@@ -1604,6 +1618,7 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
         // can be borrowed simultaneously - the guard's `Deref` can't
         // split-borrow.
         let scr = &mut *audio;
+        let _block_timing = latch.begin_audio_block_timing(num_frames, scr.sample_rate);
         if inst.render_catalog.install(&mut scr.catalog) {
             inst.render_signals.mark();
         }

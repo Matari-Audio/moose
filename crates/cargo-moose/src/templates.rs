@@ -35,6 +35,87 @@ pub mod aax {
             assert!(PARAMETERS_CPP.contains("drain_host_queue"));
             assert!(PARAMETERS_CPP.contains("CompareActiveChunk"));
             assert!(SHIM_TYPES_H.contains("MooseAaxCallbacks"));
+            assert!(GUI_CPP.contains("kMooseAaxViewScalingUpdated"));
+            assert!(GUI_CPP.contains("editor_set_scale"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn aax_bridge_cpp_rejects_v1_and_accepts_v2() {
+            use std::process::Command;
+
+            if Command::new("c++").arg("--version").output().is_err() {
+                return;
+            }
+            let dir = std::env::temp_dir()
+                .join(format!("moose-aax-bridge-abi-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            std::fs::write(dir.join("aax_shim_types.h"), SHIM_TYPES_H).expect("write header");
+            std::fs::write(dir.join("MooseAAX_Bridge.h"), BRIDGE_H).expect("write bridge");
+
+            let driver = r#"
+#include "MooseAAX_Bridge.h"
+#include <cstdlib>
+
+static uint32_t g_abi = MOOSE_AAX_ABI_VERSION;
+static MooseAaxDescriptor g_desc = {};
+static MooseAaxCallbacks g_cbs = {};
+
+extern "C" uint32_t moose_aax_abi_version(void) { return g_abi; }
+extern "C" const MooseAaxDescriptor* moose_aax_descriptor(void) { return &g_desc; }
+extern "C" const MooseAaxCallbacks* moose_aax_callbacks(void) { return &g_cbs; }
+
+int main() {
+    g_desc.abi_version = MOOSE_AAX_ABI_VERSION;
+    g_cbs.abi_version = MOOSE_AAX_ABI_VERSION;
+
+    // 1. Matching v2 accepted.
+    g_abi = 0x4D417802u;
+    if (MooseAax_Descriptor() == nullptr) return 1;
+    if (MooseAax_Callbacks() == nullptr) return 2;
+
+    // 2. Mixed v1 handshake rejected by v2 bridge.
+    g_abi = 0x4D417801u;
+    if (MooseAax_Descriptor() != nullptr) return 3;
+    if (MooseAax_Callbacks() != nullptr) return 4;
+
+    // 3. Matching v2 handshake with stale v1 struct abi_version rejected.
+    g_abi = 0x4D417802u;
+    g_desc.abi_version = 0x4D417801u;
+    g_cbs.abi_version = 0x4D417801u;
+    if (MooseAax_Descriptor() != nullptr) return 5;
+    if (MooseAax_Callbacks() != nullptr) return 6;
+
+    return 0;
+}
+"#;
+            let src = dir.join("bridge_test.cpp");
+            let bin = dir.join("bridge_test");
+            std::fs::write(&src, driver).expect("write driver");
+
+            let compile = Command::new("c++")
+                .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I"])
+                .arg(&dir)
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .expect("run c++");
+            assert!(
+                compile.status.success(),
+                "c++ compile failed:\n{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+
+            let run = Command::new(&bin).output().expect("run bridge_test");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                run.status.success(),
+                "bridge_test failed with code {:?}:\n{}",
+                run.status.code(),
+                String::from_utf8_lossy(&run.stderr)
+            );
         }
     }
 }

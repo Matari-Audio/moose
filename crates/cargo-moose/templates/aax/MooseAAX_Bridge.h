@@ -6,21 +6,30 @@
 #include <optional>
 
 inline const MooseAaxDescriptor* MooseAax_Descriptor() {
-    if (moose_aax_abi_version() != MOOSE_AAX_ABI_VERSION) {
+    const uint32_t abi = moose_aax_abi_version();
+    if (abi != MOOSE_AAX_ABI_VERSION) {
         std::fprintf(stderr,
                      "[moose-aax] ABI version mismatch: rust=0x%08X expected=0x%08X\n",
-                     moose_aax_abi_version(),
+                     abi,
                      MOOSE_AAX_ABI_VERSION);
         return nullptr;
     }
-    return moose_aax_descriptor();
+    const MooseAaxDescriptor* desc = moose_aax_descriptor();
+    if (!desc || desc->abi_version != MOOSE_AAX_ABI_VERSION) {
+        return nullptr;
+    }
+    return desc;
 }
 
 inline const MooseAaxCallbacks* MooseAax_Callbacks() {
     if (moose_aax_abi_version() != MOOSE_AAX_ABI_VERSION) {
         return nullptr;
     }
-    return moose_aax_callbacks();
+    const MooseAaxCallbacks* cbs = moose_aax_callbacks();
+    if (!cbs || cbs->abi_version != MOOSE_AAX_ABI_VERSION) {
+        return nullptr;
+    }
+    return cbs;
 }
 
 // A timer turn retries the latest request until the controller accepts it.

@@ -366,6 +366,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
         // output events, build scratch) can be borrowed simultaneously -
         // the guard's `Deref` can't split-borrow.
         let scr = &mut *audio;
+        let _block_timing = latch.begin_audio_block_timing(num_frames, scr.sample_rate);
 
         // Convert CLAP input events to our EventList - sort by
         // sample offset so the plugin sees them in time order.

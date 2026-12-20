@@ -83,7 +83,8 @@ pub struct AuPluginDescriptor {
 /// `g_param_descriptors`/`g_num_params`/`AuParamDescriptor`), removed
 /// legacy `create()`, and `begin_output_events_v14` (param feedback
 /// availability comes solely from `MooseAuHostSink::set_param`).
-pub const MOOSE_AU_ABI_VERSION: u32 = 0x4D41_750E;
+/// v15: appended `gui_set_visible` for `AUv2` hide-vs-close lifecycle parity.
+pub const MOOSE_AU_ABI_VERSION: u32 = 0x4D41_750F;
 
 /// Callbacks from the `ObjC` shim into Rust.
 #[repr(C)]
@@ -385,6 +386,10 @@ pub struct AuCallbacks {
         param_overflow: u32,
         transport: *const AuTransportSnapshot,
     ) -> u32,
+    /// v15: hide (`visible == 0`) or show (`visible != 0`) the editor without
+    /// destroying editor state. Returns `1` if the editor natively handled the
+    /// visibility transition, `0` otherwise.
+    pub gui_set_visible: unsafe extern "C" fn(ctx: *mut c_void, visible: i32) -> i32,
 }
 
 /// A MIDI event passed across the Rust ↔ `ObjC` boundary in both

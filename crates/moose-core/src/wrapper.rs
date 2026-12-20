@@ -737,6 +737,33 @@ pub struct PanicLatch {
     location: std::sync::Mutex<String>,
     /// Watchdog probe covering each audio block (`diagnostics` `hang` report on a stall).
     hang: crate::diagnostics::HangProbe,
+    /// Wait-free atomic audio callback duration and deadline-overrun tracker.
+    audio_perf: std::sync::Arc<crate::diagnostics::AudioPerfTracker>,
+}
+
+/// RAII timing guard returned by [`PanicLatch::begin_audio_block_timing`].
+///
+/// Measures the enclosed audio block and records elapsed duration against the block
+/// deadline budget (`frames / sample_rate`) using strictly wait-free atomics (zero
+/// allocations, zero locks).
+#[must_use = "audio block duration is measured until this guard is dropped"]
+pub struct AudioBlockTimingGuard<'a> {
+    tracker: &'a crate::diagnostics::AudioPerfTracker,
+    #[cfg(not(miri))]
+    start: std::time::Instant,
+    frames: usize,
+    sample_rate: f64,
+}
+
+impl Drop for AudioBlockTimingGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(not(miri))]
+        self.tracker
+            .record_block_duration(self.start.elapsed(), self.frames, self.sample_rate);
+        #[cfg(miri)]
+        let _ = (self.tracker, self.frames, self.sample_rate);
+    }
 }
 
 impl Default for PanicLatch {
@@ -757,13 +784,59 @@ impl PanicLatch {
                 "audio.process",
                 crate::diagnostics::AUDIO_HANG_MS,
             ),
+            audio_perf: std::sync::Arc::new(crate::diagnostics::AudioPerfTracker::new()),
         }
     }
 
-    /// Binds this latch's audio hang probe to its owning plugin diagnostics session.
-    /// Cold path only.
+    /// Binds this latch's audio hang probe and deadline-overrun tracker to its owning
+    /// plugin diagnostics session. Cold path only.
     pub fn bind_session(&self, session: &crate::diagnostics::SessionHandle) {
         self.hang.bind_session(session);
+        session.attach_audio_perf(std::sync::Arc::clone(&self.audio_perf));
+    }
+
+    /// Starts measuring one audio block on the audio thread. Strictly wait-free; zero
+    /// allocations, zero locks.
+    #[inline]
+    pub fn begin_audio_block_timing(
+        &self,
+        frames: usize,
+        sample_rate: f64,
+    ) -> AudioBlockTimingGuard<'_> {
+        AudioBlockTimingGuard {
+            tracker: &self.audio_perf,
+            #[cfg(not(miri))]
+            start: std::time::Instant::now(),
+            frames,
+            sample_rate,
+        }
+    }
+
+    /// Records a measured audio block duration against its deadline budget
+    /// (`frames / sample_rate`). Strictly wait-free; zero allocations, zero locks.
+    #[inline]
+    pub fn record_audio_block_timing(
+        &self,
+        elapsed: std::time::Duration,
+        frames: usize,
+        sample_rate: f64,
+    ) {
+        self.audio_perf
+            .record_block_duration(elapsed, frames, sample_rate);
+    }
+
+    /// Records a host-reported audio xrun/dropout strictly separately from callback
+    /// deadline overruns. Strictly wait-free; zero allocations, zero locks.
+    #[inline]
+    pub fn record_host_xrun(&self) {
+        self.audio_perf.record_host_xrun();
+    }
+
+    /// Captures a point-in-time [`crate::diagnostics::DspPerfSnapshot`] from this
+    /// latch's wait-free audio callback counters.
+    #[must_use]
+    pub fn dsp_perf_snapshot(&self) -> crate::diagnostics::DspPerfSnapshot {
+        self.audio_perf.snapshot()
     }
 
     /// The plugin panicked in `process` since the last prepare.
@@ -1748,7 +1821,7 @@ mod state_handshake_tests {
                         }
                     }
                     started.store(true, Ordering::Release);
-                    std::thread::sleep(Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
             })
         };

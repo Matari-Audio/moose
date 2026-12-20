@@ -784,6 +784,14 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
         self.gui_on_key_impl(event)
     }
 
+    fn gui_view_event(&self, event: moose_core::HostViewEvent) -> bool {
+        self.gui_view_event_impl(event)
+    }
+
+    fn gui_uses_native_view(&self) -> bool {
+        self.gui_has_editor()
+    }
+
     fn gui_wayland_set_sync(&self, sync: bool) {
         self.gui_wayland_set_sync_impl(sync);
     }

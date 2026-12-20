@@ -1,3 +1,7 @@
+#[path = "src/objc_names.rs"]
+#[allow(dead_code, reason = "only used on macOS/iOS targets")]
+mod objc_names;
+
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let is_macos = target_os == "macos";
@@ -11,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/au_v2_shim.c");
     println!("cargo:rerun-if-changed=shim/au_v2_view.m");
     println!("cargo:rerun-if-changed=shim/au_shim_common.c");
+    println!("cargo:rerun-if-changed=src/objc_names.rs");
     println!("cargo:rerun-if-env-changed=MOOSE_AU_PLUGIN_ID");
     let shim_include = moose_shim_types::include_dir();
     println!(
@@ -40,23 +45,13 @@ fn main() {
     //   those globals at load time.
 
     let plugin_id = std::env::var("MOOSE_AU_PLUGIN_ID").unwrap_or_default();
-    let sanitized: String = if plugin_id.is_empty() {
-        "default".to_string()
-    } else {
-        plugin_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect()
-    };
-    let view_factory_name = format!("MooseAUCocoaViewProxy_{sanitized}");
-    // `MooseAuFixedContainer` is the NSView the AU v2 host parents
-    // the editor into. Same reason as the factory above: every
-    // installed `.component` ends up in one host process; without
-    // a per-plugin suffix libobjc dedupes the class and the loser's
-    // bundle silently breaks. The Bitcrusher / Fundsp Reverb /
-    // Gain / GUI Zoo collisions REAPER warns about all flow through
-    // this one class.
-    let fixed_container_name = format!("MooseAuFixedContainer_{sanitized}");
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let shim_bytes = std::fs::read("shim/au_v2_view.m").unwrap_or_default();
+    // Suffix both Objective-C classes with the sanitized plugin ID, Moose crate
+    // version, and a deterministic content hash so plugins built with different
+    // Moose versions or colliding sanitized IDs never collide in `libobjc`.
+    let (view_factory_name, fixed_container_name) =
+        objc_names::objc_class_names(&plugin_id, &pkg_version, &shim_bytes);
 
     let mut build = cc::Build::new();
     build.file("shim/au_shim_common.c");

@@ -117,6 +117,183 @@ pub struct HostKeyEvent {
     pub pressed: bool,
 }
 
+/// Lifecycle and input notifications delivered by a host view to an [`Editor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum HostViewEvent {
+    /// Vertical wheel distance intercepted by the host before the embedded
+    /// child window (positive toward the top of the view, e.g. VST3
+    /// `IPlugView::onWheel`).
+    ///
+    /// Because `onWheel` carries no pointer coordinates, editors should return
+    /// `true` from [`Editor::on_host_view_event`] only when the pointer is
+    /// actively over a scrollable target that consumed the delta; returning
+    /// `false` lets the host handle scrolling and avoids double delivery with
+    /// native window scroll messages.
+    Wheel(f32),
+    /// Host view focus changed (`true` gained focus, `false` lost focus).
+    Focus(bool),
+    /// Host view visibility changed (`true` visible, `false` hidden while
+    /// preserving editor state).
+    Visibility(bool),
+    /// Host reported a display / content scale factor update.
+    ScaleFactor(f64),
+    /// Host parent attachment changed (`true` attached, `false` detached).
+    ParentAttached(bool),
+}
+
+/// Explicit, independent editor lifecycle state machine tracking `created`,
+/// `attached`, `visible`, and `destroyed` transitions alongside a monotonic
+/// callback-invalidation generation token.
+///
+/// - Hiding (`set_visible(false)`) clears only `visible` while preserving
+///   `created`, `attached`, editor state, and resize eligibility.
+/// - Destroying (`mark_destroyed()`) clears `created`, `attached`, and
+///   `visible`, marks `destroyed`, and advances the generation token so any
+///   in-flight deferred callback is invalidated. Calling `mark_destroyed()`
+///   again is an idempotent no-op returning `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "models the four independent host view lifecycle flags"
+)]
+pub struct EditorLifecycle {
+    created: bool,
+    attached: bool,
+    visible: bool,
+    destroyed: bool,
+    generation: u64,
+}
+
+impl EditorLifecycle {
+    /// Create a fresh, not-yet-created lifecycle tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            created: false,
+            attached: false,
+            visible: false,
+            destroyed: false,
+            generation: 0,
+        }
+    }
+
+    /// Whether the editor instance has been created and not yet destroyed.
+    #[must_use]
+    pub const fn is_created(&self) -> bool {
+        self.created
+    }
+
+    /// Whether the editor is currently attached to a host parent view.
+    #[must_use]
+    pub const fn is_attached(&self) -> bool {
+        self.attached
+    }
+
+    /// Whether the editor is currently visible.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Whether the editor has been destroyed.
+    #[must_use]
+    pub const fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    /// Current monotonic lifecycle generation token.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether a callback captured with `generation` is still valid.
+    #[must_use]
+    pub const fn is_callback_valid(&self, generation: u64) -> bool {
+        self.created && !self.destroyed && generation != 0 && self.generation == generation
+    }
+
+    /// Whether host-driven resize requests may be applied (allowed while
+    /// created, including when hidden, and rejected once destroyed).
+    #[must_use]
+    pub const fn can_resize(&self) -> bool {
+        self.created && !self.destroyed
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        let next = self.generation.wrapping_add(1);
+        self.generation = if next == 0 { 1 } else { next };
+        self.generation
+    }
+
+    /// Mark the editor as created, returning the new lifecycle generation token.
+    ///
+    /// If already created and not destroyed, preserves current state and returns
+    /// the active generation token.
+    pub fn mark_created(&mut self) -> u64 {
+        if self.created && !self.destroyed {
+            return self.generation;
+        }
+        self.created = true;
+        self.attached = false;
+        self.visible = false;
+        self.destroyed = false;
+        self.bump_generation()
+    }
+
+    /// Mark the editor as attached to a host parent view.
+    ///
+    /// Returns `false` if the editor is not created or has been destroyed.
+    pub fn mark_attached(&mut self) -> bool {
+        if !self.created || self.destroyed {
+            return false;
+        }
+        self.attached = true;
+        true
+    }
+
+    /// Mark the editor as detached from its host parent view without destroying
+    /// the created editor itself. Invalidates pending attachment callbacks.
+    pub fn mark_detached(&mut self) -> bool {
+        if !self.attached {
+            return false;
+        }
+        self.attached = false;
+        self.visible = false;
+        self.bump_generation();
+        true
+    }
+
+    /// Update visibility independently of `created` and `attached` so hiding
+    /// preserves editor state and allows resizes while hidden.
+    ///
+    /// Returns `false` if the editor is not created or has been destroyed.
+    pub fn set_visible(&mut self, visible: bool) -> bool {
+        if !self.created || self.destroyed {
+            return false;
+        }
+        self.visible = visible;
+        true
+    }
+
+    /// Destroy the editor lifecycle and invalidate all pending callbacks.
+    ///
+    /// Returns `true` exactly once when transitioning a live created editor to
+    /// destroyed; subsequent calls are idempotent no-ops returning `false`.
+    pub fn mark_destroyed(&mut self) -> bool {
+        let was_live = self.created && !self.destroyed;
+        self.created = false;
+        self.attached = false;
+        self.visible = false;
+        self.destroyed = true;
+        if was_live {
+            self.bump_generation();
+        }
+        was_live
+    }
+}
+
 /// Plugin GUI editor.
 pub trait Editor: Send {
     /// Whether this editor provides a UI, independent of its size or open state.
@@ -236,6 +413,37 @@ pub trait Editor: Send {
     /// Return `true` if the editor consumed the key so the host should not also
     /// handle it; return `false` to let the host keep the key. Host UI thread.
     fn on_host_key(&mut self, _event: HostKeyEvent) -> bool {
+        false
+    }
+
+    /// Handle a host view lifecycle or input notification (such as wheel,
+    /// focus, visibility, DPI scale, or parent attachment).
+    ///
+    /// Return `true` if the editor consumed the event (for example,
+    /// [`HostViewEvent::Wheel`] when the pointer is actively over a scrollable
+    /// target); return `false` by default so the host retains unhandled input.
+    /// Host UI thread.
+    fn on_host_view_event(&mut self, _event: HostViewEvent) -> bool {
+        false
+    }
+
+    /// Change native view visibility without destroying editor state.
+    ///
+    /// Hiding (`visible == false`) must preserve editor state and allow
+    /// subsequent resizes and `set_visible(true)` calls without tearing down
+    /// the editor. Returns `true` if the editor natively applied the visibility
+    /// change, or `false` by default (clean no-op for downstream editors).
+    /// Host UI thread.
+    fn set_visible(&mut self, _visible: bool) -> bool {
+        false
+    }
+
+    /// Hint that a floating editor window should remain transient above the
+    /// given host parent window (e.g. CLAP `gui.set_transient`).
+    ///
+    /// Returns `true` if the editor accepted the transient parent handle, or
+    /// `false` by default. Host UI thread.
+    fn set_transient(&mut self, _parent: RawWindowHandle) -> bool {
         false
     }
 
@@ -541,6 +749,18 @@ impl Editor for TaskBoundEditor {
 
     fn on_host_key(&mut self, event: HostKeyEvent) -> bool {
         self.editor.on_host_key(event)
+    }
+
+    fn on_host_view_event(&mut self, event: HostViewEvent) -> bool {
+        self.editor.on_host_view_event(event)
+    }
+
+    fn set_visible(&mut self, visible: bool) -> bool {
+        self.editor.set_visible(visible)
+    }
+
+    fn set_transient(&mut self, parent: RawWindowHandle) -> bool {
+        self.editor.set_transient(parent)
     }
 
     fn param_at(&self, x: i32, y: i32) -> Option<u32> {
@@ -2880,5 +3100,161 @@ mod host_context_tests {
             }
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn editor_lifecycle_create_attach_hide_resize_show_destroy_and_double_close() {
+        struct StatefulEditor {
+            open: bool,
+            visible: bool,
+            size: (u32, u32),
+            scroll_offset: i32,
+            close_count: u32,
+            events: Vec<HostViewEvent>,
+            transient_hits: u32,
+        }
+
+        impl Editor for StatefulEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+                self.visible = true;
+            }
+
+            fn is_open(&self) -> bool {
+                self.open
+            }
+
+            fn can_resize(&self) -> bool {
+                true
+            }
+
+            fn set_size(&mut self, width: u32, height: u32) -> bool {
+                self.size = (width, height);
+                true
+            }
+
+            fn set_visible(&mut self, visible: bool) -> bool {
+                self.visible = visible;
+                true
+            }
+
+            fn on_host_view_event(&mut self, event: HostViewEvent) -> bool {
+                self.events.push(event);
+                matches!(event, HostViewEvent::Focus(_))
+            }
+
+            fn set_transient(&mut self, _parent: RawWindowHandle) -> bool {
+                self.transient_hits += 1;
+                true
+            }
+
+            fn close(&mut self) {
+                self.open = false;
+                self.visible = false;
+                self.close_count += 1;
+            }
+        }
+
+        let mut lifecycle = EditorLifecycle::new();
+        assert!(!lifecycle.is_created());
+        assert!(!lifecycle.is_attached());
+        assert!(!lifecycle.is_visible());
+        assert!(!lifecycle.is_destroyed());
+        assert!(!lifecycle.can_resize());
+        assert!(!lifecycle.mark_attached());
+        assert!(!lifecycle.set_visible(true));
+
+        let mut editor = StatefulEditor {
+            open: false,
+            visible: false,
+            size: (800, 600),
+            scroll_offset: 42,
+            close_count: 0,
+            events: Vec::new(),
+            transient_hits: 0,
+        };
+
+        // 1. Create
+        let gen1 = lifecycle.mark_created();
+        assert!(lifecycle.is_created());
+        assert!(!lifecycle.is_attached());
+        assert!(!lifecycle.is_visible());
+        assert!(!lifecycle.is_destroyed());
+        assert!(lifecycle.is_callback_valid(gen1));
+        assert!(lifecycle.can_resize());
+
+        // 2. Attach
+        assert!(lifecycle.mark_attached());
+        assert!(lifecycle.set_visible(true));
+        let context: PluginContext = PluginContext::new(
+            Arc::new(bridge(Arc::new(AtomicUsize::new(0)))) as Arc<dyn EditorBridge>,
+            Arc::new(moose_params::DynamicParams::<0>::new()) as Arc<dyn Params>,
+        );
+        editor.open(RawWindowHandle::X11(1), context);
+        assert!(lifecycle.is_attached());
+        assert!(lifecycle.is_visible());
+        assert!(editor.is_open());
+
+        // 3. Hide (preserves state and attachment, does NOT close)
+        assert!(lifecycle.set_visible(false));
+        assert!(editor.set_visible(false));
+        assert!(lifecycle.is_created());
+        assert!(lifecycle.is_attached());
+        assert!(!lifecycle.is_visible());
+        assert!(!lifecycle.is_destroyed());
+        assert!(lifecycle.is_callback_valid(gen1));
+        assert_eq!(editor.close_count, 0);
+        assert_eq!(editor.scroll_offset, 42);
+
+        // 4. Resize while hidden
+        assert!(lifecycle.can_resize());
+        assert!(editor.set_size(1024, 768));
+        assert_eq!(editor.size(), (1024, 768));
+        assert_eq!(editor.scroll_offset, 42);
+
+        // 5. Show restores visibility with preserved state + new size
+        assert!(lifecycle.set_visible(true));
+        assert!(editor.set_visible(true));
+        assert!(lifecycle.is_visible());
+        assert!(editor.visible);
+        assert_eq!(editor.size(), (1024, 768));
+        assert_eq!(editor.scroll_offset, 42);
+
+        // Host view events + transient forwarding
+        assert!(editor.on_host_view_event(HostViewEvent::Focus(true)));
+        assert!(!editor.on_host_view_event(HostViewEvent::Wheel(1.0)));
+        assert!(editor.set_transient(RawWindowHandle::X11(99)));
+        assert_eq!(editor.transient_hits, 1);
+        assert_eq!(
+            editor.events,
+            vec![HostViewEvent::Focus(true), HostViewEvent::Wheel(1.0)]
+        );
+
+        // 6. Destroy invalidates pending callback token and closes once
+        assert!(lifecycle.mark_destroyed());
+        editor.close();
+        assert!(!lifecycle.is_created());
+        assert!(!lifecycle.is_attached());
+        assert!(!lifecycle.is_visible());
+        assert!(lifecycle.is_destroyed());
+        assert!(!lifecycle.can_resize());
+        assert!(!lifecycle.is_callback_valid(gen1));
+        assert!(!lifecycle.mark_attached());
+        assert!(!lifecycle.set_visible(true));
+        assert_eq!(editor.close_count, 1);
+
+        // 7. Double-close idempotency
+        assert!(!lifecycle.mark_destroyed());
+        assert_eq!(editor.close_count, 1);
+
+        // Default trait no-ops on NoEditor do not break downstream editors
+        let mut headless = NoEditor;
+        assert!(!headless.set_visible(false));
+        assert!(!headless.on_host_view_event(HostViewEvent::Wheel(1.0)));
+        assert!(!headless.set_transient(RawWindowHandle::X11(1)));
     }
 }

@@ -207,6 +207,7 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
         ],
         panic: None,
         native_crash: None,
+        audio_perf: None,
     };
 
     let active_path = plugin_dir.join(format!("active-{stale_pid}-7.json"));
@@ -1467,4 +1468,123 @@ fn audio_process_enter_arms_sentinel_once_and_does_not_resurrect_after_first_fra
     // Subsequent audio reactivations must not resurrect the startup sentinel.
     guard.milestone(Milestone::AudioProcessEnter, "reactivate");
     assert!(!sentinel.exists());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn audio_overruns_surface_in_session_snapshot_and_json_reports_separately_from_host_xruns() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("audio-overruns");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.overruns"));
+    let handle = guard.handle();
+
+    let latch = crate::wrapper::PanicLatch::new();
+    latch.bind_session(&handle);
+
+    // 128 samples @ 48 kHz => 2.6667 ms budget.
+    // A 20 ms callback is far below the 3,000 ms hang watchdog, yet must be visibly
+    // captured as a deadline overrun with host_xrun_count remaining independent.
+    latch.record_audio_block_timing(std::time::Duration::from_micros(600), 128, 48_000.0);
+    latch.record_audio_block_timing(std::time::Duration::from_millis(20), 128, 48_000.0);
+    latch.record_audio_block_timing(std::time::Duration::from_millis(5), 128, 48_000.0);
+    latch.record_audio_block_timing(std::time::Duration::from_micros(800), 128, 48_000.0);
+    latch.record_host_xrun();
+
+    // Also verify the RAII `begin_audio_block_timing` guard records a block wait-free with
+    // zero allocations/locks under `rt-paranoid`.
+    let ((), rt_violations) = crate::rt::audit(|| {
+        let _rt = crate::rt::RtSection::enter();
+        let _timing = latch.begin_audio_block_timing(128, 48_000.0);
+    });
+    assert_eq!(rt_violations, 0);
+
+    let dsp = handle
+        .dsp_perf_snapshot()
+        .expect("bound session exposes dsp perf snapshot");
+    assert_eq!(dsp.blocks, 5);
+    assert_eq!(dsp.deadline_overruns, 2);
+    assert_eq!(dsp.host_xrun_count, 1);
+    assert_eq!(dsp.xruns, 1);
+    assert!((dsp.worst_block_us - 20_000.0).abs() < 1e-2);
+    assert_eq!(dsp.max_overrun_streak, 2);
+
+    // Session snapshot and persisted JSON report both preserve `audio_perf` verbatim.
+    let snap = handle.snapshot();
+    let perf = snap.audio_perf.expect("audio_perf attached to snapshot");
+    assert_eq!(perf.blocks, 5);
+    assert_eq!(perf.deadline_overruns, 2);
+    assert_eq!(perf.host_xrun_count, 1);
+    assert_eq!(perf.worst_block_us, 20_000);
+    assert_eq!(perf.last_budget_us, 2_667);
+    assert_eq!(perf.worst_overrun_ratio_pct, 750);
+    assert_eq!(perf.max_overrun_streak, 2);
+
+    let json = snap.to_json();
+    let parsed = DiagnosticsReport::from_json(json.as_bytes()).expect("round-trip report JSON");
+    assert_eq!(parsed.audio_perf, Some(perf));
+
+    // Persisted panic report embeds the recorded audio overrun telemetry.
+    handle.record_panic("process", "src/dsp.rs:42:5", "overrun context", "bt");
+    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.overruns");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].report.audio_perf, Some(perf));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn cross_dylib_auto_upload_pref_sync_and_fallible_persistence() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("cross-dylib-pref");
+
+    // Two independent caches emulate Plugin A and Plugin B loaded as separate dylibs
+    // inside the same host DAW process.
+    let plugin_a = super::transport::AutoUploadPrefCache::new();
+    let plugin_b = super::transport::AutoUploadPrefCache::new();
+
+    // 1. Default ON (opt-out) when config.json is absent.
+    assert!(plugin_a.is_enabled_in(&tmp.0));
+    assert!(plugin_b.is_enabled_in(&tmp.0));
+    assert!(super::transport::is_auto_upload_enabled_in(&tmp.0));
+
+    // 2. Plugin A persists opt-out atomically; Plugin B observes `false` immediately
+    //    without waiting for a DAW restart.
+    plugin_a
+        .try_set_enabled_in(&tmp.0, false)
+        .expect("persist opt-out");
+    assert!(!plugin_a.is_enabled_in(&tmp.0));
+    assert!(
+        !plugin_b.is_enabled_in(&tmp.0),
+        "Plugin B must observe Plugin A's config.json write immediately"
+    );
+    assert!(!super::transport::load_auto_upload_enabled_in(&tmp.0));
+
+    // 3. External rewrite back to `true` (e.g. another dylib or user edit) is observed
+    //    immediately even within the same filesystem mtime tick.
+    fs::write(
+        tmp.0.join("config.json"),
+        b"{\"auto_upload_enabled\":true}\n",
+    )
+    .expect("external rewrite");
+    assert!(plugin_b.is_enabled_in(&tmp.0));
+    assert!(plugin_a.is_enabled_in(&tmp.0));
+
+    // 4. External opt-out followed by deletion reverts to default ON (`true`).
+    plugin_a
+        .try_set_enabled_in(&tmp.0, false)
+        .expect("persist opt-out again");
+    assert!(!plugin_b.is_enabled_in(&tmp.0));
+    fs::remove_file(tmp.0.join("config.json")).expect("remove config.json");
+    assert!(
+        plugin_b.is_enabled_in(&tmp.0),
+        "deleting config.json must restore default ON"
+    );
+
+    // 5. `try_set_auto_upload_enabled_in` surfaces real I/O errors on an unwritable path
+    //    (a regular file cannot be used as a parent directory on any OS, even as root).
+    let _: fn(bool) -> std::io::Result<()> = super::try_set_auto_upload_enabled;
+    let blocker_file = tmp.0.join("not-a-directory");
+    fs::write(&blocker_file, b"file").expect("create blocker file");
+    let err = super::transport::try_set_auto_upload_enabled_in(&blocker_file, false)
+        .expect_err("writing config.json under a regular file must fail with io::Error");
+    assert_ne!(err.kind(), std::io::ErrorKind::Other);
 }
