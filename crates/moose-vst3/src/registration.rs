@@ -26,16 +26,23 @@ pub(crate) fn resolved_plugin_name(info: &PluginInfo) -> &'static str {
     resolve_name_override(info.vst3_name, info.name)
 }
 
-/// Largest structural input and output widths across all declared layouts.
+/// Largest structural input and output widths across all declared layouts,
+/// summing each bus index's widest declared channel count so scratch buffers
+/// cover every active layout plus fallback widths for omitted optional aux buses.
 pub(crate) fn max_layout_channels(layouts: &[BusLayout]) -> (u32, u32) {
-    layouts.iter().fold((0, 0), |(mi, mo), l| {
-        let sum = |buses: &[BusConfig]| {
-            buses.iter().fold(0_u32, |channels, bus| {
-                channels.saturating_add(bus.channels.channel_count())
-            })
-        };
-        (mi.max(sum(&l.inputs)), mo.max(sum(&l.outputs)))
-    })
+    let max_dir = |pick: fn(&BusLayout) -> &[BusConfig]| {
+        let max_buses = layouts.iter().map(|l| pick(l).len()).max().unwrap_or(0);
+        (0..max_buses).fold(0_u32, |total, idx| {
+            let width = layouts
+                .iter()
+                .filter_map(|l| pick(l).get(idx))
+                .map(|bus| bus.channels.channel_count())
+                .max()
+                .unwrap_or(0);
+            total.saturating_add(width)
+        })
+    };
+    (max_dir(|l| &l.inputs), max_dir(|l| &l.outputs))
 }
 
 pub(crate) fn vst3_bus_widths_supported(layouts: &[BusLayout]) -> bool {
@@ -88,10 +95,10 @@ pub fn register_vst3<P: PluginExport>() {
         }
         if !vst3_topology_consistent(&layouts) {
             eprintln!(
-                "[moose VST3] {} declares bus layouts that differ in input/output bus count or \
-                 kind. VST3 fixes one bus topology per plugin - only channel widths may vary \
-                 across layouts, not the number of buses or their main/sidechain kind. Give every \
-                 layout the same bus structure. Plugin will not register.",
+                "[moose VST3] {} declares bus layouts with incompatible main bus counts or \
+                 conflicting per-bus main/sidechain kinds. VST3 allows channel widths and \
+                 trailing optional aux/sidechain bus counts to vary across layouts, but main \
+                 buses and shared bus kinds must match. Plugin will not register.",
                 std::any::type_name::<P>(),
             );
             return;

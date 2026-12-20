@@ -215,8 +215,22 @@ mod midi_proxy_tests {
 
 #[cfg(test)]
 mod channel_limit_tests {
-    use super::{max_layout_channels, vst3_bus_widths_supported, vst3_topology_consistent};
+    use super::{
+        descriptor_bus_kinds_from_layouts, layout_bus_channels_in, match_bus_layout_in,
+        max_layout_channels, vst3_bus_widths_supported, vst3_topology_consistent,
+    };
     use moose_core::bus::{BusLayout, ChannelConfig};
+
+    fn multi_out_layout(pairs: usize, enabled_pairs: usize) -> BusLayout {
+        let mut layout = BusLayout::new();
+        for i in 0..pairs {
+            layout = layout.with_output(if i == 0 { "Main" } else { "Aux" }, ChannelConfig::Stereo);
+        }
+        for (i, bus) in layout.outputs.iter_mut().enumerate() {
+            bus.enabled = i < enabled_pairs;
+        }
+        layout
+    }
 
     #[test]
     fn topology_consistent_when_only_widths_vary() {
@@ -228,12 +242,98 @@ mod channel_limit_tests {
     }
 
     #[test]
-    fn topology_inconsistent_when_bus_count_differs() {
-        let layouts = [
+    fn topology_consistent_when_only_trailing_aux_bus_counts_differ() {
+        let sidechain_and_main_only = [
             BusLayout::stereo().with_sidechain_input("Sidechain", ChannelConfig::Stereo),
             BusLayout::mono(),
         ];
-        assert!(!vst3_topology_consistent(&layouts));
+        assert!(vst3_topology_consistent(&sidechain_and_main_only));
+
+        let multi_out_and_stereo = [
+            multi_out_layout(16, 16),
+            BusLayout::new().with_output("Main", ChannelConfig::Stereo),
+        ];
+        assert!(vst3_topology_consistent(&multi_out_and_stereo));
+    }
+
+    #[test]
+    fn topology_inconsistent_when_main_bus_count_or_kind_differs() {
+        // Effect (1 main input) vs instrument (0 main inputs): omits a Main bus.
+        let effect_and_instrument = [
+            BusLayout::stereo(),
+            BusLayout::new().with_output("Main", ChannelConfig::Stereo),
+        ];
+        assert!(!vst3_topology_consistent(&effect_and_instrument));
+
+        // Sidechain bus at index 0 vs Main bus at index 0: conflicting bus kinds.
+        let conflicting_kind = [
+            BusLayout::new()
+                .with_sidechain_input("Sidechain", ChannelConfig::Stereo)
+                .with_output("Main", ChannelConfig::Stereo),
+            BusLayout::stereo(),
+        ];
+        assert!(!vst3_topology_consistent(&conflicting_kind));
+    }
+
+    #[test]
+    fn descriptor_and_fallback_channels_use_widest_topology() {
+        let layouts = [
+            BusLayout::new().with_output("Main", ChannelConfig::Mono),
+            multi_out_layout(16, 16),
+        ];
+        assert!(vst3_topology_consistent(&layouts));
+        let (in_kinds, out_kinds) = descriptor_bus_kinds_from_layouts(&layouts);
+        assert_eq!(in_kinds, [] as [u8; 0]);
+        assert_eq!(out_kinds.len(), 16);
+        assert_eq!(out_kinds[0], 0);
+        assert!(out_kinds[1..].iter().all(|&k| k == 1));
+        // Shorter layout 0 reports its mono main bus while aux buses 1..16 fall back
+        // to the structural stereo width from layout 1 so getBusArrangement stays valid.
+        assert_eq!(layout_bus_channels_in(&layouts, 0, true, 0), 1);
+        assert_eq!(layout_bus_channels_in(&layouts, 0, true, 1), 2);
+        assert_eq!(layout_bus_channels_in(&layouts, 0, true, 15), 2);
+        assert_eq!(layout_bus_channels_in(&layouts, 0, true, 16), 0);
+        // Per-bus max covers mono main + stereo main (2) + 15 stereo aux (30) = 32.
+        assert_eq!(max_layout_channels(&layouts), (0, 32));
+    }
+
+    #[test]
+    fn per_bus_matcher_accepts_aux_prefix_and_empty_aux_while_rejecting_invalid_main() {
+        // Dual-layout sampler: layout 0 has all 16 enabled, layout 1 has only bus 0 enabled.
+        let dual_enabled = [multi_out_layout(16, 16), multi_out_layout(16, 1)];
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[2; 16]), Some(0));
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[2]), Some(1));
+        let mut main_plus_empty = [0u32; 16];
+        main_plus_empty[0] = 2;
+        assert_eq!(
+            match_bus_layout_in(&dual_enabled, &[], &main_plus_empty),
+            Some(1)
+        );
+        // Partial aux prefix (2 stereo outputs) falls back cleanly to layout 0.
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[2, 2]), Some(0));
+        // Invalid main width, omitted main bus, empty main bus, or extra buses are rejected.
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[1]), None);
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[]), None);
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[0]), None);
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[], &[2; 17]), None);
+        assert_eq!(match_bus_layout_in(&dual_enabled, &[2], &[2]), None);
+
+        // Dual-layout with distinct bus counts (16-out + stereo + mono fallback).
+        let mixed_counts = [
+            multi_out_layout(16, 16),
+            BusLayout::new().with_output("Main", ChannelConfig::Stereo),
+            BusLayout::new().with_output("Main", ChannelConfig::Mono),
+        ];
+        assert_eq!(match_bus_layout_in(&mixed_counts, &[], &[2; 16]), Some(0));
+        assert_eq!(match_bus_layout_in(&mixed_counts, &[], &[2]), Some(1));
+        assert_eq!(match_bus_layout_in(&mixed_counts, &[], &[1]), Some(2));
+        // Mono main with active stereo aux is not declared in any layout.
+        let mut invalid_mono_multi = [2u32; 16];
+        invalid_mono_multi[0] = 1;
+        assert_eq!(
+            match_bus_layout_in(&mixed_counts, &[], &invalid_mono_multi),
+            None
+        );
     }
 
     #[test]
@@ -246,6 +346,18 @@ mod channel_limit_tests {
     fn widest_layout_wins() {
         let layouts = [BusLayout::stereo(), BusLayout::mono()];
         assert_eq!(max_layout_channels(&layouts), (2, 2));
+    }
+
+    #[test]
+    fn max_layout_channels_covers_mixed_main_and_aux_widths() {
+        let layouts = [
+            BusLayout::new()
+                .with_output("Main", ChannelConfig::Mono)
+                .with_output("Aux", ChannelConfig::Stereo),
+            BusLayout::new().with_output("Main", ChannelConfig::Stereo),
+        ];
+        // Layout 1's stereo main (2) + Layout 0's fallback stereo aux (2) = 4.
+        assert_eq!(max_layout_channels(&layouts), (0, 4));
     }
 
     #[test]

@@ -18,6 +18,8 @@
 )]
 
 mod component;
+#[cfg(test)]
+mod daw_conformance_tests;
 mod factory;
 #[cfg(test)]
 mod native_tests;

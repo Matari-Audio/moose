@@ -1772,3 +1772,234 @@ fn waker_escaped_from_failed_creation_stays_inert() {
     escaped.wake();
     assert_eq!(PROCESS_REQUESTS.get(), before);
 }
+
+static CLAP_SCAN_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CLAP_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct DualLayoutClapProbe {
+    inner: TestPlugin,
+}
+
+impl Drop for DualLayoutClapProbe {
+    fn drop(&mut self) {
+        CLAP_SCAN_LIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl PluginExport for DualLayoutClapProbe {
+    type Params = TestParams;
+    fn create() -> Self {
+        CLAP_SCAN_LIVE.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner: TestPlugin::create(),
+        }
+    }
+    fn params(&self) -> &TestParams {
+        self.inner.params()
+    }
+    fn params_arc(&self) -> Arc<TestParams> {
+        self.inner.params_arc()
+    }
+    fn meter_store(&self) -> Arc<MeterStore> {
+        self.inner.meter_store()
+    }
+    fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+        self.inner.snapshot_slot()
+    }
+}
+
+impl PluginRuntime for DualLayoutClapProbe {
+    type Sample = f32;
+    fn info() -> PluginInfo {
+        let mut info = TestPlugin::info();
+        info.name = "CLAP Conformance Fixture";
+        info.vendor = "Matari Test";
+        info.url = "https://example.invalid";
+        info.version = "1.2.3";
+        info.clap_id = "com.example.clap-conformance";
+        info.vst3_id = "com.example.clap-conformance";
+        info.category = PluginCategory::Instrument;
+        info.accepts_midi_in = true;
+        info.midi_input_ports = 1;
+        info
+    }
+    fn bus_layouts() -> Vec<moose_core::bus::BusLayout> {
+        let build = |enabled_pairs: usize, name: &'static str| {
+            let mut layout = moose_core::bus::BusLayout::new().with_name(name);
+            for i in 0..16 {
+                layout = layout.with_output(
+                    if i == 0 { "Main" } else { "Aux" },
+                    moose_core::bus::ChannelConfig::Stereo,
+                );
+            }
+            for (i, bus) in layout.outputs.iter_mut().enumerate() {
+                bus.enabled = i < enabled_pairs;
+            }
+            layout
+        };
+        vec![build(16, "Multi-Out (16 Stereo)"), build(1, "Stereo")]
+    }
+    fn reset(&mut self, _: &AudioConfig) {}
+    fn process(
+        &mut self,
+        buffer: &mut AudioBuffer,
+        _: &EventList,
+        _: &mut ProcessContext,
+    ) -> ProcessStatus {
+        for ch in 0..buffer.num_output_channels().min(2) {
+            buffer.output(ch).fill(0.35);
+        }
+        ProcessStatus::Normal
+    }
+}
+
+#[test]
+fn clap_scanner_probe_and_descriptor_metadata_stay_deterministic_without_activation() {
+    use clap_sys::ext::audio_ports::{
+        CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports,
+    };
+    use clap_sys::ext::audio_ports_config::{
+        CLAP_EXT_AUDIO_PORTS_CONFIG, clap_audio_ports_config, clap_plugin_audio_ports_config,
+    };
+    use clap_sys::ext::note_ports::{CLAP_EXT_NOTE_PORTS, clap_plugin_note_ports};
+    use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_param_info, clap_plugin_params};
+
+    let _scan_guard = CLAP_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = CLAP_SCAN_LIVE.load(Ordering::SeqCst);
+    let host = test_host();
+
+    for _ in 0..3 {
+        let holder = DescriptorHolder::new(&DualLayoutClapProbe::info());
+        // SAFETY: `holder` owns the NUL-terminated descriptor C strings and outlives the plugin.
+        unsafe {
+            assert_eq!(
+                CStr::from_ptr(holder.descriptor.id),
+                c"com.example.clap-conformance"
+            );
+            assert_eq!(
+                CStr::from_ptr(holder.descriptor.name),
+                c"CLAP Conformance Fixture"
+            );
+            assert_eq!(CStr::from_ptr(holder.descriptor.vendor), c"Matari Test");
+            assert_eq!(CStr::from_ptr(holder.descriptor.version), c"1.2.3");
+
+            let plugin = create_plugin_instance::<DualLayoutClapProbe>(
+                &raw const holder.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            assert!((*plugin).init.unwrap()(plugin));
+
+            let get_ext = (*plugin).get_extension.unwrap();
+            let audio_ports =
+                &*get_ext(plugin, CLAP_EXT_AUDIO_PORTS.as_ptr()).cast::<clap_plugin_audio_ports>();
+            assert_eq!(audio_ports.count.unwrap()(plugin, true), 0);
+            assert_eq!(audio_ports.count.unwrap()(plugin, false), 16);
+            let mut port_info: clap_audio_port_info = std::mem::zeroed();
+            assert!(audio_ports.get.unwrap()(
+                plugin,
+                0,
+                false,
+                &raw mut port_info
+            ));
+            assert_eq!(port_info.channel_count, 2);
+
+            let configs = &*get_ext(plugin, CLAP_EXT_AUDIO_PORTS_CONFIG.as_ptr())
+                .cast::<clap_plugin_audio_ports_config>();
+            assert_eq!(configs.count.unwrap()(plugin), 2);
+            let mut cfg: clap_audio_ports_config = std::mem::zeroed();
+            assert!(configs.get.unwrap()(plugin, 1, &raw mut cfg));
+            assert_eq!(cfg.output_port_count, 1);
+
+            let note_ports =
+                &*get_ext(plugin, CLAP_EXT_NOTE_PORTS.as_ptr()).cast::<clap_plugin_note_ports>();
+            assert_eq!(note_ports.count.unwrap()(plugin, true), 1);
+
+            let params = &*get_ext(plugin, CLAP_EXT_PARAMS.as_ptr()).cast::<clap_plugin_params>();
+            let count = params.count.unwrap()(plugin);
+            assert!(count > 0);
+            let mut pinfo: clap_param_info = std::mem::zeroed();
+            assert!(params.get_info.unwrap()(plugin, 0, &raw mut pinfo));
+
+            // Destroy directly after probe without activate/start_processing.
+            (*plugin).destroy.unwrap()(plugin);
+        }
+    }
+
+    assert_eq!(
+        CLAP_SCAN_LIVE.load(Ordering::SeqCst),
+        before,
+        "CLAP scanner probe must drop every probed instance cleanly"
+    );
+}
+
+#[test]
+fn clap_stereo_fallback_config_renders_audible_main_output() {
+    use clap_sys::audio_buffer::clap_audio_buffer;
+    use clap_sys::ext::audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_plugin_audio_ports};
+    use clap_sys::ext::audio_ports_config::{
+        CLAP_EXT_AUDIO_PORTS_CONFIG, clap_plugin_audio_ports_config,
+    };
+    use clap_sys::process::{CLAP_PROCESS_CONTINUE, clap_process};
+
+    let _scan_guard = CLAP_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let host = test_host();
+    let holder = DescriptorHolder::new(&DualLayoutClapProbe::info());
+    // SAFETY: `holder`, `host`, and local audio buffers outlive the plugin calls.
+    unsafe {
+        let plugin = create_plugin_instance::<DualLayoutClapProbe>(
+            &raw const holder.descriptor,
+            &raw const host,
+        );
+        assert!(!plugin.is_null());
+        assert!((*plugin).init.unwrap()(plugin));
+
+        let get_ext = (*plugin).get_extension.unwrap();
+        let configs = &*get_ext(plugin, CLAP_EXT_AUDIO_PORTS_CONFIG.as_ptr())
+            .cast::<clap_plugin_audio_ports_config>();
+        assert!(configs.select.unwrap()(plugin, 1));
+
+        let audio_ports =
+            &*get_ext(plugin, CLAP_EXT_AUDIO_PORTS.as_ptr()).cast::<clap_plugin_audio_ports>();
+        assert_eq!(audio_ports.count.unwrap()(plugin, false), 1);
+
+        assert!((*plugin).activate.unwrap()(plugin, 48_000.0, 1, 32));
+        assert!((*plugin).start_processing.unwrap()(plugin));
+
+        let mut left = [0.0f32; 32];
+        let mut right = [0.0f32; 32];
+        let mut ptrs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        let mut out_buf = clap_audio_buffer {
+            data32: ptrs.as_mut_ptr(),
+            data64: ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+        let proc = clap_process {
+            steady_time: 0,
+            frames_count: 32,
+            transport: ptr::null(),
+            audio_inputs: ptr::null(),
+            audio_outputs: &raw mut out_buf,
+            audio_inputs_count: 0,
+            audio_outputs_count: 1,
+            in_events: ptr::null(),
+            out_events: ptr::null(),
+        };
+        assert_eq!(
+            (*plugin).process.unwrap()(plugin, &raw const proc),
+            CLAP_PROCESS_CONTINUE
+        );
+        assert!(left.iter().all(|&s| (s - 0.35).abs() < 1e-6));
+        assert!(right.iter().all(|&s| (s - 0.35).abs() < 1e-6));
+
+        (*plugin).stop_processing.unwrap()(plugin);
+        (*plugin).deactivate.unwrap()(plugin);
+        (*plugin).destroy.unwrap()(plugin);
+    }
+}
