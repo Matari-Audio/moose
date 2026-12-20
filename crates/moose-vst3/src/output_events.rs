@@ -180,8 +180,8 @@ impl<P: PluginExport> Vst3Instance<P> {
     }
 
     pub(crate) fn finish_output_events_impl(audio: &mut Vst3Scratch<P>, status: u32) {
-        let status = audio.output_events.overflow().map_or_else(
-            || match status {
+        let status = audio.output_events.overflow().map_or(
+            match status {
                 VST3_EVENT_END | VST3_EVENT_EMITTED => OutputEventStatus::Success,
                 VST3_EVENT_UNSUPPORTED => OutputEventStatus::Unsupported,
                 VST3_EVENT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
