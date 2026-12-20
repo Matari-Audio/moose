@@ -1435,6 +1435,10 @@ fn build_and_lipo_format(
             );
             if src.exists() {
                 fs::copy(&src, &saved)?;
+                // Resolve named factory parameters before staging the universal bundle.
+                if arch.triple() == moose_build::host_triple() {
+                    crate::param_index::write_param_index(root, p, &saved)?;
+                }
             }
         }
     }

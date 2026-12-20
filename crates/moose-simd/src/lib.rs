@@ -4,7 +4,7 @@
 //! every op runs that tier's kernel: SSE2, SSE4.2, AVX2 + FMA or AVX-512 on
 //! `x86_64`, NEON (with FMA) on `aarch64`, scalar elsewhere. Everything builds on
 //! stable Rust with no dependencies; the `portable-simd` feature adds
-//! [`portable`] (nightly `core::simd`) on top of the same [`Tier`].
+//! `portable` (nightly `core::simd`) on top of the same [`Tier`].
 //!
 //! - [`ops`] / [`ops64`]: gain, scale, multiply, multiply-accumulate, mix,
 //!   peak, finite clamp, stereo (de)interleave, 4×4 transpose.

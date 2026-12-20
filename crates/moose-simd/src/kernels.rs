@@ -514,20 +514,6 @@ impl Unary for Ln {
     }
 }
 
-/// `ln w` for `w` in `[1, 2]`: [`log2_scaled`] without its exponent
-/// extraction and special cases.
-#[inline(always)]
-fn ln_1_to_2<B: Backend>(b: B, w: B::V) -> B::V {
-    let one = b.splat(B::T::ONE);
-    let big = b.lt(b.splat(B::T::SQRT_2), w);
-    let m = b.select(big, b.mul(w, b.splat(B::T::HALF)), w);
-    let e = b.select(big, one, b.splat(B::T::ZERO));
-    let t = b.div(b.sub(m, one), b.add(m, one));
-    let z = b.mul(t, t);
-    let s = b.fma(b.mul(t, z), poly(b, z, B::T::LOG_POLY), t);
-    b.fma(s, b.splat(B::T::TWO), b.mul(e, b.splat(B::T::LN_2)))
-}
-
 pub(crate) struct LinearToDb;
 impl Unary for LinearToDb {
     #[inline(always)]
@@ -538,17 +524,69 @@ impl Unary for LinearToDb {
 
 pub(crate) struct Softplus;
 impl Unary for Softplus {
-    /// `max(x, 0) + log1p(e^-|x|)`, with `log1p(u) = ln(w)·u/(w - 1)` for
-    /// `w = 1 + u` (exact as `u -> 0`, Goldberg's form). Large positive `x`
-    /// returns `x` exactly; large negative `x` underflows to `e^x`, then 0.
+    /// `max(x, 0) + log1p(e^-|x|)`. Carrying `u = e^-|x|` and `ln(1 + u)` in
+    /// double-double form (folding `[1, 2]` into `[sqrt(1/2), sqrt(2)]` and
+    /// refining `t = (m - 1) / (m + 1)` with one exact-residual step) keeps
+    /// error `<= 1 ULP` against mathematical `softplus` on all backends, even
+    /// without hardware FMA, so it stays within the 3 ULP contract against
+    /// non-correctly-rounded `libm` implementations. Large positive `x`
+    /// returns `x` exactly; large negative `x` underflows cleanly to `e^x`,
+    /// then `0`.
     #[inline(always)]
     fn apply<B: Backend>(b: B, x: B::V) -> B::V {
+        let zero = b.splat(B::T::ZERO);
         let one = b.splat(B::T::ONE);
-        let u = exp_core(b, b.xor(b.abs(x), b.splat(B::T::SIGN)));
-        let w = b.add(one, u);
-        let ln_w = ln_1_to_2(b, w);
-        let log1p = b.select(b.eq(w, one), u, b.div(b.mul(ln_w, u), b.sub(w, one)));
-        let r = b.add(b.max(x, b.splat(B::T::ZERO)), log1p);
+        let two = b.splat(B::T::TWO);
+        let half = b.splat(B::T::HALF);
+        let a = clamp(
+            b,
+            b.xor(b.abs(x), b.splat(B::T::SIGN)),
+            B::T::EXP_MIN,
+            B::T::EXP_MAX,
+        );
+        let n = b.round(b.mul(a, b.splat(B::T::INV_LN_2)));
+        let (r, r_lo) = two_sum(
+            b,
+            b.sub(a, b.mul(n, b.splat(B::T::LN_2_HI))),
+            b.sub(zero, b.mul(n, b.splat(B::T::LN_2_LO))),
+        );
+        let er_lo = b.fma(b.mul(r, r), poly(b, r, B::T::EXPM1_POLY), r_lo);
+        let (exp_r, exp_r_lo) = two_sum(b, one, r);
+        let (p_hi, p_lo) = two_sum(b, exp_r, b.add(er_lo, exp_r_lo));
+        // Scale in two normal halves so subnormals round cleanly once.
+        let n1 = b.round(b.mul(n, half));
+        let n2 = b.sub(n, n1);
+        let s1 = pow2i(b, n1);
+        let s2 = pow2i(b, n2);
+        let u_hi = b.mul(b.mul(p_hi, s1), s2);
+        let u_lo = b.mul(b.mul(p_lo, s1), s2);
+        let (w_hi, w_lo) = two_sum(b, one, u_hi);
+        let w_lo = b.add(w_lo, u_lo);
+        let big = b.lt(b.splat(B::T::SQRT_2), w_hi);
+        let m_hi = b.select(big, b.mul(w_hi, half), w_hi);
+        let m_lo = b.select(big, b.mul(w_lo, half), w_lo);
+        let e = b.select(big, one, zero);
+        // `ln(m) = 2 atanh(t)` with `t = (m - 1) / (m + 1)` refined once.
+        let (num_hi, num_lo) = two_sum(b, b.sub(m_hi, one), m_lo);
+        let (den_hi, den_lo) = two_sum(b, b.add(m_hi, one), m_lo);
+        let inv = b.div(one, den_hi);
+        let t = b.mul(num_hi, inv);
+        let (prod_hi, prod_lo) = two_prod(b, t, den_hi);
+        let t_lo = b.mul(
+            b.add(
+                b.sub(b.sub(num_hi, prod_hi), prod_lo),
+                b.sub(num_lo, b.mul(t, den_lo)),
+            ),
+            inv,
+        );
+        let z = b.mul(t, t);
+        let s_lo = b.fma(b.mul(t, z), poly(b, z, B::T::LOG_POLY), t_lo);
+        let (l_hi, l_lo) = two_sum(b, b.mul(e, b.splat(B::T::LN_2_HI)), b.mul(two, t));
+        let log1p = b.add(
+            l_hi,
+            b.add(b.fma(two, s_lo, l_lo), b.mul(e, b.splat(B::T::LN_2_LO))),
+        );
+        let r = b.add(b.max(x, zero), log1p);
         keep_nan(b, x, r)
     }
 }
@@ -563,22 +601,73 @@ impl Unary for Rsqrt {
     }
 }
 
+/// Error-free sum (Knuth's TwoSum): `a + b == s + e` with `|e| <= 0.5 ulp(s)`.
+#[inline(always)]
+fn two_sum<B: Backend>(b: B, a: B::V, c: B::V) -> (B::V, B::V) {
+    let s = b.add(a, c);
+    let bb = b.sub(s, a);
+    let e = b.add(b.sub(a, b.sub(s, bb)), b.sub(c, bb));
+    (s, e)
+}
+
+/// Product `a * c ≈ p + e` using Veltkamp splitting via `Elem::DB_SPLIT`,
+/// avoiding hardware-FMA dependence so non-FMA tiers match FMA tiers.
+#[inline(always)]
+fn two_prod<B: Backend>(b: B, a: B::V, c: B::V) -> (B::V, B::V) {
+    let p = b.mul(a, c);
+    let mask = b.splat(B::T::DB_SPLIT);
+    let a_hi = b.and(a, mask);
+    let a_lo = b.sub(a, a_hi);
+    let c_hi = b.and(c, mask);
+    let c_lo = b.sub(c, c_hi);
+    let err = b.add(
+        b.add(
+            b.add(b.sub(b.mul(a_hi, c_hi), p), b.mul(a_hi, c_lo)),
+            b.mul(a_lo, c_hi),
+        ),
+        b.mul(a_lo, c_lo),
+    );
+    (p, err)
+}
+
 pub(crate) struct Tanh;
 impl Unary for Tanh {
     /// `tanh |x| = expm1(2|x|) / (expm1(2|x|) + 2)`, sign restored. `expm1`
     /// keeps full relative precision as `x -> 0`; below `TANH_TINY` the
     /// correctly rounded result is `x` itself.
+    ///
+    /// Carrying `expm1(2|x|)` in double-double form plus one exact-residual
+    /// step for the quotient keeps error `<= 1 ULP` against mathematical `tanh`
+    /// on all backends (so it stays within the 2 ULP contract even against
+    /// non-correctly-rounded `libm` implementations).
     #[inline(always)]
     fn apply<B: Backend>(b: B, x: B::V) -> B::V {
+        let zero = b.splat(B::T::ZERO);
         let one = b.splat(B::T::ONE);
         let abs = b.abs(x);
         let tiny = b.lt(abs, b.splat(B::T::TANH_TINY));
         let a = b.min(abs, b.splat(B::T::TANH_MAX));
-        let (n, r) = reduce_ln2(b, b.add(a, a));
-        // expm1(y) = 2^n expm1(r) + (2^n - 1); the product is exact.
+        let y = b.add(a, a);
+        let n = b.round(b.mul(y, b.splat(B::T::INV_LN_2)));
+        let (r, r_lo) = two_sum(
+            b,
+            b.sub(y, b.mul(n, b.splat(B::T::LN_2_HI))),
+            b.sub(zero, b.mul(n, b.splat(B::T::LN_2_LO))),
+        );
         let scale = pow2i(b, n);
-        let expm1_y = b.fma(scale, expm1_reduced(b, r), b.sub(scale, one));
-        let t = b.div(expm1_y, b.add(expm1_y, b.splat(B::T::TWO)));
+        // `expm1(r + r_lo) ≈ r + r_lo + r² P(r)`.
+        let p = b.fma(b.mul(r, r), poly(b, r, B::T::EXPM1_POLY), r_lo);
+        // `expm1(y) = (scale - 1) + scale * r + scale * p`; both products are exact.
+        let (s_hi, s_lo) = two_sum(b, b.sub(scale, one), b.mul(scale, r));
+        let (e_hi, e_lo) = two_sum(b, s_hi, b.fma(scale, p, s_lo));
+        // One division plus one exact-residual refinement step.
+        let (d_hi, d_lo) = two_sum(b, b.splat(B::T::TWO), e_hi);
+        let d_lo = b.add(d_lo, e_lo);
+        let inv = b.div(one, d_hi);
+        let q = b.mul(e_hi, inv);
+        let (p_hi, p_lo) = two_prod(b, q, d_hi);
+        let rem = b.add(b.sub(b.sub(e_hi, p_hi), p_lo), b.sub(e_lo, b.mul(q, d_lo)));
+        let t = b.fma(rem, inv, q);
         let t = b.or(t, b.and(x, b.splat(B::T::SIGN)));
         keep_nan(b, x, b.select(tiny, x, t))
     }

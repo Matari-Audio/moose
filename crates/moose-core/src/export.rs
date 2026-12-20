@@ -209,7 +209,7 @@ pub trait PluginExport: PluginRuntime + Sized {
     /// at registration time.
     /// Decode persisted (`#[persist]`) state off the audio thread into a
     /// heap-allocated [`DecodedState`](crate::state::DecodedState) ready for an
-    /// RT-safe swap in [`PluginRuntime::apply_decoded_persist`](crate::plugin::PluginRuntime::apply_decoded_persist).
+    /// RT-safe swap in [`PluginRuntime::apply_decoded_persist`].
     ///
     /// Runs on the host thread right after `#[persist]` fields have been
     /// applied to `params`, so `moose::Plugin` (`Lifecycle`) plugins—which store
@@ -248,7 +248,7 @@ pub fn read_custom_state_offthread<P: PluginExport>(plugin: &P) -> Vec<u8> {
 
 /// Context-aware variant of [`read_custom_state_offthread`].
 ///
-/// Invokes [`PluginRuntime::save_state_with_context`](crate::plugin::PluginRuntime::save_state_with_context)
+/// Invokes [`PluginRuntime::save_state_with_context`]
 /// first; if it returns `Some(bytes)` (including `Some(Vec::new())`), that
 /// context-specific payload is used directly. When it returns `None`, falls
 /// back to the off-thread snapshot lane, then `snapshot_into`, then

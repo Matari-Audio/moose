@@ -394,6 +394,10 @@ pub(crate) unsafe extern "C" fn clap_plugin_activate<P: PluginExport>(
                         eprintln!("{msg}");
                     }
                 });
+                data.diagnostics.milestone(
+                    moose_core::diagnostics::Milestone::AudioProcessEnter,
+                    "clap",
+                );
                 data.active.store(true, Ordering::Release);
                 true
             }

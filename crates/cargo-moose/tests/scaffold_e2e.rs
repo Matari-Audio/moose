@@ -888,6 +888,36 @@ fn scaffold_cargo_moose_screenshot() {
     let s = Scaffold::new("moose-screenshot", "demo_effect");
     s.run().unwrap();
     s.rewrite_git_to_path().unwrap();
+    // Fresh scaffolds are headless (`NoEditor`, whose `screenshot()` returns
+    // `None` since `moose-morf` lives outside this workspace). Attach a minimal
+    // test editor implementing `Editor::screenshot` so this test still covers
+    // `__moose_screenshot` FFI, PNG encoding, and `--out` path resolution.
+    let lib_rs = s.generated.join("src/lib.rs");
+    let mut content = std::fs::read_to_string(&lib_rs)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let anchor = "    fn main_thread(_shared: &Arc<DemoEffectParams>) {}\n";
+    let pos = content.find(anchor).unwrap_or_else(|| {
+        panic!(
+            "[moose-screenshot] couldn't find `fn main_thread` in {}",
+            lib_rs.display()
+        )
+    });
+    let editor_method = "\n    fn editor(_shared: Arc<DemoEffectParams>) -> Box<dyn Editor> {\n        Box::new(SmokeEditor)\n    }\n";
+    content.insert_str(pos + anchor.len(), editor_method);
+    content.push_str(
+        "\nstruct SmokeEditor;\n\
+         impl Editor for SmokeEditor {\n\
+             fn size(&self) -> (u32, u32) { (2, 2) }\n\
+             fn open(&mut self, _parent: moose::core::editor::RawWindowHandle, _context: moose::core::editor::PluginContext) {}\n\
+             fn is_open(&self) -> bool { false }\n\
+             fn close(&mut self) {}\n\
+             fn screenshot(&mut self, _params: Arc<dyn moose::params::Params>) -> Option<(Vec<u8>, u32, u32)> {\n\
+                 Some((vec![0xFF; 2 * 2 * 4], 2, 2))\n\
+             }\n\
+         }\n",
+    );
+    std::fs::write(&lib_rs, content).unwrap();
     // Belt-and-suspenders: ensure no leftover from a prior run in
     // the moose checkout could mask a fresh leak.
     let moose_leak = moose_root().join("target/screenshots/scaffold_smoke.png");

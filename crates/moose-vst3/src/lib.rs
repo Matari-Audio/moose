@@ -1,8 +1,8 @@
 //! VST3 format wrapper for moose.
 //!
 //! The COM objects (`com/`) are built on the official SDK interfaces from
-//! the `vst3` crate and call directly into [`backend::Vst3Backend`]
-//! implemented on [`instance::Vst3Instance`].
+//! the `vst3` crate and call directly into `backend::Vst3Backend`
+//! implemented on `instance::Vst3Instance`.
 
 mod backend;
 mod com;

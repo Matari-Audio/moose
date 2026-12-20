@@ -35,7 +35,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   PLUGINVAL_VERSION: v1.0.4
-  CLAP_VALIDATOR_REV: 2f71690639a742ce805574ce42e31250e3147aa9
+  CLAP_VALIDATOR_REV: 6d51e062aa90f99688966f61d95517d7cd78c3f0
 
 jobs:
   e2e:
@@ -70,6 +70,10 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: cli-e2e-${{ matrix.os }}
@@ -96,42 +100,19 @@ jobs:
         shell: pwsh
         run: choco install innosetup --no-progress --yes
 
-      # pluginval: prebuilt release. clap-validator: pinned to a 2024 git
-      # rev. Its 0.4.x releases changed the CLI (no --test-filter) and
-      # added stricter process-audio checks, so it can't be swapped in
-      # here; build the pinned rev once and cache the binary by rev.
-      - name: Cache clap-validator
-        id: cache-cv
+      # Provision clap-validator (pinned to CLAP_VALIDATOR_REV with the
+      # Windows drive-letter preset-discovery fix, upstream #55) and pluginval
+      # via scripts/ci/validators.py, cached per (os, arch, rev).
+      - name: Cache validators
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/clap-validator
-          key: clap-validator-${{ runner.os }}-${{ env.CLAP_VALIDATOR_REV }}
+          path: ${{ runner.temp }}/validators
+          key: cli-validators-${{ matrix.os }}-${{ runner.arch }}-cv${{ env.CLAP_VALIDATOR_REV }}-pv${{ env.PLUGINVAL_VERSION }}-${{ hashFiles('scripts/ci/validators.py') }}
 
-      - name: Build clap-validator (cache miss)
-        if: steps.cache-cv.outputs.cache-hit != 'true'
+      - name: Provision validators
         run: |
-          cargo install --locked --git https://github.com/free-audio/clap-validator \
-            --rev "$CLAP_VALIDATOR_REV" --root "$RUNNER_TEMP/clap-validator" clap-validator
-
-      - name: Validators on PATH
-        run: |
-          set -euo pipefail
-          echo "$RUNNER_TEMP/clap-validator/bin" >> "$GITHUB_PATH"
-          bin="$RUNNER_TEMP/pluginval"; mkdir -p "$bin"
-          case "$RUNNER_OS" in
-            Linux)   zip=pluginval_Linux.zip ;;
-            macOS)   zip=pluginval_macOS.zip ;;
-            Windows) zip=pluginval_Windows.zip ;;
-          esac
-          curl -fsSL -o "$RUNNER_TEMP/pv.zip" \
-            "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/$zip"
-          if [ "$RUNNER_OS" = macOS ]; then
-            unzip -oq "$RUNNER_TEMP/pv.zip" -d /Applications/
-          else
-            unzip -oq "$RUNNER_TEMP/pv.zip" -d "$bin"
-            chmod +x "$bin"/pluginval*
-            echo "$bin" >> "$GITHUB_PATH"
-          fi
+          py=$(command -v python3 || command -v python)
+          "$py" scripts/ci/validators.py --no-vst3
 
       - name: Build cargo-moose
         run: |
@@ -143,12 +124,10 @@ jobs:
 
       - name: Pre-flight - validators present
         run: |
-          command -v clap-validator
+          test -x "$CLAP_VALIDATOR"
+          test -x "$PLUGINVAL"
           if [ "$RUNNER_OS" = macOS ]; then
-            test -x /Applications/pluginval.app/Contents/MacOS/pluginval
             command -v auval
-          else
-            command -v pluginval
           fi
 
       - name: cargo moose doctor

@@ -1648,7 +1648,11 @@ unsafe fn create_gated<P: PluginExport>(
             gui_changes: Arc::new(GuiChangeQueue::new(GUI_QUEUE_CAPACITY)),
             gui_overflow: Arc::new(AtomicBool::new(false)),
             pending_state,
-            panic_latch: moose_core::wrapper::PanicLatch::new(),
+            panic_latch: {
+                let latch = moose_core::wrapper::PanicLatch::new();
+                latch.bind_session(&diagnostics.handle());
+                latch
+            },
             diagnostics,
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
@@ -2469,6 +2473,14 @@ mod host_state_tests {
             assert!(clap_plugin_activate::<ContextActivePlugin>(
                 plugin, 48_000.0, 1, 64
             ));
+            assert_eq!(
+                data_from_plugin::<ContextActivePlugin>(plugin)
+                    .diagnostics
+                    .handle()
+                    .snapshot()
+                    .last_milestone,
+                "audio_process_enter"
+            );
             assert!(clap_plugin_start_processing::<ContextActivePlugin>(plugin));
             let hash = data_from_plugin::<ContextActivePlugin>(plugin).plugin_id_hash;
 

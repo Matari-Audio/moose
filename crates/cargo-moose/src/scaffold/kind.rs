@@ -298,7 +298,7 @@ const INSTRUMENT_PROCESS_BODY: &str = r"    fn process(
 const MIDI_PROCESS_BODY: &str = r"    fn process(
         {processor_arg},
         params: &Self::Shared,
-        _buffer: &mut AudioBuffer,
+        buffer: &mut AudioBuffer,
         events: &EventList,
         context: &mut ProcessContext,
     ) -> ProcessStatus {
@@ -343,6 +343,16 @@ const MIDI_PROCESS_BODY: &str = r"    fn process(
                 }
                 _ => {}
             }
+        }
+        // Pass any audio through untouched so hosts that route audio
+        // through a note effect (and validators checking output buffers)
+        // never observe unwritten samples.
+        for ch in 0..buffer.channels() {
+            let (inp, out) = buffer.io(ch);
+            out.copy_from_slice(inp);
+        }
+        for ch in buffer.channels()..buffer.num_output_channels() {
+            buffer.output(ch).fill(0.0);
         }
         ProcessStatus::Normal
     }";

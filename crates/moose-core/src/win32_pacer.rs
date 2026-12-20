@@ -4,11 +4,11 @@
 //! (`15.625 ms` / 64 Hz by default). Requesting `16 ms` rounds up to 2 ticks
 //! (`31.25 ms` ≈ 32 FPS), capping plugin UIs at half frame rate.
 //!
-//! [`Win32EditorPacer`] drives embedded editors on the host UI thread at the
+//! `Win32EditorPacer` drives embedded editors on the host UI thread at the
 //! exact monitor refresh rate (60 / 120 / 144 / 165 / 240 Hz) with 0% idle CPU:
 //!
 //! 1. Dynamically loads `dwmapi.dll!DwmFlush` from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`).
-//! 2. Pins the plugin module via [`crate::tasks::pin_module_for_shared_workers`]
+//! 2. Pins the plugin module via `crate::tasks::pin_module_for_shared_workers`
 //!    and runs one lightweight background thread that kernel-sleeps on `DwmFlush()`.
 //! 3. On each `VBlank`, coalesces via an atomic flag and posts `WM_APP_VBLANK` to
 //!    a plugin-owned `HWND_MESSAGE` window on the host UI thread, which invokes
@@ -18,7 +18,7 @@
 //!    returns `HRESULT < 0` (`DWM_E_COMPOSITIONDISABLED` on RDP/headless/CI/Win7),
 //!    or returns in `< 1 ms` 4 consecutive times (Wine/dummy stub) so it never
 //!    busy-spins.
-//! 5. Dropping [`Win32EditorPacer`] sets the stop flag and destroys the message
+//! 5. Dropping `Win32EditorPacer` sets the stop flag and destroys the message
 //!    window without blocking the host UI thread on `JoinHandle::join`.
 
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -14,14 +14,23 @@ use crate::vlog;
 /// runs dry - at which point the capture sink is finalized and
 /// the runner returns cleanly).
 pub fn run<P: PluginExport>(opts: &Options) {
+    let diagnostics = moose_core::diagnostics::SessionGuard::begin(
+        moose_core::diagnostics::SessionInfo::from_plugin_info(
+            &P::info(),
+            &moose_core::info::HostIdentity::from_process(moose_core::info::HostFormat::Standalone),
+        ),
+    );
+    let diag_handle = diagnostics.handle();
     #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
-    let mut handles = match audio::start_audio::<P>(opts) {
+    let mut handles = match audio::start_audio_with_diagnostics::<P>(opts, &diag_handle) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("Error: {e}");
+            drop(diagnostics);
             std::process::exit(1);
         }
     };
+    moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
 
     // MIDI device input (if requested and available). On success
     // this spawns a background thread that pushes events into

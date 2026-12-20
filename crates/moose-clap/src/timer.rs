@@ -6,12 +6,12 @@
 //! avoids cross-thread `CreateWindowExW`/`DestroyWindow` deadlocks. Embedded
 //! editors are pumped by `Editor::on_timer()`:
 //!
-//! 1. On Windows, prefer [`moose_core::win32_pacer::Win32EditorPacer`] (DWM
+//! 1. On Windows, prefer `moose_core::win32_pacer::Win32EditorPacer` (DWM
 //!    `VBlank` pacer at native monitor refresh rate with automatic `10 ms`
 //!    `SetTimer` fallback) over host `clap_host_timer_support::register_timer`,
 //!    because Windows DAWs typically back `register_timer` with Win32
 //!    `SetTimer` quantized to `31.25 ms` (~32 FPS).
-//! 2. On macOS, prefer [`moose_core::macos_pacer::MacOsEditorPacer`] (3-tier
+//! 2. On macOS, prefer `moose_core::macos_pacer::MacOsEditorPacer` (3-tier
 //!    `CADisplayLink` / `CVDisplayLink` / `10 ms` `CFRunLoopTimer` pacer at
 //!    native 60/120 Hz display refresh rate) over fixed host timers, falling
 //!    back to `clap_host_timer_support::register_timer` only if the OS pacer

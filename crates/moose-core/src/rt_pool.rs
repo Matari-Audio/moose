@@ -20,7 +20,7 @@
 //!   atomic `next_task` counter, so a slow task never strands the rest.
 //! - **No idle spin-burn.** Workers spin briefly after a job, then park; the
 //!   leader unparks only workers that are actually parked.
-//! - **Panic-safe join.** A [`JoinGuard`] waits for every worker to leave the
+//! - **Panic-safe join.** A `JoinGuard` waits for every worker to leave the
 //!   job before the borrowed closure goes out of scope, also during unwind.
 //!   Worker panics are caught and re-raised on the leader after the join.
 //! - **RT hygiene on workers.** Each task runs under a

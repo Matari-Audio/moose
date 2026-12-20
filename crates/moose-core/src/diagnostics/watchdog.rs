@@ -1,19 +1,22 @@
 //! Hang watchdog: one cold background thread that notices when plugin code stops making
 //! progress inside a probed scope (UI frame, audio block, host callback).
 //!
-//! A [`HangProbe`] is two atomics. Entering a scope bumps a sequence counter and a depth
+//! A [`HangProbe`] is wait-free atomics. Entering a scope bumps a sequence counter and a depth
 //! counter; leaving drops the depth. No clock read, lock, or allocation happens on the
 //! probed thread, so probes are safe on the audio thread.
 //!
 //! The watchdog wakes every [`TICK_MS`]. A probe counts as stalled while its depth is
-//! non-zero and its sequence has not moved since the previous tick. Once a probe has been
-//! stalled for its threshold, one `hang` report is written and uploaded while the stall is
-//! still going on, so the report exists even if the user then force-quits the host.
+//! non-zero, it is not suspended, and its sequence has not moved since the previous tick.
+//! Once a probe has been stalled for its threshold, one `hang` report is written and uploaded
+//! against that probe's own bound session while the stall is still going on, so the report
+//! exists even if the user then force-quits the host.
 //!
 //! Only stalls *inside our own code* are reported. A host that stops calling us (busy
 //! project load, modal host dialog, minimised window) leaves depth at zero and never fires.
+//! Synchronous modal OS dialogs invoked by plugin code (for example file pickers) can hold a
+//! [`SuspendScope`] from [`HangProbe::suspend`] to pause hang counting until they return.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -30,12 +33,136 @@ pub const AUDIO_HANG_MS: u64 = 3_000;
 /// Stall threshold for host main-thread callbacks (state load/save, activation).
 pub const HOST_CALLBACK_HANG_MS: u64 = 10_000;
 
+/// Maximum nested sub-stage tags retained per probe.
+const STAGE_STACK_CAP: usize = 4;
+/// Fixed process-wide intern table for wait-free `&'static str` stage tags.
+const MAX_INTERNED_STAGES: usize = 128;
+
+const SLOT_EMPTY: u8 = 0;
+const SLOT_WRITING: u8 = 1;
+const SLOT_READY: u8 = 2;
+
+struct StageSlot {
+    state: AtomicU8,
+    ptr: AtomicPtr<u8>,
+    len: AtomicU64,
+}
+
+impl StageSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_EMPTY),
+            ptr: AtomicPtr::new(std::ptr::null_mut()),
+            len: AtomicU64::new(0),
+        }
+    }
+}
+
+static STAGE_TABLE: [StageSlot; MAX_INTERNED_STAGES] =
+    [const { StageSlot::new() }; MAX_INTERNED_STAGES];
+
+fn fnv1a_bytes(bytes: &[u8]) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    #[cfg(target_pointer_width = "32")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "folding 64-bit hash into 32-bit usize intentionally discards upper half"
+    )]
+    {
+        (hash ^ (hash >> 32)) as usize
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        usize::try_from(hash ^ (hash >> 32)).unwrap_or(0)
+    }
+}
+
+fn slot_matches(slot: &StageSlot, label: &'static str) -> bool {
+    let ptr = slot.ptr.load(Ordering::Acquire);
+    let Ok(len) = usize::try_from(slot.len.load(Ordering::Acquire)) else {
+        return false;
+    };
+    if len != label.len() {
+        return false;
+    }
+    if std::ptr::eq(ptr.cast_const(), label.as_ptr()) {
+        return true;
+    }
+    // SAFETY: Caller verified `slot.state == SLOT_READY`, so `ptr` and `len` were
+    // published from a live `&'static str` and never change again.
+    let stored = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
+    stored == label.as_bytes()
+}
+
+/// Wait-free, allocation-free interning of a `&'static str` sub-stage label.
+/// Returns a 1-based slot ID, or `0` if the table is full.
+fn intern_stage(label: &'static str) -> u32 {
+    if label.is_empty() {
+        return 0;
+    }
+    let start = fnv1a_bytes(label.as_bytes()) % MAX_INTERNED_STAGES;
+    for offset in 0..MAX_INTERNED_STAGES {
+        let idx = (start + offset) % MAX_INTERNED_STAGES;
+        let slot = &STAGE_TABLE[idx];
+        let state = slot.state.load(Ordering::Acquire);
+        if state == SLOT_READY {
+            if slot_matches(slot, label) {
+                return u32::try_from(idx + 1).unwrap_or(0);
+            }
+            continue;
+        }
+        if state == SLOT_EMPTY
+            && slot
+                .state
+                .compare_exchange(
+                    SLOT_EMPTY,
+                    SLOT_WRITING,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            slot.ptr.store(label.as_ptr().cast_mut(), Ordering::Relaxed);
+            slot.len
+                .store(u64::try_from(label.len()).unwrap_or(0), Ordering::Relaxed);
+            slot.state.store(SLOT_READY, Ordering::Release);
+            return u32::try_from(idx + 1).unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn lookup_stage(id: u32) -> Option<&'static str> {
+    let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+    let slot = STAGE_TABLE.get(idx)?;
+    if slot.state.load(Ordering::Acquire) != SLOT_READY {
+        return None;
+    }
+    let ptr = slot.ptr.load(Ordering::Acquire);
+    let len = usize::try_from(slot.len.load(Ordering::Acquire)).ok()?;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `SLOT_READY` happens-after publishing `ptr` and `len` from a valid
+    // `&'static str`, and ready slots are immutable for the rest of the process.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
+    std::str::from_utf8(bytes).ok()
+}
+
 pub(crate) struct ProbeInner {
     stage: &'static str,
     threshold_ms: u64,
     depth: AtomicU32,
     seq: AtomicU64,
     reported: AtomicBool,
+    suspended: AtomicU32,
+    stage_depth: AtomicU32,
+    stage_stack: [AtomicU32; STAGE_STACK_CAP],
+    session: Mutex<Option<Weak<super::SessionInner>>>,
 }
 
 /// Cheap, cloneable stall probe. See the module docs.
@@ -62,20 +189,122 @@ impl Drop for HangScope<'_> {
     }
 }
 
+/// RAII scope returned by [`enter_host_callback_probe`].
+#[must_use = "the probe only covers the scope while this guard is alive"]
+pub(crate) struct HostCallbackScope(Arc<ProbeInner>);
+
+impl Drop for HostCallbackScope {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.depth.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// RAII sub-stage guard returned by [`HangProbe::enter_stage`].
+#[must_use = "the sub-stage tag only remains active while this guard is alive"]
+pub struct StageScope<'a> {
+    inner: &'a ProbeInner,
+    slot: usize,
+}
+
+impl Drop for StageScope<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.slot < STAGE_STACK_CAP {
+            self.inner.stage_stack[self.slot].store(0, Ordering::Release);
+        }
+        self.inner.stage_depth.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// RAII suspension guard returned by [`HangProbe::suspend`].
+#[must_use = "hang counting is only suspended while this guard is alive"]
+pub struct SuspendScope<'a>(&'a ProbeInner);
+
+impl Drop for SuspendScope<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.suspended.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl HangProbe {
     /// Creates and registers a probe. Cold path: call on a host or UI thread, never on the
     /// audio thread (it allocates and may spawn the watchdog thread).
+    ///
+    /// Automatically binds to the calling thread's TLS active session (via
+    /// `with_active_session`) when present — never to `PROCESS_ACTIVE_SESSION`. Call
+    /// [`Self::bind_session`] to attach or override ownership explicitly.
     #[must_use]
     pub fn new(stage: &'static str, threshold_ms: u64) -> Self {
+        let tls = super::tls_active_session().map(|s| Arc::downgrade(&s.0));
+        Self::create(stage, threshold_ms, tls)
+    }
+
+    fn new_unbound(stage: &'static str, threshold_ms: u64) -> Self {
+        Self::create(stage, threshold_ms, None)
+    }
+
+    /// Creates and registers a probe bound directly to `session`.
+    /// Cold path: call on a host or UI thread, never on the audio thread.
+    #[must_use]
+    pub fn new_for_session(
+        stage: &'static str,
+        threshold_ms: u64,
+        session: &super::SessionHandle,
+    ) -> Self {
+        Self::create(stage, threshold_ms, Some(Arc::downgrade(&session.0)))
+    }
+
+    fn create(
+        stage: &'static str,
+        threshold_ms: u64,
+        session: Option<Weak<super::SessionInner>>,
+    ) -> Self {
         let inner = Arc::new(ProbeInner {
             stage,
             threshold_ms: threshold_ms.max(TICK_MS * 2),
             depth: AtomicU32::new(0),
             seq: AtomicU64::new(0),
             reported: AtomicBool::new(false),
+            suspended: AtomicU32::new(0),
+            stage_depth: AtomicU32::new(0),
+            stage_stack: [const { AtomicU32::new(0) }; STAGE_STACK_CAP],
+            session: Mutex::new(session),
         });
         register(&inner);
         Self(inner)
+    }
+
+    /// Returns this probe's explicitly bound session (never falling back to
+    /// `PROCESS_ACTIVE_SESSION`).
+    #[cfg(not(miri))]
+    pub(crate) fn bound_session(&self) -> Option<super::SessionHandle> {
+        self.0
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(super::SessionHandle)
+    }
+
+    /// Enters this probe and returns an owned RAII guard (used by
+    /// [`enter_host_callback_probe`] for per-instance and thread-local fallback probes).
+    #[inline]
+    fn enter_owned(&self) -> HostCallbackScope {
+        self.0.seq.fetch_add(1, Ordering::Relaxed);
+        self.0.depth.fetch_add(1, Ordering::Acquire);
+        HostCallbackScope(Arc::clone(&self.0))
+    }
+
+    /// Binds (or rebinds) this probe to its owning diagnostics session. Cold path only.
+    pub fn bind_session(&self, session: &super::SessionHandle) {
+        *self
+            .0
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&session.0));
     }
 
     /// Marks the start of a probed scope. Wait-free; safe on the audio thread.
@@ -84,6 +313,32 @@ impl HangProbe {
         self.0.seq.fetch_add(1, Ordering::Relaxed);
         self.0.depth.fetch_add(1, Ordering::Acquire);
         HangScope(&self.0)
+    }
+
+    /// Pushes a lightweight sub-stage tag onto this probe's atomic stack. Wait-free; safe
+    /// on the audio thread. Included in hang report details if the probe stalls while held.
+    #[inline]
+    pub fn enter_stage(&self, substage: &'static str) -> StageScope<'_> {
+        let id = intern_stage(substage);
+        let slot = usize::try_from(self.0.stage_depth.fetch_add(1, Ordering::AcqRel))
+            .unwrap_or(usize::MAX);
+        if slot < STAGE_STACK_CAP {
+            self.0.stage_stack[slot].store(id, Ordering::Release);
+        }
+        self.0.seq.fetch_add(1, Ordering::Relaxed);
+        StageScope {
+            inner: &self.0,
+            slot,
+        }
+    }
+
+    /// Suspends hang counting while the returned guard is alive (for example around
+    /// synchronous modal OS dialogs such as file pickers). Wait-free.
+    #[inline]
+    pub fn suspend(&self) -> SuspendScope<'_> {
+        self.0.suspended.fetch_add(1, Ordering::Acquire);
+        self.0.seq.fetch_add(1, Ordering::Relaxed);
+        SuspendScope(&self.0)
     }
 
     /// Marks forward progress inside a long but healthy scope (for example once per
@@ -98,6 +353,45 @@ impl HangProbe {
     pub fn stage(&self) -> &'static str {
         self.0.stage
     }
+
+    /// Active sub-stage label from the top of the atomic stage stack, if any.
+    #[must_use]
+    pub fn current_substage(&self) -> Option<&'static str> {
+        self.0.current_substage()
+    }
+}
+
+impl ProbeInner {
+    fn current_substage(&self) -> Option<&'static str> {
+        let depth = usize::try_from(self.stage_depth.load(Ordering::Acquire))
+            .unwrap_or(0)
+            .min(STAGE_STACK_CAP);
+        for slot in (0..depth).rev() {
+            let id = self.stage_stack[slot].load(Ordering::Acquire);
+            if id != 0
+                && let Some(label) = lookup_stage(id)
+            {
+                return Some(label);
+            }
+        }
+        None
+    }
+
+    fn bound_session(&self) -> Option<super::SessionHandle> {
+        self.session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(super::SessionHandle)
+    }
+}
+
+pub(crate) struct FiredHang {
+    pub(crate) session: Option<super::SessionHandle>,
+    pub(crate) stage: &'static str,
+    pub(crate) substage: Option<&'static str>,
+    pub(crate) stalled_ms: u64,
 }
 
 struct Tracked {
@@ -152,16 +446,25 @@ fn run() {
         let gap_ms = u64::try_from(now.duration_since(last).as_millis()).unwrap_or(u64::MAX);
         last = now;
         let suspended = gap_ms >= SUSPEND_GAP_MS;
-        let fired = scan(gap_ms.min(TICK_MS * 2), suspended);
-        for (stage, stalled_ms) in fired {
-            super::record_hang(stage, stalled_ms);
-        }
+        dispatch_fired(scan_entries(gap_ms.min(TICK_MS * 2), suspended));
     }
 }
 
-/// One watchdog pass. Returns `(stage, stalled_ms)` for every probe that just crossed its
-/// threshold. Split out from [`run`] so tests can drive it without sleeping.
-pub(crate) fn scan(elapsed_ms: u64, suspended: bool) -> Vec<(&'static str, u64)> {
+/// Dispatches fired hang entries strictly to each probe's own bound session.
+/// Unbound probes (or probes whose session has already been destroyed) are dropped rather
+/// than misattributed to an unrelated instance.
+pub(crate) fn dispatch_fired(fired: Vec<FiredHang>) {
+    for hang in fired {
+        let Some(session) = hang.session else {
+            continue;
+        };
+        super::record_hang(&session, hang.stage, hang.substage, hang.stalled_ms);
+    }
+}
+
+/// One watchdog pass returning full hang descriptors including per-probe session ownership
+/// and active sub-stage tags.
+pub(crate) fn scan_entries(elapsed_ms: u64, suspended: bool) -> Vec<FiredHang> {
     let mut fired = Vec::new();
     let mut reg = registry()
         .lock()
@@ -172,12 +475,18 @@ pub(crate) fn scan(elapsed_ms: u64, suspended: bool) -> Vec<(&'static str, u64)>
         };
         let seq = p.seq.load(Ordering::Relaxed);
         let busy = p.depth.load(Ordering::Acquire) > 0;
-        if suspended || !busy || seq != t.last_seq {
+        let paused = p.suspended.load(Ordering::Acquire) > 0;
+        if suspended || !busy || paused || seq != t.last_seq {
             t.stalled_ms = 0;
         } else {
             t.stalled_ms = t.stalled_ms.saturating_add(elapsed_ms);
             if t.stalled_ms >= p.threshold_ms && !p.reported.swap(true, Ordering::AcqRel) {
-                fired.push((p.stage, t.stalled_ms));
+                fired.push(FiredHang {
+                    session: p.bound_session(),
+                    stage: p.stage,
+                    substage: p.current_substage(),
+                    stalled_ms: t.stalled_ms,
+                });
             }
         }
         t.last_seq = seq;
@@ -186,10 +495,37 @@ pub(crate) fn scan(elapsed_ms: u64, suspended: bool) -> Vec<(&'static str, u64)>
     fired
 }
 
-/// Process-wide probe for host main-thread callbacks that have no per-instance owner.
-pub(crate) fn host_callback_probe() -> &'static HangProbe {
-    static PROBE: OnceLock<HangProbe> = OnceLock::new();
-    PROBE.get_or_init(|| HangProbe::new("host.callback", HOST_CALLBACK_HANG_MS))
+/// One watchdog pass returning `(stage, stalled_ms)` pairs. Split out for unit tests.
+#[cfg(test)]
+pub(crate) fn scan(elapsed_ms: u64, suspended: bool) -> Vec<(&'static str, u64)> {
+    scan_entries(elapsed_ms, suspended)
+        .into_iter()
+        .map(|h| (h.stage, h.stalled_ms))
+        .collect()
+}
+
+/// Enters the calling thread's active session's own `host.callback` probe (isolated per
+/// plugin instance so concurrent callbacks never reset each other's stall timer or steal
+/// attribution). Falls back to a `thread_local!` unbound probe only when no session is active
+/// on TLS (e.g. unowned factory callbacks before instance creation).
+pub(crate) fn enter_host_callback_probe() -> HostCallbackScope {
+    if let Some(session) = super::tls_active_session() {
+        return session.host_callback_probe().enter_owned();
+    }
+    thread_local! {
+        static UNOWNED_CALLBACK_PROBE: HangProbe =
+            HangProbe::new_unbound("host.callback", HOST_CALLBACK_HANG_MS);
+    }
+    UNOWNED_CALLBACK_PROBE.with(HangProbe::enter_owned)
+}
+
+/// Process-global serializer for tests that drive the shared watchdog registry.
+#[cfg(test)]
+pub(crate) fn scan_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -198,6 +534,7 @@ mod tests {
 
     #[test]
     fn stalled_busy_probe_fires_once_and_idle_or_progressing_probes_never_fire() {
+        let _guard = scan_lock();
         let stuck = HangProbe::new("test.stuck", 1_000);
         let idle = HangProbe::new("test.idle", 1_000);
         let moving = HangProbe::new("test.moving", 1_000);
@@ -240,5 +577,36 @@ mod tests {
                 .iter()
                 .any(|(s, _)| *s == "test.suspend")
         );
+
+        // `probe.suspend()` pauses hang counting (e.g. modal file picker), and nested
+        // `probe.enter_stage(...)` tags attach the active sub-stage to fired hangs.
+        let modal = HangProbe::new("test.modal", 1_000);
+        let _modal_enter = modal.enter();
+        let suspend_guard = modal.suspend();
+        let outer = modal.enter_stage("preset.dialog");
+        let inner = modal.enter_stage("os.file_picker");
+        assert_eq!(modal.current_substage(), Some("os.file_picker"));
+        for _ in 0..6 {
+            assert!(
+                !scan_entries(TICK_MS, false)
+                    .iter()
+                    .any(|h| h.stage == "test.modal")
+            );
+        }
+        drop(inner);
+        assert_eq!(modal.current_substage(), Some("preset.dialog"));
+        drop(suspend_guard);
+        let mut modal_fired = Vec::new();
+        for _ in 0..=threshold_ticks {
+            modal_fired.extend(
+                scan_entries(TICK_MS, false)
+                    .into_iter()
+                    .filter(|h| h.stage == "test.modal"),
+            );
+        }
+        assert_eq!(modal_fired.len(), 1);
+        assert_eq!(modal_fired[0].substage, Some("preset.dialog"));
+        drop(outer);
+        assert_eq!(modal.current_substage(), None);
     }
 }
