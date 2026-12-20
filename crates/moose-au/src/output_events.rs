@@ -1121,8 +1121,8 @@ pub(crate) unsafe extern "C" fn cb_finish_output_events<P: PluginExport>(
             let Some(mut audio) = inst.audio.try_enter() else {
                 return;
             };
-            let status = audio.output_events.overflow().map_or_else(
-                || match status {
+            let status = audio.output_events.overflow().map_or(
+                match status {
                     AU_OUTPUT_END | AU_OUTPUT_EMITTED => OutputEventStatus::Success,
                     AU_OUTPUT_UNSUPPORTED => OutputEventStatus::Unsupported,
                     AU_OUTPUT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
