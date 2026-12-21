@@ -96,6 +96,7 @@ fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
     let handle = guard.handle();
     with_active_session(&handle, || {
         record_milestone(Milestone::EditorOpenEnter, "embedded");
+        assert!(super::flush_diagnostics());
         assert!(sentinel.exists(), "EditorOpenEnter must arm the sentinel");
         record_milestone(Milestone::WindowCreateEnter, "1200x800");
         record_milestone(Milestone::WindowCreateOk, "win32");
@@ -113,12 +114,14 @@ fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
     assert_eq!(snap.gpu_adapter, "Test GPU 9000");
     assert_eq!(snap.gpu_driver_version, "560.94");
     assert_eq!(snap.breadcrumbs.len(), 9);
+    assert!(super::flush_diagnostics());
     assert!(
         !sentinel.exists(),
         "FirstFramePresentOk must disarm and remove the startup freeze sentinel"
     );
 
     guard.record_editor_close_ok();
+    assert!(super::flush_diagnostics());
     assert!(
         !sentinel.exists(),
         "clean editor_close_ok must clear the active sentinel"
@@ -126,8 +129,10 @@ fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
 
     // Re-opening the editor re-arms the sentinel; dropping the guard clears it again.
     guard.milestone(Milestone::EditorOpenEnter, "reopen");
+    assert!(super::flush_diagnostics());
     assert!(sentinel.exists(), "reopening editor must re-arm sentinel");
     drop(guard);
+    assert!(super::flush_diagnostics());
     assert!(
         !sentinel.exists(),
         "clean plugin_destroy_ok must clear the active sentinel"
@@ -615,6 +620,7 @@ fn hardware_display_and_pacer_fields_roundtrip_and_legacy_json_parses_with_defau
     });
 
     // Active sentinel on disk must persist all updated hardware/display/pacer fields.
+    assert!(super::flush_diagnostics());
     let sentinel_bytes = fs::read(guard.sentinel_path()).expect("read active sentinel");
     let parsed = DiagnosticsReport::from_json(&sentinel_bytes).expect("parse sentinel");
     assert_eq!(parsed.gpu_vram_mb, 24_576);
@@ -723,9 +729,11 @@ fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
     with_active_session(&handle, || {
         record_milestone(Milestone::EditorOpenEnter, "vst3");
         record_milestone(Milestone::SwapchainAttachOk, "rgba8");
+        assert!(super::flush_diagnostics());
         assert!(sentinel.exists(), "sentinel stays armed during startup");
 
         record_milestone(Milestone::FirstFramePresentOk, "first-frame");
+        assert!(super::flush_diagnostics());
         assert!(
             !sentinel.exists(),
             "FirstFramePresentOk must disarm and remove the freeze sentinel"
@@ -736,6 +744,7 @@ fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
         record_milestone(Milestone::GpuDeviceOk, "late-gpu");
         record_milestone(Milestone::SwapchainAttachOk, "late-swapchain");
         record_milestone(Milestone::FirstFramePresentOk, "late-frame");
+        assert!(super::flush_diagnostics());
         assert!(
             !sentinel.exists(),
             "late milestones after post-boot disarm must not resurrect sentinel"
@@ -750,11 +759,14 @@ fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
     // Re-opening the editor re-arms the sentinel; closing disarms it and late milestones
     // after `record_editor_close_ok()` cannot resurrect it.
     guard.milestone(Milestone::EditorOpenEnter, "reopen");
+    assert!(super::flush_diagnostics());
     assert!(sentinel.exists(), "EditorOpenEnter re-arms sentinel");
     guard.record_editor_close_ok();
+    assert!(super::flush_diagnostics());
     assert!(!sentinel.exists(), "editor_close_ok disarms sentinel");
     guard.milestone(Milestone::SwapchainAttachOk, "late-after-close");
     guard.milestone(Milestone::GpuDeviceOk, "late-after-close-gpu");
+    assert!(super::flush_diagnostics());
     assert!(
         !sentinel.exists(),
         "late milestones after record_editor_close_ok must not resurrect sentinel"
@@ -763,6 +775,7 @@ fn first_frame_disarms_sentinel_and_late_milestones_never_resurrect_it() {
     // After plugin destroy, even EditorOpenEnter cannot resurrect the sentinel.
     drop(guard);
     handle.record_milestone(Milestone::EditorOpenEnter, "late-after-destroy");
+    assert!(super::flush_diagnostics());
     assert!(
         !sentinel.exists(),
         "milestones after plugin destroy must not resurrect sentinel"
@@ -1105,6 +1118,7 @@ fn auto_upload_opt_out_persists_and_suppresses_reports() {
     guard.milestone(Milestone::EditorOpenEnter, "open");
     guard.record_panic("open", "src/lib.rs:1:1", "suppressed", "bt");
     super::auto_dispatch_pending_reports_impl(&tmp.0, "com.example.optout", "reaper", true, false);
+    assert!(super::flush_diagnostics());
     assert!(!guard.sentinel_path().exists());
     assert_eq!(
         take_pending_crash_reports_in(&tmp.0, "com.example.optout"),
@@ -1140,8 +1154,10 @@ fn pid_reuse_with_mismatched_start_id_promotes_sentinel_and_audio_enter_arms_sen
     let sentinel = guard.sentinel_path().to_path_buf();
     assert!(!sentinel.exists(), "plugin_create must not arm sentinel");
     guard.milestone(Milestone::AudioProcessEnter, "activate");
+    assert!(super::flush_diagnostics());
     assert!(sentinel.exists(), "AudioProcessEnter must arm sentinel");
     drop(guard);
+    assert!(super::flush_diagnostics());
     assert!(!sentinel.exists(), "drop must clear armed sentinel");
 
     // Seed a sentinel whose PID equals our live PID but with a mismatched start ID.
@@ -1462,11 +1478,14 @@ fn audio_process_enter_arms_sentinel_once_and_does_not_resurrect_after_first_fra
     let sentinel = guard.sentinel_path().to_path_buf();
     assert!(!sentinel.exists());
     guard.milestone(Milestone::AudioProcessEnter, "first");
+    assert!(super::flush_diagnostics());
     assert!(sentinel.exists());
     guard.milestone(Milestone::FirstFramePresentOk, "present");
+    assert!(super::flush_diagnostics());
     assert!(!sentinel.exists());
     // Subsequent audio reactivations must not resurrect the startup sentinel.
     guard.milestone(Milestone::AudioProcessEnter, "reactivate");
+    assert!(super::flush_diagnostics());
     assert!(!sentinel.exists());
 }
 
@@ -1608,12 +1627,14 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
     latch_ok.bind_session(&handle_ok);
 
     guard_ok.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(super::flush_diagnostics());
     assert!(sentinel_ok.exists(), "AudioProcessEnter must arm sentinel");
 
     // Early return before entering timed DSP (blocks == 0) must NOT disarm.
     let skipped = crate::wrapper::run_audio_block_latched::<(), ()>(&latch_ok, "CLAP", || {});
     assert!(skipped.is_some());
     super::watchdog::drain_audio_process_ok();
+    assert!(super::flush_diagnostics());
     assert!(
         sentinel_ok.exists(),
         "pre-DSP early return with zero recorded blocks must not disarm sentinel"
@@ -1632,6 +1653,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
     // the cold watchdog thread drains the wait-free signal.
     assert!(sentinel_ok.exists());
     super::watchdog::drain_audio_process_ok();
+    assert!(super::flush_diagnostics());
     assert!(
         !sentinel_ok.exists(),
         "watchdog drain after first clean audio block must disarm sentinel"
@@ -1658,6 +1680,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
     latch_crash.bind_session(&handle_crash);
 
     guard_crash.milestone(Milestone::AudioProcessEnter, "vst3");
+    assert!(super::flush_diagnostics());
     assert!(sentinel_crash.exists());
     let panicked = crate::wrapper::run_audio_block_latched::<(), ()>(&latch_crash, "VST3", || {
         let _timing = latch_crash.begin_audio_block_timing(128, 48_000.0);
@@ -1672,6 +1695,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
         });
     assert!(block2_silenced.is_some());
     super::watchdog::drain_audio_process_ok();
+    assert!(super::flush_diagnostics());
     assert!(
         sentinel_crash.exists(),
         "panic during first audio block + latched silence on block 2 must leave sentinel armed"
@@ -1700,8 +1724,10 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
     let sentinel_both = guard_both.sentinel_path().to_path_buf();
     guard_both.milestone(Milestone::AudioProcessEnter, "au");
     guard_both.milestone(Milestone::EditorOpenEnter, "au");
+    assert!(super::flush_diagnostics());
     assert!(sentinel_both.exists());
     guard_both.milestone(Milestone::AudioProcessOk, "first-block");
+    assert!(super::flush_diagnostics());
     assert!(
         sentinel_both.exists(),
         "AudioProcessOk must keep sentinel armed while editor open is in flight"
@@ -1721,6 +1747,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
             .any(|b| b.milestone == Milestone::AudioProcessOk.as_str())
     );
     guard_both.milestone(Milestone::FirstFramePresentOk, "first-frame");
+    assert!(super::flush_diagnostics());
     assert!(!sentinel_both.exists());
     let _ = handle_both;
 
@@ -1733,6 +1760,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
     guard_ooo.milestone(Milestone::AudioProcessOk, "early-ok");
     let crumbs_before_enter = handle_ooo.snapshot().breadcrumbs.len();
     guard_ooo.milestone(Milestone::AudioProcessEnter, "late-enter");
+    assert!(super::flush_diagnostics());
     assert!(!sentinel_ooo.exists());
     let ooo_snap = handle_ooo.snapshot();
     assert_eq!(ooo_snap.last_milestone, Milestone::AudioProcessOk.as_str());
@@ -1745,6 +1773,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
     let sentinel_ed = guard_ed.sentinel_path().to_path_buf();
     guard_ed.milestone(Milestone::EditorOpenEnter, "clap");
     guard_ed.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(super::flush_diagnostics());
     assert!(sentinel_ed.exists());
     let ed_on_disk =
         DiagnosticsReport::from_json(&fs::read(&sentinel_ed).expect("read editor-first sentinel"))
@@ -1773,6 +1802,7 @@ fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
     let handle_a = guard_a.handle();
     let sentinel_a = guard_a.sentinel_path().to_path_buf();
     guard_a.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(super::flush_diagnostics());
     assert!(sentinel_a.exists());
 
     let expected_milestone = "hang:audio.process:audio.dsp";
@@ -1785,6 +1815,7 @@ fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
 
     // Active sentinel on disk must now carry the hang stage milestone and breadcrumb
     // with schema_version == 1 and unchanged top-level JSON keys.
+    assert!(super::flush_diagnostics());
     let sentinel_bytes = fs::read(&sentinel_a).expect("read updated sentinel");
     let sentinel_json = std::str::from_utf8(&sentinel_bytes).expect("utf8 sentinel");
     let sentinel_report = DiagnosticsReport::from_json(&sentinel_bytes).expect("parse sentinel");
@@ -1816,6 +1847,7 @@ fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
     );
 
     // Simulate force-kill of both instances by rewriting their sentinels with a dead start ID.
+    assert!(super::flush_diagnostics());
     for path in [&sentinel_a, &sentinel_b] {
         let mut r = DiagnosticsReport::from_json(&fs::read(path).expect("read sentinel"))
             .expect("parse sentinel");
@@ -1851,4 +1883,442 @@ fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
                 .any(|b| b.milestone == expected_milestone)
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns background writer thread")]
+fn async_writer_zero_sync_io_coalesces_100_flaps_and_shuts_down_cleanly() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob, SubmitOutcome};
+    use std::time::{Duration, Instant};
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let executed = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+
+    let writer = AsyncDiagWriter::new_with_executor(8, {
+        let executed = Arc::clone(&executed);
+        let release_rx = Arc::clone(&release_rx);
+        let first_blocked = std::sync::atomic::AtomicBool::new(false);
+        move |job| {
+            if !first_blocked.swap(true, Ordering::AcqRel) {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            if let DiagIoJob::WriteSentinel { body, .. } = job {
+                executed.lock().unwrap().push(body);
+            }
+        }
+    });
+
+    let sentinel_path = PathBuf::from("nonexistent/active-1-1.json");
+    // Prime one job so the background thread is actively blocked inside executor.
+    assert_eq!(
+        writer.submit(DiagIoJob::WriteSentinel {
+            dir: PathBuf::from("nonexistent"),
+            path: sentinel_path.clone(),
+            body: b"initial".to_vec(),
+            host_process: "reaper".to_owned(),
+            allow_test_harness: true,
+        }),
+        SubmitOutcome::Enqueued
+    );
+    started_rx.recv().expect("writer blocked in first job");
+
+    // Fire 100 rapid flaps while the writer thread is stalled on disk I/O.
+    let t0 = Instant::now();
+    let mut coalesced = 0u64;
+    for i in 0..100u32 {
+        let outcome = writer.submit(DiagIoJob::WriteSentinel {
+            dir: PathBuf::from("nonexistent"),
+            path: sentinel_path.clone(),
+            body: format!("flap-{i}").into_bytes(),
+            host_process: "reaper".to_owned(),
+            allow_test_harness: true,
+        });
+        if outcome == SubmitOutcome::Coalesced {
+            coalesced += 1;
+        }
+    }
+    let caller_elapsed = t0.elapsed();
+    assert!(
+        caller_elapsed < Duration::from_millis(50),
+        "100 rapid flaps must never block caller thread (took {caller_elapsed:?})"
+    );
+    assert_eq!(
+        coalesced, 99,
+        "100 same-path sentinel flaps must coalesce to 1 queued write"
+    );
+    assert_eq!(writer.stats().pending_len, 1);
+    assert!(
+        executed.lock().unwrap().is_empty(),
+        "zero writes may complete synchronously on caller while worker is blocked"
+    );
+
+    // Release stalled worker and verify clean shutdown drains queued state without hanging.
+    let _ = release_tx.send(());
+    assert!(writer.shutdown(Duration::from_secs(2)));
+    let log = executed.lock().unwrap();
+    assert_eq!(
+        log.len(),
+        2,
+        "expected initial + latest coalesced flap only"
+    );
+    assert_eq!(log[0].as_slice(), b"initial");
+    assert_eq!(log[1].as_slice(), b"flap-99");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns background writer thread")]
+fn async_writer_bounds_queue_and_drops_excess_reports_without_blocking() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob, SubmitOutcome};
+    use std::time::Duration;
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let written = Arc::new(AtomicU64::new(0));
+
+    let cap = 8usize;
+    let writer = AsyncDiagWriter::new_with_executor(cap, {
+        let release_rx = Arc::clone(&release_rx);
+        let written = Arc::clone(&written);
+        let first_blocked = std::sync::atomic::AtomicBool::new(false);
+        move |_job| {
+            if !first_blocked.swap(true, Ordering::AcqRel) {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            written.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let base_report =
+        SessionGuard::begin_in(&TempDir::new("bounded-q").0, sample_info("com.example.q"))
+            .handle()
+            .snapshot();
+    let make_report_job = |i: usize| DiagIoJob::WriteReport {
+        dir: PathBuf::from("nonexistent"),
+        path: PathBuf::from(format!("nonexistent/error-{i}.json")),
+        body: b"{}".to_vec(),
+        report: Box::new(base_report.clone()),
+        allow_test_harness: true,
+    };
+
+    assert_eq!(writer.submit(make_report_job(0)), SubmitOutcome::Enqueued);
+    started_rx.recv().expect("writer blocked in first report");
+
+    let mut dropped = 0u64;
+    for i in 1..=120usize {
+        if writer.submit(make_report_job(i)) == SubmitOutcome::Dropped {
+            dropped += 1;
+        }
+    }
+    let st = writer.stats();
+    assert!(
+        st.pending_len <= cap,
+        "queue must never exceed capacity {cap}"
+    );
+    assert_eq!(dropped, 120 - cap as u64);
+    assert_eq!(st.dropped, dropped);
+
+    let _ = release_tx.send(());
+    assert!(writer.shutdown(Duration::from_secs(2)));
+    assert_eq!(written.load(Ordering::Relaxed), (1 + cap) as u64);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn session_non_fatal_error_burst_stays_bounded_and_panic_remains_synchronous() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("error-burst");
+    let plugin_id = "com.example.errorburst";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+
+    let suppressed_before = super::SUPPRESSED_INCIDENTS.load(Ordering::Relaxed);
+    for i in 0..100u32 {
+        handle.record_pacer_mode(&format!("mode-{i}"));
+        handle.record_error(&format!("stage.flap_{i}"), &format!("detail-{i}"));
+    }
+    let suppressed_after = super::SUPPRESSED_INCIDENTS.load(Ordering::Relaxed);
+    assert!(
+        suppressed_after > suppressed_before,
+        "100 rapid distinct-stage errors must trigger burst suppression"
+    );
+    assert_eq!(handle.snapshot().breadcrumbs.len(), MAX_BREADCRUMBS);
+
+    // Fatal panic report MUST be written synchronously (visible WITHOUT flush_diagnostics).
+    handle.record_panic("process", "src/lib.rs:10:1", "fatal-sync", "bt");
+    let plugin_dir = tmp.0.join(plugin_id);
+    let panic_visible_immediately = fs::read_dir(&plugin_dir)
+        .expect("read plugin dir")
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("panic-"))
+        });
+    assert!(
+        panic_visible_immediately,
+        "fatal panic report must be persisted synchronously without flushing async writer"
+    );
+
+    drop(guard);
+    let pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert!(
+        pending.len() <= MAX_PENDING_REPORTS,
+        "pending files on disk must stay bounded to {MAX_PENDING_REPORTS}, got {}",
+        pending.len()
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn burst_suppressed_incident_key_is_not_blacklisted_after_window_resets() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("burst-no-blacklist");
+    let plugin_id = "com.example.burstreset";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+
+    // Exhaust the per-session burst window with distinct stages.
+    for i in 0..super::MAX_INCIDENTS_PER_SESSION_BURST {
+        handle.record_error(&format!("stage.fill_{i}"), "fill");
+    }
+    // This distinct stage is burst-suppressed and MUST NOT be inserted into EMITTED_INCIDENTS.
+    let deferred_stage = "stage.after_burst_reset";
+    handle.record_error(deferred_stage, "suppressed-once");
+    assert!(super::flush_diagnostics());
+    assert!(
+        !take_pending_crash_reports_in(&tmp.0, plugin_id)
+            .iter()
+            .any(|p| p.report.last_milestone == format!("error:{deferred_stage}")),
+        "burst-suppressed incident must not emit during exhausted window"
+    );
+
+    // Simulate burst window rollover by moving `incident_window_start_ms` back in time.
+    {
+        let mut st = handle
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.incident_window_start_ms = st
+            .incident_window_start_ms
+            .saturating_sub(super::INCIDENT_BURST_WINDOW_MS + 1);
+    }
+
+    handle.record_error(deferred_stage, "emitted-after-reset");
+    assert!(super::flush_diagnostics());
+    let pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert!(
+        pending
+            .iter()
+            .any(|p| p.report.last_milestone == format!("error:{deferred_stage}")),
+        "burst-suppressed incident must still emit once window resets"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns background writer thread")]
+fn remove_sentinel_is_never_dropped_when_queue_is_full_of_reports() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob, SubmitOutcome};
+    use std::time::Duration;
+
+    let tmp = TempDir::new("remove-never-dropped");
+    let sentinel_path = tmp.0.join("active-1-1.json");
+    fs::write(&sentinel_path, b"armed").expect("seed active sentinel");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let cap = 4usize;
+    let writer = AsyncDiagWriter::new_with_executor(cap, {
+        let release_rx = Arc::clone(&release_rx);
+        let removed = Arc::clone(&removed);
+        let first_blocked = std::sync::atomic::AtomicBool::new(false);
+        move |job| {
+            if !first_blocked.swap(true, Ordering::AcqRel) {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            if let DiagIoJob::RemoveSentinel { path } = job {
+                let _ = fs::remove_file(&path);
+                removed.store(true, Ordering::Release);
+            }
+        }
+    });
+
+    let base_report = SessionGuard::begin_in(&tmp.0, sample_info("com.example.rmq"))
+        .handle()
+        .snapshot();
+    let make_report_job = |i: usize| DiagIoJob::WriteReport {
+        dir: tmp.0.clone(),
+        path: tmp.0.join(format!("error-{i}.json")),
+        body: b"{}".to_vec(),
+        report: Box::new(base_report.clone()),
+        allow_test_harness: true,
+    };
+
+    assert_eq!(writer.submit(make_report_job(0)), SubmitOutcome::Enqueued);
+    started_rx.recv().expect("worker blocked in first report");
+    for i in 1..=cap {
+        assert_eq!(writer.submit(make_report_job(i)), SubmitOutcome::Enqueued);
+    }
+
+    // Queue is completely full of WriteReport jobs; RemoveSentinel MUST still be accepted
+    // (evicting an oldest report rather than dropping the sentinel removal).
+    assert_eq!(
+        writer.submit(DiagIoJob::RemoveSentinel {
+            path: sentinel_path.clone(),
+        }),
+        SubmitOutcome::Enqueued,
+        "RemoveSentinel must never be dropped when queue is full"
+    );
+    assert_eq!(writer.stats().dropped, 1, "oldest report should be evicted");
+
+    let _ = release_tx.send(());
+    assert!(writer.shutdown(Duration::from_secs(2)));
+    assert!(
+        removed.load(Ordering::Acquire) && !sentinel_path.exists(),
+        "RemoveSentinel must execute and remove the sentinel file"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn dropping_armed_session_clears_sentinel_immediately() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("drop-armed");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.droparmed"));
+    let sentinel = guard.sentinel_path().to_path_buf();
+    guard.milestone(Milestone::EditorOpenEnter, "open");
+    assert!(super::flush_diagnostics());
+    assert!(sentinel.exists());
+    // Dropping an armed session runs a bounded flush so immediate exit won't orphan it.
+    drop(guard);
+    assert!(
+        !sentinel.exists(),
+        "dropping armed SessionGuard must clear sentinel without caller calling flush_diagnostics"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns background writer thread")]
+fn flush_wakes_promptly_under_continuous_submits_and_never_returns_early_on_eviction() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob, SubmitOutcome};
+    use std::time::{Duration, Instant};
+
+    // (a) flush() wakes promptly once its target completes even while a producer keeps
+    //     submitting new jobs (so the queue never becomes empty).
+    let (gate0_tx, gate0_rx) = std::sync::mpsc::channel::<()>();
+    let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+    let (job0_started_tx, job0_started_rx) = std::sync::mpsc::channel::<()>();
+    let gate0_rx = Arc::new(Mutex::new(gate0_rx));
+    let block_rx = Arc::new(Mutex::new(block_rx));
+    let seen = Arc::new(AtomicU64::new(0));
+    let writer = Arc::new(AsyncDiagWriter::new_with_executor(16, {
+        let gate0_rx = Arc::clone(&gate0_rx);
+        let block_rx = Arc::clone(&block_rx);
+        let seen = Arc::clone(&seen);
+        move |_job| {
+            let n = seen.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 1 {
+                let _ = job0_started_tx.send(());
+                let _ = gate0_rx.lock().unwrap().recv();
+            } else if n == 2 {
+                // Keep later jobs pending while flush(target=1) checks completion.
+                let _ = block_rx.lock().unwrap().recv();
+            }
+        }
+    }));
+
+    let tmp = TempDir::new("flush-seq");
+    let base_report = SessionGuard::begin_in(&tmp.0, sample_info("com.example.fseq"))
+        .handle()
+        .snapshot();
+    let make_report = |i: usize| DiagIoJob::WriteReport {
+        dir: tmp.0.clone(),
+        path: tmp.0.join(format!("error-{i}.json")),
+        body: b"{}".to_vec(),
+        report: Box::new(base_report.clone()),
+        allow_test_harness: true,
+    };
+
+    assert_eq!(writer.submit(make_report(0)), SubmitOutcome::Enqueued);
+    job0_started_rx.recv().expect("job 0 in flight");
+    let writer_flusher = Arc::clone(&writer);
+    let flush_thread = std::thread::spawn(move || writer_flusher.flush(Duration::from_secs(2)));
+    // Wait deterministically until flush() has captured target=1 and registered as a waiter.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while writer.flush_waiter_count() == 0 && Instant::now() < wait_deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        writer.flush_waiter_count(),
+        1,
+        "flush waiter must be registered"
+    );
+    // Enqueue later jobs so the queue stays non-empty; job 1 will block in the worker.
+    for i in 1..=5usize {
+        assert_eq!(writer.submit(make_report(i)), SubmitOutcome::Enqueued);
+    }
+    let t0 = Instant::now();
+    let _ = gate0_tx.send(());
+    assert!(
+        flush_thread.join().expect("join flush"),
+        "flush must wake once target finishes even while queue stays non-empty"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "flush should not wait for later blocked jobs"
+    );
+    let _ = block_tx.send(());
+    assert!(writer.shutdown(Duration::from_secs(2)));
+
+    // (b) flush() must NOT return early while an earlier job is still blocked in the worker
+    //     when a later WriteReport is evicted by RemoveSentinel.
+    let (ev_started_tx, ev_started_rx) = std::sync::mpsc::channel::<()>();
+    let (ev_release_tx, ev_release_rx) = std::sync::mpsc::channel::<()>();
+    let ev_release_rx = Arc::new(Mutex::new(ev_release_rx));
+    let first_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer2 = AsyncDiagWriter::new_with_executor(2, {
+        let ev_release_rx = Arc::clone(&ev_release_rx);
+        let first_done = Arc::clone(&first_done);
+        let first_blocked = std::sync::atomic::AtomicBool::new(false);
+        move |_job| {
+            if !first_blocked.swap(true, Ordering::AcqRel) {
+                let _ = ev_started_tx.send(());
+                let _ = ev_release_rx.lock().unwrap().recv();
+                first_done.store(true, Ordering::Release);
+            }
+        }
+    });
+
+    assert_eq!(writer2.submit(make_report(0)), SubmitOutcome::Enqueued);
+    ev_started_rx.recv().expect("job 0 blocked in worker");
+    assert_eq!(writer2.submit(make_report(1)), SubmitOutcome::Enqueued);
+    assert_eq!(writer2.submit(make_report(2)), SubmitOutcome::Enqueued);
+    // Evicts report 1 (later job) while job 0 is still blocked in worker.
+    assert_eq!(
+        writer2.submit(DiagIoJob::RemoveSentinel {
+            path: tmp.0.join("active-1-1.json"),
+        }),
+        SubmitOutcome::Enqueued
+    );
+    assert!(
+        !writer2.flush(Duration::from_millis(60)),
+        "flush must NOT return true while earlier job 0 is still in flight"
+    );
+    assert!(
+        !first_done.load(Ordering::Acquire),
+        "job 0 must still be blocked when flush timed out"
+    );
+    let _ = ev_release_tx.send(());
+    assert!(writer2.flush(Duration::from_secs(2)));
+    assert!(first_done.load(Ordering::Acquire));
+    assert!(writer2.shutdown(Duration::from_secs(2)));
 }

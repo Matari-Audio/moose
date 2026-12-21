@@ -39,6 +39,7 @@ mod tests;
 mod transport;
 pub mod veh;
 mod watchdog;
+mod writer;
 
 #[cfg(not(miri))]
 use std::backtrace::Backtrace;
@@ -74,10 +75,20 @@ pub const MAX_SUBMITTED_REPORTS: usize = 10;
 
 const MAX_BACKTRACE_CHARS: usize = 16_384;
 const MAX_DETAIL_CHARS: usize = 256;
+/// Hard cap on distinct `(kind, plugin, dedup)` keys remembered in memory.
+const MAX_EMITTED_INCIDENT_KEYS: usize = 256;
+/// Maximum non-fatal incident reports emitted per session within one burst window.
+const MAX_INCIDENTS_PER_SESSION_BURST: u32 = 16;
+/// Rolling burst window for per-session non-fatal incident rate limiting.
+const INCIDENT_BURST_WINDOW_MS: u64 = 10_000;
+
+/// Bounded timeout used on `SessionGuard::drop` when an armed sentinel must be cleared.
+const DESTROY_SENTINEL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+static SUPPRESSED_INCIDENTS: AtomicU64 = AtomicU64::new(0);
 static BUILD_GIT_SHA: OnceLock<String> = OnceLock::new();
 
 type ReportHandler = Arc<dyn Fn(PendingCrashReport) + Send + Sync + 'static>;
@@ -490,6 +501,8 @@ struct SessionState {
     audio_sentinel: AudioSentinel,
     editor_armed: bool,
     destroyed: bool,
+    incident_window_start_ms: u64,
+    incident_window_count: u32,
 }
 
 impl SessionState {
@@ -503,6 +516,19 @@ impl SessionState {
         if self.audio_sentinel == AudioSentinel::Armed {
             self.audio_sentinel = AudioSentinel::Done;
         }
+    }
+
+    fn allow_non_fatal_incident(&mut self, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.incident_window_start_ms) >= INCIDENT_BURST_WINDOW_MS {
+            self.incident_window_start_ms = now_ms;
+            self.incident_window_count = 0;
+        }
+        if self.incident_window_count >= MAX_INCIDENTS_PER_SESSION_BURST {
+            SUPPRESSED_INCIDENTS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.incident_window_count = self.incident_window_count.saturating_add(1);
+        true
     }
 }
 
@@ -697,12 +723,71 @@ impl SessionInner {
             .is_some_and(|t| t.take_pending_first_block_ok())
     }
 
+    /// Fast caller-thread gate with zero filesystem syscalls (`stat`/`read`).
+    /// The background writer thread re-checks `config.json` opt-out before writing.
+    fn capture_allowed_fast(&self) -> bool {
+        self.enabled
+            && !diagnostics_disabled()
+            && !transport::is_dev_tool_host(&self.host_process)
+            && (self.allow_test_harness || !platform::running_under_test_harness())
+    }
+
     fn capture_allowed(&self) -> bool {
         self.enabled && report_allowed_for_host(&self.host_process, self.allow_test_harness)
     }
 
+    fn enqueue_sentinel_write(&self, body: String) {
+        let _ = writer::submit(writer::DiagIoJob::WriteSentinel {
+            dir: self.dir.clone(),
+            path: self.sentinel_path.clone(),
+            body: body.into_bytes(),
+            host_process: self.host_process.clone(),
+            allow_test_harness: self.allow_test_harness,
+        });
+    }
+
+    fn enqueue_sentinel_remove(&self) {
+        let _ = writer::submit(writer::DiagIoJob::RemoveSentinel {
+            path: self.sentinel_path.clone(),
+        });
+    }
+
+    fn enqueue_report_write(&self, dst: PathBuf, report: DiagnosticsReport, body: String) {
+        let _ = writer::submit(writer::DiagIoJob::WriteReport {
+            dir: self.dir.clone(),
+            path: dst,
+            body: body.into_bytes(),
+            report: Box::new(report),
+            allow_test_harness: self.allow_test_harness,
+        });
+    }
+
+    /// Checks dedup membership, global key cap, and per-session burst limit *before*
+    /// inserting `key`, so burst-suppressed incidents are never permanently blacklisted.
+    fn try_reserve_incident(
+        set: &Mutex<HashSet<String>>,
+        key: String,
+        st: &mut SessionState,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains(&key) {
+            return false;
+        }
+        if guard.len() >= MAX_EMITTED_INCIDENT_KEYS {
+            SUPPRESSED_INCIDENTS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !st.allow_non_fatal_incident(now_ms) {
+            return false;
+        }
+        guard.insert(key)
+    }
+
     fn backfill_git_sha(&self, sha: &str) {
-        let capture = self.capture_allowed();
+        let capture = self.capture_allowed_fast();
         let compiled = compiled_git_sha();
         let (serialized, veh_meta) = {
             let mut st = self
@@ -724,7 +809,7 @@ impl SessionInner {
             (body, st.report.clone())
         };
         if let Some(body) = serialized {
-            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+            self.enqueue_sentinel_write(body);
         }
         if capture {
             self.publish_veh(&veh_meta);
@@ -741,7 +826,7 @@ impl SessionInner {
     }
 
     fn record_milestone(&self, milestone: Milestone, detail: &str) {
-        let capture = self.capture_allowed();
+        let capture = self.capture_allowed_fast();
         let ts_ms = platform::now_unix_ms();
         let detail = truncate_str(detail, MAX_DETAIL_CHARS);
         let (sentinel_op, veh_meta) = {
@@ -840,10 +925,10 @@ impl SessionInner {
 
         match sentinel_op {
             SentinelOp::Write(body) => {
-                let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+                self.enqueue_sentinel_write(body);
             }
             SentinelOp::Remove => {
-                let _ = fs::remove_file(&self.sentinel_path);
+                self.enqueue_sentinel_remove();
             }
             SentinelOp::None => {}
         }
@@ -853,7 +938,7 @@ impl SessionInner {
     }
 
     fn record_gpu_info(&self, backend: &str, adapter: &str, driver_version: &str) {
-        let capture = self.capture_allowed();
+        let capture = self.capture_allowed_fast();
         let (serialized, veh_meta) = {
             let mut st = self
                 .state
@@ -870,7 +955,7 @@ impl SessionInner {
             (body, st.report.clone())
         };
         if let Some(body) = serialized {
-            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+            self.enqueue_sentinel_write(body);
         }
         if capture {
             self.publish_veh(&veh_meta);
@@ -878,7 +963,7 @@ impl SessionInner {
     }
 
     fn update_metadata_and_flush(&self, mutate: impl FnOnce(&mut DiagnosticsReport)) {
-        let capture = self.capture_allowed();
+        let capture = self.capture_allowed_fast();
         let serialized = {
             let mut st = self
                 .state
@@ -892,7 +977,7 @@ impl SessionInner {
             }
         };
         if let Some(body) = serialized {
-            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+            self.enqueue_sentinel_write(body);
         }
     }
 
@@ -945,7 +1030,7 @@ impl SessionInner {
             st.editor_armed = false;
         }
         if self.enabled {
-            let _ = fs::remove_file(&self.sentinel_path);
+            self.enqueue_sentinel_remove();
         }
     }
 
@@ -991,7 +1076,7 @@ impl SessionInner {
     }
 
     fn record_gpu_failure(&self, stage: &str, detail: &str) {
-        if !self.capture_allowed() {
+        if !self.capture_allowed_fast() {
             return;
         }
         let stage_clean = truncate_str(stage, 64);
@@ -1016,11 +1101,8 @@ impl SessionInner {
             // Deduplicate the entire cascading GPU-fallback chain (`gpu.submit_failed` ->
             // `gpu.surface_detached` -> `software_render`) to at most 1 incident per plugin
             // per process while retaining every breadcrumb in memory.
-            let first = emitted_gpu_incidents()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(st.report.plugin_id.clone());
-            if !first {
+            let plugin_key = st.report.plugin_id.clone();
+            if !Self::try_reserve_incident(emitted_gpu_incidents(), plugin_key, &mut st, now_ms) {
                 return;
             }
             let mut r = st.report.clone();
@@ -1033,17 +1115,13 @@ impl SessionInner {
             r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             r
         };
-        let filename = format!("{}.json", report.report_id);
-        let dst = self.dir.join(filename);
+        let dst = self.dir.join(format!("{}.json", report.report_id));
         let body = json::serialize_report(&report);
-        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
-            prune_pending_reports(&self.dir);
-            dispatch_live_report(&dst, &report, self.allow_test_harness);
-        }
+        self.enqueue_report_write(dst, report, body);
     }
 
     fn record_software_render(&self, reason: &str, detail: &str) {
-        if !self.capture_allowed() {
+        if !self.capture_allowed_fast() {
             return;
         }
         let reason_clean = truncate_str(reason, 64);
@@ -1067,11 +1145,8 @@ impl SessionInner {
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             // Shares the per-plugin process dedupe gate with `record_gpu_failure` so a GPU
             // failure followed by software fallback emits 1 incident, not 2+.
-            let first = emitted_gpu_incidents()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(st.report.plugin_id.clone());
-            if !first {
+            let plugin_key = st.report.plugin_id.clone();
+            if !Self::try_reserve_incident(emitted_gpu_incidents(), plugin_key, &mut st, now_ms) {
                 return;
             }
             let mut r = st.report.clone();
@@ -1084,13 +1159,9 @@ impl SessionInner {
             r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             r
         };
-        let filename = format!("{}.json", report.report_id);
-        let dst = self.dir.join(filename);
+        let dst = self.dir.join(format!("{}.json", report.report_id));
         let body = json::serialize_report(&report);
-        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
-            prune_pending_reports(&self.dir);
-            dispatch_live_report(&dst, &report, self.allow_test_harness);
-        }
+        self.enqueue_report_write(dst, report, body);
     }
 
     /// Writes one immutable `<prefix>-*.json` report of `kind` and uploads it live, at most
@@ -1107,7 +1178,7 @@ impl SessionInner {
         dedup: &str,
         sentinel_milestone: Option<&str>,
     ) {
-        if !self.capture_allowed() {
+        if !self.capture_allowed_fast() {
             return;
         }
         let stage_clean = truncate_str(stage, 64);
@@ -1150,12 +1221,8 @@ impl SessionInner {
             };
             let veh_meta = link_sentinel.then(|| st.report.clone());
             let key = format!("{}\n{}\n{}", kind.as_str(), st.report.plugin_id, dedup);
-            let first = EMITTED_INCIDENTS
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key);
-            let report = if first {
+            let emitted = EMITTED_INCIDENTS.get_or_init(|| Mutex::new(HashSet::new()));
+            let report = if Self::try_reserve_incident(emitted, key, &mut st, now_ms) {
                 let mut r = st.report.clone();
                 r.kind = kind;
                 r.report_id = format!("{prefix}-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
@@ -1171,7 +1238,7 @@ impl SessionInner {
             (sentinel_body, veh_meta, report)
         };
         if let Some(body) = sentinel_body {
-            let _ = write_atomic(&self.dir, &self.sentinel_path, body.as_bytes());
+            self.enqueue_sentinel_write(body);
         }
         if let Some(meta) = veh_meta {
             self.publish_veh(&meta);
@@ -1179,20 +1246,18 @@ impl SessionInner {
         if let Some(report) = report {
             let dst = self.dir.join(format!("{}.json", report.report_id));
             let body = json::serialize_report(&report);
-            if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
-                prune_pending_reports(&self.dir);
-                dispatch_live_report(&dst, &report, self.allow_test_harness);
-            }
+            self.enqueue_report_write(dst, report, body);
         }
     }
 
     fn clear_on_destroy(&self) {
         let ts_ms = platform::now_unix_ms();
-        {
+        let was_armed = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let armed = st.sentinel_armed();
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
@@ -1209,9 +1274,13 @@ impl SessionInner {
             st.disarm_audio();
             st.editor_armed = false;
             st.destroyed = true;
-        }
+            armed
+        };
         if self.enabled {
-            let _ = fs::remove_file(&self.sentinel_path);
+            self.enqueue_sentinel_remove();
+            if was_armed {
+                let _ = writer::flush(DESTROY_SENTINEL_FLUSH_TIMEOUT);
+            }
         }
     }
 
@@ -1391,6 +1460,8 @@ impl SessionGuard {
                 audio_sentinel: AudioSentinel::Idle,
                 editor_armed: false,
                 destroyed: false,
+                incident_window_start_ms: now_ms,
+                incident_window_count: 0,
             }),
         });
 
@@ -1716,9 +1787,17 @@ pub fn take_pending_crash_reports(plugin_id: &str) -> Vec<PendingCrashReport> {
     take_pending_crash_reports_in(&default_diagnostics_root(), plugin_id)
 }
 
+/// Flushes queued non-fatal diagnostic writes on the background writer thread up to a
+/// bounded timeout. Returns `true` if all queued jobs finished before timing out.
+#[must_use]
+pub fn flush_diagnostics() -> bool {
+    writer::flush(writer::DEFAULT_FLUSH_TIMEOUT)
+}
+
 /// Same as [`take_pending_crash_reports`], operating inside `base_dir`.
 #[must_use]
 pub fn take_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> Vec<PendingCrashReport> {
+    let _ = flush_diagnostics();
     let dir = base_dir.join(platform::sanitize_plugin_id(plugin_id));
     promote_stale_sentinels(&dir);
     // Purge corrupt and dev-tool/validator reports BEFORE retention pruning so they can
