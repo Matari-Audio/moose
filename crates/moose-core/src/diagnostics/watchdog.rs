@@ -444,7 +444,30 @@ fn run() {
         let gap_ms = u64::try_from(now.duration_since(last).as_millis()).unwrap_or(u64::MAX);
         last = now;
         let suspended = gap_ms >= SUSPEND_GAP_MS;
+        drain_audio_process_ok();
         dispatch_fired(scan_entries(gap_ms.min(TICK_MS * 2), suspended));
+    }
+}
+
+/// Cold watchdog pass: disarms any session sentinel whose first audio block has completed
+/// cleanly (signaled wait-free from the audio thread via [`super::AudioPerfTracker`]).
+pub(crate) fn drain_audio_process_ok() {
+    let sessions: Vec<super::SessionHandle> = {
+        let reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.iter()
+            .filter_map(|t| t.probe.upgrade())
+            .filter_map(|p| {
+                let session = p.bound_session()?;
+                session.0.has_pending_audio_ok().then_some(session)
+            })
+            .collect()
+    };
+    for session in sessions {
+        if session.0.take_pending_audio_ok() {
+            session.record_milestone(super::Milestone::AudioProcessOk, "first-block");
+        }
     }
 }
 

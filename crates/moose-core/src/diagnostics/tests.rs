@@ -1588,3 +1588,267 @@ fn cross_dylib_auto_upload_pref_sync_and_fallible_persistence() {
         .expect_err("writing config.json under a regular file must fail with io::Error");
     assert_ne!(err.kind(), std::io::ErrorKind::Other);
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promotes() {
+    let _global = read_global_state();
+    let _scan_guard = super::watchdog::scan_lock();
+    let tmp = TempDir::new("audio-ok-disarm");
+
+    // (a) Healthy headless session: AudioProcessEnter arms sentinel; completing one
+    //     timed block inside run_audio_block_latched sets the wait-free signal with zero
+    //     rt-paranoid violations; watchdog drain disarms the sentinel so an unclean exit
+    //     (no drop / no plugin_destroy) produces zero freeze_or_crash reports.
+    let healthy_id = "com.example.headless.ok";
+    let guard_ok = SessionGuard::begin_in(&tmp.0, sample_info(healthy_id));
+    let handle_ok = guard_ok.handle();
+    let sentinel_ok = guard_ok.sentinel_path().to_path_buf();
+    let latch_ok = crate::wrapper::PanicLatch::new();
+    latch_ok.bind_session(&handle_ok);
+
+    guard_ok.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(sentinel_ok.exists(), "AudioProcessEnter must arm sentinel");
+
+    // Early return before entering timed DSP (blocks == 0) must NOT disarm.
+    let skipped = crate::wrapper::run_audio_block_latched::<(), ()>(&latch_ok, "CLAP", || {});
+    assert!(skipped.is_some());
+    super::watchdog::drain_audio_process_ok();
+    assert!(
+        sentinel_ok.exists(),
+        "pre-DSP early return with zero recorded blocks must not disarm sentinel"
+    );
+
+    // One real clean timed audio block under rt-paranoid audit.
+    let (res, rt_violations) = crate::rt::audit(|| {
+        crate::wrapper::run_audio_block_latched::<(), ()>(&latch_ok, "CLAP", || {
+            let _rt = crate::rt::RtSection::enter();
+            let _timing = latch_ok.begin_audio_block_timing(128, 48_000.0);
+        })
+    });
+    assert!(res.is_some());
+    assert_eq!(rt_violations, 0);
+    // The audio thread never performs disk I/O directly; the sentinel stays armed until
+    // the cold watchdog thread drains the wait-free signal.
+    assert!(sentinel_ok.exists());
+    super::watchdog::drain_audio_process_ok();
+    assert!(
+        !sentinel_ok.exists(),
+        "watchdog drain after first clean audio block must disarm sentinel"
+    );
+    let snap = handle_ok.snapshot();
+    assert_eq!(snap.last_milestone, Milestone::AudioProcessOk.as_str());
+    assert!(
+        snap.breadcrumbs
+            .iter()
+            .any(|b| b.milestone == Milestone::AudioProcessOk.as_str())
+    );
+    // Simulate unclean host exit (TerminateProcess / fast-exit without plugin_destroy):
+    // no stale sentinel remains on disk and nothing promotes to freeze_or_crash.
+    drop(guard_ok);
+    assert_eq!(take_pending_crash_reports_in(&tmp.0, healthy_id), []);
+
+    // (b) Crash / panic during the first audio block leaves the sentinel armed and
+    //     promotes to freeze_or_crash (audio_process_enter) on the next launch.
+    let crash_id = "com.example.headless.crash";
+    let guard_crash = SessionGuard::begin_in(&tmp.0, sample_info(crash_id));
+    let handle_crash = guard_crash.handle();
+    let sentinel_crash = guard_crash.sentinel_path().to_path_buf();
+    let latch_crash = crate::wrapper::PanicLatch::new();
+    latch_crash.bind_session(&handle_crash);
+
+    guard_crash.milestone(Milestone::AudioProcessEnter, "vst3");
+    assert!(sentinel_crash.exists());
+    let panicked = crate::wrapper::run_audio_block_latched::<(), ()>(&latch_crash, "VST3", || {
+        let _timing = latch_crash.begin_audio_block_timing(128, 48_000.0);
+        panic!("boom in first audio block");
+    });
+    assert!(panicked.is_none());
+    // Block 2: latched silence returns early (`Some(())`) without advancing `blocks`.
+    // Must NOT falsely disarm the sentinel even though Block 1's timing guard dropped.
+    let block2_silenced =
+        crate::wrapper::run_audio_block_latched::<(), ()>(&latch_crash, "VST3", || {
+            assert!(latch_crash.is_failed());
+        });
+    assert!(block2_silenced.is_some());
+    super::watchdog::drain_audio_process_ok();
+    assert!(
+        sentinel_crash.exists(),
+        "panic during first audio block + latched silence on block 2 must leave sentinel armed"
+    );
+
+    // Simulate dead-PID promotion of the orphaned sentinel.
+    let raw = fs::read(&sentinel_crash).expect("read armed sentinel");
+    let mut orphaned = DiagnosticsReport::from_json(&raw).expect("parse armed sentinel");
+    orphaned.process_start_id ^= 0xDEAD_BEEF;
+    fs::write(&sentinel_crash, orphaned.to_json()).expect("write orphaned sentinel");
+
+    let pending = take_pending_crash_reports_in(&tmp.0, crash_id);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+    assert_eq!(
+        pending[0].report.last_milestone,
+        Milestone::AudioProcessEnter.as_str()
+    );
+    drop(guard_crash);
+
+    // (c) Concurrent editor open: AudioProcessOk clears only audio_armed and must NOT
+    //     disarm an in-flight editor startup sentinel or overwrite editor_open_enter.
+    let both_id = "com.example.headless.both";
+    let guard_both = SessionGuard::begin_in(&tmp.0, sample_info(both_id));
+    let handle_both = guard_both.handle();
+    let sentinel_both = guard_both.sentinel_path().to_path_buf();
+    guard_both.milestone(Milestone::AudioProcessEnter, "au");
+    guard_both.milestone(Milestone::EditorOpenEnter, "au");
+    assert!(sentinel_both.exists());
+    guard_both.milestone(Milestone::AudioProcessOk, "first-block");
+    assert!(
+        sentinel_both.exists(),
+        "AudioProcessOk must keep sentinel armed while editor open is in flight"
+    );
+    let both_on_disk = DiagnosticsReport::from_json(
+        &fs::read(&sentinel_both).expect("read sentinel with editor armed"),
+    )
+    .expect("parse sentinel");
+    assert_eq!(
+        both_on_disk.last_milestone,
+        Milestone::EditorOpenEnter.as_str()
+    );
+    assert!(
+        both_on_disk
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == Milestone::AudioProcessOk.as_str())
+    );
+    guard_both.milestone(Milestone::FirstFramePresentOk, "first-frame");
+    assert!(!sentinel_both.exists());
+    let _ = handle_both;
+
+    // (d) Out-of-order `AudioProcessOk -> AudioProcessEnter` must neither re-arm nor
+    //     clobber `last_milestone` or push a duplicate `audio_process_enter` breadcrumb.
+    let ooo_id = "com.example.headless.ooo";
+    let guard_ooo = SessionGuard::begin_in(&tmp.0, sample_info(ooo_id));
+    let handle_ooo = guard_ooo.handle();
+    let sentinel_ooo = guard_ooo.sentinel_path().to_path_buf();
+    guard_ooo.milestone(Milestone::AudioProcessOk, "early-ok");
+    let crumbs_before_enter = handle_ooo.snapshot().breadcrumbs.len();
+    guard_ooo.milestone(Milestone::AudioProcessEnter, "late-enter");
+    assert!(!sentinel_ooo.exists());
+    let ooo_snap = handle_ooo.snapshot();
+    assert_eq!(ooo_snap.last_milestone, Milestone::AudioProcessOk.as_str());
+    assert_eq!(ooo_snap.breadcrumbs.len(), crumbs_before_enter);
+
+    // (e) `EditorOpenEnter -> AudioProcessEnter` preserves `editor_open_enter` as
+    //     `last_milestone` while still arming `audio_sentinel` and recording the breadcrumb.
+    let ed_first_id = "com.example.headless.editorfirst";
+    let guard_ed = SessionGuard::begin_in(&tmp.0, sample_info(ed_first_id));
+    let sentinel_ed = guard_ed.sentinel_path().to_path_buf();
+    guard_ed.milestone(Milestone::EditorOpenEnter, "clap");
+    guard_ed.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(sentinel_ed.exists());
+    let ed_on_disk =
+        DiagnosticsReport::from_json(&fs::read(&sentinel_ed).expect("read editor-first sentinel"))
+            .expect("parse editor-first sentinel");
+    assert_eq!(
+        ed_on_disk.last_milestone,
+        Milestone::EditorOpenEnter.as_str()
+    );
+    assert!(
+        ed_on_disk
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == Milestone::AudioProcessEnter.as_str())
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("hang-sentinel-link");
+    let plugin_id = "com.example.hang.link";
+
+    // Instance A: armed sentinel receives a real record_hang with WatchdogStage::AudioDsp.
+    let guard_a = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle_a = guard_a.handle();
+    let sentinel_a = guard_a.sentinel_path().to_path_buf();
+    guard_a.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(sentinel_a.exists());
+
+    let expected_milestone = "hang:audio.process:audio.dsp";
+    super::record_hang(
+        &handle_a,
+        "audio.process",
+        Some(super::WatchdogStage::AudioDsp.as_str()),
+        3_000,
+    );
+
+    // Active sentinel on disk must now carry the hang stage milestone and breadcrumb
+    // with schema_version == 1 and unchanged top-level JSON keys.
+    let sentinel_bytes = fs::read(&sentinel_a).expect("read updated sentinel");
+    let sentinel_json = std::str::from_utf8(&sentinel_bytes).expect("utf8 sentinel");
+    let sentinel_report = DiagnosticsReport::from_json(&sentinel_bytes).expect("parse sentinel");
+    assert_eq!(sentinel_report.schema_version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(sentinel_report.last_milestone, expected_milestone);
+    assert!(
+        sentinel_report
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == expected_milestone)
+    );
+    assert!(
+        !sentinel_json.contains("\"hang_stage\""),
+        "must not introduce new top-level JSON keys"
+    );
+
+    // Instance B (same plugin_id): process-wide dedupe suppresses a duplicate hang-*.json,
+    // yet instance B's armed sentinel must STILL link the hang stage milestone.
+    let guard_b = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle_b = guard_b.handle();
+    let sentinel_b = guard_b.sentinel_path().to_path_buf();
+    guard_b.milestone(Milestone::EditorOpenEnter, "clap");
+    super::record_hang(
+        &handle_b,
+        "audio.process",
+        Some(super::WatchdogStage::AudioDsp.as_str()),
+        3_500,
+    );
+
+    // Simulate force-kill of both instances by rewriting their sentinels with a dead start ID.
+    for path in [&sentinel_a, &sentinel_b] {
+        let mut r = DiagnosticsReport::from_json(&fs::read(path).expect("read sentinel"))
+            .expect("parse sentinel");
+        r.process_start_id ^= 0xDEAD_BEEF;
+        fs::write(path, r.to_json()).expect("write dead sentinel");
+    }
+
+    let pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    let promoted: Vec<_> = pending
+        .iter()
+        .filter(|p| p.report.kind == ReportKind::FreezeOrCrash)
+        .collect();
+    let hangs: Vec<_> = pending
+        .iter()
+        .filter(|p| p.report.kind == ReportKind::Hang)
+        .collect();
+    assert_eq!(hangs.len(), 1, "process-wide dedupe keeps 1 hang report");
+    assert_eq!(hangs[0].report.last_milestone, "hang:audio.process");
+    assert!(
+        hangs[0]
+            .report
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == expected_milestone)
+    );
+    assert_eq!(promoted.len(), 2, "both orphaned sentinels promote");
+    for p in promoted {
+        assert_eq!(p.report.last_milestone, expected_milestone);
+        assert!(
+            p.report
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == expected_milestone)
+        );
+    }
+}
