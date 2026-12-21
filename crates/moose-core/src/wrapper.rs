@@ -964,7 +964,20 @@ pub fn run_audio_block_latched<P, R>(
 ) -> Option<R> {
     // Two wait-free atomics; the watchdog thread reports a block stuck past AUDIO_HANG_MS.
     let _busy = latch.hang.enter();
-    run_extern_callback_latched::<P, R>(latch, format, "process()", body)
+    let blocks_before = if latch.audio_perf.is_first_block_ok_marked() {
+        None
+    } else {
+        Some(latch.audio_perf.block_count())
+    };
+    let result = run_extern_callback_latched::<P, R>(latch, format, "process()", body);
+    if let Some(before) = blocks_before
+        && result.is_some()
+        && !latch.is_failed()
+        && latch.audio_perf.block_count() > before
+    {
+        latch.audio_perf.mark_first_block_ok();
+    }
+    result
 }
 
 /// Like [`run_audio_block_latched`], naming the exact FFI `action` in the
