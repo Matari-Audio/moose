@@ -961,6 +961,8 @@ fn refresh_bus_channels(reg: &Registration, cfg: &mut Config) {
     for (b, w) in cfg.out_bus_channels.iter_mut().enumerate() {
         *w = reg.factory.layout_bus_channels(cfg.layout, true, b as u32);
     }
+    cfg.total_in = cfg.in_bus_channels.iter().sum();
+    cfg.total_out = cfg.out_bus_channels.iter().sum();
 }
 
 impl Host {
@@ -3140,6 +3142,66 @@ fn parse_vst3_state_type(state_type: &str) -> moose_core::state::StateContext {
     }
 }
 
+/// Validate one direction's `setBusArrangements` array against declared bus kinds.
+///
+/// Accepts either the full declared bus array or a prefix omitting trailing
+/// optional aux/sidechain buses, and accepts `kEmpty` (`0`) on aux buses while
+/// strictly rejecting missing/empty main buses, excess bus counts, null arrays
+/// when `count > 0`, and non-canonical speaker arrangement masks.
+///
+/// # Safety
+/// If `count > 0` and `arr` is non-null, `arr` must be readable for `count`
+/// `SpeakerArrangement` elements.
+unsafe fn validate_bus_arrangements(
+    arr: *mut SpeakerArrangement,
+    count: i32,
+    bus_kinds: &[u8],
+) -> Option<Vec<u32>> {
+    if count < 0 || count as usize > bus_kinds.len() {
+        return None;
+    }
+    if count > 0 && arr.is_null() {
+        return None;
+    }
+    let count = count as usize;
+    // Omitted trailing buses must all be optional aux/sidechain (`kind != 0`).
+    if bus_kinds[count..].contains(&0) {
+        return None;
+    }
+    let mut widths = Vec::with_capacity(count);
+    for (i, &kind) in bus_kinds.iter().take(count).enumerate() {
+        // SAFETY: `count > 0` implies `arr` is non-null (checked above) and `i < count`.
+        let mask = unsafe { *arr.add(i) };
+        if mask == 0 {
+            if kind == 0 {
+                return None;
+            }
+            widths.push(0);
+        } else {
+            let width = mask.count_ones();
+            if mask != speaker_arrangement(width) {
+                return None;
+            }
+            widths.push(width);
+        }
+    }
+    Some(widths)
+}
+
+/// Clear active bits for optional aux buses omitted or left `kEmpty` (`0`) by
+/// `setBusArrangements`, preserving main buses and explicitly requested buses.
+fn deactivate_omitted_or_empty_aux(active: &AtomicU32, widths: &[u32], bus_kinds: &[u8]) {
+    let clear_mask = bus_kinds
+        .iter()
+        .take(32)
+        .enumerate()
+        .filter(|&(i, &kind)| kind != 0 && widths.get(i).copied().unwrap_or(0) == 0)
+        .fold(0u32, |mask, (i, _)| mask | (1 << i));
+    if clear_mask != 0 {
+        active.fetch_and(!clear_mask, Ordering::Release);
+    }
+}
+
 impl IAudioProcessorTrait for Component {
     unsafe fn setBusArrangements(
         &self,
@@ -3159,36 +3221,14 @@ impl IAudioProcessorTrait for Component {
                     // VST3: only legal while inactive.
                     return kResultFalse;
                 }
-                if num_ins != d.num_input_buses() as i32 || num_outs != d.num_output_buses() as i32
-                {
+                // SAFETY: `inputs` and `outputs` are the host's arrays of length `num_ins` /
+                // `num_outs` (or null, checked inside `validate_bus_arrangements`).
+                let (Some(ins), Some(outs)) = (
+                    unsafe { validate_bus_arrangements(inputs, num_ins, &d.input_bus_kinds) },
+                    unsafe { validate_bus_arrangements(outputs, num_outs, &d.output_bus_kinds) },
+                ) else {
                     return kResultFalse;
-                }
-                if (num_ins > 0 && inputs.is_null()) || (num_outs > 0 && outputs.is_null()) {
-                    return kResultFalse;
-                }
-                let widths = |arr: *mut SpeakerArrangement, n: i32| -> Vec<u32> {
-                    (0..n.max(0) as usize)
-                        .map(|i| {
-                            if arr.is_null() {
-                                0
-                            } else {
-                                // SAFETY: `arr` is non-null and `i < n`, the array length the host passed.
-                                unsafe { *arr.add(i) }.count_ones()
-                            }
-                        })
-                        .collect()
                 };
-                let ins = widths(inputs, num_ins);
-                let outs = widths(outputs, num_outs);
-                if ins.iter().enumerate().any(|(i, &width)| {
-                    // SAFETY: `inputs` is non-null (checked above when `num_ins > 0`) and `i < num_ins`.
-                    width == 0 || unsafe { *inputs.add(i) } != speaker_arrangement(width)
-                }) || outs.iter().enumerate().any(|(i, &width)| {
-                    // SAFETY: `outputs` is non-null (checked above when `num_outs > 0`) and `i < num_outs`.
-                    width == 0 || unsafe { *outputs.add(i) } != speaker_arrangement(width)
-                }) {
-                    return kResultFalse;
-                }
                 let Some(layout) = h.reg.factory.match_bus_layout_perbus(&ins, &outs) else {
                     return kResultFalse;
                 };
@@ -3200,8 +3240,8 @@ impl IAudioProcessorTrait for Component {
                 let cfg = unsafe { &mut *h.config.get() };
                 cfg.layout = layout;
                 refresh_bus_channels(h.reg, cfg);
-                cfg.total_in = ins.iter().sum();
-                cfg.total_out = outs.iter().sum();
+                deactivate_omitted_or_empty_aux(&h.in_active, &ins, &d.input_bus_kinds);
+                deactivate_omitted_or_empty_aux(&h.out_active, &outs, &d.output_bus_kinds);
                 kResultOk
             },
         )
@@ -3218,8 +3258,11 @@ impl IAudioProcessorTrait for Component {
             "getBusArrangement",
             kInternalError,
             || {
+                let Some(input) = is_dir(dir) else {
+                    return kInvalidArgument;
+                };
                 let d = &self.host.reg.desc;
-                let count = if dir == BusDirections_::kInput as i32 {
+                let count = if input {
                     d.num_input_buses()
                 } else {
                     d.num_output_buses()

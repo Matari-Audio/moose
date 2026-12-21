@@ -527,8 +527,27 @@ pub(crate) fn vst3_process_mode(mode: i32) -> ProcessMode {
     }
 }
 
-/// Per-bus channel width of a declared layout (`0` when out of range).
-pub(crate) fn layout_bus_channels<P: PluginExport>(
+fn layout_buses(layout: &BusLayout, is_output: bool) -> &[BusConfig] {
+    if is_output {
+        &layout.outputs
+    } else {
+        &layout.inputs
+    }
+}
+
+fn widest_buses(layouts: &[BusLayout], is_output: bool) -> &[BusConfig] {
+    layouts
+        .iter()
+        .map(|l| layout_buses(l, is_output))
+        .max_by_key(|buses| buses.len())
+        .unwrap_or(&[])
+}
+
+/// Per-bus channel width of a declared layout, falling back to the structural
+/// default width from another declared layout when `layout_index` omits a
+/// trailing optional aux bus (`0` when out of range for every layout).
+pub(crate) fn layout_bus_channels_in(
+    layouts: &[BusLayout],
     layout_index: u32,
     is_output: bool,
     bus_index: u32,
@@ -536,55 +555,111 @@ pub(crate) fn layout_bus_channels<P: PluginExport>(
     let (Ok(li), Ok(bi)) = (usize::try_from(layout_index), usize::try_from(bus_index)) else {
         return 0;
     };
-    let layouts = P::bus_layouts();
     let Some(layout) = layouts.get(li) else {
         return 0;
     };
-    let buses = if is_output {
-        &layout.outputs
-    } else {
-        &layout.inputs
+    layout_buses(layout, is_output)
+        .get(bi)
+        .or_else(|| {
+            layouts
+                .iter()
+                .find_map(|l| layout_buses(l, is_output).get(bi))
+        })
+        .map_or(0, |b| b.channels.channel_count())
+}
+
+/// Per-bus channel width of a declared layout (`0` when out of range).
+pub(crate) fn layout_bus_channels<P: PluginExport>(
+    layout_index: u32,
+    is_output: bool,
+    bus_index: u32,
+) -> u32 {
+    layout_bus_channels_in(&P::bus_layouts(), layout_index, is_output, bus_index)
+}
+
+fn bus_widths_match(buses: &[BusConfig], want: &[u32], exact_enabled: bool) -> bool {
+    let requested_ok = want.iter().enumerate().all(|(i, &w)| {
+        if w == 0 {
+            // `kEmpty` is valid only for an optional aux/sidechain bus (or one
+            // omitted by this layout).
+            buses
+                .get(i)
+                .is_none_or(|b| b.kind == BusKind::Sidechain && (!exact_enabled || !b.enabled))
+        } else {
+            buses
+                .get(i)
+                .is_some_and(|b| b.channels.channel_count() == w && (!exact_enabled || b.enabled))
+        }
+    });
+    let omitted_ok = buses
+        .get(want.len()..)
+        .unwrap_or(&[])
+        .iter()
+        .all(|b| b.kind == BusKind::Sidechain && (!exact_enabled || !b.enabled));
+    requested_ok && omitted_ok
+}
+
+/// Match a host-proposed per-bus arrangement against `layouts`.
+///
+/// Prefers a layout whose `enabled` buses exactly match the host's non-empty
+/// buses (so a declared stereo fallback layout wins for stereo-only hosts),
+/// then falls back to any layout compatible when trailing or `kEmpty`
+/// optional aux buses are inactive.
+pub(crate) fn match_bus_layout_in(layouts: &[BusLayout], ins: &[u32], outs: &[u32]) -> Option<u32> {
+    let find = |exact_enabled: bool| {
+        layouts.iter().position(|l| {
+            bus_widths_match(&l.inputs, ins, exact_enabled)
+                && bus_widths_match(&l.outputs, outs, exact_enabled)
+        })
     };
-    buses.get(bi).map_or(0, |b| b.channels.channel_count())
+    find(true)
+        .or_else(|| find(false))
+        .and_then(|i| u32::try_from(i).ok())
 }
 
 /// Match a host-proposed per-bus arrangement to a declared `bus_layouts()` index.
 pub(crate) fn match_bus_layout_perbus<P: PluginExport>(ins: &[u32], outs: &[u32]) -> Option<u32> {
-    let widths_match = |buses: &[BusConfig], want: &[u32]| {
-        buses.len() == want.len()
-            && buses
-                .iter()
-                .zip(want)
-                .all(|(b, &w)| b.channels.channel_count() == w)
-    };
-    P::bus_layouts()
-        .iter()
-        .position(|l| widths_match(&l.inputs, ins) && widths_match(&l.outputs, outs))
-        .and_then(|i| u32::try_from(i).ok())
+    match_bus_layout_in(&P::bus_layouts(), ins, outs)
 }
 
-/// Owned per-bus kind bytes (`0` = Main, `1` = Sidechain) from the first declared layout.
-pub(crate) fn descriptor_bus_kinds<P: PluginExport>() -> (Vec<u8>, Vec<u8>) {
-    let first = P::bus_layouts().into_iter().next().unwrap_or_default();
+/// Owned per-bus kind bytes (`0` = Main, `1` = Sidechain) from the widest
+/// declared topology in each direction.
+pub(crate) fn descriptor_bus_kinds_from_layouts(layouts: &[BusLayout]) -> (Vec<u8>, Vec<u8>) {
     let kinds = |buses: &[BusConfig]| {
         buses
             .iter()
             .map(|b| u8::from(b.kind == BusKind::Sidechain))
             .collect()
     };
-    (kinds(&first.inputs), kinds(&first.outputs))
+    (
+        kinds(widest_buses(layouts, false)),
+        kinds(widest_buses(layouts, true)),
+    )
 }
 
-/// True when every declared layout shares the first layout's bus topology.
+/// Owned per-bus kind bytes (`0` = Main, `1` = Sidechain) from declared layouts.
+pub(crate) fn descriptor_bus_kinds<P: PluginExport>() -> (Vec<u8>, Vec<u8>) {
+    descriptor_bus_kinds_from_layouts(&P::bus_layouts())
+}
+
+/// True when every declared layout agrees on per-bus kinds for all shared bus
+/// indices and only trailing optional aux/sidechain buses vary in count.
 pub(crate) fn vst3_topology_consistent(layouts: &[BusLayout]) -> bool {
-    let kinds = |buses: &[BusConfig]| buses.iter().map(|b| b.kind).collect::<Vec<BusKind>>();
-    let Some(first) = layouts.first() else {
-        return true;
+    let direction_ok = |is_output: bool| {
+        let widest = widest_buses(layouts, is_output);
+        layouts.iter().all(|l| {
+            let buses = layout_buses(l, is_output);
+            let shared_ok = buses
+                .iter()
+                .zip(widest)
+                .all(|(bus, wide)| bus.kind == wide.kind);
+            let omitted_aux_only = widest[buses.len()..]
+                .iter()
+                .all(|wide| wide.kind == BusKind::Sidechain);
+            shared_ok && omitted_aux_only
+        })
     };
-    let (first_in, first_out) = (kinds(&first.inputs), kinds(&first.outputs));
-    layouts
-        .iter()
-        .all(|l| kinds(&l.inputs) == first_in && kinds(&l.outputs) == first_out)
+    direction_ok(false) && direction_ok(true)
 }
 
 // ---------------------------------------------------------------------------
