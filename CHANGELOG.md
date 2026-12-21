@@ -4,6 +4,12 @@ Notable changes per release.
 
 ## Unreleased
 
+- **refactor!: one editor host bridge for CLAP, VST3, AU and AAX.**
+  Wrappers implement `editor_host::FormatHost`; `InstanceView` answers every
+  editor read. AU and AAX share `c_abi_driver::EditorGestures`, and deferred
+  resizes use `editor::PendingSize`. **Breaking:** removes the unused
+  `GestureMailbox`, `GestureEvent`, `EditorHostOps` and `SharedEditorView`.
+
 - **feat: unified `EditorViewportCoordinator` across CLAP, VST3, AUv2, AAX, and Standalone.**
   Centralizes logical-to-physical coordinate conversion (`host_scale > window_scale > 1.0`, macOS `1.0` logical points, `[0.25, 8.0]` clamp), lock-free atomic `can_resize` / `last_phys_size` / `pending_resize` / `set_size_seq` / RAII `in_flight_request_phys`, eliminating re-entrancy panics in `gui_can_resize`, silent-`true` CLAP host-clamp desyncs, `ClapSink::editor_wake` missed viewport drains, AU/AAX `cb_*_get_size` `pending_resize` swallowing, AAX Win32 physical-pixel `SetViewSize` ordering, and Wayland standalone `pending_resize` stalls.
 - **fix: diagnostics v2 startup-freeze disarm, compile-time Git SHA, and single-incident GPU deduplication.**

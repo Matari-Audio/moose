@@ -251,7 +251,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 render_catalog: crate::catalog::RenderCatalog::default(),
                 global_edit_seq: AtomicU64::new(0),
                 param_edit_seqs: new_param_edit_seqs(&param_infos),
-                editor_gestures: Mutex::default(),
+                editor_gestures: moose_core::c_abi_driver::EditorGestures::default(),
                 param_out_queue: ParamNotifyQueue::new(EVENT_LIST_PREALLOC),
                 automation: info.automation,
                 input_bus_count,
@@ -305,7 +305,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     view: None,
                 }),
                 can_resize: std::sync::atomic::AtomicBool::new(false),
-                pending_resize: AtomicU64::new(0),
+                pending_resize: moose_core::editor::PendingSize::default(),
                 transport_slot: TransportSlot::new(),
                 pending_state,
                 panic_latch: {

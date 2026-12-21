@@ -142,8 +142,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                 midi_proxy_ids,
                 midi_proxy_values,
                 scale: Arc::new(EditorScaleState::default()),
-                pending_resize: AtomicU64::new(0),
-                last_phys_size: AtomicU64::new(0),
                 audio: PluginCell::new(Vst3Scratch {
                     // A plugin with no MIDI/SysEx port skips the SysEx pool.
                     event_list: EventList::with_capacity_and_pool(event_capacity, in_pool),
@@ -161,7 +159,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                     param_changed_this_block: false,
                 }),
                 gui: PluginCell::new(Vst3Gui { editor: None }),
-                can_resize: AtomicBool::new(false),
                 host_queue,
                 main_gate: crate::instance::MainGate::default(),
                 com_host: OnceLock::new(),

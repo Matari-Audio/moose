@@ -4,70 +4,50 @@
 //! main thread goes through the instance's [`HostQueue`] and is made in
 //! `on_main_thread`.
 
-use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use clap_sys::plugin::clap_plugin;
 use moose_core::editor::{
-    EditorBridge, EditorFeedback, EditorNotificationDelivery, HostContext, ParamModulation,
-    PluginContext,
+    EditorFeedback, EditorNotificationDelivery, HostContext, ParamModulation, PluginContext,
 };
-use moose_core::events::TransportInfo;
+use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostMessage, HostQueue, HostSignal};
 use moose_core::main_thread::{HostNotice, MenuTarget, ParamIndicationState};
-use moose_core::meters::MeterStore;
-use moose_core::snapshot::SnapshotSlot;
-use moose_core::state;
-use moose_core::transport::TransportSlot;
-use moose_core::wrapper::custom_state_view;
 use moose_params::Params;
 
-use crate::data::{GuiChangeQueue, StateLoadQueue};
+use crate::data::{ClapPluginData, GuiChangeQueue};
 use crate::data_from_plugin;
 use crate::gesture_queue::EnqueueOutcome;
 use crate::gui::request_host_resize_for_data;
 use crate::host_handle::{Any, HostHandle, HostParamsHandle};
 
-/// Instance pointer held by [`ClapHost`]. Only dereferenced inside
+/// The live instance. Only dereferenced in [`ClapHost::with_data`], inside
 /// `HostQueue::with_open`, which `clap_plugin_destroy` joins via `close()`
-/// before freeing the plugin instance.
-#[derive(Clone, Copy)]
-struct PluginHandle(*const clap_plugin);
+/// before freeing it. Not an `InstanceRef`: the data holds `[main-thread]`
+/// host pointers, so it is not `Sync`.
+struct DataPtr<P: PluginExport>(NonNull<ClapPluginData<P>>);
 
-// SAFETY: `ClapHost` only dereferences `self.0` inside `self.queue.with_open`,
-// and only reads/writes atomic fields (`floating_mode`, `window_scale`,
-// `host_scale`) on the underlying `ClapPluginData<P>`.
-unsafe impl Send for PluginHandle {}
-// SAFETY: Same as `Send`: shared use only reads and writes atomic fields of the plugin data, which
-// outlives every handle.
-unsafe impl Sync for PluginHandle {}
-
-impl PluginHandle {
-    fn as_ptr(self) -> *const clap_plugin {
-        self.0
-    }
-}
+// SAFETY: `with_data` callers use only atomic fields and `[thread-safe]` host
+// calls of the pointed-to data, while the queue keeps it alive.
+unsafe impl<P: PluginExport> Send for DataPtr<P> {}
+// SAFETY: as above; the pointer itself is never written after creation.
+unsafe impl<P: PluginExport> Sync for DataPtr<P> {}
 
 /// One CLAP instance seen from its editor.
 pub(crate) struct ClapHost<P: PluginExport> {
-    /// The live instance. Guarded by `queue.with_open` against `destroy`.
-    plugin: PluginHandle,
+    data: DataPtr<P>,
+    queue: Arc<HostQueue>,
     host: HostHandle<Any>,
     host_params: HostParamsHandle,
-    params: Arc<P::Params>,
+    view: InstanceView<P::Params>,
     gui_changes: Arc<GuiChangeQueue>,
     gui_overflow: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "clap-draft")]
     undo_groups: Arc<crate::draft_ext::UndoGroupQueue>,
-    pending_state: Arc<StateLoadQueue>,
-    snapshot: Arc<SnapshotSlot>,
-    meter_store: Arc<MeterStore>,
     feedback: Arc<EditorFeedback>,
-    transport: Arc<TransportSlot>,
-    queue: Arc<HostQueue>,
-    _plugin: PhantomData<fn() -> P>,
 }
 
 impl<P: PluginExport> ClapHost<P> {
@@ -81,23 +61,31 @@ impl<P: PluginExport> ClapHost<P> {
         // operations, all gated by `queue.with_open`.
         unsafe {
             Self {
-                plugin: PluginHandle(plugin),
+                data: DataPtr(NonNull::from(data)),
+                queue: Arc::clone(&data.host_queue),
                 host: data.host,
                 host_params: HostParamsHandle::new(data.host_params),
-                params: Arc::clone(&data.params_arc),
+                view: InstanceView::new(
+                    &data.params_arc,
+                    &data.meter_store,
+                    &data.snapshot,
+                    &data.pending_state,
+                    &data.transport_slot,
+                ),
                 gui_changes: Arc::clone(&data.gui_changes),
                 gui_overflow: Arc::clone(&data.gui_overflow),
                 #[cfg(feature = "clap-draft")]
                 undo_groups: Arc::clone(&data.undo_groups),
-                pending_state: Arc::clone(&data.pending_state),
-                snapshot: Arc::clone(&data.snapshot),
-                meter_store: Arc::clone(&data.meter_store),
                 feedback: Arc::clone(&data.feedback),
-                transport: Arc::clone(&data.transport_slot),
-                queue: Arc::clone(&data.host_queue),
-                _plugin: PhantomData,
             }
         }
+    }
+
+    /// Run `f` on the instance unless `destroy` has begun. Any thread: `f`
+    /// may touch only atomic fields and `[thread-safe]` host calls.
+    fn with_data<R>(&self, f: impl FnOnce(&ClapPluginData<P>) -> R) -> Option<R> {
+        // SAFETY: `with_open` keeps the instance alive against `destroy`.
+        self.queue.with_open(|| f(unsafe { self.data.0.as_ref() }))
     }
 
     #[cfg(feature = "clap-draft")]
@@ -110,11 +98,12 @@ impl<P: PluginExport> ClapHost<P> {
                     "capture undo state",
                     Err(()),
                     || {
-                        let extra = staged.unwrap_or_else(|| self.get_state());
+                        let extra = staged
+                            .unwrap_or_else(|| moose_core::editor::EditorBridge::get_state(self));
                         let mut bytes = Vec::new();
                         let ok = crate::state_ext::write_snapshot::<P>(
-                            state::hash_plugin_id(P::info().clap_id),
-                            &self.params,
+                            moose_core::state::hash_plugin_id(P::info().clap_id),
+                            &self.view.params,
                             &extra,
                             |chunk| {
                                 bytes.extend_from_slice(chunk);
@@ -164,7 +153,13 @@ impl<P: PluginExport> ClapHost<P> {
     }
 }
 
-impl<P: PluginExport> EditorBridge for ClapHost<P> {
+impl<P: PluginExport> FormatHost for ClapHost<P> {
+    type Params = P::Params;
+
+    fn view(&self) -> &InstanceView<P::Params> {
+        &self.view
+    }
+
     fn begin_edit(&self, id: u32) {
         #[cfg(feature = "clap-draft")]
         let _ = self.push_gesture_op(|| crate::data::GuiParamChange::GestureBegin(id));
@@ -176,7 +171,10 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
         #[cfg(feature = "clap-draft")]
         {
             let (status, recorded) = self.push_gesture_op(|| {
-                let plain = self.params.set_normalized_returning_plain(id, normalized);
+                let plain = self
+                    .view
+                    .params
+                    .set_normalized_returning_plain(id, normalized);
                 crate::data::GuiParamChange::Value(id, plain)
             });
             match status {
@@ -197,17 +195,20 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
                     }
                 }
             }
-            if self.params.parameter_affects_presentation(id) {
+            if self.view.params.parameter_affects_presentation(id) {
                 self.queue.signal(HostSignal::PRESENTATION);
             }
         }
         #[cfg(not(feature = "clap-draft"))]
         {
             let outcome = self.push_gesture_op(|| {
-                let plain = self.params.set_normalized_returning_plain(id, normalized);
+                let plain = self
+                    .view
+                    .params
+                    .set_normalized_returning_plain(id, normalized);
                 self.gui_changes.set_value(id, plain)
             });
-            if self.params.parameter_affects_presentation(id) {
+            if self.view.params.parameter_affects_presentation(id) {
                 self.queue.signal(HostSignal::PRESENTATION);
             }
             // The queued PARAM_VALUE event is how the host hears this edit. A
@@ -230,70 +231,23 @@ impl<P: PluginExport> EditorBridge for ClapHost<P> {
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 {
-            return false;
-        }
-        self.queue
-            .with_open(|| {
-                // SAFETY: `with_open` keeps the instance alive against `destroy`.
-                let data = unsafe { data_from_plugin::<P>(self.plugin.as_ptr()) };
-                if data.floating_mode.load(Ordering::Acquire) {
-                    return false;
-                }
-                // The scale is read live, so a `set_scale` after the editor opened
-                // counts. On macOS, Cocoa coordinates are always logical points (1.0).
-                // SAFETY: `data` and its host outlive `with_open`; `gui.request_resize` is
-                // `[thread-safe & !floating]` (gui.h).
-                unsafe { request_host_resize_for_data(data, data.scale.view_rect_scale(), w, h) }
-            })
-            .unwrap_or(false)
+        self.with_data(|data| {
+            if data.floating_mode.load(Ordering::Acquire) {
+                return false;
+            }
+            // The scale is read live, so a `set_scale` after the editor opened
+            // counts. On macOS, Cocoa coordinates are always logical points (1.0).
+            // SAFETY: `data` and its host outlive `with_open`; `gui.request_resize` is
+            // `[thread-safe & !floating]` (gui.h).
+            unsafe { request_host_resize_for_data(data, data.scale.view_rect_scale(), w, h) }
+        })
+        .unwrap_or(false)
     }
 
-    fn get_param(&self, id: u32) -> f64 {
-        self.params.get_normalized(id).unwrap_or(0.0)
-    }
-
-    fn get_param_plain(&self, id: u32) -> f64 {
-        self.params.get_plain(id).unwrap_or(0.0)
-    }
-
-    fn format_param(&self, id: u32) -> String {
-        let plain = self.params.get_plain(id).unwrap_or(0.0);
-        self.params
-            .format_value(id, plain)
-            .unwrap_or_else(|| format!("{plain:.1}"))
-    }
-
-    fn get_meter(&self, id: u32) -> f32 {
-        self.meter_store.read(id)
-    }
-
-    fn get_state(&self) -> Vec<u8> {
-        // Never touches the plugin. A load still queued for the audio
-        // thread wins over the snapshot.
-        custom_state_view(&self.snapshot, &self.pending_state)
-    }
-
+    #[cfg(feature = "clap-draft")]
     fn set_state(&self, data: Vec<u8>) {
-        // Raw custom-state bytes, exactly what `save_state()` emits. Always
-        // enqueued, never applied here: this can run on the editor's own
-        // thread, and the plugin cell is entered only from the audio thread
-        // (active) or the main thread (inactive), which drains the queue in
-        // `state_save` / `deactivate`.
-        let queue = |data| {
-            self.pending_state.force_push(state::DeserializedState {
-                extra: Some(data),
-                ..Default::default()
-            });
-        };
-        #[cfg(feature = "clap-draft")]
-        self.undo_groups.push_custom_state(data, queue);
-        #[cfg(not(feature = "clap-draft"))]
-        queue(data);
-    }
-
-    fn transport(&self) -> Option<TransportInfo> {
-        self.transport.read()
+        self.undo_groups
+            .push_custom_state(data, |data| self.view.queue_state(data));
     }
 }
 
@@ -329,9 +283,7 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
     #[cfg(feature = "clap-draft")]
     fn param_hovered(&self, id: Option<u32>) {
         let encoded = id.map_or(1, |id| u64::from(id) + 2);
-        self.queue.with_open(|| {
-            // SAFETY: `with_open` keeps the instance alive against `destroy`.
-            let data = unsafe { data_from_plugin::<P>(self.plugin.as_ptr()) };
+        self.with_data(|data| {
             data.hovered_param.store(encoded, Ordering::Release);
             // SAFETY: `clap_host.request_callback` is [thread-safe] and live.
             unsafe { data.host.request_callback() };
@@ -354,10 +306,7 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
 
     fn context_menu(&self, target: MenuTarget, x: i32, y: i32) -> bool {
         let supported = self
-            .queue
-            .with_open(|| {
-                // SAFETY: `with_open` keeps the instance alive against `destroy`.
-                let data = unsafe { data_from_plugin::<P>(self.plugin.as_ptr()) };
+            .with_data(|data| {
                 !data.floating_mode.load(Ordering::Acquire)
                     && data.menu_popup_supported.load(Ordering::Acquire)
             })
@@ -378,9 +327,7 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
         // while the host has sent none of its own. On macOS Cocoa works in
         // logical points (1.0), so ignore backing-scale notifications.
         if !cfg!(target_os = "macos") && scale.is_finite() && scale > 0.0 {
-            self.queue.with_open(|| {
-                // SAFETY: `with_open` keeps the instance alive against `destroy`.
-                let data = unsafe { data_from_plugin::<P>(self.plugin.as_ptr()) };
+            self.with_data(|data| {
                 data.scale.set_window(scale);
             });
         }
@@ -406,7 +353,8 @@ impl<P: PluginExport> HostContext for ClapHost<P> {
     }
 
     fn param_modulation(&self, id: u32) -> ParamModulation {
-        self.feedback.modulation(id, self.params.get_modulation(id))
+        self.feedback
+            .modulation(id, self.view.params.get_modulation(id))
     }
 
     fn set_editor_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {

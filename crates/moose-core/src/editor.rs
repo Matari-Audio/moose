@@ -2175,9 +2175,8 @@ pub struct EditorViewportCoordinator {
     /// Physical/view-rect size `(w << 32) | h` currently in flight inside a
     /// plugin-initiated host `request_resize` (`0` = none).
     in_flight_request_phys: AtomicU64,
-    /// Deferred physical/view-rect resize `(w << 32) | h` stashed while the
-    /// GUI cell is busy (`0` = none).
-    pending_resize: AtomicU64,
+    /// Deferred physical/view-rect resize stashed while the GUI cell is busy.
+    pending_resize: PendingSize,
     /// Monotonic counter incremented at the top of host `set_size` callbacks
     /// before `try_enter`, so callers can detect synchronous host `set_size`
     /// responses vs. silent-`true` `request_resize` hosts.
@@ -2409,28 +2408,25 @@ impl EditorViewportCoordinator {
 
     /// Stash a deferred physical/view-rect resize while the GUI cell is busy.
     pub fn stash_pending_resize(&self, w: u32, h: u32) {
-        if w > 0 && h > 0 {
-            self.pending_resize
-                .store(pack_size(w, h), Ordering::Release);
-        }
+        self.pending_resize.stash(w, h);
     }
 
     /// Inspect any stashed physical/view-rect resize without clearing it.
     #[must_use]
     pub fn peek_pending_resize(&self) -> Option<(u32, u32)> {
-        unpack_size(self.pending_resize.load(Ordering::Acquire))
+        self.pending_resize.peek()
     }
 
     /// Take and clear any stashed physical/view-rect resize.
     #[must_use]
     pub fn take_pending_resize(&self) -> Option<(u32, u32)> {
-        unpack_size(self.pending_resize.swap(0, Ordering::AcqRel))
+        self.pending_resize.take()
     }
 
     /// Discard any stashed pending resize (e.g. after a direct resize
     /// succeeds).
     pub fn clear_pending_resize(&self) {
-        self.pending_resize.store(0, Ordering::Release);
+        self.pending_resize.clear();
     }
 
     /// Best known physical/view-rect size while the GUI cell is contended:
@@ -2481,16 +2477,50 @@ fn current_viewport_thread_token() -> u64 {
     TOKEN.with(|&t| t)
 }
 
+/// One deferred `(width, height)` handed between threads; the newest wins.
+/// A size with a zero side is never stored.
+#[derive(Debug, Default)]
+pub struct PendingSize(AtomicU64);
+
+impl PendingSize {
+    pub fn stash(&self, w: u32, h: u32) {
+        if w > 0 && h > 0 {
+            self.0.store(pack_size(w, h), Ordering::Release);
+        }
+    }
+
+    /// Put back a size [`Self::take`] returned, unless a newer one arrived.
+    pub fn restore(&self, (w, h): (u32, u32)) {
+        if w > 0 && h > 0 {
+            let _ =
+                self.0
+                    .compare_exchange(0, pack_size(w, h), Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    #[must_use]
+    pub fn peek(&self) -> Option<(u32, u32)> {
+        unpack_size(self.0.load(Ordering::Acquire))
+    }
+
+    #[must_use]
+    pub fn take(&self) -> Option<(u32, u32)> {
+        unpack_size(self.0.swap(0, Ordering::AcqRel))
+    }
+
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 fn pack_size(w: u32, h: u32) -> u64 {
     (u64::from(w) << 32) | u64::from(h)
 }
 
 fn unpack_size(packed: u64) -> Option<(u32, u32)> {
-    if packed == 0 {
-        return None;
-    }
     #[allow(clippy::cast_possible_truncation)]
-    Some(((packed >> 32) as u32, packed as u32))
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 fn to_bits(scale: f64) -> u64 {
@@ -3256,5 +3286,37 @@ mod host_context_tests {
         assert!(!headless.set_visible(false));
         assert!(!headless.on_host_view_event(HostViewEvent::Wheel(1.0)));
         assert!(!headless.set_transient(RawWindowHandle::X11(1)));
+    }
+
+    #[test]
+    fn pending_size_rejects_zero_sides_and_restore_yields_to_newer_stash() {
+        let pending = PendingSize::default();
+        assert_eq!(pending.peek(), None);
+
+        // Zero-side sizes are never stored by either stash or restore.
+        for bad in [(0, 0), (0, 500), (500, 0)] {
+            pending.stash(bad.0, bad.1);
+            assert_eq!(pending.peek(), None);
+            pending.restore(bad);
+            assert_eq!(pending.peek(), None);
+            assert_eq!(pending.take(), None);
+        }
+
+        // stash -> peek -> take -> restore round-trip.
+        pending.stash(800, 600);
+        assert_eq!(pending.peek(), Some((800, 600)));
+        assert_eq!(pending.take(), Some((800, 600)));
+        assert_eq!(pending.peek(), None);
+        pending.restore((800, 600));
+        assert_eq!(pending.peek(), Some((800, 600)));
+
+        // restore yields to a newer stash that arrived while the taken size was in flight.
+        let taken = pending.take().unwrap();
+        pending.stash(1024, 768);
+        pending.restore(taken);
+        assert_eq!(pending.peek(), Some((1024, 768)));
+
+        pending.clear();
+        assert_eq!(pending.peek(), None);
     }
 }

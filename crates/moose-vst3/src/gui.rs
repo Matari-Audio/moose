@@ -1,27 +1,22 @@
 //! Editor callbacks and [`Vst3Host`].
 
 use crate::com;
-use crate::instance::{EditorScaleState, StateLoadQueue, Vst3Instance};
+use crate::instance::{EditorScaleState, Vst3Instance};
 use crate::lifecycle::vst3_midi_source;
 use crate::midi_proxy::{MIDI_PROXY_PER_CHANNEL, allocated_midi_proxy_id};
 
-use moose_core::TransportSlot;
 use moose_core::editor::{
-    EditGroup, Editor, EditorBridge, EditorFeedback, HostContext, ParamModulation, PluginContext,
+    EditGroup, Editor, EditorFeedback, HostContext, ParamModulation, PluginContext,
     RawWindowHandle, clamp_logical_size, fit_logical_size,
 };
-use moose_core::events::TransportInfo;
+use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostMessage, HostQueue, HostSignal};
 use moose_core::main_thread::{
     BusDirection, HostNotice, MenuTarget, Midi2ControllerAssignment, ParamIndicationState,
 };
-use moose_core::meters::MeterStore;
-use moose_core::snapshot::SnapshotSlot;
-use moose_core::state;
-use moose_core::wrapper::{custom_state_view, run_extern_callback_with};
+use moose_core::wrapper::run_extern_callback_with;
 use moose_params::Params;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -32,14 +27,9 @@ use std::sync::Arc;
 pub(crate) struct Vst3Host<P: PluginExport> {
     host: std::sync::Weak<crate::com::Host>,
     scale: Arc<EditorScaleState>,
-    params: Arc<P::Params>,
-    meter_store: Arc<MeterStore>,
+    view: InstanceView<P::Params>,
     feedback: Arc<EditorFeedback>,
-    snapshot: Arc<SnapshotSlot>,
-    pending_state: Arc<StateLoadQueue>,
-    transport: Arc<TransportSlot>,
     queue: Arc<HostQueue>,
-    _plugin: PhantomData<fn() -> P>,
 }
 
 impl<P: PluginExport> Vst3Host<P> {
@@ -47,28 +37,36 @@ impl<P: PluginExport> Vst3Host<P> {
         Self {
             host: inst.com_host().clone(),
             scale: Arc::clone(&inst.scale),
-            params: Arc::clone(&inst.params_arc),
-            meter_store: Arc::clone(&inst.meter_store),
+            view: InstanceView::new(
+                &inst.params_arc,
+                &inst.meter_store,
+                &inst.snapshot,
+                &inst.pending_state,
+                &inst.transport_slot,
+            ),
             feedback: Arc::clone(&inst.feedback),
-            snapshot: Arc::clone(&inst.snapshot),
-            pending_state: Arc::clone(&inst.pending_state),
-            transport: Arc::clone(&inst.transport_slot),
             queue: Arc::clone(&inst.host_queue),
-            _plugin: PhantomData,
         }
     }
 }
 
-impl<P: PluginExport> EditorBridge for Vst3Host<P> {
+impl<P: PluginExport> FormatHost for Vst3Host<P> {
+    type Params = P::Params;
+
+    fn view(&self) -> &InstanceView<P::Params> {
+        &self.view
+    }
+
     fn begin_edit(&self, id: u32) {
         com::begin_edit(&self.host, id);
     }
 
     fn set_param(&self, id: u32, normalized: f64) {
         let norm = self
+            .view
             .params
             .set_normalized_returning_normalized(id, normalized);
-        if self.params.parameter_affects_presentation(id) {
+        if self.view.params.parameter_affects_presentation(id) {
             self.queue.signal(HostSignal::PRESENTATION);
         }
         com::perform_edit(&self.host, id, norm);
@@ -79,45 +77,8 @@ impl<P: PluginExport> EditorBridge for Vst3Host<P> {
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 {
-            return false;
-        }
         let (pw, ph) = logical_to_phys(w, h, self.scale.view_rect_scale());
         com::request_resize(&self.host, pw, ph)
-    }
-
-    fn get_param(&self, id: u32) -> f64 {
-        self.params.get_normalized(id).unwrap_or(0.0)
-    }
-
-    fn get_param_plain(&self, id: u32) -> f64 {
-        self.params.get_plain(id).unwrap_or(0.0)
-    }
-
-    fn format_param(&self, id: u32) -> String {
-        let plain = self.params.get_plain(id).unwrap_or(0.0);
-        self.params
-            .format_value(id, plain)
-            .unwrap_or_else(|| format!("{plain:.1}"))
-    }
-
-    fn get_meter(&self, id: u32) -> f32 {
-        self.meter_store.read(id)
-    }
-
-    fn get_state(&self) -> Vec<u8> {
-        custom_state_view(&self.snapshot, &self.pending_state)
-    }
-
-    fn set_state(&self, data: Vec<u8>) {
-        self.pending_state.force_push(state::DeserializedState {
-            extra: Some(data),
-            ..Default::default()
-        });
-    }
-
-    fn transport(&self) -> Option<TransportInfo> {
-        self.transport.read()
     }
 }
 
@@ -170,7 +131,8 @@ impl<P: PluginExport> HostContext for Vst3Host<P> {
     }
 
     fn param_modulation(&self, id: u32) -> ParamModulation {
-        self.feedback.modulation(id, self.params.get_modulation(id))
+        self.feedback
+            .modulation(id, self.view.params.get_modulation(id))
     }
 
     fn set_editor_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {

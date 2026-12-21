@@ -10,9 +10,9 @@ pub mod delay;
 pub mod denormal;
 pub mod diagnostics;
 pub mod editor;
+pub mod editor_host;
 pub mod events;
 pub mod export;
-pub mod gesture_mailbox;
 pub mod heap_init;
 pub mod host_queue;
 pub mod info;
@@ -61,7 +61,6 @@ pub use events::{
     RawUmp, SYSEX_POOL_PREALLOC, TransportInfo, Vst3EventMetadata,
 };
 pub use export::PluginExport;
-pub use gesture_mailbox::{EditorHostOps, GestureEvent, GestureMailbox, SharedEditorView};
 pub use heap_init::{HeapInit, heap_box_array_init};
 pub use host_queue::InstanceRef;
 pub use info::{Automation, HostFormat, HostIdentity, MidiDialect, PluginCategory, PluginInfo};

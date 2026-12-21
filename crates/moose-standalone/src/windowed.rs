@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_queue::ArrayQueue;
 
@@ -22,7 +22,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle as RwhHandle};
 use crate::window::EditorWindowHandler;
 
 use moose_core::editor::{
-    Editor, EditorBridge, EditorNotificationDelivery, HostContext, PluginContext, RawWindowHandle,
+    Editor, EditorBridge, EditorNotificationDelivery, HostContext, PendingSize, PluginContext,
+    RawWindowHandle,
 };
 use moose_core::events::EventBody;
 use moose_core::export::{PluginExport, read_custom_state_offthread};
@@ -145,7 +146,7 @@ where
     // resize pending". Polled at the top of `on_frame` so a request
     // posted from inside the editor's own event loop lands on the
     // outer window within one frame.
-    let pending_resize = Arc::new(AtomicU64::new(0));
+    let pending_resize = Arc::new(PendingSize::default());
 
     // No scale override: the standalone owns a real top-level window and
     // follows the desktop scale (Xft.dpi on Linux).
@@ -644,7 +645,7 @@ where
     /// Shared with the editor's `request_resize` closure. Polled
     /// every `on_frame` tick; non-zero values are popped and
     /// applied via `Window::resize`.
-    pending_resize: Arc<AtomicU64>,
+    pending_resize: Arc<PendingSize>,
     /// Last logical size we know the outer baseview window holds.
     /// Used to suppress duplicate `Window::resize` calls on
     /// already-applied targets, and as the baseline for the
@@ -734,20 +735,18 @@ where
         //  (2) poll the OS window size and forward user-driven
         //      edge drags to `editor.set_size`. `resized` normally
         //      covers these; the poll (macOS) catches any it missed.
-        let packed = self.pending_resize.swap(0, Ordering::AcqRel);
-        if packed != 0 {
-            let (w, h) = unpack_size(packed);
-            if (w, h) != self.current_size && w > 0 && h > 0 {
-                resize_outer_window(window, w, h);
-                self.current_size = (w, h);
-                let accepted = self.editor.set_size(w, h);
-                #[cfg(target_os = "macos")]
-                {
-                    self.editor_reports_size = accepted;
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = accepted;
+        if let Some((w, h)) = self.pending_resize.take()
+            && (w, h) != self.current_size
+        {
+            resize_outer_window(window, w, h);
+            self.current_size = (w, h);
+            let accepted = self.editor.set_size(w, h);
+            #[cfg(target_os = "macos")]
+            {
+                self.editor_reports_size = accepted;
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = accepted;
         }
         // macOS: forward OS-driven resizes the editor missed and re-pin
         // the child view's frame every frame.
@@ -1038,20 +1037,16 @@ enum WaylandWake {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_wayland_pending_resize(editor: &mut dyn Editor, pending_resize: &AtomicU64) {
-    let packed = pending_resize.swap(0, Ordering::AcqRel);
-    if packed != 0 {
-        let (w, h) = unpack_size(packed);
-        if w > 0 && h > 0 {
-            let _ = editor.set_size(w, h);
-        }
+fn apply_wayland_pending_resize(editor: &mut dyn Editor, pending_resize: &PendingSize) {
+    if let Some((w, h)) = pending_resize.take() {
+        let _ = editor.set_size(w, h);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn run_wayland_loop(
     editor: &mut dyn Editor,
-    pending_resize: &AtomicU64,
+    pending_resize: &PendingSize,
     wake_rx: &std::sync::mpsc::Receiver<WaylandWake>,
     mut on_key: impl FnMut(&keyboard_types::KeyboardEvent) -> bool,
     idle_interval: std::time::Duration,
@@ -1251,24 +1246,6 @@ impl Shortcuts {
     }
 }
 
-/// Pack `(width, height)` into a single `u64` for the
-/// `pending_resize` `AtomicU64` handoff between the editor closure
-/// and the outer `StandaloneHandler`. Sentinel value `0` (both
-/// halves zero) means "no resize pending."
-#[inline]
-fn pack_size(size: (u32, u32)) -> u64 {
-    (u64::from(size.0) << 32) | u64::from(size.1)
-}
-
-/// Inverse of `pack_size`.
-#[inline]
-fn unpack_size(packed: u64) -> (u32, u32) {
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
-    }
-}
-
 /// macOS uses Cmd (`meta`); Linux/Windows use Ctrl.
 fn is_mod_pressed(mods: Modifiers) -> bool {
     if cfg!(target_os = "macos") {
@@ -1294,7 +1271,7 @@ struct StandaloneHost<P: PluginExport> {
     params: Arc<P::Params>,
     transport: Transport,
     pending_state: Arc<ArrayQueue<Vec<u8>>>,
-    pending_resize: Arc<AtomicU64>,
+    pending_resize: Arc<PendingSize>,
     resize_wake: Option<ResizeWake>,
     unhandled_key: Option<UnhandledKey>,
 }
@@ -1312,8 +1289,7 @@ impl<P: PluginExport> EditorBridge for StandaloneHost<P> {
         if w == 0 || h == 0 {
             return false;
         }
-        self.pending_resize
-            .store(pack_size((w, h)), Ordering::Release);
+        self.pending_resize.stash(w, h);
         if let Some(wake) = &self.resize_wake {
             wake();
         }
@@ -1377,7 +1353,7 @@ fn synthesize_editor_context<P: PluginExport>(
     plugin: &Arc<Mutex<P>>,
     transport: &Transport,
     pending_state: Arc<ArrayQueue<Vec<u8>>>,
-    pending_resize: Arc<AtomicU64>,
+    pending_resize: Arc<PendingSize>,
     resize_wake: Option<ResizeWake>,
     unhandled_key: Option<UnhandledKey>,
 ) -> PluginContext
@@ -1441,7 +1417,8 @@ mod wayland_idle_tests {
         let idle_calls = Arc::new(AtomicUsize::new(0));
         let open = Arc::new(AtomicBool::new(true));
         let size = Arc::new(Mutex::new((640, 480)));
-        let pending_resize = Arc::new(AtomicU64::new(pack_size((800, 600))));
+        let pending_resize = Arc::new(PendingSize::default());
+        pending_resize.stash(800, 600);
         let mut editor = IdleCountingEditor {
             idle_calls: Arc::clone(&idle_calls),
             open: Arc::clone(&open),
@@ -1463,7 +1440,7 @@ mod wayland_idle_tests {
             assert_eq!(*size_ref.lock().unwrap(), (800, 600));
             // Post an off-thread resize without an explicit wake and wait for timeout poll,
             // then post a resize with an explicit `WaylandWake::Resize`.
-            pending_ref.store(pack_size((1024, 768)), Ordering::Release);
+            pending_ref.stash(1024, 768);
             while *size_ref.lock().unwrap() != (1024, 768) {
                 assert!(
                     start.elapsed() < std::time::Duration::from_secs(2),
@@ -1471,7 +1448,7 @@ mod wayland_idle_tests {
                 );
                 std::thread::yield_now();
             }
-            pending_ref.store(pack_size((1280, 720)), Ordering::Release);
+            pending_ref.stash(1280, 720);
             tx.send(WaylandWake::Resize).expect("send resize");
             while *size_ref.lock().unwrap() != (1280, 720) {
                 assert!(

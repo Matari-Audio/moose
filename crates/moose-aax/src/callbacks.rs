@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use moose_core::TransportSlot;
 use moose_core::bus::{BusKind, BusLayout};
 use moose_core::c_abi_driver::{
-    CAbiAudioBlock, GestureQueue, build_single_sidechain_bus_routing, format_param_to_c_buf,
+    CAbiAudioBlock, EditorGestures, build_single_sidechain_bus_routing, format_param_to_c_buf,
     load_foreign_state_from_host_slice, load_render_mode, load_state_from_host_slice,
     parse_param_from_c_str, run_c_abi_audio_block, save_state_to_host_buf, zero_raw_outputs,
 };
@@ -292,7 +292,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 delay,
                 render_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),
                 ui_thread: AtomicU64::new(crate::instance::current_thread_token()),
-                editor_gestures: Mutex::new(GestureQueue::default()),
+                editor_gestures: EditorGestures::default(),
                 automation: info.automation,
                 input_bus_count,
                 output_bus_count,
@@ -306,7 +306,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     s
                 },
                 view_platform: AtomicU8::new(0),
-                pending_resize: AtomicU64::new(0),
+                pending_resize: moose_core::editor::PendingSize::default(),
                 transport_slot: TransportSlot::new(),
                 pending_state,
                 panic_latch: {
@@ -1361,14 +1361,8 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
                 .peek_pending_resize()
                 .or_else(|| inst.scale.in_flight_request_phys())
                 .or_else(|| {
-                    let packed = inst.pending_resize.load(Ordering::Acquire);
-                    if packed == 0 {
-                        None
-                    } else {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let (lw, lh) = ((packed >> 32) as u32, packed as u32);
-                        Some(inst.logical_to_view(lw, lh))
-                    }
+                    let (lw, lh) = inst.pending_resize.peek()?;
+                    Some(inst.logical_to_view(lw, lh))
                 })
                 .or_else(|| inst.scale.last_phys_size());
             let Some((pw, ph)) = busy_size else {
@@ -1411,10 +1405,7 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
         // Peek (never swap/consume!) plugin-initiated `pending_resize` so a
         // `GetViewSize` query before `TimerWakeup` never drops the pending
         // `AAX_IViewContainer::SetViewSize` call in `apply_pending_resize`.
-        let packed = inst.pending_resize.load(Ordering::Acquire);
-        if packed != 0 {
-            #[allow(clippy::cast_possible_truncation)]
-            let (rw, rh) = ((packed >> 32) as u32, packed as u32);
+        if let Some((rw, rh)) = inst.pending_resize.peek() {
             let (lw, lh) = if editor.can_resize() {
                 fit_logical_size(rw, rh, editor.as_ref())
             } else {
@@ -1511,7 +1502,7 @@ pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
             let (ew, eh) = editor.size();
             return i32::from(inst.logical_to_view(ew, eh) == (width, height));
         }
-        inst.pending_resize.store(0, Ordering::Release);
+        inst.pending_resize.clear();
         let (lw, lh) = inst.view_to_logical(width, height);
         let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
         let accepted = editor.set_size(cw, ch);
@@ -1643,7 +1634,7 @@ pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
             let win_dpi_needs_resize = platform == MOOSE_AAX_VIEW_HWND
                 && (inst.view_rect_scale() - 1.0).abs() > f64::EPSILON;
             drop(gui);
-            if inst.pending_resize.load(Ordering::Acquire) != 0 {
+            if inst.pending_resize.peek().is_some() {
                 crate::host_sink::apply_pending_resize(inst);
             } else if win_dpi_needs_resize && pw > 0 && ph > 0 {
                 // SAFETY: UI thread on live instance; `gui` is dropped above.

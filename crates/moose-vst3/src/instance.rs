@@ -106,31 +106,10 @@ pub(crate) struct Vst3Instance<P: PluginExport> {
     pub(crate) midi_proxy_values: Vec<AtomicU64>,
     /// Shared viewport & DPI scale coordinator.
     pub(crate) scale: Arc<EditorScaleState>,
-    /// Legacy slot retained for struct-literal compatibility in `lifecycle.rs`;
-    /// deferred physical resizes are coordinated via `self.scale`.
-    #[allow(
-        dead_code,
-        reason = "retained for struct-literal compatibility in lifecycle.rs; coordinated via self.scale"
-    )]
-    pub(crate) pending_resize: AtomicU64,
-    /// Legacy slot retained for struct-literal compatibility in `lifecycle.rs`;
-    /// last known physical size is coordinated via `self.scale`.
-    #[allow(
-        dead_code,
-        reason = "retained for struct-literal compatibility in lifecycle.rs; coordinated via self.scale"
-    )]
-    pub(crate) last_phys_size: AtomicU64,
     /// Audio + lifecycle-owned per-block scratch.
     pub(crate) audio: PluginCell<Vst3Scratch<P>>,
     /// Main/UI-thread-owned editor state.
     pub(crate) gui: PluginCell<Vst3Gui>,
-    /// Legacy slot retained for struct-literal compatibility in `lifecycle.rs`;
-    /// lock-free `can_resize` caching is coordinated via `self.scale`.
-    #[allow(
-        dead_code,
-        reason = "retained for struct-literal compatibility in lifecycle.rs; coordinated via self.scale"
-    )]
-    pub(crate) can_resize: AtomicBool,
     /// Per-instance main-thread mailbox for signals and context-menu requests.
     pub(crate) host_queue: Arc<HostQueue>,
     /// Admits one thread at a time to `main_thread` (see [`MainGate`]).

@@ -1,15 +1,14 @@
 //! Per-instance state behind the AAX shim's opaque context pointer.
 
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use moose_core::TransportSlot;
 use moose_core::buffer::RawBufferScratch;
 use moose_core::bus::BusLayout;
-use moose_core::c_abi_driver::GestureQueue;
+use moose_core::c_abi_driver::EditorGestures;
 use moose_core::delay::ReportedDelay;
-use moose_core::editor::{Editor, EditorBuilder, EditorViewportCoordinator};
+use moose_core::editor::{Editor, EditorBuilder, EditorViewportCoordinator, PendingSize};
 use moose_core::events::{EventList, LosslessEventCursor};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
@@ -38,25 +37,6 @@ pub(crate) fn current_thread_token() -> u64 {
 
 use crate::ffi::{MOOSE_AAX_EVENT_END, MOOSE_AAX_VIEW_HWND, MOOSE_AAX_VIEW_NSVIEW};
 use crate::host_sink::AaxHostSink;
-
-/// Opaque `AaxInstance<P>` handle carried across host callbacks and editor bridges.
-#[derive(Clone, Copy)]
-pub(crate) struct AaxCtx(pub(crate) *mut c_void);
-
-// SAFETY: `AaxCtx` is dereferenced only inside `HostQueue::with_open`, and
-// `cb_destroy` calls `HostQueue::close()` (waiting for all active scopes)
-// before freeing the instance.
-unsafe impl Send for AaxCtx {}
-// SAFETY: Shared access adds nothing: `AaxCtx` is a `Copy` address with no interior state,
-// dereferenced only inside `HostQueue::with_open` as described above.
-unsafe impl Sync for AaxCtx {}
-
-impl AaxCtx {
-    #[inline]
-    pub(crate) fn as_ptr(self) -> *mut c_void {
-        self.0
-    }
-}
 
 /// Active output event transaction between `begin_output_events` and
 /// `finish_output_events`.
@@ -144,7 +124,7 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     /// Lock-free token of the host UI/main thread (`create_with_sink` / `drain_host_queue`).
     pub(crate) ui_thread: AtomicU64,
     /// Bounded off-UI-thread editor gesture queue drained on `TimerWakeup`.
-    pub(crate) editor_gestures: Mutex<GestureQueue>,
+    pub(crate) editor_gestures: EditorGestures,
     /// Configured parameter automation mode.
     pub(crate) automation: moose_core::Automation,
     pub(crate) input_bus_count: usize,
@@ -160,9 +140,9 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     /// Last opened AAX view container platform (`0` = host OS default,
     /// `1` = `NSView` logical points, `2` = `HWND` physical pixels).
     pub(crate) view_platform: AtomicU8,
-    /// Packed `(width << 32) | height` deferred plugin-initiated logical resize
+    /// Deferred plugin-initiated logical resize
     /// awaiting `AAX_IViewContainer::SetViewSize` on the UI thread.
-    pub(crate) pending_resize: AtomicU64,
+    pub(crate) pending_resize: PendingSize,
     /// Shared transport snapshot written by audio thread, read by editor.
     pub(crate) transport_slot: Arc<TransportSlot>,
     /// Bounded SPSC state-load queue.

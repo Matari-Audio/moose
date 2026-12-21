@@ -8,8 +8,8 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_void};
 use std::os::raw::c_char;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::buffer::RawBufferScratch;
 use crate::bus_routing::{BusActivation, BusRouting};
@@ -18,6 +18,7 @@ use crate::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing_an
 use crate::config::ProcessMode;
 use crate::events::{EventList, ExactEvent, ExactEventBody, SYSEX_POOL_PREALLOC, TransportInfo};
 use crate::export::PluginExport;
+use crate::host_queue::{HostQueue, HostSignal};
 use crate::info::Automation;
 use crate::plugin::PluginRuntime;
 use crate::snapshot::SnapshotSlot;
@@ -157,6 +158,60 @@ impl GestureQueue {
             EditorGesture::BeginEdit(_) => return,
         }
         self.pending.push_back(gesture);
+    }
+}
+
+/// Editor gestures on their way to a host that takes them only on its UI
+/// thread. `deliver` makes the format's host call; it may re-enter.
+#[derive(Default)]
+pub struct EditorGestures(Mutex<GestureQueue>);
+
+impl EditorGestures {
+    fn lock(&self) -> MutexGuard<'_, GestureQueue> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Deliver `gesture` now on the UI thread, after any queued ones, or
+    /// queue it. Returns `true` when it waits for the UI thread to
+    /// [`drain`](Self::drain).
+    pub fn post(
+        &self,
+        gesture: EditorGesture,
+        params: &dyn Params,
+        queue: &HostQueue,
+        on_ui_thread: bool,
+        deliver: impl Fn(EditorGesture),
+    ) -> bool {
+        if let EditorGesture::SetParam(id, _) = gesture
+            && params.parameter_affects_presentation(id)
+        {
+            queue.signal(HostSignal::PRESENTATION);
+        }
+        if on_ui_thread {
+            self.drain(queue, &deliver);
+        }
+        if queue.is_closed() {
+            return false;
+        }
+        self.lock().push(gesture);
+        if on_ui_thread {
+            self.drain(queue, &deliver);
+        }
+        !on_ui_thread
+    }
+
+    /// UI thread: deliver queued gestures until none is left or `queue`
+    /// closes. The lock is not held across `deliver`.
+    pub fn drain(&self, queue: &HostQueue, deliver: impl Fn(EditorGesture)) {
+        loop {
+            let Some(gesture) = self.lock().pending.pop_front() else {
+                return;
+            };
+            if queue.is_closed() {
+                return;
+            }
+            deliver(gesture);
+        }
     }
 }
 
@@ -557,6 +612,19 @@ mod tests {
         assert_eq!(queue.pending.back(), Some(&EditorGesture::EndEdit(1)));
         let penultimate = queue.pending[queue.pending.len() - 2];
         assert_eq!(penultimate, EditorGesture::SetParam(1, 299.0));
+    }
+
+    #[test]
+    fn saturated_gesture_queue_keeps_end_of_a_delivered_begin() {
+        let mut q = GestureQueue::default();
+        q.push(EditorGesture::BeginEdit(3));
+        q.pending.pop_front();
+        for _ in 0..300 {
+            q.push(EditorGesture::SetParam(3, 1.0));
+        }
+        q.push(EditorGesture::EndEdit(3));
+        assert_eq!(q.pending.len(), 256);
+        assert_eq!(q.pending.back(), Some(&EditorGesture::EndEdit(3)));
     }
 
     #[test]
