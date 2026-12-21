@@ -74,7 +74,11 @@ pub use rt::{RtSection, RtWorkerSection, allow_alloc};
 pub use rt_pool::{ParallelHint, RtWorkerPool};
 pub use snapshot::SnapshotSlot;
 pub use tasks::InstanceContext;
-pub use undo::{Delta, UndoLog};
+pub use undo::{
+    CoalesceKey, DEFAULT_HISTORY_COALESCE_WINDOW, DEFAULT_HISTORY_MAX_BYTES,
+    DEFAULT_HISTORY_MAX_STEPS, Delta, EditSource, History, HistoryConfig, HistoryPart,
+    HistoryToken, HistoryTx, PartEdit, UndoLog, UndoOwner,
+};
 
 #[cfg(feature = "rt-paranoid")]
 pub use rt::RtCheckAlloc;
