@@ -787,42 +787,41 @@ pub(crate) unsafe extern "C" fn clap_plugin_on_main_thread<P: PluginExport>(
             }
         }
         #[cfg(feature = "clap-draft")]
-        {
-            let flush = if data.undo_groups.has_pending() {
-                let ext = resolve_host_undo(data, &main);
-                // SAFETY: main thread, live host handle and resolved extension.
-                unsafe {
-                    data.undo_groups.drain_main_thread(
-                        host,
-                        ext,
-                        data.host_params,
-                        &data.gui_changes,
-                        &data.gui_overflow,
-                        &data.undo_save_state_override,
-                        &main,
-                    )
+        let undo_flush = if data.undo_groups.has_pending() {
+            let ext = resolve_host_undo(data, &main);
+            // SAFETY: main thread, live host handle and resolved extension.
+            unsafe {
+                data.undo_groups.drain_main_thread(
+                    host,
+                    ext,
+                    data.host_params,
+                    &data.gui_changes,
+                    &data.gui_overflow,
+                    &data.undo_save_state_override,
+                    &main,
+                )
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "clap-draft"))]
+        let undo_flush = false;
+        let retry_flush = data.gui_changes.take_retry_pending();
+        if undo_flush || retry_flush {
+            if data.host_params.is_null() {
+                // A host without clap.params can still consume gestures in process().
+                // SAFETY: `host.as_ptr()` is null-checked via `as_ref()`; when non-null,
+                // `request_process` is `[thread-safe]` and live for the instance.
+                let raw_host = unsafe { host.as_ptr().as_ref() };
+                if let Some(process) = raw_host.and_then(|raw| raw.request_process) {
+                    // SAFETY: live host pointer, `[thread-safe]` callback.
+                    unsafe { process(host.as_ptr()) };
                 }
             } else {
-                false
-            };
-            if flush || !data.undo_groups.retry_gui_change.is_empty() {
-                if data.host_params.is_null() {
-                    // A host without clap.params can still consume gestures in process().
-                    // SAFETY: `host.as_ptr()` is null-checked via `as_ref()`; when non-null,
-                    // `request_process` is `[thread-safe]` and live for the instance.
-                    let raw_host = unsafe { host.as_ptr().as_ref() };
-                    if let Some(process) = raw_host.and_then(|raw| raw.request_process) {
-                        // SAFETY: live host pointer, `[thread-safe]` callback.
-                        unsafe { process(host.as_ptr()) };
-                    }
-                } else {
-                    // SAFETY: `params.request_flush` is [thread-safe] and host is live.
-                    unsafe {
-                        host.as_any()
-                            .request_flush(crate::host_handle::HostParamsHandle::new(
-                                data.host_params,
-                            ));
-                    }
+                // SAFETY: `params.request_flush` is [thread-safe] and host is live.
+                unsafe {
+                    host.as_any()
+                        .request_flush(crate::host_handle::HostParamsHandle::new(data.host_params));
                 }
             }
         }

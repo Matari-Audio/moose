@@ -41,29 +41,7 @@ use std::sync::{Arc, Mutex};
 // GUI → host parameter change queue
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum GuiParamChange {
-    GestureBegin(u32),
-    Value(u32, f64), // (param_id, plain_value)
-    GestureEnd(u32),
-}
-
-/// Wait-free bounded queue for GUI-initiated parameter changes.
-///
-/// GUI thread pushes, audio thread drains. Every push and pop is O(1)
-/// and allocation-free, so the audio thread never blocks on the GUI
-/// thread.
-///
-/// Capacity sized for the worst case "user wiggles every param at
-/// once during MIDI-learn": ~64 widgets × (begin + value + end) per
-/// gesture, with several blocks of headroom before the audio thread
-/// next drains. Overflow drops the change - blocking or panicking
-/// from the audio path is worse, and the host's next automation tick
-/// recovers the lost values via the param tree. Per-instance memory
-/// is `CAPACITY * sizeof(GuiParamChange)` (≈ 32 KB), one-time at
-/// instance creation.
-pub(crate) const GUI_QUEUE_CAPACITY: usize = 1024;
-pub(crate) type GuiChangeQueue = crossbeam_queue::ArrayQueue<GuiParamChange>;
+pub(crate) use crate::gesture_queue::{GUI_QUEUE_CAPACITY, GuiChangeQueue, GuiParamChange};
 
 /// Bounded handoff slot for state loads. Capacity 1: presets don't
 /// arrive faster than the audio thread completes a block, and on

@@ -269,6 +269,11 @@ pub(crate) type UndoSnapshot = Result<std::sync::Arc<Vec<u8>>, ()>;
 struct QueuedEdge {
     op: UndoOp,
     gui_seq: u64,
+    edge_id: u64,
+    /// `Begin` only: `true` when this group's GUI operations are staged until
+    /// `begin_change` executes on the host, so zero operations from this group
+    /// reside in `gui_changes` while `Begin` is pending.
+    staged: bool,
     snapshot: Option<UndoSnapshot>,
     /// `End` only: the action name for `change_made` (`None` = "Edit").
     label: Option<CString>,
@@ -281,17 +286,55 @@ fn undo_label(label: Option<&str>) -> Option<CString> {
         .and_then(|l| CString::new(l).ok())
 }
 
+/// Single-atomic packing for `(gate_seq, is_begin)` eliminating TOCTOU between
+/// sequence ceiling and `Begin` blocking flag.
+const GATE_BEGIN_BIT: u64 = 1u64 << 63;
+const GATE_SEQ_MASK: u64 = !GATE_BEGIN_BIT;
+const GATE_NONE: u64 = GATE_SEQ_MASK;
+
+#[inline]
+const fn pack_gate(entry: Option<(u64, bool)>) -> u64 {
+    match entry {
+        Some((seq, is_begin)) => (seq & GATE_SEQ_MASK) | if is_begin { GATE_BEGIN_BIT } else { 0 },
+        None => GATE_NONE,
+    }
+}
+
+#[inline]
+const fn unpack_gate(raw: u64) -> (u64, bool) {
+    (raw & GATE_SEQ_MASK, (raw & GATE_BEGIN_BIT) != 0)
+}
+
+/// Cap on staged GUI operations held for back-to-back overflowing undo groups
+/// while an earlier overflowing group is still draining.
+const MAX_STAGED_GUI_OPS: usize = 4096;
+
 #[derive(Default)]
 struct UndoGroupInner {
     pending: VecDeque<QueuedEdge>,
     explicit_reporting: bool,
-    delivering: Option<u64>,
+    /// Currently delivering edge `(gui_seq, is_begin)`. Keeping `is_begin = true`
+    /// while `notify_edit_group(EditGroup::Begin)` is in flight prevents audio
+    /// flushes from emitting overflow events before `begin_change` returns.
+    delivering: Option<(u64, bool)>,
     /// Number of admitted `Begin` edges currently awaiting their matching `End`
     /// (on the editor side) — each reserves one slot in `pending`.
     open_admitted: usize,
     /// Number of `Begin` edges rejected at capacity whose matching `End` must
     /// also be suppressed so we never emit an unpaired `change_made`.
     open_suppressed: usize,
+    /// Monotonic identifier assigned to each enqueued edge (`1..`).
+    last_enqueued_edge_id: u64,
+    /// `edge_id` of the currently open top-level `Begin` while `open_admitted > 0`.
+    current_group_begin_edge_id: u64,
+    /// Whether the currently open top-level group is staging its GUI ops behind
+    /// `current_group_begin_edge_id` until its `begin_change` delivers.
+    current_group_staged: bool,
+    /// Staged GUI operations `(wait_edge_id, change)` held until the matching
+    /// edge finishes delivering on the host main thread, keeping back-to-back
+    /// groups and post-group ungrouped edits strictly separated across both
+    /// FIFO and overflow channels.
+    staged_gui_ops: VecDeque<(u64, crate::data::GuiParamChange)>,
     /// Latest custom-state bytes written while an admitted edit group is open.
     staged_custom_state: Option<Vec<u8>>,
     /// Nesting depth of `begin_change` currently open on the host.
@@ -323,17 +366,18 @@ pub(crate) enum GuiPushStatus {
 /// lock-free sequence atomics so every `begin_change` precedes the gestures it
 /// encloses and every `change_made` follows them.
 pub(crate) struct UndoGroupQueue {
-    pub(crate) retry_gui_change: crate::data::GuiChangeQueue,
     inner: Mutex<UndoGroupInner>,
     gui_pushed: AtomicU64,
     gui_drained: AtomicU64,
-    /// Sequence of the first pending or in-flight group boundary.
-    gui_begin_gate: AtomicU64,
+    /// Packed `(gate_seq, is_begin)` boundary (`bit 63 = is_begin`, lower 63
+    /// bits = sequence ceiling, `GATE_NONE` = no boundary). Single atomic so
+    /// the audio thread never observes a torn gate.
+    gui_gate: AtomicU64,
     /// Lowest `gui_seq` of a waiting `End`, or `u64::MAX` when none is waiting.
     /// `flush_gui_changes` signals `HostSignal::UNDO_GROUP` once `gui_drained`
     /// reaches this sequence.
     undo_wait_seq: AtomicU64,
-    /// Wait-free mirror of whether any undo group is open, pending, or being
+    /// Lock-free mirror of whether any undo group is open, pending, or being
     /// delivered on the host (`flush_gui_changes` checks this without locking).
     has_group_activity: AtomicBool,
 }
@@ -341,22 +385,108 @@ pub(crate) struct UndoGroupQueue {
 impl UndoGroupQueue {
     pub(crate) fn new() -> Self {
         Self {
-            retry_gui_change: crate::data::GuiChangeQueue::new(1),
             inner: Mutex::new(UndoGroupInner::default()),
             gui_pushed: AtomicU64::new(0),
             gui_drained: AtomicU64::new(0),
-            gui_begin_gate: AtomicU64::new(u64::MAX),
+            gui_gate: AtomicU64::new(GATE_NONE),
             undo_wait_seq: AtomicU64::new(u64::MAX),
             has_group_activity: AtomicBool::new(false),
         }
     }
 
+    fn apply_gui_change(
+        gui_changes: &crate::data::GuiChangeQueue,
+        change: crate::data::GuiParamChange,
+    ) -> crate::gesture_queue::EnqueueOutcome {
+        match change {
+            crate::data::GuiParamChange::GestureBegin(id) => gui_changes.begin_edit(id),
+            crate::data::GuiParamChange::Value(id, plain) => gui_changes.set_value(id, plain),
+            crate::data::GuiParamChange::GestureEnd(id) => gui_changes.end_edit(id),
+        }
+    }
+
+    fn stage_gui_change(
+        staged: &mut VecDeque<(u64, crate::data::GuiParamChange)>,
+        epoch: u64,
+        change: crate::data::GuiParamChange,
+    ) {
+        if let crate::data::GuiParamChange::Value(id, plain) = change {
+            if let Some((last_epoch, crate::data::GuiParamChange::Value(last_id, last_val))) =
+                staged.back_mut()
+                && *last_epoch == epoch
+                && *last_id == id
+            {
+                *last_val = plain;
+                return;
+            }
+            if staged.len() >= MAX_STAGED_GUI_OPS {
+                // Coalesce into an earlier value for the same `(epoch, id)` so
+                // gesture brackets are never dropped.
+                for (e, existing) in staged.iter_mut().rev() {
+                    if *e == epoch
+                        && let crate::data::GuiParamChange::Value(existing_id, existing_val) =
+                            existing
+                        && *existing_id == id
+                    {
+                        *existing_val = plain;
+                        return;
+                    }
+                }
+            }
+        }
+        staged.push_back((epoch, change));
+    }
+
     /// Serialize editor producers with group edges. The audio consumer never locks.
     ///
     /// When an enclosing edit group was suppressed at capacity
-    /// (`open_suppressed > 0`), `push` is NOT invoked and
+    /// (`open_suppressed > 0`), `make_change` is NOT invoked and
     /// [`GuiPushStatus::Suppressed`] is returned so suppressed groups never leak
     /// ungrouped edits or mutate parameters out-of-band.
+    ///
+    /// When the current group is staged behind an earlier overflowing group,
+    /// `change` is held in `staged_gui_ops` until this group's `begin_change`
+    /// opens on the host so back-to-back overflowing groups never merge.
+    pub(crate) fn push_gui_change(
+        &self,
+        gui_changes: &crate::data::GuiChangeQueue,
+        make_change: impl FnOnce() -> crate::data::GuiParamChange,
+    ) -> (GuiPushStatus, Option<crate::gesture_queue::EnqueueOutcome>) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.open_suppressed > 0 {
+            return (GuiPushStatus::Suppressed, None);
+        }
+        let change = make_change();
+        if inner.open_admitted > 0 {
+            if inner.current_group_staged {
+                let wait_edge_id = inner.current_group_begin_edge_id;
+                Self::stage_gui_change(&mut inner.staged_gui_ops, wait_edge_id, change);
+                return (GuiPushStatus::Queued, None);
+            }
+        } else if !inner.pending.is_empty()
+            || inner.delivering.is_some()
+            || inner.host_open_depth > 0
+            || !inner.staged_gui_ops.is_empty()
+        {
+            let wait_edge_id = inner.last_enqueued_edge_id;
+            Self::stage_gui_change(&mut inner.staged_gui_ops, wait_edge_id, change);
+            return (GuiPushStatus::Queued, None);
+        }
+        let outcome = Self::apply_gui_change(gui_changes, change);
+        if outcome.is_fifo() {
+            self.gui_pushed.fetch_add(1, Ordering::Release);
+            (GuiPushStatus::Queued, Some(outcome))
+        } else {
+            let in_undo_group = inner.open_admitted > 0
+                || !inner.pending.is_empty()
+                || inner.delivering.is_some()
+                || inner.host_open_depth > 0;
+            (GuiPushStatus::Overflow { in_undo_group }, Some(outcome))
+        }
+    }
+
+    /// Test-only helper matching direct FIFO pushes inside undo groups.
+    #[cfg(test)]
     pub(crate) fn push_gui(&self, push: impl FnOnce() -> bool) -> GuiPushStatus {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.open_suppressed > 0 {
@@ -374,30 +504,41 @@ impl UndoGroupQueue {
         }
     }
 
-    /// Wait-free audio/flush-thread check: whether any undo group is currently
+    /// Lock-free audio/flush-thread check: whether any undo group is currently
     /// open, queued, or open on the host.
     #[inline]
     pub(crate) fn has_group_activity(&self) -> bool {
         self.has_group_activity.load(Ordering::Acquire)
     }
 
-    /// Wait-free audio/flush-thread gate: current sequence ceiling before any
-    /// undelivered `Begin`.
+    /// Lock-free audio/flush-thread gate: current sequence ceiling before any
+    /// undelivered boundary.
     #[inline]
     pub(crate) fn begin_gate(&self) -> u64 {
-        self.gui_begin_gate.load(Ordering::Acquire)
+        unpack_gate(self.gui_gate.load(Ordering::Acquire)).0
     }
 
-    /// Wait-free audio/flush-thread check: number of `gui_changes` drained so far.
+    /// Lock-free audio/flush-thread check: number of `gui_changes` drained so far.
     #[inline]
     pub(crate) fn gui_drained(&self) -> u64 {
         self.gui_drained.load(Ordering::Acquire)
     }
 
-    /// Record that one `GuiParamChange` was popped by `flush_gui_changes`.
+    /// Lock-free audio/flush-thread check: atomically inspects the packed
+    /// `(gate_seq, is_begin)` word to determine whether an undelivered or
+    /// in-flight `UndoOp::Begin` blocks overflow emission at `seq`.
     #[inline]
-    pub(crate) fn note_gui_drained(&self) {
-        self.gui_drained.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn is_begin_gate_blocking(&self, seq: u64) -> bool {
+        let (gate_seq, is_begin) = unpack_gate(self.gui_gate.load(Ordering::Acquire));
+        is_begin && seq >= gate_seq
+    }
+
+    /// Record that `count` FIFO `GuiParamChange` events were accepted by `flush_gui_changes`.
+    #[inline]
+    pub(crate) fn note_gui_drained_n(&self, count: u64) {
+        if count > 0 {
+            self.gui_drained.fetch_add(count, Ordering::AcqRel);
+        }
     }
 
     /// Returns `true` if `gui_drained` has reached a waiting `End` boundary and
@@ -440,6 +581,7 @@ impl UndoGroupQueue {
         &self,
         op: UndoOp,
         label: Option<&str>,
+        gui_changes: &crate::data::GuiChangeQueue,
         capture: impl FnOnce(Option<Vec<u8>>) -> UndoSnapshot,
     ) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -463,12 +605,28 @@ impl UndoGroupQueue {
                     inner.open_suppressed += 1;
                     return false;
                 }
+                inner.last_enqueued_edge_id = inner.last_enqueued_edge_id.wrapping_add(1);
+                let edge_id = inner.last_enqueued_edge_id;
+                let prior_group_live = !inner.pending.is_empty()
+                    || inner.delivering.is_some()
+                    || inner.host_open_depth > 0;
+                // Unconditionally stage this group whenever any earlier edge is
+                // still live, any overflow is pending, or prior ops are staged,
+                // so neither exact-capacity groups nor overflowing groups can
+                // ever leak events across group boundaries.
+                let stage_this_group = prior_group_live
+                    || gui_changes.has_pending_overflow()
+                    || !inner.staged_gui_ops.is_empty();
                 inner.explicit_reporting = true;
                 inner.open_admitted = 1;
+                inner.current_group_begin_edge_id = edge_id;
+                inner.current_group_staged = stage_this_group;
                 inner.open_label = undo_label(label);
                 inner.pending.push_back(QueuedEdge {
                     op: UndoOp::Begin,
                     gui_seq: seq,
+                    edge_id,
+                    staged: stage_this_group,
                     snapshot: None,
                     label: None,
                 });
@@ -490,12 +648,18 @@ impl UndoGroupQueue {
                     // Inner nested group ended; outer group remains open.
                     return false;
                 }
+                inner.last_enqueued_edge_id = inner.last_enqueued_edge_id.wrapping_add(1);
+                let edge_id = inner.last_enqueued_edge_id;
+                inner.current_group_begin_edge_id = 0;
+                inner.current_group_staged = false;
                 let snapshot = Some(capture(inner.staged_custom_state.take()));
                 let label = undo_label(label).or_else(|| inner.open_label.take());
                 inner.open_label = None;
                 inner.pending.push_back(QueuedEdge {
                     op: UndoOp::End,
                     gui_seq: seq,
+                    edge_id,
+                    staged: false,
                     snapshot,
                     label,
                 });
@@ -511,9 +675,13 @@ impl UndoGroupQueue {
                 if needed > MAX_PENDING_GROUPS * 2 {
                     return false;
                 }
+                inner.last_enqueued_edge_id = inner.last_enqueued_edge_id.wrapping_add(1);
+                let edge_id = inner.last_enqueued_edge_id;
                 inner.pending.push_back(QueuedEdge {
                     op,
                     gui_seq: seq,
+                    edge_id,
+                    staged: false,
                     snapshot: None,
                     label: None,
                 });
@@ -524,20 +692,65 @@ impl UndoGroupQueue {
     }
 
     fn refresh_state(&self, inner: &UndoGroupInner) {
-        let ceiling = inner.delivering.or_else(|| {
+        let gate = inner.delivering.or_else(|| {
             inner
                 .pending
                 .iter()
                 .find(|item| matches!(item.op, UndoOp::Begin | UndoOp::End))
-                .map(|item| item.gui_seq)
+                .map(|item| (item.gui_seq, item.op == UndoOp::Begin && !item.staged))
         });
-        self.gui_begin_gate
-            .store(ceiling.unwrap_or(u64::MAX), Ordering::Release);
+        self.gui_gate.store(pack_gate(gate), Ordering::Release);
         let active = inner.open_admitted > 0
             || !inner.pending.is_empty()
             || inner.delivering.is_some()
-            || inner.host_open_depth > 0;
+            || inner.host_open_depth > 0
+            || !inner.staged_gui_ops.is_empty();
         self.has_group_activity.store(active, Ordering::Release);
+    }
+
+    fn replay_staged_for_edge(
+        &self,
+        inner: &mut UndoGroupInner,
+        delivered_op: UndoOp,
+        delivered_edge_id: u64,
+        gui_changes: &crate::data::GuiChangeQueue,
+        gui_overflow: &AtomicBool,
+    ) -> bool {
+        // Replay any GUI ops staged behind this edge now that it has finished
+        // delivering on the host main thread.
+        let mut replayed_fifo = 0_u64;
+        let mut replayed_any = false;
+        while let Some(&(wait_edge_id, _)) = inner.staged_gui_ops.front() {
+            if wait_edge_id != delivered_edge_id {
+                break;
+            }
+            let Some((_, change)) = inner.staged_gui_ops.pop_front() else {
+                break;
+            };
+            replayed_any = true;
+            let outcome = Self::apply_gui_change(gui_changes, change);
+            if outcome.is_fifo() {
+                replayed_fifo += 1;
+            } else if outcome.is_overflow() {
+                gui_overflow.store(true, Ordering::Release);
+            }
+        }
+        if delivered_op == UndoOp::Begin && inner.current_group_begin_edge_id == delivered_edge_id {
+            // Group is still open on the editor side: subsequent edits now flow
+            // straight into `gui_changes` instead of staging behind an
+            // already-delivered `Begin`.
+            inner.current_group_staged = false;
+        }
+        if replayed_fifo > 0 {
+            let new_pushed =
+                self.gui_pushed.fetch_add(replayed_fifo, Ordering::AcqRel) + replayed_fifo;
+            for edge in &mut inner.pending {
+                if edge.gui_seq < new_pushed {
+                    edge.gui_seq = new_pushed;
+                }
+            }
+        }
+        replayed_any
     }
 
     /// `[main-thread]` Drain ready `Begin` / `End` / undo / redo operations into
@@ -581,24 +794,44 @@ impl UndoGroupQueue {
                     break;
                 };
                 let wait_seq = front.gui_seq;
-                let drained = self.gui_drained.load(Ordering::Acquire);
-                if drained < wait_seq {
-                    // Publish the wait target, then re-check `gui_drained`
-                    // so a concurrent flush cannot miss our wait store.
+                let op = front.op;
+                let edge_id = front.edge_id;
+                let staged = front.staged;
+                // Only wait for overflow/retry when the FIFO has no newer
+                // events queued ahead of `wait_seq` (`gui_pushed <= wait_seq`),
+                // preventing circular deadlock when later FIFO ops precede
+                // overflow behind an earlier boundary.
+                let edge_waits_for_overflow = !matches!(op, UndoOp::Begin) || staged;
+                let wait_for_overflow = edge_waits_for_overflow
+                    && self.gui_pushed.load(Ordering::Acquire) <= wait_seq
+                    && (gui_changes.has_pending_overflow() || gui_changes.has_pending_retry());
+                if self.gui_drained.load(Ordering::Acquire) < wait_seq || wait_for_overflow {
+                    // Publish the wait target, then re-check so a concurrent
+                    // flush cannot miss our wait store.
                     self.undo_wait_seq.store(wait_seq, Ordering::Release);
-                    if self.gui_drained.load(Ordering::Acquire) < wait_seq {
+                    let still_waiting = self.gui_drained.load(Ordering::Acquire) < wait_seq
+                        || (edge_waits_for_overflow
+                            && self.gui_pushed.load(Ordering::Acquire) <= wait_seq
+                            && (gui_changes.has_pending_overflow()
+                                || gui_changes.has_pending_retry()));
+                    if still_waiting {
                         request_flush = true;
                         break;
                     }
                 }
-                let op = front.op;
-                inner.delivering = Some(wait_seq);
+                inner.delivering = Some((wait_seq, op == UndoOp::Begin));
                 match op {
                     UndoOp::Begin => {
                         let _ = inner.pending.pop_front();
                         inner.host_open_depth += 1;
                         self.refresh_state(&inner);
-                        Some((UndoOp::Begin, inner.host_open_depth == 1, None, None))
+                        Some((
+                            UndoOp::Begin,
+                            inner.host_open_depth == 1,
+                            edge_id,
+                            None,
+                            None,
+                        ))
                     }
                     UndoOp::End => {
                         let edge = inner.pending.pop_front();
@@ -611,63 +844,79 @@ impl UndoGroupQueue {
                         };
                         let (snapshot, label) =
                             edge.map_or((None, None), |item| (item.snapshot, item.label));
-                        Some((UndoOp::End, close_host, snapshot, label))
+                        Some((UndoOp::End, close_host, edge_id, snapshot, label))
                     }
                     UndoOp::RequestUndo | UndoOp::RequestRedo => {
                         let _ = inner.pending.pop_front();
-                        Some((op, true, None, None))
+                        Some((op, true, edge_id, None, None))
                     }
                 }
             };
-            if let Some((op, notify_host, snapshot, label)) = next
-                && notify_host
-            {
-                match op {
-                    UndoOp::Begin => {
-                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                        unsafe { notify_edit_group(host, ext, EditGroup::Begin, None) };
-                    }
-                    UndoOp::End => {
-                        // If `gui_changes` overflowed during this group, emit the
-                        // fallback `RESCAN_VALUES` strictly inside `begin_change`
-                        // .. `change_made` once all FIFO events have drained.
-                        if gui_changes.is_empty()
-                            && self.retry_gui_change.is_empty()
-                            && gui_overflow.swap(false, Ordering::AcqRel)
-                        {
-                            // SAFETY: `host` and `host_params` are live on the host main thread.
-                            unsafe { host.params_rescan(host_params, CLAP_PARAM_RESCAN_VALUES) };
+            let mut delivered_edge = None;
+            if let Some((op, notify_host, edge_id, snapshot, label)) = next {
+                delivered_edge = Some((op, edge_id));
+                if notify_host {
+                    match op {
+                        UndoOp::Begin => {
+                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                            unsafe { notify_edit_group(host, ext, EditGroup::Begin, None) };
                         }
-                        let _guard = snapshot.map(|bytes| {
-                            *save_override.borrow_mut(main) = Some(bytes);
-                            OverrideGuard {
-                                slot: save_override,
-                                main,
+                        UndoOp::End => {
+                            // If `gui_changes` overflowed during this group, emit the
+                            // fallback `RESCAN_VALUES` strictly inside `begin_change`
+                            // .. `change_made` once all FIFO + overflow events have drained.
+                            if !gui_changes.has_pending_overflow()
+                                && !gui_changes.has_pending_retry()
+                                && gui_overflow.swap(false, Ordering::AcqRel)
+                            {
+                                // SAFETY: `host` and `host_params` are live on the host main thread.
+                                unsafe {
+                                    host.params_rescan(host_params, CLAP_PARAM_RESCAN_VALUES);
+                                };
                             }
-                        });
-                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                        unsafe { notify_edit_group(host, ext, EditGroup::End, label.as_deref()) };
-                    }
-                    UndoOp::RequestUndo => {
-                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                        unsafe { notify_request_undo(host, ext) };
-                    }
-                    UndoOp::RequestRedo => {
-                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                        unsafe { notify_request_redo(host, ext) };
+                            let _guard = snapshot.map(|bytes| {
+                                *save_override.borrow_mut(main) = Some(bytes);
+                                OverrideGuard {
+                                    slot: save_override,
+                                    main,
+                                }
+                            });
+                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                            unsafe {
+                                notify_edit_group(host, ext, EditGroup::End, label.as_deref());
+                            };
+                        }
+                        UndoOp::RequestUndo => {
+                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                            unsafe { notify_request_undo(host, ext) };
+                        }
+                        UndoOp::RequestRedo => {
+                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                            unsafe { notify_request_redo(host, ext) };
+                        }
                     }
                 }
             }
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((delivered_op, delivered_edge_id)) = delivered_edge {
+                request_flush |= self.replay_staged_for_edge(
+                    &mut inner,
+                    delivered_op,
+                    delivered_edge_id,
+                    gui_changes,
+                    gui_overflow,
+                );
+            }
             inner.delivering = None;
             self.refresh_state(&inner);
-            request_flush |= self.gui_pushed.load(Ordering::Acquire) > self.gui_drained();
+            request_flush |= self.gui_pushed.load(Ordering::Acquire) > self.gui_drained()
+                || gui_changes.has_pending_overflow()
+                || gui_changes.has_pending_retry();
         }
         // Safety net: if all groups drained while an overflow flag remained set
         // and the FIFO is now completely empty, rescan values on the host now.
         if !self.has_group_activity()
             && gui_changes.is_empty()
-            && self.retry_gui_change.is_empty()
             && gui_overflow.swap(false, Ordering::AcqRel)
         {
             // SAFETY: `host` and `host_params` are live on the host main thread.
@@ -689,9 +938,12 @@ impl UndoGroupQueue {
         let was_open = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.pending.clear();
+            inner.staged_gui_ops.clear();
             inner.open_admitted = 0;
             inner.open_suppressed = 0;
-            self.gui_begin_gate.store(u64::MAX, Ordering::Release);
+            inner.current_group_begin_edge_id = 0;
+            inner.current_group_staged = false;
+            self.gui_gate.store(GATE_NONE, Ordering::Release);
             self.undo_wait_seq.store(u64::MAX, Ordering::Release);
             let open = inner.host_open_depth > 0;
             inner.host_open_depth = 0;
@@ -1795,6 +2047,712 @@ mod tests {
             }
 
             clap_plugin_destroy::<DraftPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end CLAP undo-group FFI harness with local host vtables"
+    )]
+    fn overflowing_undo_group_waits_through_backpressure_and_separates_back_to_back_groups() {
+        use clap_sys::events::{
+            CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE,
+            clap_event_header, clap_event_param_value, clap_output_events,
+        };
+        use clap_sys::ext::params::{CLAP_EXT_PARAMS, CLAP_PARAM_RESCAN_VALUES, clap_host_params};
+
+        use crate::data::GUI_QUEUE_CAPACITY;
+        use crate::params_ext::params_flush;
+
+        #[derive(Default)]
+        struct Trace {
+            events: Mutex<Vec<String>>,
+            flushes_requested: std::sync::atomic::AtomicU32,
+        }
+
+        unsafe extern "C" fn on_begin(host: *const clap_host) {
+            // SAFETY: host_data points to the live test-owned `Trace`.
+            let trace = unsafe { &*((*host).host_data.cast::<Trace>()) };
+            trace.events.lock().unwrap().push("undo:begin".to_owned());
+        }
+        unsafe extern "C" fn on_made(
+            host: *const clap_host,
+            name: *const c_char,
+            _: *const c_void,
+            _: usize,
+            _: bool,
+        ) {
+            // SAFETY: host_data points to the live test-owned `Trace`.
+            let trace = unsafe { &*((*host).host_data.cast::<Trace>()) };
+            // SAFETY: CLAP `change_made` supplies a NUL-terminated UTF-8 name.
+            let label = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+            trace
+                .events
+                .lock()
+                .unwrap()
+                .push(format!("undo:made:{label}"));
+        }
+        unsafe extern "C" fn on_rescan(host: *const clap_host, flags: u32) {
+            if flags & CLAP_PARAM_RESCAN_VALUES != 0 {
+                // SAFETY: host_data points to `Trace`.
+                let trace = unsafe { &*((*host).host_data.cast::<Trace>()) };
+                trace.events.lock().unwrap().push("rescan".to_owned());
+            }
+        }
+        unsafe extern "C" fn on_request_flush(host: *const clap_host) {
+            // SAFETY: host_data points to `Trace`.
+            let trace = unsafe { &*((*host).host_data.cast::<Trace>()) };
+            trace.flushes_requested.fetch_add(1, Ordering::Relaxed);
+        }
+        static PARAMS_EXT: clap_host_params = clap_host_params {
+            rescan: Some(on_rescan),
+            clear: None,
+            request_flush: Some(on_request_flush),
+        };
+        static UNDO_EXT: clap_host_undo = clap_host_undo {
+            begin_change: Some(on_begin),
+            cancel_change: None,
+            change_made: Some(on_made),
+            request_undo: None,
+            request_redo: None,
+            set_wants_context_updates: None,
+        };
+        unsafe extern "C" fn get_ext(_: *const clap_host, id: *const c_char) -> *const c_void {
+            // SAFETY: CLAP extension id string.
+            let ext_id = unsafe { CStr::from_ptr(id) };
+            if ext_id == CLAP_EXT_PARAMS {
+                (&raw const PARAMS_EXT).cast()
+            } else if ext_id == CLAP_EXT_UNDO {
+                (&raw const UNDO_EXT).cast()
+            } else {
+                ptr::null()
+            }
+        }
+
+        struct Sink<'a> {
+            trace: &'a Trace,
+            accept_budget: std::sync::atomic::AtomicUsize,
+        }
+        unsafe extern "C" fn on_push(
+            out: *const clap_output_events,
+            header: *const clap_event_header,
+        ) -> bool {
+            // SAFETY: `ctx` points to live `Sink`.
+            let sink = unsafe { &*((*out).ctx.cast::<Sink<'_>>()) };
+            let rem = sink.accept_budget.load(Ordering::Relaxed);
+            if rem == 0 {
+                return false;
+            }
+            sink.accept_budget.store(rem - 1, Ordering::Relaxed);
+            // SAFETY: `header` is a live CLAP event emitted by `flush_gui_changes`.
+            let hdr = unsafe { &*header };
+            let tag = match hdr.type_ {
+                CLAP_EVENT_PARAM_GESTURE_BEGIN => "param:begin".to_owned(),
+                CLAP_EVENT_PARAM_GESTURE_END => "param:end".to_owned(),
+                CLAP_EVENT_PARAM_VALUE => {
+                    // SAFETY: `type_` matches `clap_event_param_value`.
+                    let ev = unsafe { &*header.cast::<clap_event_param_value>() };
+                    format!("param:val:{:.4}", ev.value)
+                }
+                other => format!("param:other:{other}"),
+            };
+            sink.trace.events.lock().unwrap().push(tag);
+            true
+        }
+
+        // SAFETY: Test-owned `trace`, `host`, `desc`, and `plugin` outlive all calls.
+        unsafe {
+            let trace = Trace::default();
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const trace).cast_mut().cast();
+            host.get_extension = Some(get_ext);
+            let desc = DescriptorHolder::new(&DraftPlugin::info());
+            let plugin =
+                create_plugin_instance::<DraftPlugin>(&raw const desc.descriptor, &raw const host);
+            assert!(clap_plugin_init::<DraftPlugin>(plugin));
+            let data = data_from_plugin::<DraftPlugin>(plugin);
+            let id = data.params_arc.param_infos()[0].id;
+            let ctx = editor_context::<DraftPlugin>(plugin);
+
+            // Group 1 overflows FIFO with 1024 values + overflowed 0.25.
+            ctx.begin_group_named("GroupOne");
+            for _ in 0..GUI_QUEUE_CAPACITY {
+                ctx.set_param(id, 0.10);
+            }
+            ctx.set_param(id, 0.25);
+            let g1_plain_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            ctx.end_group();
+
+            // Back-to-back Group 2 ALSO edits the same param to 0.75 BEFORE
+            // Group 1 has flushed: Group 2 MUST NOT overwrite Group 1's 0.25 or
+            // merge into Group 1!
+            ctx.begin_group_named("GroupTwo");
+            ctx.begin_edit(id);
+            ctx.set_param(id, 0.75);
+            let g2_plain_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            ctx.end_edit(id);
+            ctx.end_group();
+            assert_ne!(g1_plain_tag, g2_plain_tag);
+
+            // Tick 1: opens Group 1 only (`undo:begin`).
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+            assert_eq!(*trace.events.lock().unwrap(), vec!["undo:begin".to_owned()]);
+
+            // Flush 1: accept all 1024 FIFO events, then REFUSE Phase 2 overflow!
+            let sink = Sink {
+                trace: &trace,
+                accept_budget: std::sync::atomic::AtomicUsize::new(GUI_QUEUE_CAPACITY),
+            };
+            let out = clap_output_events {
+                ctx: (&raw const sink).cast_mut().cast(),
+                try_push: Some(on_push),
+            };
+            params_flush::<DraftPlugin>(plugin, ptr::null(), &raw const out);
+
+            // Tick 2 while Group 1's overflow is STILL pending:
+            // `undo:made:GroupOne` MUST NOT fire prematurely!
+            let flushes_before = trace.flushes_requested.load(Ordering::Relaxed);
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+            assert!(
+                !trace
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.starts_with("undo:made")),
+                "change_made fired prematurely before Group 1 overflow drained: {:?}",
+                *trace.events.lock().unwrap()
+            );
+            assert!(
+                trace.flushes_requested.load(Ordering::Relaxed) > flushes_before,
+                "main thread must request a retry flush while overflow is pending"
+            );
+
+            // Flush 2: host now accepts Group 1's overflow value!
+            sink.accept_budget.store(64, Ordering::Relaxed);
+            params_flush::<DraftPlugin>(plugin, ptr::null(), &raw const out);
+
+            // Tick 3: closes Group 1 (`undo:made:GroupOne`) and opens Group 2 (`undo:begin`),
+            // replaying Group 2's staged ops into `gui_changes`.
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+
+            // Flush 3: drains Group 2's Begin, Value, End.
+            sink.accept_budget.store(64, Ordering::Relaxed);
+            params_flush::<DraftPlugin>(plugin, ptr::null(), &raw const out);
+
+            // Tick 4: closes Group 2 (`undo:made:GroupTwo`).
+            clap_plugin_on_main_thread::<DraftPlugin>(plugin);
+
+            let evs = trace.events.lock().unwrap();
+            let g1_begin = evs.iter().position(|e| e == "undo:begin").unwrap();
+            let g1_val = evs
+                .iter()
+                .position(|e| *e == g1_plain_tag)
+                .expect("Group 1 overflow value must be emitted");
+            let g1_made = evs.iter().position(|e| e == "undo:made:GroupOne").unwrap();
+            let g2_begin = evs
+                .iter()
+                .enumerate()
+                .skip(g1_made + 1)
+                .find_map(|(i, e)| (e == "undo:begin").then_some(i))
+                .expect("Group 2 must open after Group 1 closes");
+            let g2_val = evs
+                .iter()
+                .position(|e| *e == g2_plain_tag)
+                .expect("Group 2 value must be emitted");
+            let g2_made = evs
+                .iter()
+                .position(|e| e == "undo:made:GroupTwo")
+                .expect("Group 2 must close");
+
+            assert!(
+                g1_begin < g1_val && g1_val < g1_made,
+                "Group 1 overflow value must stay strictly inside Group 1: ({g1_begin}, {g1_val}, {g1_made})"
+            );
+            assert!(
+                g1_made < g2_begin && g2_begin < g2_val && g2_val < g2_made,
+                "Group 2 value must stay strictly inside Group 2 after Group 1 closes: ({g1_made}, {g2_begin}, {g2_val}, {g2_made})"
+            );
+
+            drop(evs);
+            drop(ctx);
+            clap_plugin_destroy::<DraftPlugin>(plugin);
+        }
+    }
+
+    #[derive(Default)]
+    struct UndoTrace {
+        events: Mutex<Vec<String>>,
+    }
+
+    struct UndoTestHost {
+        trace: Box<UndoTrace>,
+        host: clap_host,
+        desc: DescriptorHolder,
+        plugin: *const clap_sys::plugin::clap_plugin,
+    }
+
+    impl UndoTestHost {
+        fn new() -> Self {
+            use clap_sys::ext::params::{
+                CLAP_EXT_PARAMS, CLAP_PARAM_RESCAN_VALUES, clap_host_params,
+            };
+
+            unsafe extern "C" fn on_begin(host: *const clap_host) {
+                // SAFETY: `host_data` points to the live boxed `UndoTrace`.
+                let trace = unsafe { &*((*host).host_data.cast::<UndoTrace>()) };
+                trace.events.lock().unwrap().push("undo:begin".to_owned());
+            }
+            unsafe extern "C" fn on_made(
+                host: *const clap_host,
+                name: *const c_char,
+                _: *const c_void,
+                _: usize,
+                _: bool,
+            ) {
+                // SAFETY: `host_data` points to the live boxed `UndoTrace`.
+                let trace = unsafe { &*((*host).host_data.cast::<UndoTrace>()) };
+                // SAFETY: CLAP `change_made` passes a NUL-terminated UTF-8 name.
+                let label = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+                trace
+                    .events
+                    .lock()
+                    .unwrap()
+                    .push(format!("undo:made:{label}"));
+            }
+            unsafe extern "C" fn on_rescan(host: *const clap_host, flags: u32) {
+                if flags & CLAP_PARAM_RESCAN_VALUES != 0 {
+                    // SAFETY: `host_data` points to the live boxed `UndoTrace`.
+                    let trace = unsafe { &*((*host).host_data.cast::<UndoTrace>()) };
+                    trace.events.lock().unwrap().push("rescan".to_owned());
+                }
+            }
+            unsafe extern "C" fn on_nop(_: *const clap_host) {}
+            static PARAMS_EXT: clap_host_params = clap_host_params {
+                rescan: Some(on_rescan),
+                clear: None,
+                request_flush: Some(on_nop),
+            };
+            static UNDO_EXT: clap_host_undo = clap_host_undo {
+                begin_change: Some(on_begin),
+                cancel_change: None,
+                change_made: Some(on_made),
+                request_undo: None,
+                request_redo: None,
+                set_wants_context_updates: None,
+            };
+            unsafe extern "C" fn get_ext(_: *const clap_host, id: *const c_char) -> *const c_void {
+                // SAFETY: CLAP extension id string.
+                let ext_id = unsafe { CStr::from_ptr(id) };
+                if ext_id == CLAP_EXT_PARAMS {
+                    (&raw const PARAMS_EXT).cast()
+                } else if ext_id == CLAP_EXT_UNDO {
+                    (&raw const UNDO_EXT).cast()
+                } else {
+                    ptr::null()
+                }
+            }
+
+            let trace = Box::<UndoTrace>::default();
+            let desc = DescriptorHolder::new(&DraftPlugin::info());
+            // SAFETY: Zero-initializing C struct `clap_host` and populating valid callbacks.
+            let mut host: clap_host = unsafe { std::mem::zeroed() };
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const *trace).cast_mut().cast();
+            host.get_extension = Some(get_ext);
+            host.request_callback = Some(on_nop);
+            host.request_process = Some(on_nop);
+            Self {
+                trace,
+                host,
+                desc,
+                plugin: ptr::null(),
+            }
+        }
+
+        /// Initialize the plugin instance in place (must be called after `self`
+        /// is at its final stack address).
+        unsafe fn init(&mut self) {
+            // SAFETY: `self.desc` and `self.host` remain pinned at this stack address
+            // until `Drop`.
+            self.plugin = unsafe {
+                create_plugin_instance::<DraftPlugin>(
+                    &raw const self.desc.descriptor,
+                    &raw const self.host,
+                )
+            };
+            // SAFETY: `self.plugin` was just created above.
+            assert!(unsafe { clap_plugin_init::<DraftPlugin>(self.plugin) });
+        }
+
+        fn tick_main(&self) {
+            // SAFETY: `self.plugin` is live and initialized.
+            unsafe { clap_plugin_on_main_thread::<DraftPlugin>(self.plugin) };
+        }
+
+        fn flush_all(&self) {
+            use crate::params_ext::params_flush;
+            use clap_sys::events::{
+                CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END,
+                CLAP_EVENT_PARAM_VALUE, clap_event_header, clap_event_param_value,
+                clap_output_events,
+            };
+
+            unsafe extern "C" fn on_push(
+                out: *const clap_output_events,
+                header: *const clap_event_header,
+            ) -> bool {
+                // SAFETY: `ctx` points to live `UndoTrace`.
+                let trace = unsafe { &*((*out).ctx.cast::<UndoTrace>()) };
+                // SAFETY: `header` is a live CLAP event from `flush_gui_changes`.
+                let hdr = unsafe { &*header };
+                let tag = match hdr.type_ {
+                    CLAP_EVENT_PARAM_GESTURE_BEGIN => "param:begin".to_owned(),
+                    CLAP_EVENT_PARAM_GESTURE_END => "param:end".to_owned(),
+                    CLAP_EVENT_PARAM_VALUE => {
+                        // SAFETY: `type_` matches `clap_event_param_value`.
+                        let ev = unsafe { &*header.cast::<clap_event_param_value>() };
+                        format!("param:val:{:.4}", ev.value)
+                    }
+                    other => format!("param:other:{other}"),
+                };
+                trace.events.lock().unwrap().push(tag);
+                true
+            }
+
+            let out = clap_output_events {
+                ctx: (&raw const *self.trace).cast_mut().cast(),
+                try_push: Some(on_push),
+            };
+            // SAFETY: `self.plugin` and `out` are live for this call.
+            unsafe { params_flush::<DraftPlugin>(self.plugin, ptr::null(), &raw const out) };
+        }
+
+        fn drain_until_idle(&self, max_rounds: usize) {
+            // SAFETY: `self.plugin` is live and initialized.
+            let data = unsafe { data_from_plugin::<DraftPlugin>(self.plugin) };
+            for _ in 0..max_rounds {
+                self.tick_main();
+                self.flush_all();
+                self.tick_main();
+                if data.gui_changes.is_empty() && !data.undo_groups.has_group_activity() {
+                    return;
+                }
+            }
+            panic!(
+                "undo/gui drain deadlocked after {max_rounds} rounds: gui_empty={}, group_active={}, events={:?}",
+                data.gui_changes.is_empty(),
+                data.undo_groups.has_group_activity(),
+                *self.trace.events.lock().unwrap(),
+            );
+        }
+    }
+
+    impl Drop for UndoTestHost {
+        fn drop(&mut self) {
+            if !self.plugin.is_null() {
+                // SAFETY: `self.plugin` was created by `create_plugin_instance`.
+                unsafe { clap_plugin_destroy::<DraftPlugin>(self.plugin) };
+            }
+        }
+    }
+
+    #[test]
+    fn staged_group_still_open_when_begin_delivers_clears_staging_and_unblocks_future_groups() {
+        let mut h = UndoTestHost::new();
+        // SAFETY: `h` stays pinned in this stack frame until drop.
+        unsafe { h.init() };
+        // SAFETY: `h.plugin` is live and initialized.
+        let data = unsafe { data_from_plugin::<DraftPlugin>(h.plugin) };
+        let id = data.params_arc.param_infos()[0].id;
+        // SAFETY: `h.plugin` is live and initialized.
+        let ctx = unsafe { editor_context::<DraftPlugin>(h.plugin) };
+
+        // Group 1 has an edit and closes.
+        ctx.begin_group_named("GroupOne");
+        ctx.set_param(id, 0.20);
+        let g1_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+        ctx.end_group();
+
+        // Group 2 opens while Group 1 is still pending (so Group 2 is staged),
+        // begins a gesture, and stays OPEN while Group 1 finishes and Begin(2) delivers!
+        ctx.begin_group_named("GroupTwo");
+        ctx.begin_edit(id);
+
+        // Drain Group 1 and deliver Begin(2) while Group 2 is STILL OPEN.
+        h.tick_main(); // delivers Begin(1)
+        h.flush_all(); // drains Group 1's value
+        h.tick_main(); // delivers End(1) + Begin(2), replays Group 2's `begin_edit`, clears staging!
+
+        // Now Group 2 (still open) sends its value, ends its gesture, and closes.
+        ctx.set_param(id, 0.70);
+        let g2_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+        ctx.end_edit(id);
+        ctx.end_group();
+        h.drain_until_idle(8);
+
+        // Group 3 must NOT be wedged behind any stale Group 2 entry.
+        ctx.begin_group_named("GroupThree");
+        ctx.begin_edit(id);
+        ctx.set_param(id, 0.90);
+        let g3_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+        ctx.end_edit(id);
+        ctx.end_group();
+        h.drain_until_idle(8);
+
+        assert_ne!(g1_tag, g2_tag);
+        assert_ne!(g2_tag, g3_tag);
+
+        let evs = h.trace.events.lock().unwrap();
+        let g1_made = evs.iter().position(|e| e == "undo:made:GroupOne").unwrap();
+        let g2_made = evs.iter().position(|e| e == "undo:made:GroupTwo").unwrap();
+        let g3_made = evs
+            .iter()
+            .position(|e| e == "undo:made:GroupThree")
+            .unwrap();
+
+        let g2_slice = &evs[g1_made + 1..g2_made];
+        assert_eq!(g2_slice.first().map(String::as_str), Some("undo:begin"));
+        assert_eq!(
+            g2_slice.iter().filter(|e| *e == "param:begin").count(),
+            1,
+            "Group 2 must emit its GestureBegin once: {g2_slice:?}"
+        );
+        assert_eq!(
+            g2_slice.iter().filter(|e| *e == "param:end").count(),
+            1,
+            "Group 2 must emit its matching GestureEnd once: {g2_slice:?}"
+        );
+        assert!(
+            g2_slice.contains(&g2_tag),
+            "Group 2 must emit its post-Begin value: {g2_slice:?}"
+        );
+
+        let g3_slice = &evs[g2_made + 1..g3_made];
+        assert_eq!(g3_slice.first().map(String::as_str), Some("undo:begin"));
+        assert_eq!(
+            g3_slice.iter().filter(|e| *e == "param:begin").count(),
+            1,
+            "Group 3 must not be blackholed: {g3_slice:?}"
+        );
+        assert_eq!(
+            g3_slice.iter().filter(|e| *e == "param:end").count(),
+            1,
+            "Group 3 must close its gesture cleanly: {g3_slice:?}"
+        );
+        assert!(
+            g3_slice.contains(&g3_tag),
+            "Group 3 must emit its value: {g3_slice:?}"
+        );
+    }
+
+    #[test]
+    fn overflowing_post_group_edits_do_not_deadlock_earlier_group_end() {
+        use crate::data::{GUI_QUEUE_CAPACITY, GuiParamChange};
+
+        // Case A: Group 1 (500 FIFO ops) + Group 2 (600 ops) before any flush.
+        {
+            let mut h = UndoTestHost::new();
+            // SAFETY: `h` stays pinned in this stack frame until drop.
+            unsafe { h.init() };
+            // SAFETY: `h.plugin` is live and initialized.
+            let data = unsafe { data_from_plugin::<DraftPlugin>(h.plugin) };
+            let id = data.params_arc.param_infos()[0].id;
+            // SAFETY: `h.plugin` is live and initialized.
+            let ctx = unsafe { editor_context::<DraftPlugin>(h.plugin) };
+
+            ctx.begin_group_named("G1_500");
+            for _ in 0..500 {
+                ctx.set_param(id, 0.25);
+            }
+            let g1_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            ctx.end_group();
+
+            ctx.begin_group_named("G2_600");
+            for _ in 0..600 {
+                ctx.set_param(id, 0.75);
+            }
+            let g2_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            ctx.end_group();
+
+            h.drain_until_idle(16);
+            let evs = h.trace.events.lock().unwrap();
+            let g1_made = evs.iter().position(|e| e == "undo:made:G1_500").unwrap();
+            let g2_made = evs.iter().position(|e| e == "undo:made:G2_600").unwrap();
+            assert!(evs[..g1_made].contains(&g1_tag));
+            assert!(!evs[..g1_made].contains(&g2_tag));
+            assert!(evs[g1_made + 1..g2_made].contains(&g2_tag));
+        }
+
+        // Case B: Group 1 (500 FIFO ops) + ungrouped burst (600 ops) before any flush.
+        {
+            let mut h = UndoTestHost::new();
+            // SAFETY: `h` stays pinned in this stack frame until drop.
+            unsafe { h.init() };
+            // SAFETY: `h.plugin` is live and initialized.
+            let data = unsafe { data_from_plugin::<DraftPlugin>(h.plugin) };
+            let id = data.params_arc.param_infos()[0].id;
+            // SAFETY: `h.plugin` is live and initialized.
+            let ctx = unsafe { editor_context::<DraftPlugin>(h.plugin) };
+
+            ctx.begin_group_named("G1_BeforeUngrouped");
+            for _ in 0..500 {
+                ctx.set_param(id, 0.25);
+            }
+            let g1_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            ctx.end_group();
+
+            for _ in 0..600 {
+                ctx.set_param(id, 0.85);
+            }
+            let ungrouped_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+
+            h.drain_until_idle(16);
+            let evs = h.trace.events.lock().unwrap();
+            let g1_made = evs
+                .iter()
+                .position(|e| e == "undo:made:G1_BeforeUngrouped")
+                .unwrap();
+            assert!(evs[..g1_made].contains(&g1_tag));
+            assert!(
+                !evs[..g1_made].contains(&ungrouped_tag),
+                "ungrouped burst must not leak inside Group 1"
+            );
+            assert!(
+                evs[g1_made + 1..].contains(&ungrouped_tag),
+                "ungrouped burst must emit strictly after End(1)"
+            );
+        }
+
+        // Case C: Defense-in-depth check on `gui_pushed <= wait_seq` guard:
+        // even if later FIFO + overflow events are pushed directly past `End(1)`'s
+        // `wait_seq = 500`, `drain_main_thread` must still close `End(1)` without deadlocking.
+        {
+            let mut h = UndoTestHost::new();
+            // SAFETY: `h` stays pinned in this stack frame until drop.
+            unsafe { h.init() };
+            // SAFETY: `h.plugin` is live and initialized.
+            let data = unsafe { data_from_plugin::<DraftPlugin>(h.plugin) };
+            let id = data.params_arc.param_infos()[0].id;
+            // SAFETY: `h.plugin` is live and initialized.
+            let ctx = unsafe { editor_context::<DraftPlugin>(h.plugin) };
+
+            ctx.begin_group_named("G1_DirectBypass");
+            for _ in 0..500 {
+                ctx.set_param(id, 0.25);
+            }
+            ctx.end_group();
+
+            // Fill remaining FIFO slots (524) + 1 overflow directly past `wait_seq = 500`.
+            for _ in 0..(GUI_QUEUE_CAPACITY - 500) {
+                let status = data.undo_groups.push_gui(|| {
+                    data.gui_changes
+                        .push(GuiParamChange::Value(id, 0.9))
+                        .is_ok()
+                });
+                assert_eq!(status, GuiPushStatus::Queued);
+            }
+            let overflow = data.gui_changes.set_value(id, 0.95);
+            assert!(overflow.is_overflow());
+            assert!(data.gui_changes.has_pending_overflow());
+
+            h.drain_until_idle(16);
+            let evs = h.trace.events.lock().unwrap();
+            assert!(
+                evs.iter().any(|e| e == "undo:made:G1_DirectBypass"),
+                "End(1) must not deadlock when later FIFO ops precede overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_capacity_group_keeps_following_group_and_ungrouped_edits_strictly_after_end() {
+        use crate::data::GUI_QUEUE_CAPACITY;
+
+        // Case A: Group 1 fills FIFO to exact GUI_QUEUE_CAPACITY (0 overflow),
+        // followed immediately by Group 2 before any flush.
+        {
+            let mut h = UndoTestHost::new();
+            // SAFETY: `h` stays pinned in this stack frame until drop.
+            unsafe { h.init() };
+            // SAFETY: `h.plugin` is live and initialized.
+            let data = unsafe { data_from_plugin::<DraftPlugin>(h.plugin) };
+            let id = data.params_arc.param_infos()[0].id;
+            // SAFETY: `h.plugin` is live and initialized.
+            let ctx = unsafe { editor_context::<DraftPlugin>(h.plugin) };
+
+            ctx.begin_group_named("ExactCapA");
+            for _ in 0..GUI_QUEUE_CAPACITY {
+                ctx.set_param(id, 0.15);
+            }
+            ctx.end_group();
+            assert!(!data.gui_changes.has_pending_overflow());
+
+            ctx.begin_group_named("AfterExact");
+            ctx.set_param(id, 0.85);
+            let g2_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            ctx.end_group();
+            assert!(
+                !data.gui_changes.has_pending_overflow(),
+                "Group 2 must stage rather than spilling into Group 1's overflow bank"
+            );
+
+            h.drain_until_idle(16);
+            let evs = h.trace.events.lock().unwrap();
+            let g1_made = evs.iter().position(|e| e == "undo:made:ExactCapA").unwrap();
+            let g2_made = evs
+                .iter()
+                .position(|e| e == "undo:made:AfterExact")
+                .unwrap();
+            assert!(
+                !evs[..g1_made].contains(&g2_tag),
+                "Group 2 edit leaked inside exact-capacity Group 1"
+            );
+            assert!(
+                evs[g1_made + 1..g2_made].contains(&g2_tag),
+                "Group 2 edit must stay strictly inside Group 2"
+            );
+        }
+
+        // Case B: Group 1 fills FIFO to exact GUI_QUEUE_CAPACITY (0 overflow),
+        // followed immediately by an ungrouped edit before any flush.
+        {
+            let mut h = UndoTestHost::new();
+            // SAFETY: `h` stays pinned in this stack frame until drop.
+            unsafe { h.init() };
+            // SAFETY: `h.plugin` is live and initialized.
+            let data = unsafe { data_from_plugin::<DraftPlugin>(h.plugin) };
+            let id = data.params_arc.param_infos()[0].id;
+            // SAFETY: `h.plugin` is live and initialized.
+            let ctx = unsafe { editor_context::<DraftPlugin>(h.plugin) };
+
+            ctx.begin_group_named("ExactCapB");
+            for _ in 0..GUI_QUEUE_CAPACITY {
+                ctx.set_param(id, 0.15);
+            }
+            ctx.end_group();
+            assert!(!data.gui_changes.has_pending_overflow());
+
+            ctx.set_param(id, 0.95);
+            let ungrouped_tag = format!("param:val:{:.4}", data.params_arc.get_plain(id).unwrap());
+            assert!(
+                !data.gui_changes.has_pending_overflow(),
+                "ungrouped edit after pending End must stage rather than spilling into Group 1"
+            );
+
+            h.drain_until_idle(16);
+            let evs = h.trace.events.lock().unwrap();
+            let g1_made = evs.iter().position(|e| e == "undo:made:ExactCapB").unwrap();
+            assert!(
+                !evs[..g1_made].contains(&ungrouped_tag),
+                "ungrouped edit leaked inside exact-capacity Group 1"
+            );
+            assert!(
+                evs[g1_made + 1..].contains(&ungrouped_tag),
+                "ungrouped edit must emit strictly after End(1)"
+            );
         }
     }
 }
