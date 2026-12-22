@@ -6,7 +6,7 @@
 set -euo pipefail
 TAG=1.2.10
 here=$(cd "$(dirname "$0")/.." && pwd)
-src=$(mktemp -d "${TMPDIR:-/data/dev/workspace/BuildScratch}/clap-XXXXXX")
+src=$(mktemp -d "${TMPDIR:-/tmp}/clap-XXXXXX")
 trap 'rm -rf "$src"' EXIT
 git clone -q --depth 1 --branch "$TAG" https://github.com/free-audio/clap.git "$src/clap"
 printf '#include "clap/all.h"\n' > "$src/all.h"
