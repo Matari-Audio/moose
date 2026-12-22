@@ -5,6 +5,9 @@
 //! - [`cast`] - numeric-cast helpers for the audio-plugin → host FFI
 //!   boundary (`usize` ↔ `u32` length casts, host `f64` ↔ DSP `f32`,
 //!   discrete-index ↔ normalized).
+//! - [`compare`] - generic zero-allocation A/B comparison state
+//!   ([`compare::Compare`], [`compare::CompareSlot`]) and
+//!   [`compare::BypassState`].
 //! - [`mod@env`] - `MOOSE_*` env vars with the old `TRUCE_*` names as a
 //!   deprecated fallback.
 //! - [`midi`] - MIDI value-domain normalize / denormalize between
@@ -23,6 +26,10 @@
 //! - [`presets`] - the preset *library*: scope roots, discovery
 //!   walk, and the `PresetStore` management API (re-exported as
 //!   `moose_core::presets`), plus the headless browser re-exports.
+//! - [`preset_library`] - unified preset library layering factory,
+//!   pack, and user banks with deterministic query filtering, atomic
+//!   writes, path-traversal protection, favorites JSON persistence, and
+//!   snapshot-hash dirty tracking (re-exported via [`presets`]).
 //! - [`preset_browser`] - headless preset browser core (natural sort,
 //!   multi-word search highlight spans, safe-triangle hover intent,
 //!   2-step confirmation arming, A/B slot, LRU recents, audition
@@ -40,10 +47,12 @@
 //! depend on `moose-utils` directly.
 
 pub mod cast;
+pub mod compare;
 pub mod env;
 pub mod midi;
 pub mod preset;
 pub mod preset_browser;
+pub mod preset_library;
 pub mod presets;
 pub mod shell_sidecar;
 pub mod state;

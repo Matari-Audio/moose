@@ -29,6 +29,12 @@ pub use crate::preset_browser::{
     DEFAULT_HOVER_DWELL, DEFAULT_MAX_RECENT, HoverIntent, HoverOutcome, Point2, PresetBrowserState,
     PresetEntry, PresetShelf, Rect2, match_spans, natural_cmp, point_in_triangle,
 };
+pub use crate::preset_library::{
+    FAVORITES_FILE_NAME, FavoritesLoad, LibraryEntry, PresetLibrary, PresetQuery, atomic_write,
+    is_windows_reserved_name, load_favorites_file, parse_favorites_json, serialize_favorites_json,
+    snapshot_hash, validate_preset_name, validate_relative_path,
+};
+use crate::preset_library::{ensure_within_root, reject_reserved_packs_category};
 
 /// Where a preset lives. `Factory` presets sit inside the plugin
 /// bundle, written at install time; `User` presets live in the
@@ -45,7 +51,7 @@ pub enum PresetScope {
 /// from. The state blob is *not* held here - hosts enumerate far
 /// more presets than they load, so the file is re-read lazily at
 /// load time via [`load_preset_file`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetRef {
     /// Stable identity from the preset's metadata. Survives file
     /// rename, move, and recategorise; empty for files authored
@@ -407,6 +413,9 @@ pub enum PresetError {
     InvalidState,
     /// The display name is empty after sanitization.
     InvalidName,
+    /// A preset name or category path contains path traversal, absolute
+    /// prefixes, control/NUL characters, or a Windows reserved device name.
+    InvalidPath,
     Io(std::io::Error),
 }
 
@@ -418,6 +427,7 @@ impl std::fmt::Display for PresetError {
             Self::NoUserDirectory => f.write_str("user preset directory could not be resolved"),
             Self::InvalidState => f.write_str("preset state is malformed or from another plugin"),
             Self::InvalidName => f.write_str("preset name is empty"),
+            Self::InvalidPath => f.write_str("preset path is invalid or unsafe"),
             Self::Io(e) => write!(f, "preset io: {e}"),
         }
     }
@@ -500,6 +510,31 @@ impl PresetStore {
         self.user_root.as_deref()
     }
 
+    #[must_use]
+    pub fn factory_root(&self) -> Option<&Path> {
+        self.factory_root.as_deref()
+    }
+
+    #[must_use]
+    pub fn vendor(&self) -> &str {
+        &self.vendor
+    }
+
+    #[must_use]
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    #[must_use]
+    pub const fn plugin_id_hash(&self) -> u64 {
+        self.plugin_id_hash
+    }
+
+    #[must_use]
+    pub fn extension(&self) -> &str {
+        &self.extension
+    }
+
     /// Every preset across factory, user, and pack scopes, deduped
     /// by uuid (User wins over Pack wins over Factory), ordered
     /// factory-first then by category / name within each scope.
@@ -575,7 +610,7 @@ impl PresetStore {
             return;
         };
         meta.uuid = mint_uuid();
-        if std::fs::write(&preset.path, write_preset_file(&meta, &blob)).is_ok() {
+        if atomic_write(&preset.path, &write_preset_file(&meta, &blob)).is_ok() {
             preset.uri = preset_uri(&self.vendor, &self.plugin_name, &meta.uuid);
             preset.uuid = meta.uuid;
         }
@@ -670,16 +705,27 @@ impl PresetStore {
         if file_stem.is_empty() {
             return Err(PresetError::InvalidName);
         }
+        if is_windows_reserved_name(&file_stem) {
+            return Err(PresetError::InvalidPath);
+        }
 
+        let category_subpath = validate_relative_path(&meta.category)?;
+        reject_reserved_packs_category(&category_subpath)?;
         let existing = self.enumerate().into_iter().find(|p| {
-            p.scope == PresetScope::User
-                && p.name == meta.name
-                && p.category.as_deref().unwrap_or_default()
-                    == if meta.category.is_empty() {
-                        ""
-                    } else {
-                        meta.category.as_str()
-                    }
+            if p.scope != PresetScope::User {
+                return false;
+            }
+            if meta.uuid.is_empty() {
+                p.name == meta.name
+                    && p.category.as_deref().unwrap_or_default()
+                        == if meta.category.is_empty() {
+                            ""
+                        } else {
+                            meta.category.as_str()
+                        }
+            } else {
+                p.uuid == meta.uuid
+            }
         });
         let path = if let Some(existing) = &existing {
             meta.uuid.clone_from(&existing.uuid);
@@ -688,12 +734,13 @@ impl PresetStore {
             if meta.uuid.is_empty() {
                 meta.uuid = mint_uuid();
             }
-            let dir = if meta.category.is_empty() {
+            let dir = if category_subpath.as_os_str().is_empty() {
                 user_root.clone()
             } else {
-                user_root.join(safe_filename(&meta.category))
+                user_root.join(&category_subpath)
             };
-            dir.join(format!("{file_stem}.{}", self.extension))
+            ensure_within_root(user_root, &dir)?;
+            disambiguate_preset_path(&dir, &file_stem, &self.extension, &meta.uuid)
         };
 
         // Presets carry params + custom state only; `#[persist]` (window
@@ -702,9 +749,11 @@ impl PresetStore {
             serialize_state_for_schema(self.plugin_id_hash, schema_version, entries, extra, &[]);
 
         if let Some(parent) = path.parent() {
+            ensure_within_root(user_root, parent)?;
             std::fs::create_dir_all(parent)?;
+            ensure_within_root(user_root, parent)?;
         }
-        std::fs::write(&path, write_preset_file(&meta, &blob))?;
+        atomic_write(&path, &write_preset_file(&meta, &blob))?;
         read_preset_ref(
             self.user_root.as_deref(),
             &path,
@@ -744,17 +793,21 @@ impl PresetStore {
             .user_root
             .as_ref()
             .ok_or(PresetError::NoUserDirectory)?;
+        let safe_cat = validate_relative_path(new_category)?;
+        reject_reserved_packs_category(&safe_cat)?;
         let preset = self.user_preset(uri_or_uuid)?;
+
+        let dir = if safe_cat.as_os_str().is_empty() {
+            user_root.clone()
+        } else {
+            user_root.join(&safe_cat)
+        };
+        ensure_within_root(user_root, &dir)?;
 
         rewrite_meta(&preset.path, |meta| {
             new_category.clone_into(&mut meta.category);
         })?;
 
-        let dir = if new_category.is_empty() {
-            user_root.clone()
-        } else {
-            user_root.join(safe_filename(new_category))
-        };
         let file_name = preset
             .path
             .file_name()
@@ -763,6 +816,7 @@ impl PresetStore {
         let dest = dir.join(file_name);
         if dest != preset.path {
             std::fs::create_dir_all(&dir)?;
+            ensure_within_root(user_root, &dir)?;
             std::fs::rename(&preset.path, &dest)?;
         }
         Ok(())
@@ -789,11 +843,36 @@ impl PresetStore {
     }
 }
 
+fn disambiguate_preset_path(dir: &Path, stem: &str, ext: &str, uuid: &str) -> PathBuf {
+    let direct = dir.join(format!("{stem}.{ext}"));
+    if !direct.exists() {
+        return direct;
+    }
+    let short_id: String = uuid
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    if !short_id.is_empty() {
+        let tagged = dir.join(format!("{stem}-{short_id}.{ext}"));
+        if !tagged.exists() {
+            return tagged;
+        }
+    }
+    for n in 2..10_000u32 {
+        let candidate = dir.join(format!("{stem}-{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}.{ext}", mint_uuid()))
+}
+
 fn rewrite_meta(path: &Path, edit: impl FnOnce(&mut PresetMeta)) -> Result<(), PresetError> {
     let bytes = std::fs::read(path)?;
     let (mut meta, blob) = parse_preset_file(&bytes).ok_or(PresetError::InvalidState)?;
     edit(&mut meta);
-    std::fs::write(path, write_preset_file(&meta, &blob))?;
+    atomic_write(path, &write_preset_file(&meta, &blob))?;
     Ok(())
 }
 
@@ -898,7 +977,7 @@ mod tests {
             TEST_HASH,
             PRESET_FILE_EXT,
         );
-        assert!(refs.is_empty());
+        assert_eq!(refs, Vec::<PresetRef>::new());
     }
 
     #[test]
