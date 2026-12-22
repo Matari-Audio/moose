@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use moose_core::c_abi_driver::{EditorGesture, GestureQueue};
+use moose_core::editor::PendingSize;
 use moose_core::{AudioTap, ParamBatch, ParamBatchQueue, TelemetrySlot, UndoLog};
 use proptest::prelude::*;
 
@@ -278,5 +280,202 @@ proptest! {
             apply(&mut state, &b);
         }
         prop_assert_eq!(state, *snaps.last().unwrap(), "redo-all did not reach the tip");
+    }
+}
+
+// ------------------------------------------------------------ GestureQueue
+
+#[derive(Clone, Debug)]
+enum CAbiGestureOp {
+    Begin(u32),
+    Set(u32, f32),
+    End(u32),
+    Pop,
+    DrainAll,
+}
+
+fn c_abi_gesture_op() -> impl Strategy<Value = CAbiGestureOp> {
+    prop_oneof![
+        3 => (0u32..6).prop_map(CAbiGestureOp::Begin),
+        8 => (0u32..6, -1.0f32..2.0f32).prop_map(|(id, v)| CAbiGestureOp::Set(id, v)),
+        3 => (0u32..6).prop_map(CAbiGestureOp::End),
+        2 => Just(CAbiGestureOp::Pop),
+        1 => Just(CAbiGestureOp::DrainAll),
+    ]
+}
+
+fn gesture_bits_eq(a: EditorGesture, b: EditorGesture) -> bool {
+    match (a, b) {
+        (EditorGesture::BeginEdit(x), EditorGesture::BeginEdit(y))
+        | (EditorGesture::EndEdit(x), EditorGesture::EndEdit(y)) => x == y,
+        (EditorGesture::SetParam(x, vx), EditorGesture::SetParam(y, vy)) => {
+            x == y && vx.to_bits() == vy.to_bits()
+        }
+        _ => false,
+    }
+}
+
+proptest! {
+    /// Drives `GestureQueue` against an exact sequential model covering
+    /// FIFO ordering, 2-slot headroom reservation for `BeginEdit`/`EndEdit`,
+    /// saturation coalescing, and capacity recovery after drain.
+    #[test]
+    fn gesture_queue_matches_reference_model(
+        ops in proptest::collection::vec(c_abi_gesture_op(), 0..600)
+    ) {
+        let mut queue = GestureQueue::default();
+        let mut model_pending: VecDeque<EditorGesture> = VecDeque::new();
+        let mut model_reserved: Vec<u32> = Vec::new();
+
+        for op in ops {
+            match op {
+                CAbiGestureOp::Begin(id) => {
+                    let used = model_pending.len() + model_reserved.len();
+                    if used + 2 <= 256 {
+                        model_reserved.push(id);
+                        model_pending.push_back(EditorGesture::BeginEdit(id));
+                    }
+                    queue.push(EditorGesture::BeginEdit(id));
+                }
+                CAbiGestureOp::Set(id, value) => {
+                    let used = model_pending.len() + model_reserved.len();
+                    if used < 256 {
+                        model_pending.push_back(EditorGesture::SetParam(id, value));
+                    } else if let Some(EditorGesture::SetParam(last_id, last_value)) =
+                        model_pending.back_mut()
+                        && *last_id == id
+                    {
+                        *last_value = value;
+                    }
+                    queue.push(EditorGesture::SetParam(id, value));
+                }
+                CAbiGestureOp::End(id) => {
+                    let was_open = model_reserved.iter().position(|&open| open == id);
+                    if let Some(i) = was_open {
+                        model_reserved.swap_remove(i);
+                        model_pending.push_back(EditorGesture::EndEdit(id));
+                    }
+                    queue.push(EditorGesture::EndEdit(id));
+                    if was_open.is_some() {
+                        // A reserved EndEdit must never be dropped even under saturation.
+                        prop_assert!(
+                            matches!(queue.pending.back(), Some(EditorGesture::EndEdit(back)) if *back == id),
+                            "reserved EndEdit({id}) was dropped"
+                        );
+                    }
+                }
+                CAbiGestureOp::Pop => {
+                    let got = queue.pending.pop_front();
+                    let exp = model_pending.pop_front();
+                    prop_assert!(
+                        match (got, exp) {
+                            (Some(a), Some(b)) => gesture_bits_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        },
+                        "pop mismatch: got {got:?}, expected {exp:?}"
+                    );
+                }
+                CAbiGestureOp::DrainAll => {
+                    queue.pending.clear();
+                    model_pending.clear();
+                }
+            }
+
+            prop_assert!(queue.pending.len() + model_reserved.len() <= 256);
+            prop_assert_eq!(queue.pending.len(), model_pending.len());
+            for (got, exp) in queue.pending.iter().zip(model_pending.iter()) {
+                prop_assert!(gesture_bits_eq(*got, *exp), "queue diverged: got {got:?}, expected {exp:?}");
+            }
+        }
+
+        // Closing every accepted open gesture must always succeed, and draining
+        // must restore full 256-slot capacity.
+        for id in model_reserved.drain(..) {
+            queue.push(EditorGesture::EndEdit(id));
+            prop_assert_eq!(queue.pending.back(), Some(&EditorGesture::EndEdit(id)));
+        }
+        queue.pending.clear();
+        queue.push(EditorGesture::BeginEdit(0));
+        for i in 0_u16..254 {
+            queue.push(EditorGesture::SetParam(0, f32::from(i)));
+        }
+        queue.push(EditorGesture::EndEdit(0));
+        prop_assert_eq!(queue.pending.len(), 256);
+        prop_assert_eq!(queue.pending.front(), Some(&EditorGesture::BeginEdit(0)));
+        prop_assert_eq!(queue.pending.back(), Some(&EditorGesture::EndEdit(0)));
+    }
+}
+
+// ------------------------------------------------------------ PendingSize
+
+#[derive(Clone, Debug)]
+enum PendingSizeOp {
+    Stash(u32, u32),
+    Restore(u32, u32),
+    Peek,
+    Take,
+    Clear,
+}
+
+fn dim_strategy() -> impl Strategy<Value = u32> {
+    prop_oneof![
+        1 => Just(0u32),
+        1 => Just(1u32),
+        1 => Just(u32::MAX),
+        4 => any::<u32>(),
+    ]
+}
+
+fn pending_size_op() -> impl Strategy<Value = PendingSizeOp> {
+    prop_oneof![
+        5 => (dim_strategy(), dim_strategy()).prop_map(|(w, h)| PendingSizeOp::Stash(w, h)),
+        3 => (dim_strategy(), dim_strategy()).prop_map(|(w, h)| PendingSizeOp::Restore(w, h)),
+        2 => Just(PendingSizeOp::Peek),
+        2 => Just(PendingSizeOp::Take),
+        1 => Just(PendingSizeOp::Clear),
+    ]
+}
+
+proptest! {
+    /// Drives `PendingSize` against an `Option<(u32, u32)>` model verifying
+    /// pack/unpack round-tripping, latest-write-wins overwrites, zero-dimension
+    /// guards on `stash` and `restore`, `restore` yielding to newer values,
+    /// and take-clears semantics.
+    #[test]
+    fn pending_size_matches_reference_model(
+        ops in proptest::collection::vec(pending_size_op(), 0..200)
+    ) {
+        let pending = PendingSize::default();
+        let mut model: Option<(u32, u32)> = None;
+
+        for op in ops {
+            match op {
+                PendingSizeOp::Stash(w, h) => {
+                    pending.stash(w, h);
+                    if w > 0 && h > 0 {
+                        model = Some((w, h));
+                    }
+                }
+                PendingSizeOp::Restore(w, h) => {
+                    pending.restore((w, h));
+                    if model.is_none() && w > 0 && h > 0 {
+                        model = Some((w, h));
+                    }
+                }
+                PendingSizeOp::Peek => {
+                    prop_assert_eq!(pending.peek(), model);
+                }
+                PendingSizeOp::Take => {
+                    prop_assert_eq!(pending.take(), model);
+                    model = None;
+                }
+                PendingSizeOp::Clear => {
+                    pending.clear();
+                    model = None;
+                }
+            }
+            prop_assert_eq!(pending.peek(), model);
+        }
     }
 }

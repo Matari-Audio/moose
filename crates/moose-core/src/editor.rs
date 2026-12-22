@@ -2539,7 +2539,7 @@ fn from_bits(bits: u64) -> Option<f64> {
 mod editor_scale_tests {
     use super::{
         Editor, EditorScale, EditorViewportCoordinator, PluginContext, RawWindowHandle,
-        logical_to_phys, phys_to_logical,
+        logical_to_phys, pack_size, phys_to_logical, unpack_size,
     };
 
     struct ScaleEditor(Option<f64>);
@@ -2656,6 +2656,55 @@ mod editor_scale_tests {
         vp.stash_pending_resize(1200, 900);
         assert_eq!(vp.take_pending_resize(), Some((1200, 900)));
         assert_eq!(vp.take_pending_resize(), None);
+    }
+
+    #[test]
+    fn pending_resize_pack_unpack_round_trip_and_extremes() {
+        assert_eq!(unpack_size(0), None);
+        assert_eq!(unpack_size(pack_size(0, 10)), None);
+        assert_eq!(unpack_size(pack_size(10, 0)), None);
+        for &(w, h) in &[
+            (1, 1),
+            (1, u32::MAX),
+            (u32::MAX, 1),
+            (u32::MAX, u32::MAX),
+            (1920, 1080),
+            (0xDEAD_BEEF, 0xCAFE_BABE),
+        ] {
+            let packed = pack_size(w, h);
+            assert_ne!(packed, 0);
+            assert_eq!(unpack_size(packed), Some((w, h)));
+        }
+    }
+
+    #[test]
+    fn pending_resize_latest_write_wins_and_zero_dimension_guard() {
+        let pending = super::PendingSize::default();
+        assert_eq!(pending.peek(), None);
+        assert_eq!(pending.take(), None);
+
+        // Zero width or zero height is ignored on an empty slot.
+        for &(w, h) in &[(0, 0), (0, 600), (800, 0)] {
+            pending.stash(w, h);
+            assert_eq!(pending.peek(), None);
+        }
+
+        // Latest non-zero resize overwrites previous pending resize.
+        pending.stash(800, 600);
+        pending.stash(1024, 768);
+        pending.stash(1280, 720);
+        assert_eq!(pending.peek(), Some((1280, 720)));
+
+        // Zero width or zero height does not clobber an existing pending resize.
+        for &(w, h) in &[(0, 0), (0, 900), (900, 0)] {
+            pending.stash(w, h);
+            assert_eq!(pending.peek(), Some((1280, 720)));
+        }
+
+        // take clears pending and returns the value once.
+        assert_eq!(pending.take(), Some((1280, 720)));
+        assert_eq!(pending.peek(), None);
+        assert_eq!(pending.take(), None);
     }
 
     #[test]

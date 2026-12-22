@@ -615,6 +615,202 @@ mod tests {
     }
 
     #[test]
+    fn gesture_queue_preserves_begin_change_end_delivery_order() {
+        let mut queue = GestureQueue::default();
+        let expected = [
+            EditorGesture::BeginEdit(1),
+            EditorGesture::SetParam(1, 0.25),
+            EditorGesture::BeginEdit(2),
+            EditorGesture::SetParam(2, 0.5),
+            EditorGesture::BeginEdit(1),
+            EditorGesture::SetParam(1, 0.75),
+            EditorGesture::EndEdit(2),
+            EditorGesture::EndEdit(1),
+            EditorGesture::EndEdit(1),
+        ];
+
+        queue.push(EditorGesture::EndEdit(99)); // unmatched before any BeginEdit
+        for &gesture in &expected {
+            queue.push(gesture);
+        }
+        queue.push(EditorGesture::EndEdit(1)); // extra EndEdit after both closed
+
+        let mut drained = Vec::new();
+        while let Some(gesture) = queue.pending.pop_front() {
+            drained.push(gesture);
+        }
+        assert_eq!(drained, expected);
+    }
+
+    #[test]
+    fn saturated_gesture_queue_keeps_all_open_end_edits() {
+        let mut queue = GestureQueue::default();
+        for id in 1..=8 {
+            queue.push(EditorGesture::BeginEdit(id));
+        }
+        for id in 1..=8 {
+            assert_eq!(
+                queue.pending.pop_front(),
+                Some(EditorGesture::BeginEdit(id))
+            );
+        }
+        // Flood with alternating parameter IDs so coalescing does not hide saturation.
+        for i in 0_u32..400 {
+            queue.push(EditorGesture::SetParam((i % 2) + 1, 0.5));
+        }
+        for id in (1..=8).rev() {
+            queue.push(EditorGesture::EndEdit(id));
+        }
+
+        assert!(queue.pending.len() <= 256);
+        let tail: Vec<_> = queue.pending.iter().rev().take(8).copied().collect();
+        let expected_tail: Vec<_> = (1..=8).map(EditorGesture::EndEdit).collect();
+        assert_eq!(tail, expected_tail);
+    }
+
+    #[test]
+    fn gesture_queue_drops_begin_without_headroom_and_unmatched_set_at_capacity() {
+        let mut queue = GestureQueue::default();
+        for i in 0_u16..255 {
+            queue.push(EditorGesture::SetParam(7, f32::from(i)));
+        }
+        assert_eq!(queue.pending.len(), 255);
+
+        // Only 1 slot remains: BeginEdit needs 2 (begin + reserved end), so drop it.
+        queue.push(EditorGesture::BeginEdit(9));
+        assert_eq!(queue.pending.len(), 255);
+        queue.push(EditorGesture::EndEdit(9));
+        assert_eq!(queue.pending.len(), 255);
+
+        // The last slot accepts SetParam.
+        queue.push(EditorGesture::SetParam(7, 1.0));
+        assert_eq!(queue.pending.len(), 256);
+        assert_eq!(queue.pending.back(), Some(&EditorGesture::SetParam(7, 1.0)));
+
+        // At capacity, a different parameter's SetParam is dropped without clobbering back.
+        queue.push(EditorGesture::SetParam(8, 2.0));
+        assert_eq!(queue.pending.len(), 256);
+        assert_eq!(queue.pending.back(), Some(&EditorGesture::SetParam(7, 1.0)));
+
+        // Same parameter's SetParam coalesces in place.
+        queue.push(EditorGesture::SetParam(7, 3.0));
+        assert_eq!(queue.pending.len(), 256);
+        assert_eq!(queue.pending.back(), Some(&EditorGesture::SetParam(7, 3.0)));
+    }
+
+    #[test]
+    fn gesture_queue_drain_restores_capacity_after_max_open_edits() {
+        let mut queue = GestureQueue::default();
+        for id in 0..128 {
+            queue.push(EditorGesture::BeginEdit(id));
+        }
+        assert_eq!(queue.pending.len(), 128);
+
+        // 128 open gestures reserve the remaining 128 slots (256 total).
+        queue.push(EditorGesture::BeginEdit(128));
+        assert_eq!(queue.pending.len(), 128);
+
+        for id in 0..128 {
+            queue.push(EditorGesture::EndEdit(id));
+        }
+        assert_eq!(queue.pending.len(), 256);
+
+        queue.pending.clear();
+        assert!(queue.pending.is_empty());
+
+        // Full 256-slot capacity is available again after closing and draining.
+        queue.push(EditorGesture::BeginEdit(42));
+        for i in 0_u16..254 {
+            queue.push(EditorGesture::SetParam(42, f32::from(i)));
+        }
+        queue.push(EditorGesture::EndEdit(42));
+        assert_eq!(queue.pending.len(), 256);
+        assert_eq!(queue.pending.front(), Some(&EditorGesture::BeginEdit(42)));
+        assert_eq!(queue.pending.back(), Some(&EditorGesture::EndEdit(42)));
+    }
+
+    #[test]
+    fn gesture_queue_concurrent_producer_consumer_balances_all_edits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let queue = Arc::new(Mutex::new(GestureQueue::default()));
+        let done = Arc::new(AtomicBool::new(false));
+        let consumer_queue = Arc::clone(&queue);
+        let consumer_done = Arc::clone(&done);
+
+        let consumer = thread::spawn(move || {
+            let mut open = [0_i32; 4];
+            let mut begins = [0_usize; 4];
+            let mut ends = [0_usize; 4];
+            loop {
+                let batch: Vec<_> = {
+                    let mut q = consumer_queue.lock().expect("gesture queue lock");
+                    q.pending.drain(..).collect()
+                };
+                if batch.is_empty() {
+                    if consumer_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::yield_now();
+                    continue;
+                }
+                for gesture in batch {
+                    match gesture {
+                        EditorGesture::BeginEdit(id) => {
+                            let idx = usize::try_from(id).expect("id fits");
+                            open[idx] += 1;
+                            begins[idx] += 1;
+                        }
+                        EditorGesture::EndEdit(id) => {
+                            let idx = usize::try_from(id).expect("id fits");
+                            open[idx] -= 1;
+                            assert!(
+                                open[idx] >= 0,
+                                "EndEdit without matching BeginEdit for {id}"
+                            );
+                            ends[idx] += 1;
+                        }
+                        EditorGesture::SetParam(_, _) => {}
+                    }
+                }
+            }
+            (open, begins, ends)
+        });
+
+        for round in 0_u32..40 {
+            let id = round % 4;
+            queue
+                .lock()
+                .expect("gesture queue lock")
+                .push(EditorGesture::BeginEdit(id));
+            // Burst past queue capacity on every fourth round to exercise flood handling.
+            let burst = if round % 4 == 0 { 280 } else { 12 };
+            for step in 0..burst {
+                let value = f32::from(u16::try_from(step % 100).expect("step fits")) / 100.0;
+                queue
+                    .lock()
+                    .expect("gesture queue lock")
+                    .push(EditorGesture::SetParam(id, value));
+            }
+            queue
+                .lock()
+                .expect("gesture queue lock")
+                .push(EditorGesture::EndEdit(id));
+            if round % 5 == 0 {
+                thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+
+        let (open, begins, ends) = consumer.join().expect("consumer join");
+        assert_eq!(open, [0; 4]);
+        assert_eq!(begins, ends);
+        assert!(begins.iter().sum::<usize>() > 0);
+    }
+
+    #[test]
     fn saturated_gesture_queue_keeps_end_of_a_delivered_begin() {
         let mut q = GestureQueue::default();
         q.push(EditorGesture::BeginEdit(3));
@@ -625,6 +821,172 @@ mod tests {
         q.push(EditorGesture::EndEdit(3));
         assert_eq!(q.pending.len(), 256);
         assert_eq!(q.pending.back(), Some(&EditorGesture::EndEdit(3)));
+    }
+
+    #[test]
+    fn editor_gestures_orders_queued_and_ui_thread_posts_and_respects_close() {
+        use std::cell::RefCell;
+
+        let gestures = EditorGestures::default();
+        let params = moose_params::DynamicParams::<4>::default();
+        let queue = HostQueue::new(|| {});
+        let delivered = RefCell::new(Vec::new());
+        let deliver = |g| delivered.borrow_mut().push(g);
+
+        // Off-UI-thread posts wait for drain.
+        assert!(gestures.post(EditorGesture::BeginEdit(1), &params, &queue, false, deliver));
+        assert!(gestures.post(
+            EditorGesture::SetParam(1, 0.25),
+            &params,
+            &queue,
+            false,
+            deliver
+        ));
+        assert!(delivered.borrow().is_empty());
+
+        // A UI-thread post drains older queued gestures first, then delivers itself in order.
+        assert!(!gestures.post(
+            EditorGesture::SetParam(1, 0.5),
+            &params,
+            &queue,
+            true,
+            deliver
+        ));
+        assert!(!gestures.post(EditorGesture::EndEdit(1), &params, &queue, true, deliver));
+        assert_eq!(
+            *delivered.borrow(),
+            vec![
+                EditorGesture::BeginEdit(1),
+                EditorGesture::SetParam(1, 0.25),
+                EditorGesture::SetParam(1, 0.5),
+                EditorGesture::EndEdit(1),
+            ]
+        );
+
+        // Once the HostQueue closes, pending gestures stop delivering and new posts return false.
+        delivered.borrow_mut().clear();
+        assert!(gestures.post(EditorGesture::BeginEdit(2), &params, &queue, false, deliver));
+        queue.close();
+        gestures.drain(&queue, deliver);
+        assert!(delivered.borrow().is_empty());
+        assert!(!gestures.post(
+            EditorGesture::SetParam(2, 0.75),
+            &params,
+            &queue,
+            false,
+            deliver
+        ));
+        assert!(!gestures.post(EditorGesture::EndEdit(2), &params, &queue, true, deliver));
+        assert!(delivered.borrow().is_empty());
+    }
+
+    #[test]
+    fn editor_gestures_concurrent_post_and_drain_balances_and_preserves_end() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let gestures = Arc::new(EditorGestures::default());
+        let queue = Arc::new(HostQueue::new(|| {}));
+        let done = Arc::new(AtomicBool::new(false));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+
+        let c_gestures = Arc::clone(&gestures);
+        let c_queue = Arc::clone(&queue);
+        let c_done = Arc::clone(&done);
+        let c_delivered = Arc::clone(&delivered);
+        let consumer = thread::spawn(move || {
+            use std::cell::RefCell;
+
+            loop {
+                let batch = RefCell::new(Vec::new());
+                c_gestures.drain(&c_queue, |g| batch.borrow_mut().push(g));
+                let batch = batch.into_inner();
+                if batch.is_empty() {
+                    if c_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::yield_now();
+                    continue;
+                }
+                c_delivered.lock().expect("delivered lock").extend(batch);
+            }
+        });
+
+        let params = moose_params::DynamicParams::<4>::default();
+        for round in 0_u32..32 {
+            let id = round % 4;
+            assert!(gestures.post(EditorGesture::BeginEdit(id), &params, &queue, false, |_| {}));
+            let burst = if round % 4 == 0 { 280 } else { 10 };
+            for step in 0..burst {
+                let value = f32::from(u16::try_from(step % 100).expect("step fits")) / 100.0;
+                assert!(gestures.post(
+                    EditorGesture::SetParam(id, value),
+                    &params,
+                    &queue,
+                    false,
+                    |_| {}
+                ));
+            }
+            assert!(gestures.post(EditorGesture::EndEdit(id), &params, &queue, false, |_| {}));
+            if round % 3 == 0 {
+                thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        consumer.join().expect("consumer join");
+        gestures.drain(&queue, |g| {
+            delivered.lock().expect("delivered lock").push(g);
+        });
+
+        let mut open = [0_i32; 4];
+        let mut begins = [0_usize; 4];
+        let mut ends = [0_usize; 4];
+        for gesture in delivered.lock().expect("delivered lock").iter().copied() {
+            match gesture {
+                EditorGesture::BeginEdit(id) => {
+                    let idx = usize::try_from(id).expect("id fits");
+                    open[idx] += 1;
+                    begins[idx] += 1;
+                }
+                EditorGesture::EndEdit(id) => {
+                    let idx = usize::try_from(id).expect("id fits");
+                    open[idx] -= 1;
+                    assert!(
+                        open[idx] >= 0,
+                        "EndEdit without matching BeginEdit for {id}"
+                    );
+                    ends[idx] += 1;
+                }
+                EditorGesture::SetParam(_, _) => {}
+            }
+        }
+        assert_eq!(open, [0; 4]);
+        assert_eq!(begins, ends);
+        assert!(begins.iter().sum::<usize>() > 0);
+    }
+
+    #[test]
+    fn editor_gestures_reentrant_deliver_does_not_deadlock() {
+        use std::cell::RefCell;
+
+        let gestures = EditorGestures::default();
+        let params = moose_params::DynamicParams::<4>::default();
+        let queue = HostQueue::new(|| {});
+        let delivered = RefCell::new(Vec::new());
+
+        gestures.post(EditorGesture::BeginEdit(1), &params, &queue, false, |_| {});
+        gestures.drain(&queue, |g| {
+            delivered.borrow_mut().push(g);
+            if g == EditorGesture::BeginEdit(1) {
+                gestures.post(EditorGesture::EndEdit(1), &params, &queue, false, |_| {});
+            }
+        });
+
+        assert_eq!(
+            *delivered.borrow(),
+            vec![EditorGesture::BeginEdit(1), EditorGesture::EndEdit(1)]
+        );
     }
 
     #[test]
