@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use crossbeam_queue::ArrayQueue;
 
 use super::{
-    Drain, DrainOutcome, POOL_COLD, POOL_STATE, RETRY_PENDING, TASK_QUEUE_PREALLOC, WakeSignal,
-    notify_scheduler, register_lane, schedule, warm_pool,
+    Drain, DrainOutcome, POOL_COLD, POOL_STARTING, POOL_STATE, RETRY_PENDING, TASK_QUEUE_PREALLOC,
+    WakeSignal, notify_scheduler, register_lane, schedule, warm_pool,
 };
 
 /// A one-shot job for [`spawn_job`].
@@ -158,6 +158,15 @@ pub fn job_slots() -> usize {
         .map_or(0, |jobs| jobs.lanes.len())
 }
 
+fn ensure_pool_started() {
+    if matches!(
+        POOL_STATE.load(Ordering::Acquire),
+        POOL_COLD | POOL_STARTING
+    ) {
+        warm_pool();
+    }
+}
+
 /// Runs `job` on the shared pool, starting the pool on first use. An idle
 /// lane takes it when there is one, so a free slot never waits behind a busy
 /// one. A panicking job is caught and dropped. Not for the audio thread.
@@ -167,9 +176,7 @@ pub fn job_slots() -> usize {
 /// [`JobRejected`] when no worker could start, the pool is stopping, or the
 /// chosen lane's queue ([`TASK_QUEUE_PREALLOC`] jobs) is full.
 pub fn spawn_job(job: impl FnOnce() + Send + 'static) -> Result<(), JobRejected> {
-    if POOL_STATE.load(Ordering::Acquire) == POOL_COLD {
-        warm_pool();
-    }
+    ensure_pool_started();
     let jobs = JOB_LANES.read().unwrap_or_else(PoisonError::into_inner);
     let Some(jobs) = jobs.as_ref() else {
         return Err(JobRejected);
@@ -208,6 +215,7 @@ pub fn run_all<T: Send + 'static>(tasks: Vec<BatchTask<T>>) -> Vec<T> {
     let claim: Arc<Claim<T>> = Arc::new(Mutex::new(tasks.into_iter().enumerate().collect()));
     let (done, results) = std::sync::mpsc::channel();
     if count > 1 {
+        ensure_pool_started();
         for _ in 0..(count - 1).min(job_slots().max(1)) {
             let (claim, done) = (Arc::clone(&claim), done.clone());
             if spawn_job(move || drain_batch(&claim, &done)).is_err() {

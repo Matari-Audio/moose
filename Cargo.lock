@@ -1100,6 +1100,7 @@ dependencies = [
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
+source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#623edb14ac8c9925a33e055879e7c13d3a8be06b"
 dependencies = [
  "libc",
  "objc2",
