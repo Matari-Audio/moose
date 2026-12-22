@@ -65,7 +65,7 @@ impl AuCtx {
 pub(crate) type StateLoadQueue = state::StateLoadQueue;
 
 pub(crate) use moose_core::c_abi_driver::{
-    EditorGesture, GestureQueue, SysExQueue, drain_sysex_input, new_sysex_queues,
+    EditorGesture, EditorGestures, SysExQueue, drain_sysex_input, new_sysex_queues,
     queue_sysex_input, try_queue_sysex_input,
 };
 #[cfg(test)]
@@ -172,7 +172,7 @@ pub(crate) struct AuInstance<P: PluginExport> {
     pub(crate) param_edit_seqs: EditSequences,
     /// Off-UI-thread editor gestures queued for main/UI-thread delivery so
     /// worker threads never invoke `MooseAuHostSink` callbacks inline.
-    pub(crate) editor_gestures: std::sync::Mutex<GestureQueue>,
+    pub(crate) editor_gestures: EditorGestures,
     /// Wait-free queue for process-emitted `ParamChange` host feedback,
     /// drained on the main thread via `HostSink::set_param`.
     pub(crate) param_out_queue: ParamNotifyQueue,
@@ -191,7 +191,7 @@ pub(crate) struct AuInstance<P: PluginExport> {
     /// re-enters `cb_gui_can_resize` while `gui` is already held on the main thread.
     pub(crate) can_resize: std::sync::atomic::AtomicBool,
     /// Deferred editor resize requested re-entrantly through `request_resize`.
-    pub(crate) pending_resize: AtomicU64,
+    pub(crate) pending_resize: moose_core::editor::PendingSize,
     /// Shared transport slot: audio thread writes each block, editor reads.
     pub(crate) transport_slot: Arc<TransportSlot>,
     /// Bounded SPSC handoff for state loads.

@@ -6,27 +6,21 @@
 //! pending resize requests, and `ReportedDelay` changes through [`AaxHostSink`].
 
 use std::ffi::c_void;
-use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::ptr::NonNull;
+use std::sync::Arc;
 
 use moose_core::Float;
-use moose_core::TransportSlot;
 use moose_core::c_abi_driver::EditorGesture;
-use moose_core::editor::{EditorBridge, HostContext, PluginContext, fit_logical_size};
-use moose_core::events::TransportInfo;
+use moose_core::editor::{HostContext, PluginContext, fit_logical_size};
+use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
-use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
+use moose_core::host_queue::{HostSignal, HostSink, InstanceRef, dispatch};
 use moose_core::main_thread::HostNotice;
-use moose_core::meters::MeterStore;
-use moose_core::snapshot::SnapshotSlot;
-use moose_core::state::{self, StateLoadQueue};
 use moose_core::thread::MainThread;
-use moose_core::wrapper::custom_state_view;
 use moose_params::{CatalogChange, Params};
 
 use crate::ffi::MooseAaxHostSink;
-use crate::instance::{AaxCtx, AaxInstance};
+use crate::instance::AaxInstance;
 
 // ---------------------------------------------------------------------------
 // Prefix-safe owned wrapper over MooseAaxHostSink
@@ -183,70 +177,38 @@ impl Drop for AaxHostSink {
 
 /// One AAX instance seen from its editor.
 pub(crate) struct AaxHost<P: PluginExport> {
-    ctx: AaxCtx,
-    params: Arc<P::Params>,
-    meter_store: Arc<MeterStore>,
-    snapshot: Arc<SnapshotSlot>,
-    pending_state: Arc<StateLoadQueue>,
-    transport: Arc<TransportSlot>,
-    queue: Arc<HostQueue>,
-    _plugin: PhantomData<fn() -> P>,
+    inst: InstanceRef<AaxInstance<P>>,
+    view: InstanceView<P::Params>,
 }
 
 impl<P: PluginExport> AaxHost<P> {
-    /// # Safety
-    /// `ctx` must be a live `AaxInstance<P>` pointer.
-    unsafe fn new(ctx: *mut c_void) -> Self {
-        // SAFETY: The caller guarantees `ctx` is a live `AaxInstance<P>`; the fields are cloned out
-        // and the reference is not kept.
-        let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-        Self {
-            ctx: AaxCtx(ctx),
-            params: Arc::clone(&inst.params_arc),
-            meter_store: Arc::clone(&inst.meter_store),
-            snapshot: Arc::clone(&inst.snapshot),
-            pending_state: Arc::clone(&inst.pending_state),
-            transport: Arc::clone(&inst.transport_slot),
-            queue: Arc::clone(&inst.host_queue),
-            _plugin: PhantomData,
-        }
-    }
-
     fn push_gesture(&self, gesture: EditorGesture) {
-        let _ = self.queue.with_open(|| {
-            // SAFETY: Inside `with_open`, so `cb_destroy` (which closes the queue before freeing)
-            // has not freed the instance.
-            let inst = unsafe { &*self.ctx.as_ptr().cast::<AaxInstance<P>>() };
-            if let EditorGesture::SetParam(id, _) = gesture
-                && inst.params_arc.parameter_affects_presentation(id)
-            {
-                inst.host_queue.signal(HostSignal::PRESENTATION);
-            }
-            if inst.is_ui_thread() {
-                drain_editor_gestures(inst);
-            }
-            if inst.host_queue.is_closed() {
-                return;
-            }
-            inst.editor_gestures
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(gesture);
-            if inst.is_ui_thread() {
-                drain_editor_gestures(inst);
-            }
+        self.inst.with(|inst| {
+            inst.editor_gestures.post(
+                gesture,
+                &*inst.params_arc,
+                &inst.host_queue,
+                inst.is_ui_thread(),
+                |gesture| deliver_gesture(inst, gesture),
+            )
         });
     }
 }
 
-impl<P: PluginExport> EditorBridge for AaxHost<P> {
+impl<P: PluginExport> FormatHost for AaxHost<P> {
+    type Params = P::Params;
+
+    fn view(&self) -> &InstanceView<P::Params> {
+        &self.view
+    }
+
     fn begin_edit(&self, id: u32) {
         self.push_gesture(EditorGesture::BeginEdit(id));
     }
 
     fn set_param(&self, id: u32, normalized: f64) {
         let clamped = normalized.clamp(0.0, 1.0);
-        let _ = self.params.set_normalized_returning_plain(id, clamped);
+        let _ = self.view.params.set_normalized_returning_plain(id, clamped);
         self.push_gesture(EditorGesture::SetParam(id, f32::from_f64(clamped)));
     }
 
@@ -255,85 +217,39 @@ impl<P: PluginExport> EditorBridge for AaxHost<P> {
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 {
-            return false;
-        }
-        self.queue
-            .with_open(|| {
-                // SAFETY: Inside `with_open`, so the instance has not been freed.
-                let inst = unsafe { &*self.ctx.as_ptr().cast::<AaxInstance<P>>() };
-                if !inst.is_ui_thread() {
-                    inst.pending_resize
-                        .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
-                    return true;
-                }
-                if let Some(accepted) = try_apply_plugin_resize(inst, w, h) {
+        self.inst
+            .with(|inst| {
+                if inst.is_ui_thread()
+                    && let Some(accepted) = try_apply_plugin_resize(inst, w, h)
+                {
                     if accepted {
-                        inst.pending_resize.store(0, Ordering::Release);
+                        inst.pending_resize.clear();
                     }
-                    accepted
-                } else {
-                    inst.pending_resize
-                        .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
-                    true
+                    return accepted;
                 }
+                inst.pending_resize.stash(w, h);
+                true
             })
             .unwrap_or(false)
-    }
-
-    fn get_param(&self, id: u32) -> f64 {
-        self.params.get_normalized(id).unwrap_or(0.0)
-    }
-
-    fn get_param_plain(&self, id: u32) -> f64 {
-        self.params.get_plain(id).unwrap_or(0.0)
-    }
-
-    fn format_param(&self, id: u32) -> String {
-        let plain = self.params.get_plain(id).unwrap_or(0.0);
-        self.params
-            .format_value(id, plain)
-            .unwrap_or_else(|| format!("{plain:.1}"))
-    }
-
-    fn get_meter(&self, id: u32) -> f32 {
-        self.meter_store.read(id)
-    }
-
-    fn get_state(&self) -> Vec<u8> {
-        custom_state_view(&self.snapshot, &self.pending_state)
-    }
-
-    fn set_state(&self, data: Vec<u8>) {
-        self.pending_state.force_push(state::DeserializedState {
-            extra: Some(data),
-            ..Default::default()
-        });
-    }
-
-    fn transport(&self) -> Option<TransportInfo> {
-        self.transport.read()
     }
 }
 
 impl<P: PluginExport> HostContext for AaxHost<P> {
     fn mark_dirty(&self) {
-        self.queue.signal(HostSignal::MARK_DIRTY);
+        self.inst.queue().signal(HostSignal::MARK_DIRTY);
     }
 
     fn request_restart(&self) {
-        self.queue.signal(HostSignal::RESTART);
+        self.inst.queue().signal(HostSignal::RESTART);
     }
 
     fn notify(&self, notice: HostNotice) {
-        self.queue.signal(notice);
+        self.inst.queue().signal(notice);
     }
 
     fn window_rescaled(&self, scale: f64) {
         if scale.is_finite() && scale > 0.0 {
-            let _ = self.queue.with_open(|| {
-                // SAFETY: Inside `with_open`, so the instance has not been freed.
-                let inst = unsafe { &*self.ctx.as_ptr().cast::<AaxInstance<P>>() };
+            self.inst.with(|inst| {
                 if !inst.is_macos_view() {
                     inst.scale.set_window(scale);
                 }
@@ -349,8 +265,17 @@ impl<P: PluginExport> HostContext for AaxHost<P> {
 pub(crate) unsafe fn editor_context<P: PluginExport>(ctx: *mut c_void) -> PluginContext {
     // SAFETY: The caller guarantees `ctx` is a live `AaxInstance<P>`.
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    // SAFETY: Same live `ctx`; `AaxHost` only dereferences it later inside `with_open`.
-    let host: Arc<dyn HostContext> = Arc::new(unsafe { AaxHost::<P>::new(ctx) });
+    let host: Arc<dyn HostContext> = Arc::new(AaxHost::<P> {
+        // SAFETY: `cb_destroy` closes this queue before it frees the instance.
+        inst: unsafe { InstanceRef::new(NonNull::from(inst), Arc::clone(&inst.host_queue)) },
+        view: InstanceView::new(
+            &inst.params_arc,
+            &inst.meter_store,
+            &inst.snapshot,
+            &inst.pending_state,
+            &inst.transport_slot,
+        ),
+    });
     PluginContext::from_host(host, Arc::clone(&inst.params_arc) as Arc<dyn Params>)
         .with_tasks(inst.task_spawner.clone())
 }
@@ -359,31 +284,17 @@ pub(crate) unsafe fn editor_context<P: PluginExport>(ctx: *mut c_void) -> Plugin
 // Main-thread HostQueue + GestureQueue drain (driven from AAX TimerWakeup)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn drain_editor_gestures<P: PluginExport>(inst: &AaxInstance<P>) {
-    loop {
-        let Some(gesture) = inst
-            .editor_gestures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .pop_front()
-        else {
-            return;
-        };
-        if inst.host_queue.is_closed() {
-            return;
-        }
+/// UI thread, `host_queue` open.
+fn deliver_gesture<P: PluginExport>(inst: &AaxInstance<P>, gesture: EditorGesture) {
+    // SAFETY: Called on the UI thread (the drain, or an editor gesture that checked
+    // `is_ui_thread`) with the queue open, so `user_data` has not been released.
+    unsafe {
         match gesture {
-            // SAFETY: Called on the UI thread (the drain, or an editor gesture that checked
-            // `is_ui_thread`) with the queue open, so `user_data` has not been released.
-            EditorGesture::BeginEdit(id) => unsafe { inst.host_sink.touch_param(id) },
-            // SAFETY: UI thread with the queue open, so `user_data` has not been released.
-            EditorGesture::SetParam(id, normalized) => unsafe {
-                inst.host_sink
-                    .set_param_normalized(id, f64::from(normalized));
-            },
-            // SAFETY: UI thread with the queue open, so `user_data` has not been released.
-            EditorGesture::EndEdit(id) => unsafe { inst.host_sink.release_param(id) },
+            EditorGesture::BeginEdit(id) => inst.host_sink.touch_param(id),
+            EditorGesture::SetParam(id, normalized) => inst
+                .host_sink
+                .set_param_normalized(id, f64::from(normalized)),
+            EditorGesture::EndEdit(id) => inst.host_sink.release_param(id),
         }
     }
 }
@@ -440,10 +351,7 @@ fn try_apply_plugin_resize<P: PluginExport>(inst: &AaxInstance<P>, w: u32, h: u3
     }
 
     let Some(mut gui) = inst.gui.try_enter() else {
-        inst.pending_resize.store(
-            (u64::from(req_logical.0) << 32) | u64::from(req_logical.1),
-            Ordering::Release,
-        );
+        inst.pending_resize.stash(req_logical.0, req_logical.1);
         return Some(true);
     };
     let Some(editor) = gui.editor.as_mut() else {
@@ -489,19 +397,11 @@ fn try_apply_plugin_resize<P: PluginExport>(inst: &AaxInstance<P>, w: u32, h: u3
 }
 
 pub(crate) fn apply_pending_resize<P: PluginExport>(inst: &AaxInstance<P>) {
-    let packed = inst.pending_resize.swap(0, Ordering::AcqRel);
-    if packed == 0 || inst.host_queue.is_closed() {
-        return;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let (w, h) = ((packed >> 32) as u32, packed as u32);
-    if w == 0 || h == 0 {
-        return;
-    }
-    if try_apply_plugin_resize(inst, w, h).is_none() {
-        let _ =
-            inst.pending_resize
-                .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Relaxed);
+    if let Some((w, h)) = inst.pending_resize.take()
+        && !inst.host_queue.is_closed()
+        && try_apply_plugin_resize(inst, w, h).is_none()
+    {
+        inst.pending_resize.restore((w, h));
     }
 }
 
@@ -630,7 +530,8 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
             // SAFETY: UI-thread drain with the queue still open (checked just above).
             unsafe { inst.host_sink.param_values_changed() };
         }
-        drain_editor_gestures(inst);
+        inst.editor_gestures
+            .drain(&inst.host_queue, |gesture| deliver_gesture(inst, gesture));
         apply_pending_resize(inst);
         let mut scale_resize = None;
         if let Some(mut gui) = inst.gui.try_enter() {

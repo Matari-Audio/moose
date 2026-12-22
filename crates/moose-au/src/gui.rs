@@ -1,27 +1,21 @@
 //! Editor callbacks, `HostContext`, and main-thread `HostQueue` drain.
 
 use crate::callbacks::latched;
-use crate::instance::{AuCtx, AuGui, AuInstance, EditorGesture, StateLoadQueue};
+use crate::instance::{AuCtx, AuGui, AuInstance, EditorGesture};
 
 use moose_core::Float;
-use moose_core::TransportSlot;
 use moose_core::editor::RawWindowHandle;
-use moose_core::editor::{EditorBridge, HostContext, PluginContext, fit_logical_size};
-use moose_core::events::TransportInfo;
+use moose_core::editor::{HostContext, PluginContext, fit_logical_size};
+use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
 use moose_core::main_thread::HostNotice;
-use moose_core::meters::MeterStore;
-use moose_core::snapshot::SnapshotSlot;
-use moose_core::state;
 use moose_core::thread::MainThread;
-use moose_core::wrapper::{custom_state_view, run_extern_callback_with};
+use moose_core::wrapper::run_extern_callback_with;
 use moose_params::Params;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 thread_local! {
@@ -118,13 +112,8 @@ impl Drop for FeedbackDrainGuard {
 /// One AU instance seen from its editor.
 pub(crate) struct AuHost<P: PluginExport> {
     ctx: AuCtx,
-    params: Arc<P::Params>,
-    meter_store: Arc<MeterStore>,
-    snapshot: Arc<SnapshotSlot>,
-    pending_state: Arc<StateLoadQueue>,
-    transport: Arc<TransportSlot>,
+    view: InstanceView<P::Params>,
     queue: Arc<HostQueue>,
-    _plugin: PhantomData<fn() -> P>,
 }
 
 impl<P: PluginExport> AuHost<P> {
@@ -138,24 +127,14 @@ impl<P: PluginExport> AuHost<P> {
     }
 
     fn queue_gesture(inst: &AuInstance<P>, gesture: EditorGesture) {
-        if let EditorGesture::SetParam(id, _) = gesture
-            && inst.params_arc.parameter_affects_presentation(id)
-        {
-            inst.host_queue.signal(HostSignal::PRESENTATION);
-        }
-        if inst.is_ui_thread() {
-            drain_editor_gestures(inst);
-        }
-        if inst.host_queue.is_closed() {
-            return;
-        }
-        inst.editor_gestures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(gesture);
-        if inst.is_ui_thread() {
-            drain_editor_gestures(inst);
-        } else if let Some(dispatch) = &inst.host_dispatch {
+        let waits = inst.editor_gestures.post(
+            gesture,
+            &*inst.params_arc,
+            &inst.host_queue,
+            inst.is_ui_thread(),
+            |gesture| deliver_gesture(inst, gesture),
+        );
+        if waits && let Some(dispatch) = &inst.host_dispatch {
             dispatch.trigger_now();
         }
     }
@@ -174,43 +153,58 @@ impl<P: PluginExport> AuHost<P> {
         let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
         Self {
             ctx: AuCtx(ctx),
-            params: Arc::clone(&inst.params_arc),
-            meter_store: Arc::clone(&inst.meter_store),
-            snapshot: Arc::clone(&inst.snapshot),
-            pending_state: Arc::clone(&inst.pending_state),
-            transport: Arc::clone(&inst.transport_slot),
+            view: InstanceView::new(
+                &inst.params_arc,
+                &inst.meter_store,
+                &inst.snapshot,
+                &inst.pending_state,
+                &inst.transport_slot,
+            ),
             queue: Arc::clone(&inst.host_queue),
-            _plugin: PhantomData,
         }
     }
 }
 
-fn drain_editor_gestures<P: PluginExport>(inst: &AuInstance<P>) {
-    loop {
-        let Some(gesture) = inst
-            .editor_gestures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .pop_front()
-        else {
-            return;
-        };
-        if inst.host_queue.is_closed() {
-            return;
-        }
+/// Main thread, `host_queue` open.
+fn deliver_gesture<P: PluginExport>(inst: &AuInstance<P>, gesture: EditorGesture) {
+    // SAFETY: Called on the host main thread (UI-thread check or the main-queue drain) while the
+    // queue is open, so the sink's `user_data` has not been released.
+    unsafe {
         match gesture {
-            // SAFETY: Called on the host main thread (UI-thread check or the main-queue drain)
-            // while the queue is open, so the sink's `user_data` has not been released.
-            EditorGesture::BeginEdit(id) => unsafe { inst.host_sink.begin_edit(id) },
-            // SAFETY: Main thread with the queue open; the sink's `user_data` has not been
-            // released.
-            EditorGesture::SetParam(id, plain) => unsafe { inst.host_sink.set_param(id, plain) },
-            // SAFETY: Main thread with the queue open; the sink's `user_data` has not been
-            // released.
-            EditorGesture::EndEdit(id) => unsafe { inst.host_sink.end_edit(id) },
+            EditorGesture::BeginEdit(id) => inst.host_sink.begin_edit(id),
+            EditorGesture::SetParam(id, plain) => inst.host_sink.set_param(id, plain),
+            EditorGesture::EndEdit(id) => inst.host_sink.end_edit(id),
         }
     }
+}
+
+/// Resize the editor to a logical size and tell the host. Main thread,
+/// `host_queue` open. `None` while a GUI callback holds the editor; `false`
+/// when the editor is missing or refuses the size.
+fn try_resize<P: PluginExport>(inst: &AuInstance<P>, w: u32, h: u32) -> Option<bool> {
+    let mut gui = inst.gui.try_enter()?;
+    let resized_to = gui.editor.as_mut().and_then(|e| {
+        let (cw, ch) = if e.can_resize() {
+            fit_logical_size(w, h, e.as_ref())
+        } else {
+            (w, h)
+        };
+        e.set_size(cw, ch).then(|| e.size())
+    });
+    // Released first so a synchronous host re-entry into `cb_gui_get_size` / `cb_gui_set_size`
+    // succeeds without contention.
+    drop(gui);
+    let Some((aw, ah)) = resized_to else {
+        return Some(false);
+    };
+    // SAFETY: Main thread with the queue open (caller), so the sink's `user_data` has not been
+    // released.
+    let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
+    if !handled && let Some(gui) = inst.gui.try_enter() {
+        // SAFETY: Main thread, as `fit_view` requires.
+        unsafe { gui.fit_view(aw, ah) };
+    }
+    Some(true)
 }
 
 #[cfg_attr(
@@ -221,44 +215,22 @@ fn drain_editor_gestures<P: PluginExport>(inst: &AuInstance<P>) {
     )
 )]
 fn apply_pending_resize<P: PluginExport>(inst: &AuInstance<P>) {
-    let packed = inst.pending_resize.swap(0, Ordering::AcqRel);
-    if packed == 0 || inst.host_queue.is_closed() {
-        return;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let (w, h) = ((packed >> 32) as u32, packed as u32);
-    if w == 0 || h == 0 {
-        return;
-    }
-    if let Some(mut gui) = inst.gui.try_enter() {
-        let resized_to = gui.editor.as_mut().and_then(|e| {
-            let (cw, ch) = if e.can_resize() {
-                fit_logical_size(w, h, e.as_ref())
-            } else {
-                (w, h)
-            };
-            e.set_size(cw, ch).then(|| e.size())
-        });
-        drop(gui);
-        if let Some((aw, ah)) = resized_to {
-            // SAFETY: Main-thread drain with the queue open (checked above), so the sink's
-            // `user_data` has not been released. `gui` is dropped first so any synchronous host
-            // re-entry into `cb_gui_get_size` / `cb_gui_set_size` succeeds without contention.
-            let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
-            if !handled && let Some(gui) = inst.gui.try_enter() {
-                // SAFETY: Main-thread drain, as `fit_view` requires.
-                unsafe { gui.fit_view(aw, ah) };
-            }
-        }
-    } else {
-        // Still re-entrantly inside a GUI callback; restore for the next drain.
-        let _ =
-            inst.pending_resize
-                .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Relaxed);
+    if let Some((w, h)) = inst.pending_resize.take()
+        && !inst.host_queue.is_closed()
+        && try_resize(inst, w, h).is_none()
+    {
+        // Still re-entrantly inside a GUI callback; keep it for the next drain.
+        inst.pending_resize.restore((w, h));
     }
 }
 
-impl<P: PluginExport> EditorBridge for AuHost<P> {
+impl<P: PluginExport> FormatHost for AuHost<P> {
+    type Params = P::Params;
+
+    fn view(&self) -> &InstanceView<P::Params> {
+        &self.view
+    }
+
     fn begin_edit(&self, id: u32) {
         self.send_gesture(EditorGesture::BeginEdit(id));
     }
@@ -269,7 +241,9 @@ impl<P: PluginExport> EditorBridge for AuHost<P> {
             // shared reference is formed.
             let inst = unsafe { &*self.ctx.as_ptr().cast::<AuInstance<P>>() };
             let plain = inst.edit_param(id, || {
-                self.params.set_normalized_returning_plain(id, normalized)
+                self.view
+                    .params
+                    .set_normalized_returning_plain(id, normalized)
             });
             Self::queue_gesture(inst, EditorGesture::SetParam(id, f32::from_f64(plain)));
         });
@@ -280,87 +254,22 @@ impl<P: PluginExport> EditorBridge for AuHost<P> {
     }
 
     fn request_resize(&self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 {
-            return false;
-        }
         self.with_open(|| {
             // SAFETY: `with_open` keeps the `AuInstance<P>` alive against `cb_destroy`.
             let inst = unsafe { &*self.ctx.as_ptr().cast::<AuInstance<P>>() };
-            if !inst.is_ui_thread() {
-                inst.pending_resize
-                    .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
-                if let Some(dispatch) = &inst.host_dispatch {
-                    dispatch.trigger_now();
+            if inst.is_ui_thread() {
+                inst.pending_resize.clear();
+                if let Some(resized) = try_resize(inst, w, h) {
+                    return resized;
                 }
-                return true;
             }
-            if let Some(mut gui) = inst.gui.try_enter() {
-                inst.pending_resize.store(0, Ordering::Release);
-                let resized_to = gui.editor.as_mut().and_then(|e| {
-                    let (cw, ch) = if e.can_resize() {
-                        fit_logical_size(w, h, e.as_ref())
-                    } else {
-                        (w, h)
-                    };
-                    e.set_size(cw, ch).then(|| e.size())
-                });
-                drop(gui);
-                if let Some((aw, ah)) = resized_to {
-                    // SAFETY: UI thread (checked above) inside `with_open`, so the sink's
-                    // `user_data` has not been released. `gui` is released before the host call.
-                    let handled = unsafe { inst.host_sink.request_resize(aw, ah) };
-                    if !handled && let Some(gui) = inst.gui.try_enter() {
-                        // SAFETY: UI thread (checked above), as `fit_view` requires.
-                        unsafe { gui.fit_view(aw, ah) };
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                inst.pending_resize
-                    .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
-                if let Some(dispatch) = &inst.host_dispatch {
-                    dispatch.trigger_now();
-                }
-                true
+            inst.pending_resize.stash(w, h);
+            if let Some(dispatch) = &inst.host_dispatch {
+                dispatch.trigger_now();
             }
+            true
         })
         .unwrap_or(false)
-    }
-
-    fn get_param(&self, id: u32) -> f64 {
-        self.params.get_normalized(id).unwrap_or(0.0)
-    }
-
-    fn get_param_plain(&self, id: u32) -> f64 {
-        self.params.get_plain(id).unwrap_or(0.0)
-    }
-
-    fn format_param(&self, id: u32) -> String {
-        let plain = self.params.get_plain(id).unwrap_or(0.0);
-        self.params
-            .format_value(id, plain)
-            .unwrap_or_else(|| format!("{plain:.1}"))
-    }
-
-    fn get_meter(&self, id: u32) -> f32 {
-        self.meter_store.read(id)
-    }
-
-    fn get_state(&self) -> Vec<u8> {
-        custom_state_view(&self.snapshot, &self.pending_state)
-    }
-
-    fn set_state(&self, data: Vec<u8>) {
-        self.pending_state.force_push(state::DeserializedState {
-            extra: Some(data),
-            ..Default::default()
-        });
-    }
-
-    fn transport(&self) -> Option<TransportInfo> {
-        self.transport.read()
     }
 }
 
@@ -568,7 +477,8 @@ pub(crate) unsafe fn drain_host_queue<P: PluginExport>(
 
     // 1. Deliver any off-UI-thread editor gestures and deferred resizes on
     //    the main/UI thread before host feedback.
-    drain_editor_gestures(inst);
+    inst.editor_gestures
+        .drain(&inst.host_queue, |gesture| deliver_gesture(inst, gesture));
     apply_pending_resize(inst);
 
     // 2. Drain process-emitted ParamChange feedback through the host sink,
@@ -665,7 +575,7 @@ pub(crate) unsafe extern "C" fn cb_gui_set_size<P: PluginExport>(
         if let Some(editor) = gui.editor.as_mut()
             && editor.can_resize()
         {
-            inst.pending_resize.store(0, Ordering::Release);
+            inst.pending_resize.clear();
             let (cw, ch) = fit_logical_size(w, h, editor.as_ref());
             editor.set_size(cw, ch);
         }
@@ -685,13 +595,9 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
         }
         let inst = &*ctx.cast::<AuInstance<P>>();
         let Some(mut gui) = inst.gui.try_enter() else {
-            let packed = inst.pending_resize.load(Ordering::Acquire);
-            if packed != 0 {
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    *w = (packed >> 32) as u32;
-                    *h = packed as u32;
-                }
+            if let Some((pw, ph)) = inst.pending_resize.peek() {
+                *w = pw;
+                *h = ph;
             }
             return;
         };
@@ -701,12 +607,9 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
         // Peek (never swap/consume!) `pending_resize` so `drain_host_queue` /
         // `apply_pending_resize` still notifies `host_sink.request_resize` or
         // `gui.fit_view` instead of swallowing the host resize notification.
-        let packed = inst.pending_resize.load(Ordering::Acquire);
-        if packed != 0
+        if let Some((rw, rh)) = inst.pending_resize.peek()
             && let Some(ref editor) = gui.editor
         {
-            #[allow(clippy::cast_possible_truncation)]
-            let (rw, rh) = ((packed >> 32) as u32, packed as u32);
             let (ew, eh) = if editor.can_resize() {
                 fit_logical_size(rw, rh, editor.as_ref())
             } else {
@@ -1196,6 +1099,7 @@ mod tests {
     use crate::callbacks::{cb_create_with_sink, cb_destroy};
     use crate::large_state_fixture::LargePlugin;
     use moose_core::editor::{Editor, PluginContextReadF64};
+    use std::sync::atomic::Ordering;
 
     type TestPlugin = LargePlugin<16>;
 
@@ -1274,8 +1178,7 @@ mod tests {
             let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
             inst.gui.enter().editor = Some(Box::new(TestEditor::default()));
             let resize = || {
-                inst.pending_resize
-                    .store((0xC8_u64 << 32) | 0x96, Ordering::Release);
+                inst.pending_resize.stash(200, 150);
                 apply_pending_resize::<TestPlugin>(inst);
             };
 
@@ -1552,7 +1455,7 @@ mod tests {
                     .join()
                     .expect("worker resize")
             );
-            assert_ne!(inst.pending_resize.load(Ordering::Acquire), 0);
+            assert!(inst.pending_resize.peek().is_some());
 
             // Host queries `cb_gui_get_size` BEFORE `drain_host_queue` runs:
             // must report the aspect-fitted `(900, 450)` AND keep `pending_resize`
@@ -1560,15 +1463,14 @@ mod tests {
             let (mut w, mut h) = (0u32, 0u32);
             cb_gui_get_size::<TestPlugin>(ctx, &raw mut w, &raw mut h);
             assert_eq!((w, h), (900, 450));
-            assert_ne!(
-                inst.pending_resize.load(Ordering::Acquire),
-                0,
+            assert!(
+                inst.pending_resize.peek().is_some(),
                 "cb_gui_get_size must peek pending_resize, not consume it"
             );
 
             let main = MainThread::assume();
             drain_host_queue::<TestPlugin>(ctx, &main);
-            assert_eq!(inst.pending_resize.load(Ordering::Acquire), 0);
+            assert_eq!(inst.pending_resize.peek(), None);
             assert_eq!(
                 take_view_log(),
                 [Fit(VIEW)],

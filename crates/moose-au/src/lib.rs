@@ -2113,20 +2113,6 @@ mod tests {
     }
 
     #[test]
-    fn saturated_gesture_queue_keeps_end() {
-        use crate::instance::{EditorGesture, GestureQueue};
-        let mut q = GestureQueue::default();
-        q.push(EditorGesture::BeginEdit(3));
-        q.pending.pop_front();
-        for _ in 0..300 {
-            q.push(EditorGesture::SetParam(3, 1.0));
-        }
-        q.push(EditorGesture::EndEdit(3));
-        assert_eq!(q.pending.len(), 256);
-        assert!(matches!(q.pending.back(), Some(EditorGesture::EndEdit(3))));
-    }
-
-    #[test]
     fn v13_worker_thread_editor_gestures_queue_for_ui_thread() {
         use crate::callbacks::{cb_create_with_sink, cb_destroy};
         use crate::ffi::MooseAuHostSink;

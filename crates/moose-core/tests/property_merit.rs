@@ -7,10 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use moose_core::editor::EditGroup;
-use moose_core::{
-    AudioTap, GestureEvent, GestureMailbox, ParamBatch, ParamBatchQueue, TelemetrySlot, UndoLog,
-};
+use moose_core::{AudioTap, ParamBatch, ParamBatchQueue, TelemetrySlot, UndoLog};
 use proptest::prelude::*;
 
 // ------------------------------------------------------------ ParamBatchQueue
@@ -68,115 +65,6 @@ proptest! {
                 prop_assert_eq!(queue.value_or(id, live[id as usize]).to_bits(), want.to_bits(), "id {}", id);
             }
         }
-    }
-}
-
-// ------------------------------------------------------------- GestureMailbox
-
-#[derive(Clone, Debug)]
-enum GestureOp {
-    Begin(u32),
-    Set(u32, f64),
-    End(u32, f64),
-    Group(bool),
-    Drain,
-}
-
-fn gesture_op() -> impl Strategy<Value = GestureOp> {
-    let p = 0u32..6;
-    prop_oneof![
-        3 => p.clone().prop_map(GestureOp::Begin),
-        3 => (p.clone(), -1.0..1.0f64).prop_map(|(i, v)| GestureOp::Set(i, v)),
-        3 => (p, -1.0..1.0f64).prop_map(|(i, v)| GestureOp::End(i, v)),
-        3 => any::<bool>().prop_map(GestureOp::Group),
-        1 => Just(GestureOp::Drain),
-    ]
-}
-
-proptest! {
-    /// Under any flood (rings as small as 1 edge), every `end` reaches the
-    /// consumer with the parameter's newest value, the consumer's view of
-    /// every parameter converges to the last posted value, and group edges
-    /// arrive balanced and properly nested.
-    #[test]
-    fn gesture_mailbox_never_loses_final_values_and_keeps_groups_balanced(
-        cap in 1usize..8,
-        ops in proptest::collection::vec(gesture_op(), 1..200),
-    ) {
-        let mb = GestureMailbox::with_edge_capacity(6, cap);
-        let mut posted = [None::<f64>; 6];
-        let mut ends_since_drain = [false; 6];
-        let mut seen = [None::<f64>; 6];
-        // Open groups as the producer sees them (unbalanced `End`s are the
-        // caller's bug, so the model only posts balanced sequences).
-        let mut producer_depth = 0u32;
-        let mut consumer_depth = 0i64;
-
-        // Drain until a pass delivers nothing (each pass is bounded), then
-        // check the contract: "everything posted so far" has arrived.
-        let drain = |mb: &GestureMailbox, posted: &[Option<f64>; 6], ends: &mut [bool; 6], seen: &mut [Option<f64>; 6], depth: &mut i64| {
-            let mut ended = [false; 6];
-            loop {
-                let mut any = false;
-                mb.drain(|ev| {
-                    any = true;
-                    match ev {
-                        GestureEvent::Begin(_) => {}
-                        GestureEvent::Value(i, v) => seen[i as usize] = Some(v),
-                        GestureEvent::End(i, v) => {
-                            seen[i as usize] = Some(v);
-                            ended[i as usize] = true;
-                        }
-                        GestureEvent::Group(EditGroup::Begin) => *depth += 1,
-                        GestureEvent::Group(EditGroup::End) => {
-                            *depth -= 1;
-                            assert!(*depth >= 0, "group End delivered without an open group");
-                        }
-                    }
-                });
-                if !any {
-                    break;
-                }
-            }
-            for i in 0..6 {
-                assert_eq!(seen[i].map(f64::to_bits), posted[i].map(f64::to_bits), "final value of param {i}");
-                assert!(!ends[i] || ended[i], "End for param {i} lost");
-            }
-            *ends = [false; 6];
-        };
-
-        for op in ops {
-            match op {
-                GestureOp::Begin(i) => mb.begin(i),
-                GestureOp::Set(i, v) => {
-                    mb.set(i, v);
-                    posted[i as usize] = Some(v);
-                }
-                GestureOp::End(i, v) => {
-                    mb.end(i, v);
-                    posted[i as usize] = Some(v);
-                    ends_since_drain[i as usize] = true;
-                }
-                GestureOp::Group(open) => {
-                    if open {
-                        producer_depth += 1;
-                        mb.group(EditGroup::Begin);
-                    } else if producer_depth > 0 {
-                        producer_depth -= 1;
-                        mb.group(EditGroup::End);
-                    }
-                }
-                GestureOp::Drain => {
-                    drain(&mb, &posted, &mut ends_since_drain, &mut seen, &mut consumer_depth);
-                }
-            }
-        }
-        while producer_depth > 0 {
-            producer_depth -= 1;
-            mb.group(EditGroup::End);
-        }
-        drain(&mb, &posted, &mut ends_since_drain, &mut seen, &mut consumer_depth);
-        prop_assert_eq!(consumer_depth, 0, "groups unbalanced after the producer closed all");
     }
 }
 
