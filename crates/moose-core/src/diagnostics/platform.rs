@@ -91,21 +91,41 @@ pub fn default_diagnostics_root() -> PathBuf {
     }
 }
 
-/// `true` inside a Rust test harness process: nextest sets `NEXTEST_RUN_ID`, and plain
-/// `cargo test` runs binaries from `target/<profile>/deps/`. A DAW never matches either.
+/// `true` inside a Rust test harness process: nextest sets `NEXTEST_RUN_ID`, plain
+/// `cargo test` runs binaries from `target/<profile>/deps/`, and Forge runs binaries from
+/// `<target>/<profile>/build/<crate>/<hash>/out/`. A DAW never matches any of these.
 #[cfg(not(miri))]
 pub(crate) fn running_under_test_harness() -> bool {
-    static UNDER_DEPS: OnceLock<bool> = OnceLock::new();
+    static UNDER_TEST_DIR: OnceLock<bool> = OnceLock::new();
     if std::env::var_os("NEXTEST_RUN_ID").is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    *UNDER_DEPS.get_or_init(|| {
-        std::env::current_exe().is_ok_and(|exe| {
-            exe.parent()
-                .and_then(|d| d.file_name())
-                .is_some_and(|n| n == "deps")
-        })
-    })
+    *UNDER_TEST_DIR
+        .get_or_init(|| std::env::current_exe().is_ok_and(|exe| is_test_harness_exe_path(&exe)))
+}
+
+#[cfg(any(not(miri), test))]
+fn is_test_harness_exe_path(exe: &std::path::Path) -> bool {
+    let raw = exe.to_string_lossy();
+    // Split on both POSIX and Windows separators so layout checks behave identically
+    // across platforms (and unit tests can cover all OS path styles on any host).
+    let mut parts = raw.split(['/', '\\']).rev();
+    if parts.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    let mut dirs = parts.filter(|seg| !seg.is_empty());
+    match dirs.next() {
+        Some("deps") => true,
+        Some("out") => {
+            let (Some(hash), Some(_crate_dir), Some("build")) =
+                (dirs.next(), dirs.next(), dirs.next())
+            else {
+                return false;
+            };
+            hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
 }
 
 #[cfg(miri)]
@@ -745,4 +765,71 @@ fn process_is_alive_os(pid: u32) -> bool {
 #[cfg(any(miri, not(any(unix, windows))))]
 fn process_is_alive_os(_pid: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_test_harness_exe_path;
+
+    #[test]
+    fn recognizes_cargo_deps_test_binaries() {
+        for path in [
+            "/workspace/target/debug/deps/moose_core-8595e831f7588db7",
+            "/workspace/target/release/deps/integration_test-0123456789abcdef",
+            "target/debug/deps/sample_test",
+            r"C:\workspace\target\debug\deps\moose_core-8595e831f7588db7.exe",
+            r"\\server\share\target\debug\deps\sample_test-abcdef01.exe",
+        ] {
+            assert!(
+                is_test_harness_exe_path(Path::new(path)),
+                "expected match: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_forge_build_out_test_binaries() {
+        for path in [
+            "/t-forge/debug/build/moose-core/8595e831f7588db7/out/moose_core-8595e831f7588db7",
+            "/Users/dev/target-forge/debug/build/sample-crate/49efd3cae85a2f42/out/gpu_test-49efd3cae85a2f42",
+            "target-forge/release/build/sample-crate/0123456789ABCDEF/out/suite-01234567",
+            r"C:\work\target-forge\debug\build\moose-core\8595e831f7588db7\out\moose_core-8595e831f7588db7.exe",
+            "/t-forge//debug/build/sample-crate/deadbeef/out/sample_test",
+        ] {
+            assert!(
+                is_test_harness_exe_path(Path::new(path)),
+                "expected match: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_real_binaries_and_non_harness_paths() {
+        for path in [
+            "/usr/bin/reaper",
+            "/usr/bin/deps",
+            "/Applications/Bitwig Studio.app/Contents/MacOS/Bitwig Studio",
+            r"C:\Program Files\Example DAW\Example DAW.exe",
+            "/workspace/target/release/my-plugin",
+            "/workspace/target/debug/my-standalone",
+            "/workspace/target/debug/build/sample-crate-8595e831f7588db7/out/helper",
+            "/workspace/build/sample-crate/release/out/my-app",
+            "/workspace/build/sample-crate/v1/out/my-app",
+            "/workspace/build/sample-crate/not-hex-hash/out/my-app",
+            "/workspace/build/sample-crate/deadbeef/bin/my-app",
+            "/workspace/not-build/sample-crate/8595e831f7588db7/out/my-app",
+            "/workspace/build//8595e831f7588db7/out/my-app",
+            "/workspace/target/debug/deps/",
+            "/t-forge/debug/build/moose-core/8595e831f7588db7/out/",
+            "/",
+            "",
+        ] {
+            assert!(
+                !is_test_harness_exe_path(Path::new(path)),
+                "unexpected match: {path}"
+            );
+        }
+    }
 }
