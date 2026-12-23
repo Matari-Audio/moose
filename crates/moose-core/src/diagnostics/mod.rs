@@ -30,13 +30,13 @@
 //! Audio-thread panics are captured lock-free by [`crate::wrapper::PanicLatch`] and forwarded
 //! here only when [`crate::wrapper::PanicLatch::report_with`] runs on a host thread.
 
-mod json;
-mod platform;
+pub(crate) mod json;
+pub(crate) mod platform;
 pub mod ring;
 pub mod sysinfo;
 #[cfg(test)]
 mod tests;
-mod transport;
+pub(crate) mod transport;
 pub mod veh;
 mod watchdog;
 mod writer;
@@ -566,6 +566,20 @@ impl std::fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// The plugin's sanitized id and its version, as recorded when the session began.
+    #[must_use]
+    pub fn plugin_identity(&self) -> (String, String) {
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            state.report.plugin_id.clone(),
+            state.report.plugin_version.clone(),
+        )
+    }
+
     /// Records a cold lifecycle milestone, appending to the bounded breadcrumb ring and
     /// atomically flushing the active session sentinel.
     pub fn record_milestone(&self, milestone: Milestone, detail: &str) {
@@ -2182,7 +2196,7 @@ fn prune_json_files(dir: &Path, max_keep: usize, filter: Option<fn(&str) -> bool
     }
 }
 
-fn write_atomic(dir: &Path, dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".tmp-{}-{seq}", platform::current_pid()));

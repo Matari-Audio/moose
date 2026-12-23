@@ -37,6 +37,7 @@ pub mod thread;
 pub mod transport;
 pub mod ump;
 pub mod undo;
+pub mod updates;
 pub mod util;
 pub mod win32_pacer;
 pub mod wrapper;

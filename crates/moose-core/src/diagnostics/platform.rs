@@ -85,10 +85,18 @@ pub fn default_diagnostics_root() -> PathBuf {
                 .join("moose-diagnostics-tests")
                 .join(current_pid().to_string());
         }
-        os_app_data_root()
-            .join(APP_DIR_NAME)
-            .join(DIAGNOSTICS_SUBDIR)
+        app_data_dir(DIAGNOSTICS_SUBDIR)
     }
+}
+
+/// This user's own folder for `subdir`, shared by every plugin.
+#[cfg(not(miri))]
+pub(crate) fn app_data_dir(subdir: &str) -> PathBuf {
+    os_app_data_root().join(APP_DIR_NAME).join(subdir)
+}
+#[cfg(miri)]
+pub(crate) fn app_data_dir(_subdir: &str) -> PathBuf {
+    PathBuf::new()
 }
 
 /// `true` inside a Rust test harness process: nextest sets `NEXTEST_RUN_ID`, plain

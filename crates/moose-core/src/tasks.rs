@@ -504,6 +504,78 @@ fn pin_current_module() {
     let _ = try_pin_current_module();
 }
 
+/// The file this copy of the framework was loaded from: the plugin binary, or the executable.
+#[doc(hidden)]
+#[must_use]
+#[cfg(all(unix, not(miri)))]
+pub fn own_module_path() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    #[repr(C)]
+    #[allow(clippy::struct_field_names)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+    let mut info = std::mem::MaybeUninit::<DlInfo>::uninit();
+    // SAFETY: `dladdr` reads the address of a live function in this module and writes
+    // loader-owned strings to the out parameter.
+    if unsafe { dladdr(own_module_path as *const c_void, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    // SAFETY: a successful `dladdr` initialized `info`.
+    let name = unsafe { info.assume_init() }.dli_fname;
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, NUL-terminated and owned by the loader while this module is mapped.
+    let name = unsafe { std::ffi::CStr::from_ptr(name) };
+    Some(std::ffi::OsStr::from_bytes(name.to_bytes()).into())
+}
+
+/// The file this copy of the framework was loaded from: the plugin binary, or the executable.
+#[doc(hidden)]
+#[must_use]
+#[cfg(all(windows, not(miri)))]
+pub fn own_module_path() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = core::ptr::null_mut();
+    let mut wide = vec![0u16; 32 * 1024];
+    // SAFETY: the address is of a live function in this module, `module` receives a borrowed
+    // handle, and `wide` is writable for the length passed.
+    let len = unsafe {
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            own_module_path as *const u16,
+            &raw mut module,
+        ) == 0
+        {
+            return None;
+        }
+        GetModuleFileNameW(
+            module,
+            wide.as_mut_ptr(),
+            u32::try_from(wide.len()).unwrap_or(0),
+        )
+    } as usize;
+    (len > 0 && len < wide.len()).then(|| std::ffi::OsString::from_wide(&wide[..len]).into())
+}
+
+#[doc(hidden)]
+#[must_use]
+#[cfg(any(miri, not(any(unix, windows))))]
+pub fn own_module_path() -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(all(unix, not(miri)))]
 fn try_pin_current_module() -> bool {
     // Field names mirror the platform's `Dl_info`; only `dli_fname` is

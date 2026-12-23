@@ -244,6 +244,21 @@ fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
     }
 }
 
+/// Parses a JSON object into its fields, in order. `None` on malformed or oversized input.
+#[must_use]
+pub(crate) fn parse_fields(bytes: &[u8]) -> Option<Vec<(String, JsonValue)>> {
+    if bytes.len() > MAX_JSON_BYTES {
+        return None;
+    }
+    let mut parser = Parser::new(std::str::from_utf8(bytes).ok()?);
+    let root = parser.parse_value(0)?;
+    parser.skip_ws();
+    match root {
+        JsonValue::Object(fields) if parser.is_eof() => Some(fields),
+        _ => None,
+    }
+}
+
 /// Parse a [`DiagnosticsReport`] from JSON bytes. Returns `None` on malformed,
 /// oversized, or unsupported input.
 #[must_use]
@@ -251,16 +266,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
     if bytes.is_empty() || bytes.len() > MAX_JSON_BYTES {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut parser = Parser::new(text);
-    let root = parser.parse_value(0)?;
-    parser.skip_ws();
-    if !parser.is_eof() {
-        return None;
-    }
-    let JsonValue::Object(fields) = root else {
-        return None;
-    };
+    let fields = parse_fields(bytes)?;
 
     let mut report = DiagnosticsReport {
         schema_version: SCHEMA_VERSION,
@@ -458,7 +464,7 @@ fn parse_audio_perf(value: JsonValue) -> Option<AudioPerfSummary> {
     Some(perf)
 }
 
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool,
     Number(u64),
@@ -468,7 +474,7 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(n) => Some(*n),
             _ => None,
@@ -482,9 +488,16 @@ impl JsonValue {
         }
     }
 
-    fn into_string(self) -> Option<String> {
+    pub(crate) fn into_string(self) -> Option<String> {
         match self {
             Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_strings(self) -> Option<Vec<String>> {
+        match self {
+            Self::Array(items) => items.into_iter().map(Self::into_string).collect(),
             _ => None,
         }
     }
