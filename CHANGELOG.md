@@ -4,6 +4,18 @@ Notable changes per release.
 
 ## Unreleased
 
+- **feat: `moose-install`, plugins that update themselves.** Off unless
+  `MOOSE_DEFAULT_UPDATE_KEYS` (compile time) names trusted Ed25519 keys. It
+  verifies the signed release record and the archive's SHA-256, then swaps every
+  installed format while hosts still have the old one loaded. Protected folders
+  ask for permission after the user presses Update. Linked bundles and Linux
+  system folders are left alone.
+- **feat: `moose_core::updates`, a launcher-free update check for every plugin.**
+  An opened editor asks a feed, at most once a day per product, which release is
+  current. The answer, a snooze and a skipped version are shared between
+  processes in one file per product. It never runs on a plugin scan, in validators or in CI. It is off unless
+  `MOOSE_DEFAULT_UPDATE_ENDPOINT` (compile time) or `MOOSE_UPDATE_ENDPOINT`
+  (run time) names a feed. Store editions call `updates::disable_for_store_build()`.
 - **refactor!: one editor host bridge for CLAP, VST3, AU and AAX.**
   Wrappers implement `editor_host::FormatHost`; `InstanceView` answers every
   editor read. AU and AAX share `c_abi_driver::EditorGestures`, and deferred

@@ -1,0 +1,20 @@
+[package]
+name = "moose-install"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Installs signed plugin updates from inside a running plugin"
+
+[dependencies]
+moose-core = { workspace = true }
+ed25519-dalek = { version = "3", default-features = false }
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[lints]
+workspace = true

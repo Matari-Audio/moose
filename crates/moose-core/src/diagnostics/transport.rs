@@ -333,13 +333,22 @@ pub(crate) fn auto_upload_allowed() -> bool {
     if cfg!(any(test, miri)) {
         return false;
     }
-    if !super::report_allowed() {
+    if !super::report_allowed() || !background_network_allowed() {
         return false;
     }
     if cfg!(debug_assertions) && !env_is_truthy("MOOSE_DIAGNOSTICS_ALLOW_DEBUG_UPLOAD") {
         return false;
     }
-    if env_is_truthy("MOOSE_DIAGNOSTICS_UPLOAD_DISABLE") {
+    !env_is_truthy("MOOSE_DIAGNOSTICS_UPLOAD_DISABLE")
+}
+
+/// Whether this process may make background requests at all: not a test, CI job or validator.
+#[must_use]
+pub(crate) fn background_network_allowed() -> bool {
+    if cfg!(any(test, miri))
+        || super::platform::running_under_test_harness()
+        || is_dev_tool_host(&super::platform::host_process_name())
+    {
         return false;
     }
     // Never hit the network when running under test harnesses or custom temp dirs.
@@ -743,26 +752,106 @@ pub(crate) fn post_json(url: &str, body: &[u8]) -> bool {
     if !is_valid_https_endpoint(url) || body.len() > 140 * 1024 {
         return false;
     }
-    post_json_platform(url, body)
+    request("POST", url, body, MAX_REPORT_JSON_BYTES)
+        .is_some_and(|(status, _)| (200..300).contains(&status))
+}
+
+/// Fetches an `https://` URL without following redirects: the HTTP status and a body of at most
+/// `max_bytes`. `None` when the server could not be reached or sent more.
+#[must_use]
+pub(crate) fn get(url: &str, max_bytes: usize) -> Option<(u16, Vec<u8>)> {
+    is_valid_https_endpoint(url)
+        .then(|| request("GET", url, &[], max_bytes))
+        .flatten()
+}
+
+/// `/usr/bin/curl` first (never a PATH-hijacked binary on FHS systems); NixOS, Guix and
+/// other non-FHS distros only have curl on PATH.
+#[cfg(all(unix, not(miri)))]
+fn curl_program() -> &'static str {
+    if std::path::Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    }
+}
+
+/// Streams an `https://` URL into the file `to`: `Ok` only for a 200 of at most `max_bytes`.
+/// Redirects are not followed.
+pub(crate) fn download(url: &str, to: &std::path::Path, max_bytes: u64) -> std::io::Result<()> {
+    if is_valid_https_endpoint(url) && fetch_file(url, to, max_bytes) == Some(200) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(to);
+    Err(std::io::Error::other("the download did not complete"))
+}
+
+#[cfg(all(unix, not(miri)))]
+fn fetch_file(url: &str, to: &std::path::Path, max_bytes: u64) -> Option<u16> {
+    use std::process::{Command, Stdio};
+    let output = Command::new(curl_program())
+        .args(["-q", "--proto", "=https", "--tlsv1.2", "-sS"])
+        .args(["--connect-timeout", "10", "--max-time", "1800"])
+        // A stalled connection ends after a minute instead of holding the thread.
+        .args(["--speed-limit", "1000", "--speed-time", "60"])
+        .args(["--max-filesize", &max_bytes.to_string()])
+        .args(["-w", "%{http_code}", "-o"])
+        .arg(to)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    // Older curl can't stop an answer that hides its length, so check what arrived too.
+    let fits = std::fs::metadata(to).is_ok_and(|file| file.len() <= max_bytes);
+    (output.status.success() && fits)
+        .then(|| std::str::from_utf8(&output.stdout).ok()?.parse().ok())
+        .flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn fetch_file(url: &str, to: &std::path::Path, max_bytes: u64) -> Option<u16> {
+    let mut file = std::fs::File::create(to).ok()?;
+    let status = request_into("GET", url, &[], max_bytes, 60_000, &mut file)?;
+    file.sync_all().ok()?;
+    Some(status)
+}
+
+#[cfg(any(miri, not(any(target_os = "windows", unix))))]
+fn fetch_file(_url: &str, _to: &std::path::Path, _max_bytes: u64) -> Option<u16> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn request(verb: &str, url: &str, body: &[u8], max_bytes: usize) -> Option<(u16, Vec<u8>)> {
+    let mut out = Vec::new();
+    let status = request_into(verb, url, body, max_bytes as u64, 8_000, &mut out)?;
+    Some((status, out))
 }
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn post_json_platform(url: &str, body: &[u8]) -> bool {
+fn request_into(
+    verb: &str,
+    url: &str,
+    body: &[u8],
+    max_bytes: u64,
+    receive_ms: i32,
+    sink: &mut dyn std::io::Write,
+) -> Option<u16> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
         WinHttpSetTimeouts,
     };
 
-    let Some((host, port, path)) = split_https_url(url) else {
-        return false;
-    };
+    let (host, port, path) = split_https_url(url)?;
     let ua = wide("moose-diagnostics/1");
     let host_w = wide(host);
-    let verb_w = wide("POST");
+    let verb_w = wide(verb);
     let path_w = wide(path);
     let headers_w = wide("Content-Type: application/json\r\n");
 
@@ -776,13 +865,13 @@ fn post_json_platform(url: &str, body: &[u8]) -> bool {
             0,
         );
         if session.is_null() {
-            return false;
+            return None;
         }
-        let _ = WinHttpSetTimeouts(session, 3_000, 3_000, 5_000, 8_000);
+        let _ = WinHttpSetTimeouts(session, 3_000, 3_000, 5_000, receive_ms);
         let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
         if connect.is_null() {
             let _ = WinHttpCloseHandle(session);
-            return false;
+            return None;
         }
         let request = WinHttpOpenRequest(
             connect,
@@ -796,8 +885,15 @@ fn post_json_platform(url: &str, body: &[u8]) -> bool {
         if request.is_null() {
             let _ = WinHttpCloseHandle(connect);
             let _ = WinHttpCloseHandle(session);
-            return false;
+            return None;
         }
+        let mut disabled = WINHTTP_DISABLE_REDIRECTS;
+        let _ = WinHttpSetOption(
+            request,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&raw mut disabled).cast(),
+            u32::try_from(core::mem::size_of::<u32>()).unwrap_or(4),
+        );
         let body_len = u32::try_from(body.len()).unwrap_or(0);
         let hdr_len = u32::try_from(headers_w.len().saturating_sub(1)).unwrap_or(0);
         let sent = WinHttpSendRequest(
@@ -809,25 +905,49 @@ fn post_json_platform(url: &str, body: &[u8]) -> bool {
             body_len,
             0,
         ) != 0;
-        let ok = if sent && WinHttpReceiveResponse(request, null_mut()) != 0 {
+        let answer = if sent && WinHttpReceiveResponse(request, null_mut()) != 0 {
             let mut status: u32 = 0;
             let mut status_len = u32::try_from(core::mem::size_of::<u32>()).unwrap_or(4);
-            WinHttpQueryHeaders(
+            let has_status = WinHttpQueryHeaders(
                 request,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 null(),
                 (&raw mut status).cast(),
                 &raw mut status_len,
                 null_mut(),
-            ) != 0
-                && (200..300).contains(&status)
+            ) != 0;
+            let mut total: u64 = 0;
+            let mut chunk = [0u8; 16 * 1024];
+            let complete = loop {
+                let mut read: u32 = 0;
+                let ok = WinHttpReadData(
+                    request,
+                    chunk.as_mut_ptr().cast(),
+                    u32::try_from(chunk.len()).unwrap_or(0),
+                    &raw mut read,
+                ) != 0;
+                total += u64::from(read);
+                if !ok || total > max_bytes {
+                    break false;
+                }
+                if read == 0 {
+                    break true;
+                }
+                if sink.write_all(&chunk[..read as usize]).is_err() {
+                    break false;
+                }
+            };
+            // A report was delivered once its status arrived, whatever became of the body.
+            (has_status && (complete || verb == "POST"))
+                .then(|| u16::try_from(status).ok())
+                .flatten()
         } else {
-            false
+            None
         };
         let _ = WinHttpCloseHandle(request);
         let _ = WinHttpCloseHandle(connect);
         let _ = WinHttpCloseHandle(session);
-        ok
+        answer
     }
 }
 
@@ -854,53 +974,59 @@ pub(crate) fn split_https_url(url: &str) -> Option<(&str, u16, &str)> {
 }
 
 #[cfg(all(unix, not(miri)))]
-fn post_json_platform(url: &str, body: &[u8]) -> bool {
-    use std::io::Write;
+fn request(verb: &str, url: &str, body: &[u8], max_bytes: usize) -> Option<(u16, Vec<u8>)> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
-    // `/usr/bin/curl` first (never a PATH-hijacked binary on FHS systems); NixOS, Guix and
-    // other non-FHS distros only have curl on PATH.
-    let curl = if std::path::Path::new("/usr/bin/curl").is_file() {
-        "/usr/bin/curl"
-    } else {
-        "curl"
-    };
-    let Ok(mut child) = Command::new(curl)
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--connect-timeout",
-            "3",
-            "--max-time",
-            "8",
-            "--max-filesize",
-            "65536",
-            "-sS",
-            "--fail",
-            "-X",
-            "POST",
+    let mut command = Command::new(curl_program());
+    // `-q`: a user's ~/.curlrc must not change the request.
+    command.args([
+        "-q",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--connect-timeout",
+        "3",
+    ]);
+    command.args(["--max-time", "8", "-sS", "-X", verb]);
+    // The status follows the body on stdout, as three digits.
+    command.args(["-w", "%{http_code}"]);
+    if !body.is_empty() {
+        command.args([
             "-H",
             "Content-Type: application/json",
             "--data-binary",
             "@-",
-            url,
-        ])
+        ]);
+    }
+    let mut child = command
+        .arg(url)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(body).is_err()
-    {
+        .ok()?;
+    let sent = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(body).is_ok());
+    let limit = max_bytes + 3;
+    let mut out = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .is_some_and(|stdout| stdout.take(limit as u64 + 1).read_to_end(&mut out).is_ok());
+    if !sent || !read || out.len() > limit {
         let _ = child.kill();
         let _ = child.wait();
-        return false;
+        return None;
     }
-    child.wait().is_ok_and(|st| st.success())
+    if !child.wait().ok()?.success() {
+        return None;
+    }
+    let digits = out.split_off(out.len().checked_sub(3)?);
+    let status = std::str::from_utf8(&digits).ok()?.parse().ok()?;
+    Some((status, out))
 }
 
 #[cfg(test)]
@@ -1007,6 +1133,6 @@ mod pref_cache_tests {
 }
 
 #[cfg(any(miri, not(any(target_os = "windows", unix))))]
-fn post_json_platform(_url: &str, _body: &[u8]) -> bool {
-    false
+fn request(_verb: &str, _url: &str, _body: &[u8], _max_bytes: usize) -> Option<(u16, Vec<u8>)> {
+    None
 }
