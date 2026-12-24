@@ -341,6 +341,82 @@ mod host_value_tests {
         false
     }
 
+    /// A host that calls `on_main_thread` from inside `request_callback`, and
+    /// whose dirty notice raises the next one, must not use up the stack.
+    #[test]
+    fn a_host_that_calls_back_at_once_does_not_nest_without_end() {
+        #[derive(Default)]
+        struct Host {
+            plugin: std::cell::Cell<*const clap_plugin>,
+            depth: std::cell::Cell<u32>,
+            deepest: std::cell::Cell<u32>,
+            notices: std::cell::Cell<u32>,
+        }
+        unsafe extern "C" fn request(host: *const clap_host) {
+            // SAFETY: the test keeps `Host` until after the plugin is gone.
+            let state = unsafe { &*(*host).host_data.cast::<Host>() };
+            if state.plugin.get().is_null() {
+                return;
+            }
+            state.depth.set(state.depth.get() + 1);
+            state
+                .deepest
+                .set(state.deepest.get().max(state.depth.get()));
+            assert!(state.depth.get() < 100, "on_main_thread nests without end");
+            // SAFETY: the plugin is live while `plugin` is set.
+            unsafe { clap_plugin_on_main_thread::<TestPlugin>(state.plugin.get()) };
+            state.depth.set(state.depth.get() - 1);
+        }
+        unsafe extern "C" fn dirty(host: *const clap_host) {
+            // SAFETY: same lifetimes as `request`.
+            let state = unsafe { &*(*host).host_data.cast::<Host>() };
+            state.notices.set(state.notices.get() + 1);
+            // SAFETY: the plugin is live while the host is told about it.
+            let data = unsafe { data_from_plugin::<TestPlugin>(state.plugin.get()) };
+            data.host_queue
+                .signal(moose_core::host_queue::HostSignal::MARK_DIRTY);
+        }
+        unsafe extern "C" fn extension(_: *const clap_host, name: *const c_char) -> *const c_void {
+            static STATE: clap_sys::ext::state::clap_host_state =
+                clap_sys::ext::state::clap_host_state {
+                    mark_dirty: Some(dirty),
+                };
+            // SAFETY: the wrapper supplies a terminated CLAP identifier.
+            if unsafe { CStr::from_ptr(name) } == clap_sys::ext::state::CLAP_EXT_STATE {
+                (&raw const STATE).cast()
+            } else {
+                ptr::null()
+            }
+        }
+        // SAFETY: this test owns every ABI pointer and destroys the instance
+        // before its descriptor and host go away.
+        unsafe {
+            let state = Host::default();
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const state).cast_mut().cast();
+            host.get_extension = Some(extension);
+            host.request_callback = Some(request);
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+            state.plugin.set(plugin);
+            let queue = &data_from_plugin::<TestPlugin>(plugin).host_queue;
+            queue.signal(moose_core::host_queue::HostSignal::MARK_DIRTY);
+            assert_eq!(state.depth.get(), 0);
+            assert_eq!(state.deepest.get(), data::MainCallbackDepth::MAX + 1);
+            // Work that was put off is still delivered on the next wake.
+            let before = state.notices.get();
+            queue.signal(moose_core::host_queue::HostSignal::MARK_DIRTY);
+            assert!(state.notices.get() > before);
+            state.plugin.set(ptr::null());
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
     #[test]
     #[allow(
         unused_assignments,
@@ -1987,6 +2063,7 @@ unsafe fn create_gated<P: PluginExport>(
             host_thread_check: ptr::null(),
             host_thread_pool: ptr::null(),
             active_pool_task: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
+            main_callback: data::MainCallbackDepth::default(),
             #[cfg(feature = "clap-draft")]
             host_param_hovered: ptr::null(),
             #[cfg(feature = "clap-draft")]

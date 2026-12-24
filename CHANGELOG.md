@@ -4,6 +4,14 @@ Notable changes per release.
 
 ## Unreleased
 
+- **fix: CLAP main-thread callbacks cannot nest without end.** A host that calls
+  `on_main_thread` from inside one of our notifications could make the calls
+  nest until the stack was full. Calls deeper than four levels are now put off;
+  their work stays queued.
+- **fix: diagnostics report causes, not states.** Software rendering is context
+  in a report and no longer a report. A session that ended without a hang or an
+  unfinished step sends nothing. New watchdog stages `ui.events`, `gpu.attach`
+  and `gpu.frame` name what blocked the editor.
 - **feat: `moose-install`, plugins that update themselves.** Off unless
   `MOOSE_DEFAULT_UPDATE_KEYS` (compile time) names trusted Ed25519 keys. It
   verifies the signed release record and the archive's SHA-256, then swaps every

@@ -545,62 +545,39 @@ fn transport_sha256_redaction_and_v2_envelope_contract() {
 
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
-fn software_render_is_persisted_deduped_redacted_and_roundtrips() {
+fn uneventful_ends_leave_context_but_no_report() {
     let _global = read_global_state();
-    let tmp = TempDir::new("sw-render");
-    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.swrender"));
-    let handle = guard.handle();
-
-    with_active_session(&handle, || {
-        record_software_render(
-            "warp_fallback",
-            r"fell back to CPU at /home/alice/plugin/ui.rs for alice@example.com",
-        );
-        // Second call in the same process for the same plugin is rate-limited.
-        record_software_render("warp_fallback", "duplicate");
+    let tmp = TempDir::new("no-report");
+    let id = "com.example.quiet";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    with_active_session(&guard.handle(), || {
+        record_software_render("probe.no_gpu", "/home/alice/ui for alice@example.com");
     });
-    guard.record_software_render("warp_fallback", "duplicate-via-guard");
-    drop(guard);
+    let snap = guard.handle().snapshot();
+    let crumb = snap.breadcrumbs.last().expect("breadcrumb");
+    assert_eq!(crumb.milestone, "software_render:probe.no_gpu");
+    assert!(!crumb.detail.contains("alice"), "{}", crumb.detail);
 
-    let pending = take_pending_crash_reports_in(&tmp.0, "com.example.swrender");
-    assert_eq!(
-        pending.len(),
-        1,
-        "expected one deduped software_render report"
-    );
-
-    let sw = pending
-        .iter()
-        .find(|p| p.report.kind == ReportKind::SoftwareRender)
-        .expect("software_render report must be picked up");
-    assert!(
-        sw.path()
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("software-render-")),
-        "expected software-render-* filename, got {:?}",
-        sw.path()
-    );
-    assert_eq!(sw.report.kind.as_str(), "software_render");
-    assert_eq!(sw.report.last_milestone, "software_render:warp_fallback");
-    let last_detail = &sw.report.breadcrumbs.last().expect("breadcrumb").detail;
-    assert!(
-        !last_detail.contains("alice"),
-        "username/email must be redacted: {last_detail}"
-    );
-    assert!(
-        last_detail.contains("<user>"),
-        "expected <user> placeholder: {last_detail}"
-    );
-    assert!(
-        last_detail.contains("<email>"),
-        "expected <email> placeholder: {last_detail}"
-    );
-
-    // JSON round-trip preserves ReportKind::SoftwareRender and all fields identically.
-    let json = sw.report.to_json();
-    let parsed = DiagnosticsReport::from_json(json.as_bytes()).expect("round-trip parse");
-    assert_eq!(parsed, sw.report);
+    // A dead process whose last step had finished was closed, not broken.
+    let dir = tmp.0.join(id);
+    fs::create_dir_all(&dir).expect("create dir");
+    for (n, (milestone, reported)) in [
+        (Milestone::PluginCreate, false),
+        (Milestone::FirstFramePresentOk, false),
+        (Milestone::GpuProbeEnter, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut dead = snap.clone();
+        dead.process_start_id ^= 0xDEAD_BEEF;
+        dead.last_milestone = milestone.as_str().to_owned();
+        let path = dir.join(format!("active-{}-{n}.json", dead.pid));
+        fs::write(&path, dead.to_json()).expect("write sentinel");
+        let pending = take_pending_crash_reports_in(&tmp.0, id);
+        assert_eq!(!pending.is_empty(), reported, "{milestone:?}");
+        assert!(!path.exists());
+    }
 }
 
 #[test]
@@ -871,11 +848,11 @@ fn gpu_fallback_chain_deduplicates_to_single_incident_per_process() {
 
     // A separate plugin in the same process is unaffected by the first plugin's dedupe.
     let other = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpuchain.other"));
-    other.record_software_render("direct_warp", "no hardware adapter");
+    other.record_gpu_failure("gpu.probe_failed", "no device");
     drop(other);
     let other_pending = take_pending_crash_reports_in(&tmp.0, "com.example.gpuchain.other");
     assert_eq!(other_pending.len(), 1);
-    assert_eq!(other_pending[0].report.kind, ReportKind::SoftwareRender);
+    assert_eq!(other_pending[0].report.kind, ReportKind::GpuFailure);
 }
 
 #[test]

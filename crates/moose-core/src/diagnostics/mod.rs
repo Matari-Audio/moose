@@ -223,8 +223,6 @@ pub enum ReportKind {
     NativeCrash,
     /// Non-fatal GPU probe, swapchain attach, or hardware-present failure causing fallback.
     GpuFailure,
-    /// Non-fatal fallback to software rendering (e.g. CPU rasterizer or WARP).
-    SoftwareRender,
     /// Our own code stopped making progress inside a probed scope (UI frame, audio block,
     /// host callback) for longer than its threshold. Reported live, during the stall.
     Hang,
@@ -241,7 +239,6 @@ impl ReportKind {
             Self::Panic => "panic",
             Self::NativeCrash => "native_crash",
             Self::GpuFailure => "gpu_failure",
-            Self::SoftwareRender => "software_render",
             Self::Hang => "hang",
             Self::Error => "error",
         }
@@ -253,7 +250,6 @@ impl ReportKind {
             "panic" => Some(Self::Panic),
             "native_crash" => Some(Self::NativeCrash),
             "gpu_failure" => Some(Self::GpuFailure),
-            "software_render" => Some(Self::SoftwareRender),
             "hang" => Some(Self::Hang),
             "error" => Some(Self::Error),
             _ => None,
@@ -636,9 +632,7 @@ impl SessionHandle {
         self.0.record_gpu_failure(stage, detail);
     }
 
-    /// Records a non-fatal fallback to software rendering as an immutable
-    /// `software-render-*.json` pending report (rate-limited once per `(plugin, reason)` per
-    /// process).
+    /// Notes that the editor draws without a GPU. Adds a breadcrumb, never a report.
     pub fn record_software_render(&self, reason: &str, detail: &str) {
         self.0.record_software_render(reason, detail);
     }
@@ -1134,48 +1128,26 @@ impl SessionInner {
         self.enqueue_report_write(dst, report, body);
     }
 
+    /// Drawing without a GPU is a state, not a fault: it only adds context to a later report.
+    /// The GPU errors that lead here have their own [`ReportKind::GpuFailure`] report.
     fn record_software_render(&self, reason: &str, detail: &str) {
         if !self.capture_allowed_fast() {
             return;
         }
-        let reason_clean = truncate_str(reason, 64);
-        let detail_clean = truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS);
-        let now_ms = platform::now_unix_ms();
-        let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let report = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Self::refresh_git_sha_if_default(&mut st.report);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
-                ts_ms: now_ms,
-                milestone: format!("software_render:{reason_clean}"),
-                detail: detail_clean,
-            });
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
-            // Shares the per-plugin process dedupe gate with `record_gpu_failure` so a GPU
-            // failure followed by software fallback emits 1 incident, not 2+.
-            let plugin_key = st.report.plugin_id.clone();
-            if !Self::try_reserve_incident(emitted_gpu_incidents(), plugin_key, &mut st, now_ms) {
-                return;
-            }
-            let mut r = st.report.clone();
-            r.kind = ReportKind::SoftwareRender;
-            r.report_id = format!("software-render-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
-            r.detected_at_ms = now_ms;
-            r.last_milestone = format!("software_render:{reason_clean}");
-            r.last_milestone_at_ms = now_ms;
-            r.elapsed_since_milestone_ms = 0;
-            r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
-            r
+        let crumb = Breadcrumb {
+            ts_ms: platform::now_unix_ms(),
+            milestone: format!("software_render:{}", truncate_str(reason, 64)),
+            detail: truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS),
         };
-        let dst = self.dir.join(format!("{}.json", report.report_id));
-        let body = json::serialize_report(&report);
-        self.enqueue_report_write(dst, report, body);
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
+            st.breadcrumbs.pop_front();
+        }
+        st.breadcrumbs.push_back(crumb);
+        st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
     }
 
     /// Writes one immutable `<prefix>-*.json` report of `kind` and uploads it live, at most
@@ -1554,8 +1526,7 @@ impl SessionGuard {
         self.inner.record_gpu_failure(stage, detail);
     }
 
-    /// Records a non-fatal fallback to software rendering for this session (rate-limited once
-    /// per `(plugin, reason)`).
+    /// Notes that the editor draws without a GPU. Adds a breadcrumb, never a report.
     pub fn record_software_render(&self, reason: &str, detail: &str) {
         self.inner.record_software_render(reason, detail);
     }
@@ -1678,8 +1649,8 @@ pub fn record_gpu_failure(stage: &str, detail: &str) {
     }
 }
 
-/// Records a non-fatal fallback to software rendering against the currently active session
-/// (no-op if none; rate-limited once per `(plugin, reason)`).
+/// Notes on the currently active session (no-op if none) that the editor draws without a GPU.
+/// Adds a breadcrumb, never a report.
 pub fn record_software_render(reason: &str, detail: &str) {
     #[cfg(miri)]
     {
@@ -1909,6 +1880,14 @@ fn promote_stale_sentinels(dir: &Path) {
             continue;
         }
         if platform::process_is_alive(report.pid, report.process_start_id) {
+            continue;
+        }
+        // The process ended while nothing of ours was running: a scanner or the user closed it.
+        // Crashes in our own code have a native crash report, so this file says nothing.
+        if !(report.last_milestone.ends_with("_enter")
+            || report.last_milestone.starts_with("hang:"))
+        {
+            let _ = fs::remove_file(&path);
             continue;
         }
         report.kind = ReportKind::FreezeOrCrash;
