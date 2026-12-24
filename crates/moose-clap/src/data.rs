@@ -34,7 +34,7 @@ use moose_core::tasks::AnyTaskSpawner;
 use moose_core::thread::{MainThread, MainThreadCell};
 use moose_core::wrapper::PluginCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -53,6 +53,40 @@ pub(crate) type StateLoadQueue = state::StateLoadQueue;
 // ---------------------------------------------------------------------------
 // Internal wrapper struct held as plugin_data
 // ---------------------------------------------------------------------------
+
+/// Bounds how deep `on_main_thread` nests.
+///
+/// A host may answer `request_callback`, `mark_dirty` or a rescan by calling
+/// `on_main_thread` before it returns. If that work raises another signal, the
+/// calls nest until the stack is full. A few levels are normal (a menu runs its
+/// own event loop), so only deeper calls are put off.
+#[derive(Debug, Default)]
+pub(crate) struct MainCallbackDepth {
+    depth: AtomicU32,
+    put_off: AtomicBool,
+}
+
+impl MainCallbackDepth {
+    /// Deepest nesting that still does work.
+    pub(crate) const MAX: u32 = 4;
+
+    /// Run `pass`, or put it off when too many are on the stack. The
+    /// outermost call then runs one more pass. Returns whether `pass` ran.
+    pub(crate) fn run(&self, mut pass: impl FnMut()) -> bool {
+        let depth = self.depth.load(Ordering::Relaxed);
+        if depth >= Self::MAX {
+            self.put_off.store(true, Ordering::Relaxed);
+            return false;
+        }
+        self.depth.store(depth + 1, Ordering::Relaxed);
+        pass();
+        if depth == 0 && self.put_off.swap(false, Ordering::Relaxed) {
+            pass();
+        }
+        self.depth.store(depth, Ordering::Relaxed);
+        true
+    }
+}
 
 pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) persist_signal: Option<Arc<moose_params::PersistChangeSignal>>,
@@ -178,6 +212,9 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) host_thread_pool: *const clap_host_thread_pool,
     /// Stack-pinned `PoolTask` pointer live only during `request_exec`.
     pub(crate) active_pool_task: AtomicPtr<c_void>,
+    /// How many `on_main_thread` calls are on the stack now, and whether one
+    /// was put off because there were too many.
+    pub(crate) main_callback: MainCallbackDepth,
     /// Host `clap.param-hovered/1` draft extension. Null if omitted.
     #[cfg(feature = "clap-draft")]
     pub(crate) host_param_hovered: *const crate::draft::clap_host_param_hovered,

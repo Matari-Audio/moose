@@ -55,7 +55,7 @@ pub(crate) enum DiagIoJob {
     /// Removes a session's active freeze sentinel.
     /// Replaces any queued `WriteSentinel` for the same `path`.
     RemoveSentinel { path: PathBuf },
-    /// Writes a non-fatal incident report (`gpu_failure`, `software_render`, `hang`, `error`),
+    /// Writes a non-fatal incident report (`gpu_failure`, `hang`, `error`),
     /// rotates pending files to `MAX_PENDING_REPORTS`, and triggers live dispatch.
     WriteReport {
         dir: PathBuf,

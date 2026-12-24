@@ -62,9 +62,12 @@ pub enum WatchdogStage {
     HostStateSave = 13,
     PresetDialog = 14,
     OsFilePicker = 15,
+    UiEvents = 16,
+    GpuAttach = 17,
+    GpuFrame = 18,
 }
 
-const WATCHDOG_STAGE_TABLE: [(WatchdogStage, &str); 15] = [
+const WATCHDOG_STAGE_TABLE: [(WatchdogStage, &str); 18] = [
     (WatchdogStage::AudioProcess, "audio.process"),
     (WatchdogStage::AudioStateApply, "audio.state_apply"),
     (WatchdogStage::AudioMidi, "audio.midi"),
@@ -80,6 +83,9 @@ const WATCHDOG_STAGE_TABLE: [(WatchdogStage, &str); 15] = [
     (WatchdogStage::HostStateSave, "host.state_save"),
     (WatchdogStage::PresetDialog, "preset.dialog"),
     (WatchdogStage::OsFilePicker, "os.file_picker"),
+    (WatchdogStage::UiEvents, "ui.events"),
+    (WatchdogStage::GpuAttach, "gpu.attach"),
+    (WatchdogStage::GpuFrame, "gpu.frame"),
 ];
 
 impl WatchdogStage {

@@ -51,10 +51,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The `rust-analyzer` rustup component tracks the stable channel,
-      # so this runs against whatever RA stable ships - the same build a
-      # contributor's editor uses.
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: the analyzer in Rust 1.101.0 cannot expand std's own `offset_of!`,
+      # so it reports errors in correct code. Go back to `@stable` once that is fixed.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rust-analyzer
 

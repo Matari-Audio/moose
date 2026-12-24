@@ -744,6 +744,17 @@ pub(crate) unsafe extern "C" fn clap_plugin_on_main_thread<P: PluginExport>(
     // logged to the host even when subsequent callbacks short-circuit.
     // SAFETY: `data` belongs to a live instance on the main thread.
     unsafe { report_latched_panic(data) };
+    let ran = data
+        .main_callback
+        .run(|| main_thread_pass::<P>(plugin, data));
+    if !ran {
+        // The work stays queued; the next raise wakes the host again.
+        data.host_queue.disarm();
+    }
+}
+
+/// One pass over everything the main thread owes the host.
+fn main_thread_pass<P: PluginExport>(plugin: *const clap_plugin, data: &ClapPluginData<P>) {
     // Firewall the entire main-thread dispatch (hooks, persist, catalog sync,
     // context menus, draft undo/hover) so a panic cannot unwind across the C
     // ABI and trips `panic_latch`.

@@ -301,7 +301,9 @@ impl HostQueue {
 
     /// Consume the pending wake before reading what it was for, so a
     /// publish this read misses wakes the host again.
-    fn disarm(&self) {
+    ///
+    /// Call it alone only to put off a drain: what is pending stays pending.
+    pub fn disarm(&self) {
         // An RMW, not a store: it must read the producer's RMW when that
         // came first, to acquire what was published (see the type docs).
         let mut state = self.armed.load(Ordering::Acquire);
