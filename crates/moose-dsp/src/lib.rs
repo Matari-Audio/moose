@@ -16,10 +16,17 @@
 //! this crate does not move a single output bit.
 //!
 //! - [`time`]: one-pole time constants, `exp(-1/τ)` and `1 - exp(-1/τ)`.
-//! - [`smooth`]: the one-pole smoother `y += (x - y)·c`.
+//! - [`smooth`]: one-pole smoothers (`OnePole`, `OnePoleBank`) and sample-counted
+//!   ramps (`LinearRamp`, `LogRamp`).
+//! - [`dc`]: one-pole DC blocking high-pass filter.
+//! - [`delay`]: power-of-two ring-buffer delay lines (`DelayLine`, `FixedRing`)
+//!   with linear and 4-point cubic Hermite interpolation.
+//! - [`fast_math`]: branchless scalar `fast_exp2`, `exp2_f32`, `pow10_f32`,
+//!   `fast_log2`, and `smoothstep`.
 //! - [`follower`]: attack/release envelope followers (meter ballistics).
-//! - [`biquad`]: transposed direct form II sections, cookbook designs and
-//!   BS.1770 K-weighting.
+//! - [`biquad`]: transposed direct form II sections, cookbook designs,
+//!   4th-order Linkwitz-Riley crossovers (`Lr4`, `Lr4Pair`), zero-phase
+//!   Butterworth filtering, and BS.1770 K-weighting.
 //! - [`svf`]: the trapezoidal (TPT) state-variable filter.
 //! - [`window`]: Hann, Blackman-Harris and Kaiser windows.
 //! - `fft` (feature `fft`): real and complex FFTs whose plans are made once per size.
@@ -38,6 +45,9 @@
 mod float;
 
 pub mod biquad;
+pub mod dc;
+pub mod delay;
+pub mod fast_math;
 #[cfg(feature = "fft")]
 pub mod fft;
 pub mod follower;

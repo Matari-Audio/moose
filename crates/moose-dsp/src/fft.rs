@@ -231,7 +231,7 @@ impl<T: FftFloat> RealFft<T> {
             .process_with_scratch(bins, time, &mut self.scratch);
         assert!(done.is_ok(), "FFT buffers do not match their plan");
         for x in time {
-            *x = *x * self.scale;
+            *x *= self.scale;
         }
     }
 }

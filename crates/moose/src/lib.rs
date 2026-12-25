@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub use moose_core as core;
+/// RAII guard enabling hardware FTZ/DAZ on the audio thread and restoring on drop.
+pub use moose_core::denormal::DenormalGuard;
 /// Framework-level crash, panic, Windows VEH, and freeze-kill diagnostics.
 pub use moose_core::diagnostics;
 pub use moose_core::heap_init::{HeapInit, heap_box_array_init};

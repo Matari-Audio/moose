@@ -70,6 +70,20 @@ impl Coeffs<f64> {
         let den = (1.0 + self.a1 * c1 + self.a2 * c2).hypot(self.a1 * s1 + self.a2 * s2);
         num / den
     }
+
+    /// Complex frequency response `(re, im)` at normalized angular frequency
+    /// `w = 2π·hz/rate`.
+    #[must_use]
+    pub fn response(self, w: f64) -> (f64, f64) {
+        let (c1, s1) = (w.cos(), -w.sin());
+        let (c2, s2) = ((2.0 * w).cos(), -(2.0 * w).sin());
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = self.b1 * s1 + self.b2 * s2;
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = self.a1 * s1 + self.a2 * s2;
+        let den = dr * dr + di * di;
+        ((nr * dr + ni * di) / den, (ni * dr - nr * di) / den)
+    }
 }
 
 impl From<Coeffs<f32>> for Coeffs<f64> {
@@ -265,6 +279,21 @@ impl<T: Float, const LANES: usize> Default for BiquadBank<T, LANES> {
 }
 
 impl<T: Float, const LANES: usize> BiquadBank<T, LANES> {
+    /// All-zero coefficients and state (`const` constructor for banks whose
+    /// coefficients are populated in `prepare`/`set`).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            b0: [T::ZERO; LANES],
+            b1: [T::ZERO; LANES],
+            b2: [T::ZERO; LANES],
+            a1: [T::ZERO; LANES],
+            a2: [T::ZERO; LANES],
+            z1: [T::ZERO; LANES],
+            z2: [T::ZERO; LANES],
+        }
+    }
+
     /// One section per lane, at rest.
     #[must_use]
     pub fn new(coeffs: [Coeffs<T>; LANES]) -> Self {
@@ -307,6 +336,14 @@ impl<T: Float, const LANES: usize> BiquadBank<T, LANES> {
         y
     }
 
+    /// Feeds `x` to every lane and returns the lanes' sum, running the lane
+    /// loop under [`moose_simd::vectorize`] so wide parallel banks (e.g. 24-mode
+    /// resonators) vectorize at the CPU's tier without unsafe intrinsics.
+    #[inline]
+    pub fn tick_summed(&mut self, x: T) -> T {
+        moose_simd::vectorize(TickSummed(self, x))
+    }
+
     /// Feeds `input` to every lane and writes the lanes' sum, in lane order,
     /// to `output` (a parallel filter bank: resonators, a graphic EQ's
     /// bands). Covers the shorter of the two slices.
@@ -330,6 +367,22 @@ impl<T: Float, const LANES: usize> BiquadBank<T, LANES> {
     pub fn reset(&mut self) {
         self.z1 = [T::ZERO; LANES];
         self.z2 = [T::ZERO; LANES];
+    }
+}
+
+struct TickSummed<'a, T, const LANES: usize>(&'a mut BiquadBank<T, LANES>, T);
+
+impl<T: Float, const LANES: usize> moose_simd::Vectorize for TickSummed<'_, T, LANES> {
+    type Output = T;
+    #[inline(always)]
+    fn run(self) -> T {
+        let Self(bank, x) = self;
+        let y = bank.tick([x; LANES]);
+        let mut sum = T::ZERO;
+        for v in y {
+            sum += v;
+        }
+        sum
     }
 }
 
@@ -368,6 +421,245 @@ impl<T: Float, const LANES: usize> moose_simd::Vectorize for Planar<'_, '_, T, L
             }
         }
     }
+}
+
+/// Fourth-order Linkwitz-Riley (LR4) low-pass or high-pass filter: two
+/// cascaded second-order Butterworth sections (`Q = 1 / sqrt(2)`).
+///
+/// The low-pass and high-pass outputs at the same corner frequency `fc` share
+/// phase, so their sum is an all-pass with flat magnitude across all
+/// frequencies (Linkwitz 1976, JAES 24).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lr4<T> {
+    sections: [Biquad<T>; 2],
+}
+
+impl<T: Float> Default for Lr4<T> {
+    fn default() -> Self {
+        Self {
+            sections: [Biquad::default(), Biquad::default()],
+        }
+    }
+}
+
+impl<T: Float> Lr4<T> {
+    /// Creates an LR4 section from a single Butterworth biquad's coefficients.
+    #[must_use]
+    pub fn from_butterworth(coeffs: Coeffs<T>) -> Self {
+        Self {
+            sections: [Biquad::new(coeffs), Biquad::new(coeffs)],
+        }
+    }
+
+    /// Creates a 4th-order Linkwitz-Riley low-pass at `fc` Hz for `sample_rate` Hz.
+    #[must_use]
+    pub fn low_pass(fc: f64, sample_rate: f64) -> Self {
+        let c = butterworth_coeffs(fc, sample_rate, false);
+        Self::from_butterworth(coeffs_as::<T>(c))
+    }
+
+    /// Creates a 4th-order Linkwitz-Riley high-pass at `fc` Hz for `sample_rate` Hz.
+    #[must_use]
+    pub fn high_pass(fc: f64, sample_rate: f64) -> Self {
+        let c = butterworth_coeffs(fc, sample_rate, true);
+        Self::from_butterworth(coeffs_as::<T>(c))
+    }
+
+    /// Retunes to a low-pass at `fc` Hz while preserving filter state.
+    pub fn set_low_pass(&mut self, fc: f64, sample_rate: f64) {
+        let c = coeffs_as::<T>(butterworth_coeffs(fc, sample_rate, false));
+        self.sections[0].coeffs = c;
+        self.sections[1].coeffs = c;
+    }
+
+    /// Retunes to a high-pass at `fc` Hz while preserving filter state.
+    pub fn set_high_pass(&mut self, fc: f64, sample_rate: f64) {
+        let c = coeffs_as::<T>(butterworth_coeffs(fc, sample_rate, true));
+        self.sections[0].coeffs = c;
+        self.sections[1].coeffs = c;
+    }
+
+    /// Filters one sample through both cascaded sections.
+    #[inline]
+    pub fn process(&mut self, x: T) -> T {
+        let y = self.sections[0].process(x);
+        self.sections[1].process(y)
+    }
+
+    /// Filters one sample and flushes subnormal state below `floor` after each
+    /// section.
+    #[inline]
+    pub fn process_flushed(&mut self, x: T, floor: T) -> T {
+        let y = self.sections[0].process(x);
+        self.sections[0].flush(floor);
+        let z = self.sections[1].process(y);
+        self.sections[1].flush(floor);
+        z
+    }
+
+    /// Zeroes state words below `floor`.
+    pub fn flush(&mut self, floor: T) {
+        self.sections[0].flush(floor);
+        self.sections[1].flush(floor);
+    }
+
+    /// Resets both cascaded sections to rest.
+    pub fn reset(&mut self) {
+        self.sections[0].reset();
+        self.sections[1].reset();
+    }
+
+    /// Accesses the two underlying [`Biquad`] sections.
+    #[must_use]
+    pub const fn sections(&self) -> &[Biquad<T>; 2] {
+        &self.sections
+    }
+}
+
+impl Lr4<f64> {
+    /// Complex frequency response `(re, im)` at `f` Hz for `sample_rate` Hz.
+    #[must_use]
+    pub fn response(&self, f: f64, sample_rate: f64) -> (f64, f64) {
+        let (r, i) = self.sections[0]
+            .coeffs
+            .response(core::f64::consts::TAU * f / sample_rate);
+        (r * r - i * i, 2.0 * r * i)
+    }
+}
+
+/// Complementary 4th-order Linkwitz-Riley crossover pair (`low`, `high`)
+/// sharing one crossover frequency `fc`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lr4Pair<T> {
+    pub low: Lr4<T>,
+    pub high: Lr4<T>,
+}
+
+impl<T: Float> Default for Lr4Pair<T> {
+    fn default() -> Self {
+        Self {
+            low: Lr4::default(),
+            high: Lr4::default(),
+        }
+    }
+}
+
+impl<T: Float> Lr4Pair<T> {
+    /// Creates a complementary LR4 crossover at `fc` Hz for `sample_rate` Hz.
+    #[must_use]
+    pub fn new(fc: f64, sample_rate: f64) -> Self {
+        Self {
+            low: Lr4::low_pass(fc, sample_rate),
+            high: Lr4::high_pass(fc, sample_rate),
+        }
+    }
+
+    /// Retunes both bands to `fc` Hz while preserving filter state.
+    pub fn set_freq(&mut self, fc: f64, sample_rate: f64) {
+        self.low.set_low_pass(fc, sample_rate);
+        self.high.set_high_pass(fc, sample_rate);
+    }
+
+    /// Splits one sample into `(low, high)` whose sum is all-pass flat.
+    #[inline]
+    pub fn process(&mut self, x: T) -> (T, T) {
+        (self.low.process(x), self.high.process(x))
+    }
+
+    /// Splits one sample into `(low, high)`, flushing subnormal state below `floor`.
+    #[inline]
+    pub fn process_flushed(&mut self, x: T, floor: T) -> (T, T) {
+        (
+            self.low.process_flushed(x, floor),
+            self.high.process_flushed(x, floor),
+        )
+    }
+
+    /// Zeroes state words below `floor`.
+    pub fn flush(&mut self, floor: T) {
+        self.low.flush(floor);
+        self.high.flush(floor);
+    }
+
+    /// Resets both crossover bands to rest.
+    pub fn reset(&mut self) {
+        self.low.reset();
+        self.high.reset();
+    }
+}
+
+fn butterworth_coeffs(fc: f64, sample_rate: f64, high: bool) -> Coeffs<f64> {
+    let (sin_w, cos_w) = (core::f64::consts::TAU * fc / sample_rate).sin_cos();
+    let alpha = sin_w / (2.0 * core::f64::consts::FRAC_1_SQRT_2);
+    if high {
+        cookbook::high_pass(cos_w, alpha)
+    } else {
+        cookbook::low_pass(cos_w, alpha)
+    }
+}
+
+fn coeffs_as<T: Float>(c: Coeffs<f64>) -> Coeffs<T> {
+    Coeffs {
+        b0: T::from_f64(c.b0),
+        b1: T::from_f64(c.b1),
+        b2: T::from_f64(c.b2),
+        a1: T::from_f64(c.a1),
+        a2: T::from_f64(c.a2),
+    }
+}
+
+/// Offline zero-phase forward-backward filter (`filtfilt` without edge padding)
+/// over `x` using `coeffs`. Allocates output buffers; call off the audio thread.
+#[must_use]
+pub fn zero_phase_filter(x: &[f64], coeffs: Coeffs<f64>) -> Vec<f64> {
+    if x.is_empty() {
+        return Vec::new();
+    }
+    let mut fwd = Vec::with_capacity(x.len());
+    let mut f = Biquad::new(coeffs);
+    for &v in x {
+        fwd.push(f.process(v));
+    }
+    f.reset();
+    let mut bwd = Vec::with_capacity(x.len());
+    for &v in fwd.iter().rev() {
+        bwd.push(f.process(v));
+    }
+    bwd.reverse();
+    bwd
+}
+
+/// Offline zero-phase 2-pole Butterworth low-pass at normalized frequency
+/// `fc_norm = fc / sample_rate` (clamped to `[1e-4, 0.49]`).
+#[must_use]
+pub fn zero_phase_butterworth_low_pass(x: &[f64], fc_norm: f64) -> Vec<f64> {
+    let k = (core::f64::consts::PI * fc_norm.clamp(1.0e-4, 0.49)).tan();
+    let norm = 1.0 / (1.0 + core::f64::consts::SQRT_2 * k + k * k);
+    let b0 = k * k * norm;
+    let coeffs = Coeffs {
+        b0,
+        b1: 2.0 * b0,
+        b2: b0,
+        a1: 2.0 * (k * k - 1.0) * norm,
+        a2: (1.0 - core::f64::consts::SQRT_2 * k + k * k) * norm,
+    };
+    zero_phase_filter(x, coeffs)
+}
+
+/// Offline zero-phase 2-pole Butterworth high-pass at normalized frequency
+/// `fc_norm = fc / sample_rate` (clamped to `[1e-4, 0.49]`).
+#[must_use]
+pub fn zero_phase_butterworth_high_pass(x: &[f64], fc_norm: f64) -> Vec<f64> {
+    let k = (core::f64::consts::PI * fc_norm.clamp(1.0e-4, 0.49)).tan();
+    let norm = 1.0 / (1.0 + core::f64::consts::SQRT_2 * k + k * k);
+    let coeffs = Coeffs {
+        b0: norm,
+        b1: -2.0 * norm,
+        b2: norm,
+        a1: 2.0 * (k * k - 1.0) * norm,
+        a2: (1.0 - core::f64::consts::SQRT_2 * k + k * k) * norm,
+    };
+    zero_phase_filter(x, coeffs)
 }
 
 #[cfg(test)]
@@ -524,5 +816,48 @@ mod tests {
         f.z2 = 1e-3;
         f.flush(1e-20);
         assert!(f.z1 == 0.0 && (f.z2 - 1e-3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn lr4_pair_sums_to_flat_allpass() {
+        let fs = 48_000.0;
+        let pair = Lr4Pair::<f64>::new(180.0, fs);
+        for f in [20.0, 90.0, 180.0, 360.0, 2_000.0, 15_000.0] {
+            let (a, b) = pair.low.response(f, fs);
+            let (c, d) = pair.high.response(f, fs);
+            let mag = (a + c).hypot(b + d);
+            assert!((mag - 1.0).abs() < 1e-9, "{f} Hz: |LP + HP| = {mag}");
+        }
+    }
+
+    #[test]
+    fn tick_summed_matches_block_summed_bit_for_bit() {
+        let coeffs = bank_coeffs();
+        let input = noise(64, 17);
+        for tier in Tier::available() {
+            with_tier(tier, || {
+                let mut block_bank = BiquadBank::new(coeffs);
+                let mut block_out = vec![0.0; input.len()];
+                block_bank.process_block_summed(&input, &mut block_out);
+
+                let mut sample_bank = BiquadBank::new(coeffs);
+                for (&x, &want) in input.iter().zip(&block_out) {
+                    let got = sample_bank.tick_summed(x);
+                    assert_eq!(got.to_bits(), want.to_bits(), "{tier:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn zero_phase_butterworth_is_symmetric_on_centered_impulse() {
+        let mut imp = vec![0.0; 129];
+        imp[64] = 1.0;
+        let lp = zero_phase_butterworth_low_pass(&imp, 0.12);
+        let hp = zero_phase_butterworth_high_pass(&imp, 0.12);
+        for d in 1..40 {
+            assert!((lp[64 - d] - lp[64 + d]).abs() < 1e-12, "lp sym d={d}");
+            assert!((hp[64 - d] - hp[64 + d]).abs() < 1e-12, "hp sym d={d}");
+        }
     }
 }
