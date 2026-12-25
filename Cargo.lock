@@ -1442,7 +1442,6 @@ dependencies = [
 name = "moose-vst3"
 version = "7.1.0"
 dependencies = [
- "crossbeam-queue",
  "libc",
  "moose-core",
  "moose-derive",

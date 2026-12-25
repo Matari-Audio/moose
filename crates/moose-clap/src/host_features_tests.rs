@@ -4,23 +4,17 @@
 #![allow(clippy::float_cmp)]
 
 use super::*;
+use crate::test_host::{HostExtensions, HostState, MockHost};
 use clap_sys::color::clap_color;
 use clap_sys::ext::context_menu::{
     CLAP_CONTEXT_MENU_ITEM_CHECK_ENTRY, CLAP_CONTEXT_MENU_ITEM_ENTRY,
     CLAP_CONTEXT_MENU_ITEM_SEPARATOR, CLAP_CONTEXT_MENU_TARGET_KIND_GLOBAL,
     CLAP_CONTEXT_MENU_TARGET_KIND_PARAM, clap_context_menu_builder, clap_context_menu_check_entry,
     clap_context_menu_entry, clap_context_menu_item_kind, clap_context_menu_target,
-    clap_host_context_menu,
 };
-use clap_sys::ext::note_name::clap_host_note_name;
 use clap_sys::ext::note_name::clap_note_name;
 use clap_sys::ext::param_indication::CLAP_PARAM_INDICATION_AUTOMATION_RECORDING;
 use clap_sys::ext::params::CLAP_PARAM_CLEAR_ALL;
-use clap_sys::ext::track_info::{
-    CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL, CLAP_TRACK_INFO_HAS_TRACK_COLOR,
-    CLAP_TRACK_INFO_HAS_TRACK_NAME, CLAP_TRACK_INFO_IS_FOR_BUS, clap_track_info,
-};
-use clap_sys::ext::voice_info::clap_host_voice_info;
 use clap_sys::ext::voice_info::{CLAP_VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES, clap_voice_info};
 use moose_core::main_thread::{
     AutomationState, HostColor, HostMapping, HostNotice, HostNotifier, MenuItem, MenuTarget,
@@ -48,7 +42,6 @@ enum Seen {
 }
 
 thread_local! {
-    static CAN_POPUP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
     static NOTIFIER: RefCell<Option<HostNotifier>> = const { RefCell::new(None) };
 }
@@ -163,183 +156,20 @@ impl PluginRuntime for ModularPlugin {
     }
 }
 
-/// Everything the fake host was asked.
-#[derive(Default)]
-struct HostLog {
-    callbacks: AtomicU32,
-    restarts: AtomicU32,
-    rescans: Mutex<Vec<u32>>,
-    clears: Mutex<Vec<(u32, u32)>>,
-    note_names_changed: AtomicU32,
-    voice_info_changed: AtomicU32,
-    port_rescans: Mutex<Vec<u32>>,
-    popups: Mutex<Vec<(u32, clap_id, i32, i32)>>,
-}
-
-impl HostLog {
-    fn rescans(&self) -> Vec<u32> {
-        std::mem::take(&mut *self.rescans.lock().expect("rescans"))
-    }
-    fn clears(&self) -> Vec<(u32, u32)> {
-        std::mem::take(&mut *self.clears.lock().expect("clears"))
-    }
-}
-
-/// # Safety
-/// `host` is the test host whose `host_data` points to a live `HostLog`.
-unsafe fn log<'a>(host: *const clap_host) -> &'a HostLog {
-    // SAFETY: caller contract.
-    unsafe { &*(*host).host_data.cast::<HostLog>() }
-}
-
-unsafe extern "C" fn request_callback(host: *const clap_host) {
-    // SAFETY: called by the plugin with the test host.
-    unsafe { log(host) }
-        .callbacks
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-unsafe extern "C" fn request_restart(host: *const clap_host) {
-    // SAFETY: called by the plugin with the test host.
-    unsafe { log(host) }
-        .restarts
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-unsafe extern "C" fn rescan(host: *const clap_host, flags: u32) {
-    // SAFETY: called by the plugin with the test host.
-    let log = unsafe { log(host) };
-    log.rescans.lock().expect("rescans").push(flags);
-}
-
-unsafe extern "C" fn clear(host: *const clap_host, id: clap_id, flags: u32) {
-    // SAFETY: called by the plugin with the test host.
-    let log = unsafe { log(host) };
-    log.clears.lock().expect("clears").push((id, flags));
-}
-
-unsafe extern "C" fn note_names_changed(host: *const clap_host) {
-    // SAFETY: called by the plugin with the test host.
-    unsafe { log(host) }
-        .note_names_changed
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-unsafe extern "C" fn voice_info_changed(host: *const clap_host) {
-    // SAFETY: called by the plugin with the test host.
-    unsafe { log(host) }
-        .voice_info_changed
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-unsafe extern "C" fn audio_ports_rescan(host: *const clap_host, flags: u32) {
-    // SAFETY: called by the plugin with the test host.
-    let log = unsafe { log(host) };
-    log.port_rescans.lock().expect("port rescans").push(flags);
-}
-
-unsafe extern "C" fn menu_can_popup(_: *const clap_host) -> bool {
-    CAN_POPUP.with(std::cell::Cell::get)
-}
-
-unsafe extern "C" fn menu_popup(
-    host: *const clap_host,
-    target: *const clap_context_menu_target,
-    _screen: i32,
-    x: i32,
-    y: i32,
-) -> bool {
-    // SAFETY: called by the plugin with the test host and a live target.
-    let (log, target) = unsafe { (log(host), &*target) };
-    log.popups
-        .lock()
-        .expect("popups")
-        .push((target.kind, target.id, x, y));
-    true
-}
-
-unsafe extern "C" fn track_get(_: *const clap_host, info: *mut clap_track_info) -> bool {
-    // SAFETY: the plugin passes a writable info.
-    let info = unsafe { &mut *info };
-    info.flags = CLAP_TRACK_INFO_HAS_TRACK_NAME
-        | CLAP_TRACK_INFO_HAS_TRACK_COLOR
-        | CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL
-        | CLAP_TRACK_INFO_IS_FOR_BUS;
-    copy_str_to_buf(&mut info.name, "Drums");
-    info.color = clap_color {
-        alpha: 255,
-        red: 10,
-        green: 20,
-        blue: 30,
-    };
-    info.audio_channel_count = 2;
-    true
-}
-
-unsafe extern "C" fn host_extension(_: *const clap_host, id: *const c_char) -> *const c_void {
-    static PARAMS: clap_host_params = clap_host_params {
-        rescan: Some(rescan),
-        clear: Some(clear),
-        request_flush: None,
-    };
-    static TRACK: clap_host_track_info = clap_host_track_info {
-        get: Some(track_get),
-    };
-    static NOTE_NAME: clap_host_note_name = clap_host_note_name {
-        changed: Some(note_names_changed),
-    };
-    static VOICE_INFO: clap_host_voice_info = clap_host_voice_info {
-        changed: Some(voice_info_changed),
-    };
-    static AUDIO_PORTS: clap_host_audio_ports = clap_host_audio_ports {
-        is_rescan_flag_supported: None,
-        rescan: Some(audio_ports_rescan),
-    };
-    static MENU: clap_host_context_menu = clap_host_context_menu {
-        populate: None,
-        perform: None,
-        can_popup: Some(menu_can_popup),
-        popup: Some(menu_popup),
-    };
-    // SAFETY: the plugin passes a NUL-terminated id.
-    let id = unsafe { CStr::from_ptr(id) };
-    if id == CLAP_EXT_CONTEXT_MENU {
-        (&raw const MENU).cast()
-    } else if id == CLAP_EXT_PARAMS {
-        (&raw const PARAMS).cast()
-    } else if id == CLAP_EXT_TRACK_INFO {
-        (&raw const TRACK).cast()
-    } else if id == CLAP_EXT_NOTE_NAME {
-        (&raw const NOTE_NAME).cast()
-    } else if id == CLAP_EXT_VOICE_INFO {
-        (&raw const VOICE_INFO).cast()
-    } else if id == CLAP_EXT_AUDIO_PORTS {
-        (&raw const AUDIO_PORTS).cast()
-    } else {
-        ptr::null()
-    }
-}
-
 type Plugin = ModularPlugin;
 
-/// Run `test` on an initialized instance with the recording host.
-fn with_modular(test: impl FnOnce(*const clap_plugin, &HostLog, &Modular)) {
-    let log = HostLog::default();
-    // SAFETY: host, log and descriptor outlive the serial calls and destroy.
+/// Run `test` on an initialized instance with the shared recording host.
+fn with_modular(test: impl FnOnce(*const clap_plugin, &HostState, &Modular)) {
+    let host = MockHost::new(HostExtensions::feature_suite());
+    // SAFETY: host and descriptor outlive the serial calls and destroy.
     unsafe {
-        let mut host: clap_host = std::mem::zeroed();
-        host.clap_version = clap_sys::version::CLAP_VERSION;
-        host.host_data = (&raw const log).cast_mut().cast();
-        host.get_extension = Some(host_extension);
-        host.request_callback = Some(request_callback);
-        host.request_restart = Some(request_restart);
         let descriptor = DescriptorHolder::new(&Plugin::info());
         let plugin =
-            create_plugin_instance::<Plugin>(&raw const descriptor.descriptor, &raw const host);
+            create_plugin_instance::<Plugin>(&raw const descriptor.descriptor, host.as_ptr());
         assert!(!plugin.is_null());
         assert!((*plugin).init.unwrap()(plugin));
         let params = Arc::clone(&data_from_plugin::<Plugin>(plugin).params_arc);
-        test(plugin, &log, &params);
+        test(plugin, host.state(), &params);
         (*plugin).destroy.unwrap()(plugin);
     }
 }
@@ -384,11 +214,11 @@ fn catalog_wakes_coalesce_and_publish_structure_at_once_while_inactive() {
 
         (*plugin).on_main_thread.unwrap()(plugin);
         assert_eq!(log.restarts.load(Ordering::Relaxed), 0);
-        let rescans = log.rescans();
+        let rescans = log.take_rescans();
         assert_eq!(rescans.len(), 1);
         assert_ne!(rescans[0] & CLAP_PARAM_RESCAN_ALL, 0, "{rescans:?}");
         assert_ne!(rescans[0] & CLAP_PARAM_RESCAN_INFO, 0, "{rescans:?}");
-        assert_eq!(log.clears(), [], "nothing was bound before");
+        assert_eq!(log.take_clears(), [], "nothing was bound before");
         assert_eq!(count(plugin), 2);
         assert_eq!(info_for(plugin, id).expect("bound slot").max_value, 1.0);
 
@@ -396,7 +226,7 @@ fn catalog_wakes_coalesce_and_publish_structure_at_once_while_inactive() {
         params.slots.edit(|tx| tx.rename(slot, "Pitch"));
         assert_eq!(log.callbacks.load(Ordering::Relaxed), 2);
         (*plugin).on_main_thread.unwrap()(plugin);
-        let rescans = log.rescans();
+        let rescans = log.take_rescans();
         assert_eq!(
             rescans,
             [CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT],
@@ -415,7 +245,7 @@ fn structure_while_active_restarts_then_publishes_at_deactivate() {
         let id = params.slots.id(slot);
         params.slots.edit(|tx| tx.bind(slot, linear(1.0)));
         (*plugin).on_main_thread.unwrap()(plugin);
-        let _ = log.rescans();
+        let _ = log.take_rescans();
 
         assert!((*plugin).activate.unwrap()(plugin, 48_000.0, 1, 256));
         params.slots.edit(|tx| tx.bind(slot, linear(100.0)));
@@ -423,18 +253,18 @@ fn structure_while_active_restarts_then_publishes_at_deactivate() {
         (*plugin).on_main_thread.unwrap()(plugin);
         assert_eq!(log.restarts.load(Ordering::Relaxed), 1, "one restart");
         assert!(
-            log.rescans()
+            log.take_rescans()
                 .iter()
                 .all(|flags| flags & CLAP_PARAM_RESCAN_ALL == 0),
             "no RESCAN_ALL while active"
         );
-        assert_eq!(log.clears(), []);
+        assert_eq!(log.take_clears(), []);
         let data = data_from_plugin::<Plugin>(plugin);
         assert_eq!(info_for(plugin, id).expect("listed").max_value, 1.0);
 
         (*plugin).deactivate.unwrap()(plugin);
-        assert_eq!(log.clears(), [(id, CLAP_PARAM_CLEAR_ALL)]);
-        let rescans = log.rescans();
+        assert_eq!(log.take_clears(), [(id, CLAP_PARAM_CLEAR_ALL)]);
+        let rescans = log.take_rescans();
         assert_ne!(
             rescans.last().copied().unwrap_or(0) & CLAP_PARAM_RESCAN_ALL,
             0,
@@ -454,7 +284,7 @@ fn structure_while_active_restarts_then_publishes_at_deactivate() {
         // Freeing the slot while inactive publishes at once.
         params.slots.edit(|tx| tx.unbind(slot));
         (*plugin).on_main_thread.unwrap()(plugin);
-        assert_eq!(log.clears(), [(id, CLAP_PARAM_CLEAR_ALL)]);
+        assert_eq!(log.take_clears(), [(id, CLAP_PARAM_CLEAR_ALL)]);
         assert!(info_for(plugin, id).is_none());
         assert_eq!(log.restarts.load(Ordering::Relaxed), 1);
     });
@@ -469,7 +299,7 @@ fn non_destructive_catalog_changes_never_clear_automation() {
         let id = params.slots.id(slot);
         params.slots.edit(|tx| tx.bind(slot, linear(1.0)));
         (*plugin).on_main_thread.unwrap()(plugin);
-        let _ = log.rescans();
+        let _ = log.take_rescans();
         assert!((*plugin).activate.unwrap()(plugin, 48_000.0, 1, 256));
 
         // GROUPS: info-only rescan while active, new module path visible.
@@ -477,7 +307,7 @@ fn non_destructive_catalog_changes_never_clear_automation() {
         (*plugin).on_main_thread.unwrap()(plugin);
         assert_eq!(log.restarts.load(Ordering::Relaxed), 0, "no restart");
         assert_eq!(
-            log.rescans(),
+            log.take_rescans(),
             [CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT]
         );
         let info = info_for(plugin, id).expect("listed");
@@ -500,14 +330,14 @@ fn non_destructive_catalog_changes_never_clear_automation() {
         (*plugin).on_main_thread.unwrap()(plugin);
         assert_eq!(log.restarts.load(Ordering::Relaxed), 1, "one restart");
         (*plugin).deactivate.unwrap()(plugin);
-        let rescans = log.rescans();
+        let rescans = log.take_rescans();
         assert_ne!(
             rescans.last().copied().unwrap_or(0) & CLAP_PARAM_RESCAN_ALL,
             0,
             "{rescans:?}"
         );
         assert_eq!(info_for(plugin, id).expect("listed").max_value, 2.0);
-        assert_eq!(log.clears(), [], "non-destructive: nothing cleared");
+        assert_eq!(log.take_clears(), [], "non-destructive: nothing cleared");
     });
 }
 
@@ -601,17 +431,20 @@ fn host_notices_reach_the_host_on_the_main_thread() {
 fn embedded_window_creation_refreshes_menu_capability() {
     use moose_core::editor::{Editor, PluginContext, RawWindowHandle};
 
-    struct WindowEditor(bool);
+    struct WindowEditor {
+        open: bool,
+        can_popup: Arc<std::sync::atomic::AtomicBool>,
+    }
     impl Editor for WindowEditor {
         fn size(&self) -> (u32, u32) {
             (100, 100)
         }
         fn open(&mut self, _: RawWindowHandle, _: PluginContext) {
-            self.0 = true;
-            CAN_POPUP.with(|value| value.set(true));
+            self.open = true;
+            self.can_popup.store(true, Ordering::Release);
         }
         fn is_open(&self) -> bool {
-            self.0
+            self.open
         }
         fn close(&mut self) {}
     }
@@ -621,8 +454,12 @@ fn embedded_window_creation_refreshes_menu_capability() {
     // local or static that outlives its call.
     with_modular(|plugin, log, _| unsafe {
         let data = crate::data_from_plugin::<Plugin>(plugin);
-        data.gui.enter().editor = Some(Box::new(WindowEditor(false)));
-        CAN_POPUP.with(|value| value.set(false));
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        data.gui.enter().editor = Some(Box::new(WindowEditor {
+            open: false,
+            can_popup: Arc::clone(&opened),
+        }));
+        log.can_popup.store(false, Ordering::Release);
         assert!(gui_create::<Plugin>(
             plugin,
             CLAP_WINDOW_API_X11.as_ptr(),
@@ -633,7 +470,9 @@ fn embedded_window_creation_refreshes_menu_capability() {
         let mut window: clap_window = std::mem::zeroed();
         window.api = CLAP_WINDOW_API_X11.as_ptr();
         window.specific.ptr = ptr::dangling_mut::<c_void>();
+        log.can_popup.store(true, Ordering::Release);
         assert!(gui_set_parent::<Plugin>(plugin, &raw const window));
+        assert!(opened.load(Ordering::Acquire));
         assert!(context.context_menu(MenuTarget::Global, 1, 2));
         assert!(log.popups.lock().unwrap().is_empty());
         (*plugin).on_main_thread.unwrap()(plugin);
@@ -649,10 +488,10 @@ fn menu_falls_back_for_unsupported_and_floating_windows() {
     with_modular(|plugin, log, _| unsafe {
         let data = crate::data_from_plugin::<Plugin>(plugin);
         let context = editor_context::<Plugin>(plugin);
-        CAN_POPUP.with(|value| value.set(false));
+        log.can_popup.store(false, Ordering::Release);
         crate::context_menu::refresh_capability(data, &moose_core::thread::MainThread::assume());
         assert!(!context.context_menu(MenuTarget::Global, 1, 2));
-        CAN_POPUP.with(|value| value.set(true));
+        log.can_popup.store(true, Ordering::Release);
         crate::context_menu::refresh_capability(data, &moose_core::thread::MainThread::assume());
         data.floating_mode.store(true, Ordering::Release);
         assert!(!context.context_menu(MenuTarget::Global, 1, 2));
@@ -939,75 +778,18 @@ fn context_menu_populates_and_performs_through_the_hooks() {
 
 #[test]
 fn host_log_and_thread_check_integrate_with_host_handle() {
-    use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR, clap_host_log, clap_log_severity};
+    use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR, clap_host_log};
     use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
-    use clap_sys::host::clap_host;
-    use std::ffi::CStr;
-    use std::sync::Mutex;
 
-    static LOGGED: Mutex<Vec<(clap_log_severity, String)>> = Mutex::new(Vec::new());
-    static ON_MAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    static ON_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let host = MockHost::new(HostExtensions {
+        log: true,
+        thread_check: true,
+        ..HostExtensions::default()
+    })
+    .with_identity(c"test", c"test", c"1");
 
-    unsafe extern "C" fn log_cb(
-        _host: *const clap_host,
-        severity: clap_log_severity,
-        msg: *const std::ffi::c_char,
-    ) {
-        // SAFETY: The plugin logs through `HostHandle::log`, which passes a NUL-terminated
-        // `CString`.
-        let text = unsafe { CStr::from_ptr(msg) }
-            .to_string_lossy()
-            .into_owned();
-        LOGGED.lock().unwrap().push((severity, text));
-    }
-
-    unsafe extern "C" fn is_main(_host: *const clap_host) -> bool {
-        ON_MAIN.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    unsafe extern "C" fn is_audio(_host: *const clap_host) -> bool {
-        ON_AUDIO.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    unsafe extern "C" fn get_ext(
-        _host: *const clap_host,
-        id: *const std::ffi::c_char,
-    ) -> *const std::ffi::c_void {
-        static LOG_EXT: clap_host_log = clap_host_log { log: Some(log_cb) };
-        static TC_EXT: clap_host_thread_check = clap_host_thread_check {
-            is_main_thread: Some(is_main),
-            is_audio_thread: Some(is_audio),
-        };
-        // SAFETY: The plugin queries extensions with NUL-terminated static ids.
-        let id = unsafe { CStr::from_ptr(id) };
-        if id == CLAP_EXT_LOG {
-            (&raw const LOG_EXT).cast()
-        } else if id == CLAP_EXT_THREAD_CHECK {
-            (&raw const TC_EXT).cast()
-        } else {
-            std::ptr::null()
-        }
-    }
-
-    LOGGED.lock().unwrap().clear();
-    ON_MAIN.store(true, std::sync::atomic::Ordering::Release);
-    ON_AUDIO.store(true, std::sync::atomic::Ordering::Release);
-
-    let host = clap_host {
-        clap_version: clap_sys::version::CLAP_VERSION,
-        host_data: std::ptr::null_mut(),
-        name: c"test".as_ptr(),
-        vendor: c"test".as_ptr(),
-        url: c"".as_ptr(),
-        version: c"1".as_ptr(),
-        get_extension: Some(get_ext),
-        request_restart: None,
-        request_process: None,
-        request_callback: None,
-    };
     // SAFETY: `host` is a local that outlives `handle` and every call made through it.
-    let handle = unsafe { crate::host_handle::HostHandle::any(&raw const host) };
+    let handle = unsafe { crate::host_handle::HostHandle::any(host.as_ptr()) };
     // SAFETY: `handle` wraps the live local `host`, whose `get_extension` is set.
     let log_ext = unsafe { handle.extension::<clap_host_log>(CLAP_EXT_LOG) }.expect("log ext");
     // SAFETY: `handle` wraps the live local `host`, whose `get_extension` is set.
@@ -1035,7 +817,7 @@ fn host_log_and_thread_check_integrate_with_host_handle() {
         assert!(unsafe { handle.log(log_ext, CLAP_LOG_ERROR, msg) });
     });
 
-    let entries = LOGGED.lock().unwrap();
+    let entries = host.state().logs.lock().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, CLAP_LOG_ERROR);
     assert!(
@@ -1044,7 +826,7 @@ fn host_log_and_thread_check_integrate_with_host_handle() {
         entries[0].1
     );
 
-    ON_MAIN.store(false, std::sync::atomic::Ordering::Release);
+    host.state().on_main_thread.store(false, Ordering::Release);
     // SAFETY: `tc_ext` is the host's static thread-check extension, and `handle` is live.
     assert_eq!(unsafe { handle.is_main_thread(tc_ext) }, Some(false));
 }

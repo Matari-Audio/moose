@@ -23,6 +23,8 @@ mod daw_conformance_tests;
 mod factory;
 #[cfg(test)]
 mod native_tests;
+#[cfg(test)]
+pub(crate) mod test_host;
 mod view;
 mod wake;
 #[cfg(target_os = "linux")]

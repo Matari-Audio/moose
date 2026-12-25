@@ -14,16 +14,15 @@
 //!   state-transition guards (`audio_ports_config_select` while active,
 //!   `ports_activation_set_active` while processing), and hostile re-entrancy.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CString, c_char};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
     CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, clap_event_header, clap_event_param_value,
-    clap_input_events, clap_output_events,
+    clap_input_events,
 };
 use clap_sys::ext::ambisonic::clap_ambisonic_config;
 use clap_sys::ext::audio_ports::clap_audio_port_info;
@@ -49,8 +48,7 @@ use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
 #[cfg(not(feature = "rt-paranoid"))]
 use clap_sys::process::CLAP_PROCESS_SLEEP;
-use clap_sys::process::{CLAP_PROCESS_CONTINUE, CLAP_PROCESS_ERROR, clap_process};
-use clap_sys::stream::clap_ostream;
+use clap_sys::process::{CLAP_PROCESS_CONTINUE, CLAP_PROCESS_ERROR};
 use moose_core::buffer::AudioBuffer;
 use moose_core::bus::BusLayout;
 use moose_core::config::AudioConfig;
@@ -97,6 +95,9 @@ use crate::remote_controls::{remote_controls_count, remote_controls_get};
 use crate::state_ext::{
     preset_load_from_location, state_context_load, state_context_save, state_load, state_save,
 };
+use crate::test_host::{
+    HostExtensions, MemStream, MockHost, StereoProcessFixture, sink_output_events,
+};
 use crate::{CLAP_VERSION, DescriptorHolder, create_plugin_instance, data_from_plugin};
 
 const PROJ_PARAM_ID: u32 = 0x0100_0001;
@@ -119,9 +120,6 @@ struct FaultControls {
     note_names_calls: AtomicU32,
     process_calls: AtomicU32,
     reset_calls: AtomicU32,
-    host_callback_requests: AtomicU32,
-    host_restart_requests: AtomicU32,
-    host_logs: Mutex<Vec<String>>,
     loaded_states: Mutex<Vec<Vec<u8>>>,
 }
 
@@ -469,106 +467,9 @@ mod panicking_clap_export {
     }
 }
 
-unsafe extern "C" fn host_request_callback(host: *const clap_host) {
-    if !host.is_null() {
-        // SAFETY: `host.host_data` is either null or points to `FaultControls`.
-        let hd = unsafe { (*host).host_data };
-        if !hd.is_null() {
-            // SAFETY: `hd` points to the test's `FaultControls` which outlives the plugin.
-            unsafe { &*hd.cast::<FaultControls>() }
-                .host_callback_requests
-                .fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-unsafe extern "C" fn host_request_restart(host: *const clap_host) {
-    if !host.is_null() {
-        // SAFETY: `host.host_data` is either null or points to `FaultControls`.
-        let hd = unsafe { (*host).host_data };
-        if !hd.is_null() {
-            // SAFETY: `hd` points to the test's `FaultControls` which outlives the plugin.
-            unsafe { &*hd.cast::<FaultControls>() }
-                .host_restart_requests
-                .fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-unsafe extern "C" fn host_log_cb(
-    host: *const clap_host,
-    _severity: clap_sys::ext::log::clap_log_severity,
-    msg: *const c_char,
-) {
-    if !host.is_null() && !msg.is_null() {
-        // SAFETY: `host.host_data` is either null or points to `FaultControls`.
-        let hd = unsafe { (*host).host_data };
-        if !hd.is_null() {
-            // SAFETY: `msg` is a NUL-terminated C string from `HostHandle::log`.
-            let text = unsafe { CStr::from_ptr(msg) }
-                .to_string_lossy()
-                .into_owned();
-            // SAFETY: `hd` points to the test's `FaultControls` which outlives the plugin.
-            unsafe { &*hd.cast::<FaultControls>() }
-                .host_logs
-                .lock()
-                .unwrap()
-                .push(text);
-        }
-    }
-}
-
-unsafe extern "C" fn host_get_extension(
-    _host: *const clap_host,
-    id: *const c_char,
-) -> *const c_void {
-    static LOG_EXT: clap_sys::ext::log::clap_host_log = clap_sys::ext::log::clap_host_log {
-        log: Some(host_log_cb),
-    };
-    if id.is_null() {
-        return ptr::null();
-    }
-    // SAFETY: `id` is a static CLAP extension C string.
-    if unsafe { CStr::from_ptr(id) } == clap_sys::ext::log::CLAP_EXT_LOG {
-        (&raw const LOG_EXT).cast()
-    } else {
-        ptr::null()
-    }
-}
-
-unsafe extern "C" fn dummy_in_size(_list: *const clap_input_events) -> u32 {
-    0
-}
-
-unsafe extern "C" fn dummy_in_get(
-    _list: *const clap_input_events,
-    _index: u32,
-) -> *const clap_event_header {
-    ptr::null()
-}
-
-unsafe extern "C" fn dummy_out_push(
-    _list: *const clap_output_events,
-    _event: *const clap_event_header,
-) -> bool {
-    true
-}
-
-unsafe extern "C" fn vec_write(s: *const clap_ostream, bytes: *const c_void, size: u64) -> i64 {
-    if s.is_null() || bytes.is_null() {
-        return -1;
-    }
-    // SAFETY: `s.ctx` points to our local `Vec<u8>` outliving the call.
-    let buf = unsafe { &mut *(*s).ctx.cast::<Vec<u8>>() };
-    let n = usize::try_from(size).unwrap_or(0);
-    // SAFETY: `bytes` points to `n` readable bytes from the plugin.
-    buf.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), n) });
-    i64::try_from(n).unwrap_or(-1)
-}
-
 struct LiveFault {
     _descriptor: Box<DescriptorHolder>,
-    _host: Box<clap_host>,
+    host: MockHost,
     plugin: *const clap_plugin,
     faults: Arc<FaultControls>,
 }
@@ -576,20 +477,15 @@ struct LiveFault {
 impl LiveFault {
     fn new() -> Self {
         let descriptor = Box::new(DescriptorHolder::new(&FaultPlugin::info()));
-        // SAFETY: `clap_host` is a repr(C) POD struct whose callbacks are `Option`.
-        let mut host: Box<clap_host> = Box::new(unsafe { std::mem::zeroed() });
-        host.clap_version = CLAP_VERSION;
-        host.request_callback = Some(host_request_callback);
-        host.request_restart = Some(host_request_restart);
-        host.get_extension = Some(host_get_extension);
+        let host = MockHost::new(HostExtensions {
+            log: true,
+            ..HostExtensions::default()
+        });
 
-        // SAFETY: Both `descriptor` and `host` live in `Box`es owned by `LiveFault` and outlive
+        // SAFETY: Both `descriptor` and `host` are heap-pinned in `LiveFault` and outlive
         // `plugin` (which is destroyed in `Drop`).
         let plugin = unsafe {
-            create_plugin_instance::<FaultPlugin>(
-                &raw const descriptor.descriptor,
-                &raw const *host,
-            )
+            create_plugin_instance::<FaultPlugin>(&raw const descriptor.descriptor, host.as_ptr())
         };
         assert!(!plugin.is_null());
         // SAFETY: `plugin` was just created above.
@@ -600,10 +496,9 @@ impl LiveFault {
                 .params_arc
                 .faults,
         );
-        host.host_data = Arc::as_ptr(&faults).cast_mut().cast();
         Self {
             _descriptor: descriptor,
-            _host: host,
+            host,
             plugin,
             faults,
         }
@@ -615,50 +510,11 @@ impl LiveFault {
     }
 
     fn run_stereo_process(&self, frames: u32, in_val: f32) -> (i32, Vec<f32>, Vec<f32>) {
-        let len = frames as usize;
-        let mut in_l = vec![in_val; len];
-        let mut in_r = vec![in_val; len];
-        let mut out_l = vec![9.0f32; len];
-        let mut out_r = vec![9.0f32; len];
-        let mut in_ptrs = [in_l.as_mut_ptr(), in_r.as_mut_ptr()];
-        let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
-        let in_buf = clap_audio_buffer {
-            data32: in_ptrs.as_mut_ptr(),
-            data64: ptr::null_mut(),
-            channel_count: 2,
-            latency: 0,
-            constant_mask: 0,
-        };
-        let mut out_buf = clap_audio_buffer {
-            data32: out_ptrs.as_mut_ptr(),
-            data64: ptr::null_mut(),
-            channel_count: 2,
-            latency: 0,
-            constant_mask: 0,
-        };
-        let in_events = clap_input_events {
-            ctx: ptr::null_mut(),
-            size: Some(dummy_in_size),
-            get: Some(dummy_in_get),
-        };
-        let out_events = clap_output_events {
-            ctx: ptr::null_mut(),
-            try_push: Some(dummy_out_push),
-        };
-        let proc = clap_process {
-            steady_time: 0,
-            frames_count: frames,
-            transport: ptr::null(),
-            audio_inputs: &raw const in_buf,
-            audio_outputs: &raw mut out_buf,
-            audio_inputs_count: 1,
-            audio_outputs_count: 1,
-            in_events: &raw const in_events,
-            out_events: &raw const out_events,
-        };
-        // SAFETY: `self.plugin` is live and `proc` references valid stack buffers for this call.
+        let mut fixture = StereoProcessFixture::new(frames, in_val, 9.0);
+        let proc = fixture.as_process();
+        // SAFETY: `self.plugin` is live and `proc` references valid buffers in `fixture`.
         let status = unsafe { clap_plugin_process::<FaultPlugin>(self.plugin, &raw const proc) };
-        (status, out_l, out_r)
+        (status, fixture.out_l, fixture.out_r)
     }
 }
 
@@ -1138,14 +994,14 @@ fn main_thread_and_extension_panics_trip_latch_and_short_circuit() {
         "on_main_thread panic must trip PanicLatch"
     );
     assert!(
-        live.faults.host_restart_requests.load(Ordering::SeqCst) >= 1,
+        live.host.state().restarts.load(Ordering::SeqCst) >= 1,
         "main-thread panic must call host.request_restart() for recovery"
     );
     {
-        let logs = live.faults.host_logs.lock().unwrap();
+        let logs = live.host.state().logs.lock().unwrap();
         assert!(
             logs.iter()
-                .any(|msg| msg.contains("panic in on_main_thread")),
+                .any(|(_, msg)| msg.contains("panic in on_main_thread")),
             "expected exact callback name in latch log, got: {logs:?}"
         );
     }
@@ -1161,11 +1017,8 @@ fn main_thread_and_extension_panics_trip_latch_and_short_circuit() {
         .store(false, Ordering::SeqCst);
     live.faults.presentation_rev.store(2, Ordering::SeqCst);
     let mut val = -1.0f64;
-    let mut saved = Vec::<u8>::new();
-    let ostream = clap_ostream {
-        ctx: (&raw mut saved).cast(),
-        write: Some(vec_write),
-    };
+    let mut saved = MemStream::new();
+    let ostream = saved.as_ostream();
     // SAFETY: Live instance; mutating callbacks short-circuit while read-only
     // metadata and `state_save` remain functional.
     unsafe {
@@ -1183,7 +1036,7 @@ fn main_thread_and_extension_panics_trip_latch_and_short_circuit() {
         assert!(state_save::<FaultPlugin>(p, &raw const ostream));
     }
     assert!(
-        !saved.is_empty(),
+        !saved.bytes.is_empty(),
         "state_save must preserve user state while latched"
     );
     assert_eq!(
@@ -1290,10 +1143,7 @@ fn params_get_value_flush_and_state_save_panics_trip_latch() {
         size: Some(one_event_size),
         get: Some(one_event_get),
     };
-    let out_events = clap_output_events {
-        ctx: ptr::null_mut(),
-        try_push: Some(dummy_out_push),
-    };
+    let out_events = sink_output_events();
     live.faults.panic_param_set.store(true, Ordering::SeqCst);
     // SAFETY: Live instance with valid local event lists.
     unsafe { params_flush::<FaultPlugin>(p, &raw const in_events, &raw const out_events) };
@@ -1317,11 +1167,8 @@ fn params_get_value_flush_and_state_save_panics_trip_latch() {
 
     // 3. `state_save` panic is contained without tripping `PanicLatch` or killing `process`.
     live.faults.panic_save_state.store(true, Ordering::SeqCst);
-    let mut saved = Vec::<u8>::new();
-    let ostream = clap_ostream {
-        ctx: (&raw mut saved).cast(),
-        write: Some(vec_write),
-    };
+    let mut saved = MemStream::new();
+    let ostream = saved.as_ostream();
     // SAFETY: Live instance.
     assert!(!unsafe { state_save::<FaultPlugin>(p, &raw const ostream) });
     assert!(!live.data().panic_latch.is_failed());
@@ -1329,7 +1176,7 @@ fn params_get_value_flush_and_state_save_panics_trip_latch() {
     live.faults.panic_save_state.store(false, Ordering::SeqCst);
     // SAFETY: Live instance; subsequent `state_save` and `process` succeed.
     assert!(unsafe { state_save::<FaultPlugin>(p, &raw const ostream) });
-    assert_ne!(saved.len(), 0);
+    assert_ne!(saved.bytes.len(), 0);
     let (status, out_l, _) = live.run_stereo_process(16, 1.0);
     assert_ne!(status, CLAP_PROCESS_ERROR);
     assert!((out_l[0] - 0.5).abs() < 1e-6);
@@ -1361,7 +1208,7 @@ fn audio_process_and_reset_panics_trip_latch_and_recover_on_activate() {
     assert_eq!(status, CLAP_PROCESS_ERROR);
     assert!(out_l.iter().all(|&s| s == 0.0) && out_r.iter().all(|&s| s == 0.0));
     assert!(live.data().panic_latch.is_failed());
-    assert!(live.faults.host_callback_requests.load(Ordering::SeqCst) >= 1);
+    assert!(live.host.state().callbacks.load(Ordering::SeqCst) >= 1);
     assert_eq!(live.faults.process_calls.load(Ordering::SeqCst), 2);
 
     // Subsequent latched calls (both 16-frame AND 0-frame!) short-circuit with `CLAP_PROCESS_SLEEP`
@@ -1553,15 +1400,12 @@ fn process_panic_preserves_state_save_and_readonly_metadata() {
     }
 
     // `state_save` MUST succeed while latched and preserve both params and custom state!
-    let mut saved = Vec::<u8>::new();
-    let ostream = clap_ostream {
-        ctx: (&raw mut saved).cast(),
-        write: Some(vec_write),
-    };
+    let mut saved = MemStream::new();
+    let ostream = saved.as_ostream();
     // SAFETY: Live instance and writable local stream.
     assert!(unsafe { state_save::<FaultPlugin>(p, &raw const ostream) });
     let deserialized =
-        moose_core::state::deserialize_state(&saved, live.data().plugin_id_hash).unwrap();
+        moose_core::state::deserialize_state(&saved.bytes, live.data().plugin_id_hash).unwrap();
     assert!(
         deserialized
             .params

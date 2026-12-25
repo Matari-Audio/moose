@@ -1043,46 +1043,27 @@ mod output_events {
             RESULT.store(result, SeqCst);
         }
     }
-    struct Events(AtomicU32);
-    impl Class for Events {
-        type Interfaces = (IEventList,);
-    }
-    impl IEventListTrait for Events {
-        unsafe fn getEventCount(&self) -> i32 {
-            0
-        }
-        unsafe fn getEvent(&self, _: i32, _: *mut Event) -> tresult {
-            kResultFalse
-        }
-        unsafe fn addEvent(&self, event: *mut Event) -> tresult {
-            assert_eq!(
-                // SAFETY: The component passes `addEvent` a valid `Event` that lives for the call.
-                unsafe { (*event).r#type },
-                Event_::EventTypes_::kNoteOnEvent as u16
-            );
-            self.0.fetch_add(1, SeqCst);
-            kResultOk
-        }
-    }
     #[test]
     fn note_is_delivered_without_parameter_output_queue() {
         NEXT.store(0, SeqCst);
         RESULT.store(99, SeqCst);
         let reg = registration::<B>(descriptor(), Vec::new());
         let com = component(reg);
-        let events = ComWrapper::new(Events(AtomicU32::new(0)));
+        let events = super::super::test_host::TestEventList::recording();
         // SAFETY: `ProcessData` is a plain-old-data SDK struct (integers, arrays and raw pointers),
         // so all-zero is a valid value.
         let mut data: ProcessData = unsafe { std::mem::zeroed() };
         data.numSamples = 1;
-        data.outputEvents = events.as_com_ref::<IEventList>().unwrap().as_ptr();
+        data.outputEvents = super::super::test_host::TestEventList::as_raw(&events);
         // SAFETY: `com` is a live interface owned by this test.
         assert_eq!(unsafe { com.setActive(1) }, kResultOk);
         // SAFETY: `com` is a live interface owned by this test; every pointer argument is a local
         // or a test-owned object that outlives the call (or null, which `process` must reject or
         // accept).
         assert_eq!(unsafe { com.process(&raw mut data) }, kResultOk);
-        assert_eq!(events.0.load(SeqCst), 1);
+        let added = events.added();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].r#type, Event_::EventTypes_::kNoteOnEvent as u16);
         assert_eq!(RESULT.load(SeqCst), 2);
     }
 }
@@ -1767,56 +1748,11 @@ mod host_features {
     use super::*;
 
     /// A component handler that logs every call it gets.
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<String>>);
-
-    impl Recorder {
-        fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.0.lock().unwrap())
-        }
-        fn log(&self, entry: String) -> tresult {
-            self.0.lock().unwrap().push(entry);
-            kResultOk
-        }
-    }
-
-    impl Class for Recorder {
-        type Interfaces = (IComponentHandler, IComponentHandler2);
-    }
-
-    impl IComponentHandlerTrait for Recorder {
-        unsafe fn beginEdit(&self, id: ParamID) -> tresult {
-            self.log(format!("begin {id}"))
-        }
-        unsafe fn performEdit(&self, id: ParamID, _: ParamValue) -> tresult {
-            self.log(format!("perform {id}"))
-        }
-        unsafe fn endEdit(&self, id: ParamID) -> tresult {
-            self.log(format!("end {id}"))
-        }
-        unsafe fn restartComponent(&self, flags: int32) -> tresult {
-            self.log(format!("restart {flags}"))
-        }
-    }
-
-    impl IComponentHandler2Trait for Recorder {
-        unsafe fn setDirty(&self, _: TBool) -> tresult {
-            self.log("dirty".into())
-        }
-        unsafe fn requestOpenEditor(&self, _: FIDString) -> tresult {
-            kNotImplemented
-        }
-        unsafe fn startGroupEdit(&self) -> tresult {
-            self.log("group".into())
-        }
-        unsafe fn finishGroupEdit(&self) -> tresult {
-            self.log("group end".into())
-        }
-    }
+    use super::super::test_host::{HostApp as App, RecordingHandler as Recorder};
 
     fn attach(com: &ComWrapper<Component>) -> ComWrapper<Recorder> {
-        let recorder = ComWrapper::new(Recorder::default());
-        let handler = recorder.as_com_ref::<IComponentHandler>().unwrap().as_ptr();
+        let recorder = Recorder::new();
+        let handler = Recorder::as_raw(&recorder);
         // SAFETY: `com` is a live `IEditController` owned by this test, and `handler` is a live
         // `IComponentHandler` owned by `recorder` that remains valid for the call.
         assert_eq!(unsafe { com.setComponentHandler(handler) }, kResultOk);
@@ -1833,32 +1769,9 @@ mod host_features {
         }
     }
 
-    /// `IHostApplication` that reports a fixed name.
-    struct App(&'static str);
-
-    impl Class for App {
-        type Interfaces = (IHostApplication,);
-    }
-
-    impl IHostApplicationTrait for App {
-        unsafe fn getName(&self, name: *mut String128) -> tresult {
-            // SAFETY: The component passes `getName` a writable `String128`.
-            super::super::utf16_into(unsafe { &mut *name }, self.0);
-            kResultOk
-        }
-        unsafe fn createInstance(
-            &self,
-            _: *mut TUID,
-            _: *mut TUID,
-            _: *mut *mut c_void,
-        ) -> tresult {
-            kNotImplemented
-        }
-    }
-
     fn initialize_in(com: &ComWrapper<Component>, host: &'static str) {
-        let app = ComWrapper::new(App(host));
-        let context = app.as_com_ref::<FUnknown>().unwrap().as_ptr();
+        let app = App::new(host);
+        let context = App::as_context(&app);
         // SAFETY: `com` is a live interface owned by this test; every pointer argument is a local
         // or a test-owned object that outlives the call (or null, which `initialize` must reject or
         // accept).
@@ -3241,32 +3154,9 @@ mod input_merge {
         registration_with(desc, make, no_bus, Vec::new())
     }
 
-    // -- Fake host objects.
+    // -- Fake host objects (shared via `com::test_host`).
 
-    struct Events(Vec<Event>);
-    impl Class for Events {
-        type Interfaces = (IEventList,);
-    }
-    impl IEventListTrait for Events {
-        unsafe fn getEventCount(&self) -> i32 {
-            self.0.len() as i32
-        }
-        unsafe fn getEvent(&self, index: i32, out: *mut Event) -> tresult {
-            LAST_READ.with(|last| last.set(index));
-            match self.0.get(index as usize) {
-                Some(event) => {
-                    // SAFETY: The component passes `getEvent` a writable `Event` slot; `write`
-                    // never reads it.
-                    unsafe { out.write(*event) };
-                    kResultOk
-                }
-                None => kResultFalse,
-            }
-        }
-        unsafe fn addEvent(&self, _: *mut Event) -> tresult {
-            kResultFalse
-        }
-    }
+    use super::super::test_host::{ParamChanges, TestEventList};
 
     fn note_on(offset: i32, pitch: i16) -> Event {
         // SAFETY: a plain C struct/union; every field is set below.
@@ -3284,69 +3174,6 @@ mod input_merge {
         event
     }
 
-    struct Queue {
-        id: u32,
-        points: Vec<(i32, f64)>,
-    }
-    impl Class for Queue {
-        type Interfaces = (IParamValueQueue,);
-    }
-    impl IParamValueQueueTrait for Queue {
-        unsafe fn getParameterId(&self) -> ParamID {
-            self.id
-        }
-        unsafe fn getPointCount(&self) -> i32 {
-            self.points.len() as i32
-        }
-        unsafe fn getPoint(&self, index: i32, offset: *mut i32, value: *mut f64) -> tresult {
-            let Some(&(o, v)) = self.points.get(index as usize) else {
-                return kResultFalse;
-            };
-            // SAFETY: The component passes `getPoint` writable `offset`/`value` slots.
-            unsafe {
-                offset.write(o);
-                value.write(v);
-            }
-            kResultOk
-        }
-        unsafe fn addPoint(&self, _: i32, _: f64, _: *mut i32) -> tresult {
-            kResultFalse
-        }
-    }
-
-    struct Changes(Vec<ComWrapper<Queue>>);
-    impl Class for Changes {
-        type Interfaces = (IParameterChanges,);
-    }
-    impl IParameterChangesTrait for Changes {
-        unsafe fn getParameterCount(&self) -> i32 {
-            self.0.len() as i32
-        }
-        unsafe fn getParameterData(&self, index: i32) -> *mut IParamValueQueue {
-            self.0
-                .get(index as usize)
-                .and_then(ComWrapper::as_com_ref::<IParamValueQueue>)
-                .map_or(std::ptr::null_mut(), |q| q.as_ptr())
-        }
-        unsafe fn addParameterData(&self, _: *const ParamID, _: *mut i32) -> *mut IParamValueQueue {
-            std::ptr::null_mut()
-        }
-    }
-
-    fn changes(queues: &[(u32, &[(i32, f64)])]) -> ComWrapper<Changes> {
-        ComWrapper::new(Changes(
-            queues
-                .iter()
-                .map(|&(id, points)| {
-                    ComWrapper::new(Queue {
-                        id,
-                        points: points.to_vec(),
-                    })
-                })
-                .collect(),
-        ))
-    }
-
     /// Run one block through the COM `process`; returns the snapshot and
     /// the heap operations the adapter performed.
     fn run_block(
@@ -3358,14 +3185,14 @@ mod input_merge {
         // SAFETY: `com` is a live interface owned by this test, and `setActive` takes no pointers
         // here.
         assert_eq!(unsafe { com.setActive(1) }, kResultOk);
-        let events = ComWrapper::new(Events(events));
-        let changes = changes(queues);
+        let events = TestEventList::input(events);
+        let changes = ParamChanges::from_queues(queues);
         // SAFETY: `ProcessData` is a plain-old-data SDK struct (integers, arrays and raw pointers),
         // so all-zero is a valid value.
         let mut data: ProcessData = unsafe { std::mem::zeroed() };
         data.numSamples = frames;
-        data.inputEvents = events.as_com_ref::<IEventList>().unwrap().as_ptr();
-        data.inputParameterChanges = changes.as_com_ref::<IParameterChanges>().unwrap().as_ptr();
+        data.inputEvents = TestEventList::as_raw(&events);
+        data.inputParameterChanges = ParamChanges::as_raw(&changes);
         // Warm-up block: any lazy first-use initialisation happens here.
         // SAFETY: `com` is a live interface owned by this test; every pointer argument is a local
         // or a test-owned object that outlives the call (or null, which `process` must reject or
@@ -3376,6 +3203,7 @@ mod input_merge {
         // accept).
         let (result, ops) = heap_ops(|| unsafe { com.process(&raw mut data) });
         assert_eq!(result, kResultOk);
+        LAST_READ.with(|last| last.set(events.last_read()));
         let snapshot = SNAPSHOT.with(|s| {
             let mut s = s.borrow_mut();
             Snapshot {
@@ -3633,50 +3461,8 @@ fn host_queue_wake_during_com_teardown_never_deadlocks_or_destroys_off_thread() 
 /// `IComponentHandler2::setDirty(1)` once a handler is attached (and only once).
 #[test]
 fn construction_time_mark_dirty_delivers_on_set_component_handler() {
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use vst3::Steinberg::Vst::{
-        IComponentHandler, IComponentHandler2, IComponentHandler2Trait, IComponentHandlerTrait,
-        IEditControllerTrait, ParamID, ParamValue,
-    };
-
-    struct DirtyHandler {
-        dirty_calls: Arc<AtomicUsize>,
-    }
-    impl Class for DirtyHandler {
-        type Interfaces = (IComponentHandler, IComponentHandler2);
-    }
-    impl IComponentHandlerTrait for DirtyHandler {
-        unsafe fn beginEdit(&self, _: ParamID) -> tresult {
-            kResultOk
-        }
-        unsafe fn performEdit(&self, _: ParamID, _: ParamValue) -> tresult {
-            kResultOk
-        }
-        unsafe fn endEdit(&self, _: ParamID) -> tresult {
-            kResultOk
-        }
-        unsafe fn restartComponent(&self, _: int32) -> tresult {
-            kResultOk
-        }
-    }
-    impl IComponentHandler2Trait for DirtyHandler {
-        unsafe fn setDirty(&self, state: vst3::Steinberg::TBool) -> tresult {
-            if state != 0 {
-                self.dirty_calls.fetch_add(1, Ordering::AcqRel);
-            }
-            kResultOk
-        }
-        unsafe fn requestOpenEditor(&self, _: vst3::Steinberg::FIDString) -> tresult {
-            kResultOk
-        }
-        unsafe fn startGroupEdit(&self) -> tresult {
-            kResultOk
-        }
-        unsafe fn finishGroupEdit(&self) -> tresult {
-            kResultOk
-        }
-    }
+    use vst3::Steinberg::Vst::IEditControllerTrait;
 
     static EMITTED: AtomicBool = AtomicBool::new(false);
 
@@ -3704,18 +3490,14 @@ fn construction_time_mark_dirty_delivers_on_set_component_handler() {
     // `Host::new` already drained `MARK_DIRTY` with no handler installed.
     assert!(EMITTED.load(Ordering::Acquire));
 
-    let dirty_calls = Arc::new(AtomicUsize::new(0));
-    let h = ComWrapper::new(DirtyHandler {
-        dirty_calls: Arc::clone(&dirty_calls),
-    })
-    .to_com_ptr::<IComponentHandler>()
-    .unwrap();
+    let handler = super::test_host::RecordingHandler::new();
+    let h = super::test_host::RecordingHandler::as_raw(&handler);
     // SAFETY: `c` is a live interface owned by this test; every pointer argument is a local or a
     // test-owned object that outlives the call (or null, which `setComponentHandler` must reject or
     // accept).
-    assert_eq!(unsafe { c.setComponentHandler(h.as_ptr()) }, kResultOk);
+    assert_eq!(unsafe { c.setComponentHandler(h) }, kResultOk);
     assert_eq!(
-        dirty_calls.load(Ordering::Acquire),
+        handler.dirty_calls(),
         1,
         "construction-time MARK_DIRTY must reach setDirty(1) on setComponentHandler"
     );
@@ -3724,8 +3506,8 @@ fn construction_time_mark_dirty_delivers_on_set_component_handler() {
     // SAFETY: `c` is a live interface owned by this test; every pointer argument is a local or a
     // test-owned object that outlives the call (or null, which `setComponentHandler` must reject or
     // accept).
-    assert_eq!(unsafe { c.setComponentHandler(h.as_ptr()) }, kResultOk);
-    assert_eq!(dirty_calls.load(Ordering::Acquire), 1);
+    assert_eq!(unsafe { c.setComponentHandler(h) }, kResultOk);
+    assert_eq!(handler.dirty_calls(), 1);
 }
 
 #[test]
@@ -3915,88 +3697,7 @@ fn get_parameter_info_prefers_live_step_count_when_present() {
     assert!((info.defaultNormalizedValue - 0.5).abs() < 1e-12);
 }
 
-struct MemStream {
-    data: std::sync::Mutex<Vec<u8>>,
-    pos: std::sync::Mutex<usize>,
-}
-
-impl MemStream {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            data: std::sync::Mutex::new(bytes),
-            pos: std::sync::Mutex::new(0),
-        }
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        self.data.lock().unwrap().clone()
-    }
-}
-
-impl Class for MemStream {
-    type Interfaces = (IBStream,);
-}
-
-impl IBStreamTrait for MemStream {
-    unsafe fn read(&self, buffer: *mut c_void, num_bytes: int32, num_read: *mut int32) -> tresult {
-        if buffer.is_null() || num_bytes < 0 {
-            return kInvalidArgument;
-        }
-        let data = self.data.lock().unwrap();
-        let mut pos = self.pos.lock().unwrap();
-        let avail = data.len().saturating_sub(*pos);
-        let n = (num_bytes as usize).min(avail);
-        if n > 0 {
-            // SAFETY: `buffer` is non-null and holds at least `num_bytes >= n` bytes. The source
-            // has `n` bytes left after `pos`, and a host buffer cannot overlap our `Vec`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(data[*pos..].as_ptr(), buffer.cast::<u8>(), n);
-            }
-            *pos += n;
-        }
-        if !num_read.is_null() {
-            // SAFETY: `num_read` is non-null (checked above) and writable per the `IBStream`
-            // contract.
-            unsafe { *num_read = n as int32 };
-        }
-        kResultOk
-    }
-
-    unsafe fn write(
-        &self,
-        buffer: *mut c_void,
-        num_bytes: int32,
-        num_written: *mut int32,
-    ) -> tresult {
-        if buffer.is_null() || num_bytes < 0 {
-            return kInvalidArgument;
-        }
-        let n = num_bytes as usize;
-        // SAFETY: `buffer` is non-null and holds `num_bytes` readable bytes per the `IBStream`
-        // contract.
-        let slice = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), n) };
-        self.data.lock().unwrap().extend_from_slice(slice);
-        if !num_written.is_null() {
-            // SAFETY: `num_written` is non-null (checked above) and writable per the `IBStream`
-            // contract.
-            unsafe { *num_written = n as int32 };
-        }
-        kResultOk
-    }
-
-    unsafe fn seek(&self, _pos: int64, _mode: int32, _result: *mut int64) -> tresult {
-        kNotImplemented
-    }
-
-    unsafe fn tell(&self, result: *mut int64) -> tresult {
-        if !result.is_null() {
-            // SAFETY: `result` is non-null (checked above) and writable per the `IBStream`
-            // contract.
-            unsafe { *result = *self.pos.lock().unwrap() as int64 };
-        }
-        kResultOk
-    }
-}
+use super::test_host::MemStream;
 
 #[test]
 #[allow(clippy::too_many_lines)]

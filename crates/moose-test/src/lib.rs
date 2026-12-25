@@ -56,6 +56,11 @@ pub mod assertions;
 pub mod block;
 pub use block::{BlockOutput, BlockRunner, assert_reset_realtime};
 
+pub mod dsp;
+pub mod temp;
+pub use temp::TempDir;
+pub mod wav;
+
 /// Re-export of [`moose_core::editor::for_test_params`]
 /// for plugin authors who want to drive snapshot tests directly
 /// without the `assert_screenshot!` macro.

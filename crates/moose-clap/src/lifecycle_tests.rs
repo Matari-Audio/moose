@@ -121,9 +121,7 @@ thread_local! {
 fn with_probe(test: impl FnOnce(*const clap_plugin)) {
     // SAFETY: host and descriptor outlive the serial vtable calls and destruction.
     unsafe {
-        let mut host: clap_host = std::mem::zeroed();
-        host.clap_version = clap_sys::version::CLAP_VERSION;
-        host.get_extension = Some(no_extension);
+        let host = crate::test_host::bare_host();
         let descriptor = DescriptorHolder::new(&Probe::info());
         let plugin =
             create_plugin_instance::<Probe>(&raw const descriptor.descriptor, &raw const host);
@@ -316,9 +314,7 @@ fn invalid_process_shape_is_rejected_before_plugin_or_buffer_access() {
     });
 }
 
-unsafe extern "C" fn no_extension(_: *const clap_host, _: *const c_char) -> *const c_void {
-    ptr::null()
-}
+use crate::test_host::no_extension;
 
 #[test]
 fn active_latency_change_requests_restart_without_changed_callback() {
@@ -781,37 +777,6 @@ fn custom_extension_queries_real_instances_and_rejects_busy() {
     });
 }
 
-unsafe extern "C" fn read_cursor(
-    stream: *const clap_istream,
-    buffer: *mut c_void,
-    size: u64,
-) -> i64 {
-    // SAFETY: `ctx` is the test's live `(Vec<u8>, usize)` cursor.
-    unsafe {
-        let (bytes, at) = &mut *(*stream).ctx.cast::<(Vec<u8>, usize)>();
-        let n = (bytes.len() - *at).min(usize::try_from(size).unwrap_or(usize::MAX));
-        ptr::copy_nonoverlapping(bytes.as_ptr().add(*at), buffer.cast::<u8>(), n);
-        *at += n;
-        i64::try_from(n).unwrap_or(-1)
-    }
-}
-
-unsafe extern "C" fn write_vec(
-    stream: *const clap_ostream,
-    buffer: *const c_void,
-    size: u64,
-) -> i64 {
-    // SAFETY: `ctx` is the test's live output `Vec<u8>`.
-    unsafe {
-        let out = &mut *(*stream).ctx.cast::<Vec<u8>>();
-        out.extend_from_slice(std::slice::from_raw_parts(
-            buffer.cast::<u8>(),
-            usize::try_from(size).unwrap(),
-        ));
-        i64::try_from(size).unwrap_or(-1)
-    }
-}
-
 /// Load-then-save in each state where the host thread owns the plugin:
 /// inactive, and active between `stop_processing` and `start_processing`
 /// (audit finding 1). The save must return the loaded custom state, with
@@ -834,22 +799,16 @@ fn load_then_save_while_not_processing_returns_loaded_custom_state() {
                 let state_ext = make_state_extension::<Probe>();
                 let hash = data_from_plugin::<Probe>(plugin).plugin_id_hash;
                 let blob = state::serialize_state(hash, &[], &[], &[7, 8, 9], &[]);
-                let mut cursor = (blob, 0_usize);
-                let input = clap_istream {
-                    ctx: (&raw mut cursor).cast(),
-                    read: Some(read_cursor),
-                };
+                let mut reader = crate::test_host::MemStream::from_bytes(blob);
+                let input = reader.as_istream();
                 assert!(state_ext.load.unwrap()(plugin, &raw const input), "{phase}");
-                let mut saved = Vec::new();
-                let output = clap_ostream {
-                    ctx: (&raw mut saved).cast(),
-                    write: Some(write_vec),
-                };
+                let mut writer = crate::test_host::MemStream::new();
+                let output = writer.as_ostream();
                 assert!(
                     state_ext.save.unwrap()(plugin, &raw const output),
                     "{phase}"
                 );
-                let restored = state::deserialize_state(&saved, hash).expect("own envelope");
+                let restored = state::deserialize_state(&writer.bytes, hash).expect("own envelope");
                 assert_eq!(restored.extra.as_deref(), Some(&[7, 8, 9][..]), "{phase}");
                 if phase != "inactive" {
                     callbacks.deactivate.unwrap()(plugin);
@@ -878,11 +837,8 @@ fn rejected_load_fails_and_keeps_the_previous_state() {
                 let hash = data.plugin_id_hash;
                 let load = |gain: f64, extra: &[u8]| {
                     let blob = state::serialize_state(hash, &[0], &[gain], extra, &[]);
-                    let mut cursor = (blob, 0_usize);
-                    let input = clap_istream {
-                        ctx: (&raw mut cursor).cast(),
-                        read: Some(read_cursor),
-                    };
+                    let mut reader = crate::test_host::MemStream::from_bytes(blob);
+                    let input = reader.as_istream();
                     state_ext.load.unwrap()(plugin, &raw const input)
                 };
                 assert!(load(-12.0, &[1]), "{phase}");
@@ -895,16 +851,13 @@ fn rejected_load_fails_and_keeps_the_previous_state() {
                     Some(-12.0),
                     "{phase}: params kept"
                 );
-                let mut saved = Vec::new();
-                let output = clap_ostream {
-                    ctx: (&raw mut saved).cast(),
-                    write: Some(write_vec),
-                };
+                let mut writer = crate::test_host::MemStream::new();
+                let output = writer.as_ostream();
                 assert!(
                     state_ext.save.unwrap()(plugin, &raw const output),
                     "{phase}"
                 );
-                let restored = state::deserialize_state(&saved, hash).expect("own envelope");
+                let restored = state::deserialize_state(&writer.bytes, hash).expect("own envelope");
                 assert_eq!(
                     restored.extra.as_deref(),
                     Some(&[1][..]),
@@ -936,11 +889,8 @@ fn validate_state_rejects_a_queued_load_up_front() {
             let data = data_from_plugin::<Probe>(plugin);
             let before = data.params_arc.get_plain(0);
             let blob = state::serialize_state(data.plugin_id_hash, &[0], &[-30.0], b"invalid", &[]);
-            let mut cursor = (blob, 0_usize);
-            let input = clap_istream {
-                ctx: (&raw mut cursor).cast(),
-                read: Some(read_cursor),
-            };
+            let mut reader = crate::test_host::MemStream::from_bytes(blob);
+            let input = reader.as_istream();
             // Without the hook this load would time out queued and report success.
             assert!(
                 !state_ext.load.unwrap()(plugin, &raw const input),
@@ -1673,23 +1623,12 @@ impl PluginRuntime for HostProbe {
     }
 }
 
-thread_local! {
-    static PROCESS_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-unsafe extern "C" fn count_request_process(_: *const clap_host) {
-    PROCESS_REQUESTS.set(PROCESS_REQUESTS.get() + 1);
-}
-
-fn test_host() -> clap_host {
-    // SAFETY: an all-zero `clap_host` is a valid "no callbacks" host.
-    let mut host: clap_host = unsafe { std::mem::zeroed() };
-    host.clap_version = clap_sys::version::CLAP_VERSION;
-    host.get_extension = Some(no_extension);
-    host.name = c"Test Host".as_ptr();
-    host.version = c"9.1".as_ptr();
-    host.request_process = Some(count_request_process);
-    host
+fn test_host() -> crate::test_host::MockHost {
+    crate::test_host::MockHost::new(crate::test_host::HostExtensions::default()).with_identity(
+        c"Test Host",
+        c"",
+        c"9.1",
+    )
 }
 
 #[test]
@@ -1701,15 +1640,19 @@ fn host_identity_and_process_waker_reach_init_and_prepare() {
     unsafe {
         let descriptor = DescriptorHolder::new(&HostProbe::info());
         let plugin =
-            create_plugin_instance::<HostProbe>(&raw const descriptor.descriptor, &raw const host);
+            create_plugin_instance::<HostProbe>(&raw const descriptor.descriptor, host.as_ptr());
         assert!(!plugin.is_null());
         let waker = enter_plugin(&data_from_plugin::<HostProbe>(plugin).plugin)
             .waker
             .clone()
             .expect("CLAP provides a process waker");
-        let before = PROCESS_REQUESTS.get();
+        let before = host.state().process_requests.load(Ordering::SeqCst);
         waker.wake();
-        assert_eq!(PROCESS_REQUESTS.get(), before, "inert before init");
+        assert_eq!(
+            host.state().process_requests.load(Ordering::SeqCst),
+            before,
+            "inert before init"
+        );
         assert!((*plugin).init.unwrap()(plugin));
         assert!((*plugin).activate.unwrap()(plugin, 48_000., 1, 512));
         let data = data_from_plugin::<HostProbe>(plugin);
@@ -1724,12 +1667,18 @@ fn host_identity_and_process_waker_reach_init_and_prepare() {
         assert_eq!(prepared_host, Some(init_host));
 
         waker.wake();
-        assert_eq!(PROCESS_REQUESTS.get(), before + 1);
+        assert_eq!(
+            host.state().process_requests.load(Ordering::SeqCst),
+            before + 1
+        );
         (*plugin).deactivate.unwrap()(plugin);
         (*plugin).destroy.unwrap()(plugin);
         // A waker kept past `destroy` must not touch the host.
         waker.wake();
-        assert_eq!(PROCESS_REQUESTS.get(), before + 1);
+        assert_eq!(
+            host.state().process_requests.load(Ordering::SeqCst),
+            before + 1
+        );
     }
 }
 
@@ -1737,15 +1686,19 @@ fn host_identity_and_process_waker_reach_init_and_prepare() {
 fn process_waker_never_calls_the_host_during_creation() {
     CREATE_MODE.set(CreateMode::WakeInCreate);
     let host = test_host();
-    let before = PROCESS_REQUESTS.get();
+    let before = host.state().process_requests.load(Ordering::SeqCst);
     // SAFETY: host and descriptor outlive the plugin; calls are serial.
     unsafe {
         let descriptor = DescriptorHolder::new(&HostProbe::info());
         let plugin =
-            create_plugin_instance::<HostProbe>(&raw const descriptor.descriptor, &raw const host);
+            create_plugin_instance::<HostProbe>(&raw const descriptor.descriptor, host.as_ptr());
         CREATE_MODE.set(CreateMode::Normal);
         assert!(!plugin.is_null());
-        assert_eq!(PROCESS_REQUESTS.get(), before, "no host call inside create");
+        assert_eq!(
+            host.state().process_requests.load(Ordering::SeqCst),
+            before,
+            "no host call inside create"
+        );
         (*plugin).destroy.unwrap()(plugin);
     }
 }
@@ -1753,15 +1706,18 @@ fn process_waker_never_calls_the_host_during_creation() {
 #[test]
 fn waker_escaped_from_failed_creation_stays_inert() {
     CREATE_MODE.set(CreateMode::EscapeThenPanic);
-    let before = PROCESS_REQUESTS.get();
     // SAFETY: host and descriptor outlive the call; a null result has no
     // instance to destroy. The host is freed when the block ends, as a
     // host may do right after a failed `create_plugin`.
-    let plugin = unsafe {
-        let host = Box::new(test_host());
+    let (plugin, state) = unsafe {
+        let host = test_host();
+        let state = Arc::clone(host.state_arc());
         let descriptor = DescriptorHolder::new(&HostProbe::info());
-        create_plugin_instance::<HostProbe>(&raw const descriptor.descriptor, &raw const *host)
+        let plugin =
+            create_plugin_instance::<HostProbe>(&raw const descriptor.descriptor, host.as_ptr());
+        (plugin, state)
     };
+    let before = state.process_requests.load(Ordering::SeqCst);
     CREATE_MODE.set(CreateMode::Normal);
     assert!(plugin.is_null(), "a panicking create returns null");
     let escaped = ESCAPED
@@ -1770,7 +1726,7 @@ fn waker_escaped_from_failed_creation_stays_inert() {
     // No `destroy` will ever run for this instance; the waker must still
     // never reach the host.
     escaped.wake();
-    assert_eq!(PROCESS_REQUESTS.get(), before);
+    assert_eq!(state.process_requests.load(Ordering::SeqCst), before);
 }
 
 static CLAP_SCAN_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1887,7 +1843,7 @@ fn clap_scanner_probe_and_descriptor_metadata_stay_deterministic_without_activat
 
             let plugin = create_plugin_instance::<DualLayoutClapProbe>(
                 &raw const holder.descriptor,
-                &raw const host,
+                host.as_ptr(),
             );
             assert!(!plugin.is_null());
             assert!((*plugin).init.unwrap()(plugin));
@@ -1953,7 +1909,7 @@ fn clap_stereo_fallback_config_renders_audible_main_output() {
     unsafe {
         let plugin = create_plugin_instance::<DualLayoutClapProbe>(
             &raw const holder.descriptor,
-            &raw const host,
+            host.as_ptr(),
         );
         assert!(!plugin.is_null());
         assert!((*plugin).init.unwrap()(plugin));
