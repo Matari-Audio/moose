@@ -1,5 +1,4 @@
 [workspace]
-exclude = ["vendor/moose-baseview", "vendor/xim-rs"]
 resolver = "3"
 members = [
     "crates/moose",
@@ -112,9 +111,6 @@ windows-sys = "0.61"
 # Test-only property/fuzz engines (dev-dependencies only; never shipped).
 bolero = "0.13"
 proptest = { version = "1", default-features = false, features = ["std"] }
-
-# Native windowing and MORF UI stack.
-baseview = { package = "moose-baseview", path = "vendor/moose-baseview", version = "0.4.1-moose.1" }
 
 # Custom profile for shell-mode (hot-reload) builds. `cargo moose
 # install --shell` invokes `cargo build --profile shell --features

@@ -56,7 +56,6 @@ jobs:
                 crates/moose-gui/* | \
                 crates/moose-gpu/* | \
                 crates/moose-egui/* | \
-                vendor/moose-baseview/* | \
                 crates/moose-standalone/* | \
                 examples/gain/* | \
                 scripts/gui-window-test.sh | \
