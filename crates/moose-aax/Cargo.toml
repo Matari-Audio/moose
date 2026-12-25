@@ -14,7 +14,6 @@ moose-params = { workspace = true }
 [dev-dependencies]
 moose-derive = { workspace = true }
 moose-shim-types = { workspace = true }
-moose-test-fixtures = { workspace = true }
 
 [lints]
 workspace = true

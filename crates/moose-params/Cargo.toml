@@ -11,7 +11,6 @@ description = "Parameter system for the moose framework"
 bitflags = "2"
 
 [dev-dependencies]
-bolero = { workspace = true }
 proptest = { workspace = true }
 
 [lints]

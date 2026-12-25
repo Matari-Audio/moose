@@ -669,144 +669,6 @@ impl FloatParam {
         self.value.load()
     }
 
-    /// Internal: next smoother step at `f32` (the smoother's native
-    /// precision). See [`Self::raw_target`].
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_next(&self) -> f32 {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next(target),
-            None => f32::from_f64(target),
-        }
-    }
-
-    /// Internal: current smoother value at `f32`. See
-    /// [`Self::raw_target`].
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_current(&self) -> f32 {
-        match &self.smoother {
-            Some(smoother) => smoother.current(),
-            None => f32::from_f64(self.value.load()),
-        }
-    }
-
-    /// Constant smoothed output once the smoother has landed on its target.
-    /// Returns `None` while a ramp still needs to advance.
-    #[inline]
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn settled_value(&self) -> Option<f32> {
-        let target = self.value.load();
-        let settled = self
-            .smoother
-            .as_ref()
-            .is_none_or(|smoother| smoother.settled_at(target));
-        (settled && target.is_finite()).then(|| f32::from_f64(target))
-    }
-
-    /// Internal: advance the smoother by `out.len()` samples,
-    /// writing each step to `out`. Plugin authors reach this through
-    /// [`FloatParamReadF32::read_into`] /
-    /// [`FloatParamReadF64::read_into`] in the prelude.
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_next_into(&self, out: &mut [f32]) {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next_into(target, out),
-            None => out.fill(f32::from_f64(target)),
-        }
-    }
-
-    /// Internal: f64 twins of the smoothed reads, for
-    /// [`FloatParamReadF64`]: no `f32` rounding end to end.
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_next_f64(&self) -> f64 {
-        let target = self.value.load();
-        self.smoother
-            .as_ref()
-            .map_or(target, |s| s.next_f64(target))
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_next_into_f64(&self, out: &mut [f64]) {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next_into_f64(target, out),
-            None => out.fill(target),
-        }
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_next_after_f64(&self, n_samples: usize) -> f64 {
-        let target = self.value.load();
-        self.smoother
-            .as_ref()
-            .map_or(target, |s| s.next_after_f64(target, n_samples))
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_current_f64(&self) -> f64 {
-        self.smoother
-            .as_ref()
-            .map_or_else(|| self.value.load(), |s| s.current_f64())
-    }
-
-    /// Internal: advance the smoother by `n_samples` and return only
-    /// the final value. Plugin authors reach this through
-    /// [`FloatParamReadF32::read_after`] /
-    /// [`FloatParamReadF64::read_after`] in the prelude.
-    #[doc(hidden)]
-    #[inline]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn raw_smoothed_next_after(&self, n_samples: usize) -> f32 {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next_after(target, n_samples),
-            None => f32::from_f64(target),
-        }
-    }
-
     /// Read the value rounded to the nearest non-negative `usize`.
     /// Use this for discrete-range params consumed as array indices.
     /// Negatives, NaN, and infinities saturate at `0` / `usize::MAX`.
@@ -838,36 +700,6 @@ impl FloatParam {
         } else {
             v as u8
         }
-    }
-
-    /// True when the smoother is mid-step toward a new target.
-    /// Inverse of [`Smoother::is_converged`].
-    ///
-    /// Use to branch in `process()` between a constant-gain fast
-    /// path (smoothers at target, gain identical across the whole
-    /// block, one `gain_block` per channel) and the envelope slow
-    /// path (`read_into` + per-sample envelope + `chunks_mut`).
-    /// `SmoothingStyle::None` always reports `false` here, so the
-    /// fast path is unconditional for plugins that disable
-    /// smoothing.
-    ///
-    /// ```ignore
-    /// if !self.params.gain.is_smoothing() && !self.params.pan.is_smoothing() {
-    ///     // fast path: gain is constant for the whole block.
-    /// } else {
-    ///     // slow path: envelope precompute + chunked apply.
-    /// }
-    /// ```
-    #[inline]
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    pub fn is_smoothing(&self) -> bool {
-        self.smoother
-            .as_ref()
-            .is_some_and(|smoother| !smoother.is_converged(self.value.load()))
     }
 }
 
@@ -982,29 +814,40 @@ pub trait FloatParamReadF64 {
     fn value(&self) -> f64;
 }
 
-#[allow(
-    deprecated,
-    reason = "the deprecated read path forwards to the deprecated raw reads"
-)]
 impl FloatParamReadF32 for FloatParam {
     #[inline]
     fn read(&self) -> f32 {
-        self.raw_smoothed_next()
+        let target = self.value.load();
+        match &self.smoother {
+            Some(smoother) => smoother.next(target),
+            None => f32::from_f64(target),
+        }
     }
 
     #[inline]
     fn read_into(&self, out: &mut [f32]) {
-        self.raw_smoothed_next_into(out);
+        let target = self.value.load();
+        match &self.smoother {
+            Some(smoother) => smoother.next_into(target, out),
+            None => out.fill(f32::from_f64(target)),
+        }
     }
 
     #[inline]
     fn read_after(&self, n_samples: usize) -> f32 {
-        self.raw_smoothed_next_after(n_samples)
+        let target = self.value.load();
+        match &self.smoother {
+            Some(smoother) => smoother.next_after(target, n_samples),
+            None => f32::from_f64(target),
+        }
     }
 
     #[inline]
     fn current(&self) -> f32 {
-        self.raw_smoothed_current()
+        match &self.smoother {
+            Some(smoother) => smoother.current(),
+            None => f32::from_f64(self.value.load()),
+        }
     }
 
     #[inline]
@@ -1013,29 +856,37 @@ impl FloatParamReadF32 for FloatParam {
     }
 }
 
-#[allow(
-    deprecated,
-    reason = "the deprecated read path forwards to the deprecated raw reads"
-)]
 impl FloatParamReadF64 for FloatParam {
     #[inline]
     fn read(&self) -> f64 {
-        self.raw_smoothed_next_f64()
+        let target = self.value.load();
+        self.smoother
+            .as_ref()
+            .map_or(target, |s| s.next_f64(target))
     }
 
     #[inline]
     fn read_into(&self, out: &mut [f64]) {
-        self.raw_smoothed_next_into_f64(out);
+        let target = self.value.load();
+        match &self.smoother {
+            Some(smoother) => smoother.next_into_f64(target, out),
+            None => out.fill(target),
+        }
     }
 
     #[inline]
     fn read_after(&self, n_samples: usize) -> f64 {
-        self.raw_smoothed_next_after_f64(n_samples)
+        let target = self.value.load();
+        self.smoother
+            .as_ref()
+            .map_or(target, |s| s.next_after_f64(target, n_samples))
     }
 
     #[inline]
     fn current(&self) -> f64 {
-        self.raw_smoothed_current_f64()
+        self.smoother
+            .as_ref()
+            .map_or_else(|| self.value.load(), |s| s.current_f64())
     }
 
     #[inline]
@@ -2037,10 +1888,10 @@ mod tests {
         let p = float(0.0, 1.0);
         assert!(p.smoother().is_none(), "no smoother without a style");
         p.set_value(0.5);
-        assert!(!p.is_smoothing());
-        assert!((p.raw_smoothed_next() - 0.5).abs() < 1e-6);
+        assert!(!ParamSmoother::new(&p).is_smoothing(&p));
+        assert!((FloatParamReadF32::read(&p) - 0.5).abs() < 1e-6);
         let mut out = [0.0_f32; 4];
-        p.raw_smoothed_next_into(&mut out);
+        FloatParamReadF32::read_into(&p, &mut out);
         assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-6));
     }
 
@@ -2135,19 +1986,20 @@ mod tests {
     }
 
     #[test]
-    fn settled_value_requires_a_finished_ramp() {
+    fn smoother_lands_on_target_after_finished_ramp() {
         let p = FloatParam::new(
             info("smoothed", ParamRange::Linear { min: 0.0, max: 1.0 }, 0.0),
             SmoothingStyle::Exponential(1.0),
         );
         p.set_sample_rate(48_000.0);
-        assert_eq!(p.settled_value(), Some(0.0));
+        let s = p.smoother().expect("smoothed param carries smoother");
+        assert_eq!(s.current_f64().to_bits(), 0.0_f64.to_bits());
         p.set_value(0.8);
-        assert_eq!(p.settled_value(), None);
+        assert_ne!(s.current_f64().to_bits(), 0.8_f64.to_bits());
         let mut out = [0.0; 4096];
-        p.raw_smoothed_next_into(&mut out);
-        assert_eq!(p.settled_value(), Some(0.8_f32));
-        p.raw_smoothed_next_into(&mut out);
+        FloatParamReadF32::read_into(&p, &mut out);
+        assert_eq!(s.current_f64().to_bits(), 0.8_f64.to_bits());
+        FloatParamReadF32::read_into(&p, &mut out);
         assert!(
             out.iter()
                 .all(|&sample| sample.to_bits() == 0.8_f32.to_bits())

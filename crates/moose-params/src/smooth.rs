@@ -369,12 +369,6 @@ impl Smoother {
         self.style
     }
 
-    /// Whether this smoother holds the target exactly, with no work left.
-    #[inline]
-    pub(crate) fn settled_at(&self, target: f64) -> bool {
-        self.current.load().to_bits() == target.to_bits()
-    }
-
     #[inline]
     fn load(&self) -> SmoothState {
         SmoothState {

@@ -75,7 +75,6 @@ windows-sys = { workspace = true, features = [
 libc = "0.2"
 
 [dev-dependencies]
-bolero = { workspace = true }
 proptest = { workspace = true }
 
 [lints]
