@@ -100,7 +100,7 @@ pub(crate) fn authored_presets_dir(root: &Path, p: &PluginDef) -> Option<PathBuf
 /// author hears about the mistake.
 pub(crate) fn validate_user_dir(p: &PluginDef) -> Res {
     if let Some(raw) = p.presets.as_ref().and_then(|c| c.user_dir.as_deref())
-        && moose_utils::presets::sanitize_preset_user_dir(raw).is_none()
+        && moose_core::presets::sanitize_preset_user_dir(raw).is_none()
     {
         return Err(format!(
             "[plugin.presets] user_dir \"{raw}\" is not a usable relative path \

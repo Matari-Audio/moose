@@ -321,6 +321,7 @@ dependencies = [
  "hound",
  "libloading 0.9.0",
  "moose-build",
+ "moose-core",
  "moose-shim-types",
  "moose-utils",
  "plist",

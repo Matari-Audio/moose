@@ -707,9 +707,7 @@ impl UpdateChecker {
 
     /// Best effort: without the file the next process checks again.
     fn store(&self, saved: &Saved) {
-        if let Some(dir) = self.path.parent() {
-            let _ = crate::diagnostics::write_atomic(dir, &self.path, saved.to_json().as_bytes());
-        }
+        let _ = crate::file::write(&self.path, saved.to_json());
     }
 
     fn bump(&self) {

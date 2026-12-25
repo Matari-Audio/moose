@@ -235,7 +235,7 @@ fn write_auto_upload_config_in(base_dir: &Path, enabled: bool) -> std::io::Resul
     } else {
         b"{\"auto_upload_enabled\":false}\n".as_slice()
     };
-    super::write_atomic(base_dir, &base_dir.join(CONFIG_FILENAME), payload)
+    crate::file::write(&base_dir.join(CONFIG_FILENAME), payload)
 }
 
 #[cfg(any(not(miri), test))]
