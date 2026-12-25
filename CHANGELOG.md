@@ -95,7 +95,16 @@ Notable changes per release.
   Measured near every zero up to the documented range on every x86 tier:
   at most `3.3e-8` (f32) and `4.2e-25` (f64) absolute. The property test
   checks the same bound; it had failed at random in CI.
-
+- **feat: one file writer, `moose_core::file`.** Atomic replace, exclusive
+  create, lock and clean-up of leftovers, with a new temporary name per write.
+  `moose_core::prefs` stores Bool, Int, Float and Text and merges each key under
+  the lock.
+- **breaking: one preset library.** `moose_core::presets` replaces
+  `moose_utils::{presets, preset_library}`: `PresetLibrary` with a
+  `PresetCodec` for each file format, and `Marks` for favourites, recents and
+  the default.
+- **breaking: one undo.** `moose_core::undo::History` replaces `UndoLog`;
+  `Compare` replaces `CompareSlot`.
 
 ## 7.1.0 (2026-12-01)
 

@@ -204,7 +204,7 @@ fn read_preset_file(
                 path.display()
             ));
         }
-        let uuid = moose_utils::presets::mint_uuid();
+        let uuid = moose_utils::preset::mint_uuid();
         std::fs::write(path, format!("uuid = \"{uuid}\"\n{content}")).map_err(|e| ctx(&e))?;
         uuid
     } else {

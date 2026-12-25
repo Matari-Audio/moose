@@ -86,7 +86,6 @@ const INCIDENT_BURST_WINDOW_MS: u64 = 10_000;
 const DESTROY_SENTINEL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 static SUPPRESSED_INCIDENTS: AtomicU64 = AtomicU64::new(0);
 static BUILD_GIT_SHA: OnceLock<String> = OnceLock::new();
@@ -746,7 +745,6 @@ impl SessionInner {
 
     fn enqueue_sentinel_write(&self, body: String) {
         let _ = writer::submit(writer::DiagIoJob::WriteSentinel {
-            dir: self.dir.clone(),
             path: self.sentinel_path.clone(),
             body: body.into_bytes(),
             host_process: self.host_process.clone(),
@@ -1078,7 +1076,7 @@ impl SessionInner {
         let filename = format!("{}.json", report.report_id);
         let dst = self.dir.join(filename);
         let body = json::serialize_report(&report);
-        if write_atomic(&self.dir, &dst, body.as_bytes()).is_ok() {
+        if write_unsynced(&dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
         }
     }
@@ -1901,7 +1899,7 @@ fn promote_stale_sentinels(dir: &Path) {
         );
         let dst = dir.join(format!("{}.json", report.report_id));
         let body = json::serialize_report(&report);
-        if write_atomic(dir, &dst, body.as_bytes()).is_ok() {
+        if write_unsynced(&dst, body.as_bytes()).is_ok() {
             let _ = fs::remove_file(&path);
         }
     }
@@ -2175,19 +2173,14 @@ fn prune_json_files(dir: &Path, max_keep: usize, filter: Option<fn(&str) -> bool
     }
 }
 
-pub(crate) fn write_atomic(dir: &Path, dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".tmp-{}-{seq}", platform::current_pid()));
-    fs::write(&tmp, bytes)?;
-    match fs::rename(&tmp, dst) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            let _ = fs::remove_file(&tmp);
-            // Windows AV scanners can transiently block rename-over-existing; fall back to direct write.
-            fs::write(dst, bytes).map_err(|_| rename_err)
-        }
-    }
+/// Not synced: a report must outlive this process, not the machine, and a
+/// closing session waits only briefly for its sentinel.
+pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let options = crate::file::Options {
+        no_sync: true,
+        ..Default::default()
+    };
+    crate::file::write_with(path, options, |file| std::io::Write::write_all(file, bytes))
 }
 
 fn truncate_str(text: &str, max_bytes: usize) -> String {

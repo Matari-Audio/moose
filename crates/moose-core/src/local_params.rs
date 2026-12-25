@@ -118,11 +118,16 @@ impl<P: Params> LocalParams<P> {
         reason = "the count is diagnostic; most callers only apply the text"
     )]
     pub fn load_text(&self, text: &str) -> usize {
+        self.load(parse_text(text))
+    }
+
+    /// Apply plain values by string id; how many were known.
+    pub(crate) fn load(&self, entries: impl IntoIterator<Item = (impl AsRef<str>, f64)>) -> usize {
         let params = &self.inner.params;
         let ids = params.param_string_ids();
         let mut applied = 0;
-        for (key, value) in parse_text(text) {
-            if let Some((id, _)) = ids.iter().find(|(_, k)| *k == key) {
+        for (key, value) in entries {
+            if let Some((id, _)) = ids.iter().find(|(_, k)| k == key.as_ref()) {
                 params.set_plain(*id, value);
                 applied += 1;
             }
@@ -221,7 +226,7 @@ impl<P: Params> EditorBridge for LocalBridge<P> {
 
 /// `key = value` lines. `{}` on `f64` prints the shortest text that parses
 /// back to the same value, so the form round-trips exactly.
-pub(crate) fn write_text(entries: &[(String, f64)]) -> String {
+fn write_text(entries: &[(String, f64)]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for (key, value) in entries {
@@ -232,7 +237,7 @@ pub(crate) fn write_text(entries: &[(String, f64)]) -> String {
 
 /// Parse `key = value` lines; blank lines, `#` comments, lines without `=`
 /// and non-finite or unparsable values are skipped.
-pub(crate) fn parse_text(text: &str) -> impl Iterator<Item = (&str, f64)> {
+fn parse_text(text: &str) -> impl Iterator<Item = (&str, f64)> {
     text.lines().filter_map(|line| {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

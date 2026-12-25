@@ -46,7 +46,6 @@ pub(crate) enum DiagIoJob {
     /// Atomically writes or refreshes a session's active freeze sentinel.
     /// Multiple queued updates for the same `path` coalesce in-place (latest wins).
     WriteSentinel {
-        dir: PathBuf,
         path: PathBuf,
         body: Vec<u8>,
         host_process: String,
@@ -104,7 +103,6 @@ impl Shared {
     fn execute_default(job: DiagIoJob) {
         match job {
             DiagIoJob::WriteSentinel {
-                dir,
                 path,
                 body,
                 host_process,
@@ -116,7 +114,7 @@ impl Shared {
                 if !super::report_allowed_for_host(&host_process, allow_test_harness) {
                     return;
                 }
-                let _ = super::write_atomic(&dir, &path, &body);
+                let _ = super::write_unsynced(&path, &body);
             }
             DiagIoJob::RemoveSentinel { path } => {
                 let _ = fs::remove_file(&path);
@@ -131,7 +129,7 @@ impl Shared {
                 if !super::report_allowed_for_host(&report.host_process, allow_test_harness) {
                     return;
                 }
-                if super::write_atomic(&dir, &path, &body).is_ok() {
+                if super::write_unsynced(&path, &body).is_ok() {
                     super::prune_pending_reports(&dir);
                     super::dispatch_live_report(&path, &report, allow_test_harness);
                 }

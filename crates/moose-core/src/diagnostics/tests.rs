@@ -1892,7 +1892,6 @@ fn async_writer_zero_sync_io_coalesces_100_flaps_and_shuts_down_cleanly() {
     // Prime one job so the background thread is actively blocked inside executor.
     assert_eq!(
         writer.submit(DiagIoJob::WriteSentinel {
-            dir: PathBuf::from("nonexistent"),
             path: sentinel_path.clone(),
             body: b"initial".to_vec(),
             host_process: "reaper".to_owned(),
@@ -1907,7 +1906,6 @@ fn async_writer_zero_sync_io_coalesces_100_flaps_and_shuts_down_cleanly() {
     let mut coalesced = 0u64;
     for i in 0..100u32 {
         let outcome = writer.submit(DiagIoJob::WriteSentinel {
-            dir: PathBuf::from("nonexistent"),
             path: sentinel_path.clone(),
             body: format!("flap-{i}").into_bytes(),
             host_process: "reaper".to_owned(),

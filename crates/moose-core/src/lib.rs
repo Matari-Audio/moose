@@ -13,6 +13,7 @@ pub mod editor;
 pub mod editor_host;
 pub mod events;
 pub mod export;
+pub mod file;
 pub mod heap_init;
 pub mod host_queue;
 pub mod info;
@@ -24,6 +25,7 @@ pub mod midi;
 pub mod param_batch;
 pub mod plugin;
 pub mod prefs;
+mod preset_library;
 pub mod presets;
 pub mod process;
 pub mod rt;
@@ -74,11 +76,7 @@ pub use rt::{RtSection, RtWorkerSection, allow_alloc};
 pub use rt_pool::{ParallelHint, RtWorkerPool};
 pub use snapshot::SnapshotSlot;
 pub use tasks::InstanceContext;
-pub use undo::{
-    CoalesceKey, DEFAULT_HISTORY_COALESCE_WINDOW, DEFAULT_HISTORY_MAX_BYTES,
-    DEFAULT_HISTORY_MAX_STEPS, Delta, EditSource, History, HistoryConfig, HistoryPart,
-    HistoryToken, HistoryTx, PartEdit, UndoLog, UndoOwner,
-};
+pub use undo::{Delta, History, StatePart, Step, Swap};
 
 #[cfg(feature = "rt-paranoid")]
 pub use rt::RtCheckAlloc;
@@ -97,4 +95,4 @@ pub use util::{db_to_linear, linear_to_db, meter_display, midi_note_to_freq};
 // can use them without inheriting `moose-core`'s `moose-params` and
 // runtime concurrency chain. Re-exported here under `moose_core::cast::*`
 // etc. for callers that already depend on moose-core.
-pub use moose_utils::{cast, shell_sidecar, slugify};
+pub use moose_utils::{cast, compare, shell_sidecar, slugify};

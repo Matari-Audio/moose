@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use moose_core::c_abi_driver::{EditorGesture, GestureQueue};
 use moose_core::editor::PendingSize;
-use moose_core::{AudioTap, ParamBatch, ParamBatchQueue, TelemetrySlot, UndoLog};
+use moose_core::{AudioTap, ParamBatch, ParamBatchQueue, TelemetrySlot};
 use proptest::prelude::*;
 
 // ------------------------------------------------------------ ParamBatchQueue
@@ -184,103 +184,6 @@ fn telemetry_slot_concurrent_reader_sees_monotone_whole_frames() {
         }
     }
     writer.join().unwrap();
-}
-
-// ------------------------------------------------------------------- UndoLog
-
-#[derive(Clone, Debug)]
-enum UndoOp {
-    Edit(u32, u8),
-    Begin,
-    End,
-    Undo,
-    Redo,
-}
-
-proptest! {
-    /// Against a snapshot model of linear history: undo/redo reproduce the
-    /// exact state at each step, undoing everything returns to the initial
-    /// state, and redoing everything returns to the tip.
-    #[test]
-    fn undo_log_matches_snapshot_history(ops in proptest::collection::vec(prop_oneof![
-        4 => (0u32..4, 0u8..4).prop_map(|(i, v)| UndoOp::Edit(i, v)),
-        1 => Just(UndoOp::Begin),
-        1 => Just(UndoOp::End),
-        2 => Just(UndoOp::Undo),
-        1 => Just(UndoOp::Redo),
-    ], 1..120)) {
-        let mut log = UndoLog::new();
-        let mut state = [0.0f64; 4];
-        // Model: snapshots[k] = state after step k; cursor indexes the current one.
-        let mut snaps = vec![state];
-        let mut cursor = 0usize;
-        let mut depth = 0u32;
-        let mut group_has_step = false;
-
-        let apply = |state: &mut [f64; 4], batch: &ParamBatch| {
-            for &(i, v) in batch.edits() {
-                state[i as usize] = v;
-            }
-        };
-
-        for op in ops {
-            match op {
-                UndoOp::Edit(i, v) => {
-                    let v = f64::from(v);
-                    if state[i as usize].to_bits() == v.to_bits() {
-                        continue;
-                    }
-                    log.record(i, state[i as usize], v);
-                    state[i as usize] = v;
-                    let had_redo = cursor + 1 < snaps.len();
-                    snaps.truncate(cursor + 1);
-                    if depth == 0 || !group_has_step || had_redo {
-                        snaps.push(state);
-                        cursor += 1;
-                        group_has_step = depth > 0;
-                    } else {
-                        snaps[cursor] = state;
-                    }
-                }
-                UndoOp::Begin => {
-                    if depth == 0 {
-                        group_has_step = false;
-                    }
-                    depth += 1;
-                    log.begin_group("g");
-                }
-                UndoOp::End => {
-                    depth = depth.saturating_sub(1);
-                    log.end_group();
-                }
-                UndoOp::Undo => {
-                    let batch = log.undo();
-                    prop_assert_eq!(batch.is_some(), cursor > 0);
-                    if let Some(b) = batch {
-                        apply(&mut state, &b);
-                        cursor -= 1;
-                    }
-                }
-                UndoOp::Redo => {
-                    let batch = log.redo();
-                    prop_assert_eq!(batch.is_some(), cursor + 1 < snaps.len());
-                    if let Some(b) = batch {
-                        apply(&mut state, &b);
-                        cursor += 1;
-                    }
-                }
-            }
-            prop_assert_eq!(state, snaps[cursor], "state diverged from step {}", cursor);
-        }
-        while let Some(b) = log.undo() {
-            apply(&mut state, &b);
-        }
-        prop_assert_eq!(state, snaps[0], "undo-all did not restore the initial state");
-        while let Some(b) = log.redo() {
-            apply(&mut state, &b);
-        }
-        prop_assert_eq!(state, *snaps.last().unwrap(), "redo-all did not reach the tip");
-    }
 }
 
 // ------------------------------------------------------------ GestureQueue

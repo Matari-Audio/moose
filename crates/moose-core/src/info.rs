@@ -177,7 +177,7 @@ pub struct PluginInfo {
 
     /// `[plugin.presets]` `user_dir` from `moose.toml`: replaces the
     /// `moose/<vendor>/<plugin>` subpath of the user-scope preset
-    /// root. `moose_utils::presets::user_preset_root` documents
+    /// root. `crate::presets::user_preset_root` documents
     /// where the path resolves on each OS. Effectively permanent
     /// once a plugin ships - changing it orphans previously saved
     /// user presets and packs.

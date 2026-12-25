@@ -158,6 +158,38 @@ fn parse_sections(data: &[u8]) -> Option<(PresetMeta, &[u8])> {
     Some((meta, &data[blob_start..blob_end]))
 }
 
+/// Generate a UUIDv4-shaped identifier from `std`'s process-seeded
+/// `SipHash` entropy plus the wall clock. Uniqueness-grade (the only
+/// property preset identity needs), not cryptographic.
+#[must_use]
+pub fn mint_uuid() -> String {
+    use std::fmt::Write as _;
+    use std::hash::{BuildHasher, Hasher};
+    let mix = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::from(d.subsec_nanos()));
+        h.finish() ^ nanos.rotate_left(17)
+    };
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&mix(0x9e37_79b9).to_le_bytes());
+    bytes[8..].copy_from_slice(&mix(0x85eb_ca6b).to_le_bytes());
+    // RFC 4122 version (4) and variant (10x) bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    let mut out = String::with_capacity(36);
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

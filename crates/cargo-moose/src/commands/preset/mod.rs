@@ -31,8 +31,8 @@ use moose_build::presets::{
     AuthoredPreset, ParamAnnotation, ParamNameMap, read_presets_dir,
     render_preset_toml_with_persist,
 };
+use moose_core::presets::{PresetStore, mint_uuid};
 use moose_utils::preset::PresetMeta;
-use moose_utils::presets::{PresetStore, mint_uuid};
 use moose_utils::state::{deserialize_state, hash_plugin_id, serialize_state};
 use moose_utils::{safe_filename, slugify};
 
@@ -232,9 +232,9 @@ fn cmd_list(args: &[String]) -> Res {
     }
     for preset in ctx.store().enumerate() {
         let scope = match preset.scope {
-            moose_utils::presets::PresetScope::Factory => "factory",
-            moose_utils::presets::PresetScope::User => "user",
-            moose_utils::presets::PresetScope::Pack => "pack",
+            moose_core::presets::PresetScope::Factory => "factory",
+            moose_core::presets::PresetScope::User => "user",
+            moose_core::presets::PresetScope::Pack => "pack",
         };
         let row = (
             scope.to_string(),

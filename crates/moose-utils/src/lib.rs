@@ -5,9 +5,7 @@
 //! - [`cast`] - numeric-cast helpers for the audio-plugin → host FFI
 //!   boundary (`usize` ↔ `u32` length casts, host `f64` ↔ DSP `f32`,
 //!   discrete-index ↔ normalized).
-//! - [`compare`] - generic zero-allocation A/B comparison state
-//!   ([`compare::Compare`], [`compare::CompareSlot`]) and
-//!   [`compare::BypassState`].
+//! - [`compare`] - the A/B comparison, [`compare::Compare`].
 //! - [`mod@env`] - `MOOSE_*` env vars with the old `TRUCE_*` names as a
 //!   deprecated fallback.
 //! - [`midi`] - MIDI value-domain normalize / denormalize between
@@ -23,17 +21,8 @@
 //! - [`preset`] - the `.trucepreset` container (metadata + state
 //!   envelope), written at install time and read by format wrappers
 //!   during host preset scans.
-//! - [`presets`] - the preset *library*: scope roots, discovery
-//!   walk, and the `PresetStore` management API (re-exported as
-//!   `moose_core::presets`), plus the headless browser re-exports.
-//! - [`preset_library`] - unified preset library layering factory,
-//!   pack, and user banks with deterministic query filtering, atomic
-//!   writes, path-traversal protection, favorites JSON persistence, and
-//!   snapshot-hash dirty tracking (re-exported via [`presets`]).
-//! - [`preset_browser`] - headless preset browser core (natural sort,
-//!   multi-word search highlight spans, safe-triangle hover intent,
-//!   2-step confirmation arming, A/B slot, LRU recents, audition
-//!   keep/cancel, and filtered stepping).
+//! - [`preset_browser`] - natural name order and the hover rule for
+//!   cascading folders. The library is `moose_core::presets`.
 //! - [`slugify`] - ASCII-safe filesystem / IRI slug used by the LV2
 //!   staging path and runtime bundle-name derivation.
 //! - [`safe_filename`] - case-preserving sanitizer for plugin
@@ -52,8 +41,6 @@ pub mod env;
 pub mod midi;
 pub mod preset;
 pub mod preset_browser;
-pub mod preset_library;
-pub mod presets;
 pub mod shell_sidecar;
 pub mod state;
 
