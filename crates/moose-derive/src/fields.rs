@@ -153,11 +153,112 @@ pub(crate) struct ParamAttrs {
     pub(crate) smooth: Option<String>,
     pub(crate) format_fn: Option<String>,
     pub(crate) parse_fn: Option<String>,
+    /// Optional human-readable UI description (`#[param(desc = "...")]`).
+    pub(crate) desc: Option<String>,
+    /// Optional plain-space resting detents (`#[param(detents = [0.0, 0.5])]`).
+    pub(crate) detents: Option<Vec<f64>>,
+    /// Optional coarse snap grid hint (`#[param(snap = "cutoff")]`).
+    pub(crate) snap: Option<SnapKind>,
     /// Compile-error tokens collected during parsing - emitted by
     /// the derive output so unknown keys and unexpected literal
     /// kinds surface at compile time instead of as silent default
     /// values.
     pub(crate) errors: Vec<proc_macro2::TokenStream>,
+}
+
+/// Derive-side mirror of `moose_params::ParamSnap`, validated once during
+/// attribute parsing so invalid strings get a single spanned compile error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapKind {
+    Auto,
+    None,
+    Percent,
+    Pan,
+    Db,
+    LinearGain,
+    Hz,
+    Cutoff,
+    Time,
+    Q,
+    Semitones,
+    Transpose,
+    Cents,
+    Phase,
+    Degrees,
+    Slope,
+    Ratio,
+    Voices,
+    Divisions(u16),
+}
+
+impl SnapKind {
+    pub(crate) fn parse_str(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("divisions(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return match inner.trim().parse::<u16>() {
+                Ok(n) if n > 0 => Ok(Self::Divisions(n)),
+                _ => Err(format!(
+                    "snap = \"divisions({inner})\" expects a positive integer 1..=65535 \
+                     (e.g. `snap = \"divisions(12)\"`)",
+                )),
+            };
+        }
+        match trimmed {
+            "auto" => Ok(Self::Auto),
+            "none" => Ok(Self::None),
+            "percent" => Ok(Self::Percent),
+            "pan" => Ok(Self::Pan),
+            "db" | "dB" => Ok(Self::Db),
+            "linear_gain" | "linear-gain" => Ok(Self::LinearGain),
+            "hz" | "Hz" => Ok(Self::Hz),
+            "cutoff" => Ok(Self::Cutoff),
+            "time" => Ok(Self::Time),
+            "q" | "Q" => Ok(Self::Q),
+            "semitones" | "st" => Ok(Self::Semitones),
+            "transpose" => Ok(Self::Transpose),
+            "cents" | "ct" => Ok(Self::Cents),
+            "phase" => Ok(Self::Phase),
+            "degrees" | "deg" => Ok(Self::Degrees),
+            "slope" => Ok(Self::Slope),
+            "ratio" => Ok(Self::Ratio),
+            "voices" => Ok(Self::Voices),
+            other => Err(format!(
+                "unknown snap `{other}` - supported: auto, none, percent, pan, db, linear_gain, \
+                 hz, cutoff, time, q, semitones, transpose, cents, phase, degrees, slope, ratio, \
+                 voices, divisions(<n>)",
+            )),
+        }
+    }
+
+    pub(crate) fn to_tokens(self) -> proc_macro2::TokenStream {
+        match self {
+            Self::Auto => quote! { ::moose::params::ParamSnap::Auto },
+            Self::None => quote! { ::moose::params::ParamSnap::None },
+            Self::Percent => quote! { ::moose::params::ParamSnap::Percent },
+            Self::Pan => quote! { ::moose::params::ParamSnap::Pan },
+            Self::Db => quote! { ::moose::params::ParamSnap::Db },
+            Self::LinearGain => quote! { ::moose::params::ParamSnap::LinearGain },
+            Self::Hz => quote! { ::moose::params::ParamSnap::Hz },
+            Self::Cutoff => quote! { ::moose::params::ParamSnap::Cutoff },
+            Self::Time => quote! { ::moose::params::ParamSnap::Time },
+            Self::Q => quote! { ::moose::params::ParamSnap::Q },
+            Self::Semitones => quote! { ::moose::params::ParamSnap::Semitones },
+            Self::Transpose => quote! { ::moose::params::ParamSnap::Transpose },
+            Self::Cents => quote! { ::moose::params::ParamSnap::Cents },
+            Self::Phase => quote! { ::moose::params::ParamSnap::Phase },
+            Self::Degrees => quote! { ::moose::params::ParamSnap::Degrees },
+            Self::Slope => quote! { ::moose::params::ParamSnap::Slope },
+            Self::Ratio => quote! { ::moose::params::ParamSnap::Ratio },
+            Self::Voices => quote! { ::moose::params::ParamSnap::Voices },
+            Self::Divisions(n) => {
+                let lit = proc_macro2::Literal::u16_unsuffixed(n);
+                quote! { ::moose::params::ParamSnap::Divisions(#lit) }
+            }
+        }
+    }
 }
 
 /// Derive-side mirror of `moose_params::MidiSource`, used to validate
@@ -296,6 +397,58 @@ pub(crate) fn parse_midi_attr(
     Ok(())
 }
 
+/// Parse the `detents = [...]` key (deduping near-equal entries). Split out
+/// of [`parse_param_attrs`]'s loop to keep it under the line limit.
+fn parse_detents_attr(
+    meta: &syn::meta::ParseNestedMeta,
+    attrs: &mut ParamAttrs,
+) -> syn::Result<()> {
+    let array: syn::ExprArray = meta.value()?.parse()?;
+    let mut values: Vec<f64> = Vec::with_capacity(array.elems.len());
+    let mut ok = true;
+    for elem in &array.elems {
+        match parse_default_expr(elem) {
+            Some(v) if v.is_finite() => {
+                if !values.iter().any(|&x| (x - v).abs() <= 1e-12) {
+                    values.push(v);
+                }
+            }
+            _ => {
+                ok = false;
+                attrs.errors.push(
+                    syn::Error::new_spanned(
+                        elem,
+                        "`#[param(detents = [...])]` elements must be finite numeric literals",
+                    )
+                    .to_compile_error(),
+                );
+            }
+        }
+    }
+    if ok {
+        attrs.detents = Some(values);
+    }
+    Ok(())
+}
+
+/// Parse and validate `snap = "..."` once with the literal's exact span.
+fn parse_snap_attr(meta: &syn::meta::ParseNestedMeta, attrs: &mut ParamAttrs) -> syn::Result<()> {
+    let value: Lit = meta.value()?.parse()?;
+    match value {
+        Lit::Str(lit) => match SnapKind::parse_str(&lit.value()) {
+            Ok(kind) => attrs.snap = Some(kind),
+            Err(msg) => attrs
+                .errors
+                .push(syn::Error::new_spanned(lit, msg).to_compile_error()),
+        },
+        other => attrs.errors.push(
+            syn::Error::new_spanned(other, "`#[param(snap = ...)]` expects a string literal")
+                .to_compile_error(),
+        ),
+    }
+    Ok(())
+}
+
 /// Parse `#[param(...)]` attributes from a field. Errors carried in
 /// `attrs.errors` instead of bubbling out so the caller can keep
 /// collecting (each malformed attribute should produce a separate
@@ -394,6 +547,9 @@ pub(crate) fn parse_param_attrs(field: &syn::Field) -> ParamAttrs {
                 "smooth" => take_str_into(&mut attrs.smooth, &mut attrs.errors, "smooth")?,
                 "format" => take_str_into(&mut attrs.format_fn, &mut attrs.errors, "format")?,
                 "parse" => take_str_into(&mut attrs.parse_fn, &mut attrs.errors, "parse")?,
+                "desc" => take_str_into(&mut attrs.desc, &mut attrs.errors, "desc")?,
+                "snap" => parse_snap_attr(&meta, &mut attrs)?,
+                "detents" => parse_detents_attr(&meta, &mut attrs)?,
                 "chunk" => {
                     let value: Lit = meta.value()?.parse()?;
                     match value {
@@ -432,7 +588,7 @@ pub(crate) fn parse_param_attrs(field: &syn::Field) -> ParamAttrs {
                         meta.error(format!(
                             "unknown `#[param]` key `{other}` (expected one of: id, key, name, \
                              short_name, group, range, default, unit, flags, smooth, format, \
-                             parse, chunk, midi_cc, midi_source, midi_channel)",
+                             parse, desc, detents, snap, chunk, midi_cc, midi_source, midi_channel)",
                         )),
                     );
                 }
@@ -1044,5 +1200,39 @@ mod nested_base_tests {
         assert!(parse(&syn::parse_quote!(#[nested(base = -1)] child: Child)).is_err());
         assert!(parse(&syn::parse_quote!(#[nested(base = "bad")] child: Child)).is_err());
         assert!(parse(&syn::parse_quote!(#[nested()] child: Child)).is_err());
+    }
+
+    #[test]
+    fn param_attrs_parse_desc_detents_and_snap() {
+        let field: syn::Field = syn::parse_quote! {
+            #[param(
+                name = "Gain",
+                desc = "Output trim in dB",
+                detents = [-6.0, 0, 0.0, 6.0],
+                snap = "db"
+            )]
+            gain: FloatParam
+        };
+        let attrs = parse_param_attrs(&field);
+        assert!(attrs.errors.is_empty(), "unexpected errors");
+        assert_eq!(attrs.desc.as_deref(), Some("Output trim in dB"));
+        assert_eq!(attrs.detents.as_deref(), Some(&[-6.0, 0.0, 6.0][..]));
+        assert_eq!(attrs.snap, Some(SnapKind::Db));
+
+        let bad_snap: syn::Field = syn::parse_quote! {
+            #[param(snap = "divisions(0)")]
+            gain: FloatParam
+        };
+        let bad_snap_attrs = parse_param_attrs(&bad_snap);
+        assert_eq!(bad_snap_attrs.errors.len(), 1);
+        assert!(bad_snap_attrs.snap.is_none());
+
+        let bad_detents: syn::Field = syn::parse_quote! {
+            #[param(detents = ["bad"])]
+            gain: FloatParam
+        };
+        let bad_attrs = parse_param_attrs(&bad_detents);
+        assert!(!bad_attrs.errors.is_empty());
+        assert!(bad_attrs.detents.is_none());
     }
 }

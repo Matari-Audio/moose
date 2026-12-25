@@ -202,3 +202,84 @@ impl ParamUnit {
         }
     }
 }
+
+/// Semantic snap grid hint for editor controls (coarse Ctrl/Cmd drag and tick painting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ParamSnap {
+    /// Infer the snap grid from [`ParamInfo::unit`] and [`ParamInfo::range`].
+    #[default]
+    Auto,
+    /// Disable coarse grid snapping (only explicit detents snap if provided).
+    None,
+    /// Percentage stops (`5%` steps).
+    Percent,
+    /// Stereo pan stops with center landmark.
+    Pan,
+    /// Decibel stops (`3 dB` steps).
+    Db,
+    /// Linear amplitude stops spaced by `3 dB`.
+    LinearGain,
+    /// Frequency stops (`1-2-5` per decade).
+    Hz,
+    /// Filter cutoff stops (third-octave anchored at `1 kHz`).
+    Cutoff,
+    /// Time stops (`1-2-5` per decade in ms/s).
+    Time,
+    /// Filter resonance landmarks (`0.5, 0.707, 1, 2, 4, 8, 16, 32`).
+    Q,
+    /// Whole semitone steps.
+    Semitones,
+    /// Musical pitch landmarks (octaves, fourths, fifths).
+    Transpose,
+    /// Ten-cent steps.
+    Cents,
+    /// 1/24-cycle phase steps (`15°`).
+    Phase,
+    /// 15-degree angle steps.
+    Degrees,
+    /// `6 dB/oct` filter slope steps.
+    Slope,
+    /// Powers-of-two ratio steps.
+    Ratio,
+    /// Standard voice count landmarks (`1..=64`).
+    Voices,
+    /// Fixed number of even divisions across the normalized `0..=1` range.
+    Divisions(u16),
+}
+
+/// Optional UI and interaction hints for a parameter (description, resting detents, and snap grid).
+///
+/// Kept alongside [`ParamInfo`] via [`crate::Params::param_hints`] and
+/// [`crate::Params::param_hints_static`] so host ABI descriptors stay lean and backwards-compatible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamHints {
+    /// Human-readable description shown in tooltips, inspector strips, or accessibility help.
+    pub description: &'static str,
+    /// Plain-space resting detents (sticky landmarks while dragging normally).
+    pub detents: &'static [f64],
+    /// Coarse snap grid hint for editor controls.
+    pub snap: ParamSnap,
+}
+
+impl ParamHints {
+    /// Empty default hints (`description = ""`, `detents = &[]`, `snap = ParamSnap::Auto`).
+    pub const DEFAULT: Self = Self {
+        description: "",
+        detents: &[],
+        snap: ParamSnap::Auto,
+    };
+
+    /// Returns `true` when every field equals [`Self::DEFAULT`].
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.description.is_empty()
+            && self.detents.is_empty()
+            && matches!(self.snap, ParamSnap::Auto)
+    }
+}
+
+impl Default for ParamHints {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
