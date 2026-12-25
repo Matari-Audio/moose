@@ -46,6 +46,14 @@ pub trait Float:
     #[must_use]
     fn max(self, other: Self) -> Self;
     #[must_use]
+    fn min(self, other: Self) -> Self;
+    #[must_use]
+    fn clamp(self, min: Self, max: Self) -> Self;
+    #[must_use]
+    fn floor(self) -> Self;
+    #[must_use]
+    fn mul_add(self, a: Self, b: Self) -> Self;
+    #[must_use]
     fn tan(self) -> Self;
     #[must_use]
     fn is_finite(self) -> bool;
@@ -88,6 +96,22 @@ macro_rules! float {
             #[inline]
             fn max(self, other: Self) -> Self {
                 $t::max(self, other)
+            }
+            #[inline]
+            fn min(self, other: Self) -> Self {
+                $t::min(self, other)
+            }
+            #[inline]
+            fn clamp(self, min: Self, max: Self) -> Self {
+                $t::clamp(self, min, max)
+            }
+            #[inline]
+            fn floor(self) -> Self {
+                $t::floor(self)
+            }
+            #[inline]
+            fn mul_add(self, a: Self, b: Self) -> Self {
+                $t::mul_add(self, a, b)
             }
             #[inline]
             fn tan(self) -> Self {

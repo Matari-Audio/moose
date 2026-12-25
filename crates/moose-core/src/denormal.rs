@@ -75,11 +75,13 @@ impl DenormalGuard {
                     options(nostack, preserves_flags),
                 );
                 let new = saved | MXCSR_FTZ | MXCSR_DAZ;
-                std::arch::asm!(
-                    "ldmxcsr [{0}]",
-                    in(reg) &raw const new,
-                    options(nostack, preserves_flags),
-                );
+                if new != saved {
+                    std::arch::asm!(
+                        "ldmxcsr [{0}]",
+                        in(reg) &raw const new,
+                        options(nostack, preserves_flags, readonly),
+                    );
+                }
             }
             Self {
                 saved: u64::from(saved),
@@ -97,11 +99,13 @@ impl DenormalGuard {
                     options(nomem, nostack, preserves_flags),
                 );
                 let new = saved | (1u64 << 24);
-                std::arch::asm!(
-                    "msr fpcr, {0}",
-                    in(reg) new,
-                    options(nomem, nostack, preserves_flags),
-                );
+                if new != saved {
+                    std::arch::asm!(
+                        "msr fpcr, {0}",
+                        in(reg) new,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
             }
             Self { saved }
         }
@@ -128,24 +132,28 @@ impl Drop for DenormalGuard {
         {
             #[allow(clippy::cast_possible_truncation)]
             let restore: u32 = self.saved as u32;
-            // SAFETY: see `new()`; this restores the MXCSR value saved there.
-            unsafe {
-                std::arch::asm!(
-                    "ldmxcsr [{0}]",
-                    in(reg) &raw const restore,
-                    options(nostack, preserves_flags),
-                );
+            if restore & (MXCSR_FTZ | MXCSR_DAZ) != (MXCSR_FTZ | MXCSR_DAZ) {
+                // SAFETY: see `new()`; this restores the MXCSR value saved there.
+                unsafe {
+                    std::arch::asm!(
+                        "ldmxcsr [{0}]",
+                        in(reg) &raw const restore,
+                        options(nostack, preserves_flags, readonly),
+                    );
+                }
             }
         }
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
-            // SAFETY: see `new()`.
-            unsafe {
-                std::arch::asm!(
-                    "msr fpcr, {0}",
-                    in(reg) self.saved,
-                    options(nomem, nostack, preserves_flags),
-                );
+            if self.saved & (1u64 << 24) == 0 {
+                // SAFETY: see `new()`.
+                unsafe {
+                    std::arch::asm!(
+                        "msr fpcr, {0}",
+                        in(reg) self.saved,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
             }
         }
     }
@@ -174,5 +182,25 @@ mod tests {
             let _inner = DenormalGuard::new();
         }
         drop(outer);
+    }
+
+    #[test]
+    fn guard_flushes_subnormals_and_restores() {
+        let subnormal = std::hint::black_box(1.0e-40_f32);
+        {
+            let _guard = DenormalGuard::new();
+            let prod = std::hint::black_box(subnormal * 0.5_f32);
+            #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+            assert!(
+                prod == 0.0,
+                "DenormalGuard must flush subnormal arithmetic to zero, got {prod}"
+            );
+            #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            let _ = prod;
+        }
+        assert!(
+            (std::hint::black_box(1.5_f32) + std::hint::black_box(2.5_f32) - 4.0).abs()
+                < f32::EPSILON
+        );
     }
 }
