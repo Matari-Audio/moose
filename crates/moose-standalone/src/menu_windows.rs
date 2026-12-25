@@ -17,7 +17,7 @@
 //!   devices (repopulated on open)
 //! - **MIDI Channel** submenu - Omni / channel 1-16 filter
 //!
-//! Attached to the baseview window via `SetMenu`. Routes clicks
+//! Attached to the standalone outer window via `SetMenu`. Routes clicks
 //! back to `InputController` / `OutputController` through a
 //! `SetWindowSubclass` non-destructive subclass that intercepts
 //! `WM_COMMAND` (item dispatch) and `WM_INITMENUPOPUP` (refresh
@@ -35,9 +35,8 @@
 //!   Settings menu.
 //! - Cocoa's `Cmd+I` accelerator is wired by the menu item itself.
 //!   Win32 needs a separate `HACCEL` table + `TranslateAccelerator`
-//!   in the message loop, which baseview doesn't expose. The menu
-//!   text shows `Ctrl+I` as a hint; the actual key is dispatched
-//!   by the keyboard handler in `windowed.rs`.
+//!   in the message loop; the menu text shows `Ctrl+I` as a hint and the
+//!   actual key is dispatched by the keyboard handler in `windowed.rs`.
 //! - `WM_COMMAND` only carries the command ID, not the item's
 //!   string. We use `GetMenuStringW` to look up the device name
 //!   for the clicked ID rather than maintaining a parallel map.
@@ -219,7 +218,7 @@ pub fn install(
         // Mic-input item (effects only). `\t` separates the label
         // from the accelerator hint; Windows right-aligns the hint
         // in the popup. The hint is cosmetic - actual `Ctrl+I`
-        // dispatch happens in the baseview keyboard handler.
+        // dispatch happens in the standalone keyboard handler.
         if is_effect {
             let item_text = wide("Mic Input\tCtrl+I");
             AppendMenuW(

@@ -13,7 +13,7 @@ notes so you can play sounds immediately.
 
 | Feature | Description |
 |---------|-------------|
-| `gui` | Open a baseview window hosting the plugin's editor |
+| `gui` | Open a native top-level window (via `StandaloneWindowHost`) hosting the plugin's editor |
 | `playback` | Add `--input-file` / `--output-file` / `--no-playback` for WAV-driven test and CI workflows (pulls in `hound`) |
 
 ## Key functions

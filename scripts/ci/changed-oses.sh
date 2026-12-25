@@ -25,7 +25,6 @@ while IFS= read -r p; do
     crates/cargo-moose/src/commands/package/macos.rs | \
     crates/cargo-moose/src/util/bundle_link.rs | \
     crates/moose-standalone/src/menu_macos.rs | \
-    crates/moose-standalone/src/windowed_macos.rs | \
     crates/cargo-moose/src/commands/install/au_v3.rs | \
     crates/moose-au/* | \
     crates/cargo-moose/templates/au3/* | \
@@ -36,11 +35,9 @@ while IFS= read -r p; do
     crates/cargo-moose/src/commands/package/windows.rs | \
     crates/cargo-moose/src/commands/package/windows_manifest.rs | \
     crates/moose-standalone/src/menu_windows.rs | \
-    crates/moose-standalone/src/windowed_windows.rs | \
     */screenshots/*_windows.png)
       win=1 ;;
     # cfg(target_os = "linux") / X11
-    crates/moose-standalone/src/windowed_x11.rs | \
     */screenshots/*_linux.png)
       lin=1 ;;
     *) mac=1; win=1; lin=1 ;;

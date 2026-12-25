@@ -1,8 +1,8 @@
 //! Standalone host for moose plugins.
 //!
 //! Runs a plugin cdylib with direct cpal audio I/O and an optional
-//! GUI window (via baseview + the plugin's own `Editor`). Zero
-//! plugin-library code is required - the runner obtains the editor
+//! GUI window (via a [`StandaloneWindowHost`] + the plugin's own `Editor`).
+//! Zero plugin-library code is required - the runner obtains the editor
 //! via `PluginExport::editor()`, the same API every format wrapper
 //! uses.
 //!
@@ -20,8 +20,8 @@
 //! # Modes
 //!
 //! - **Windowed** (default, requires `gui` feature): opens a
-//!   baseview window hosting the plugin's editor, drives a cpal
-//!   stream on the audio thread.
+//!   top-level window via [`StandaloneWindowHost`] hosting the plugin's
+//!   editor, drives a cpal stream on the audio thread.
 //! - **Headless** (`--headless` flag or the `gui` feature disabled):
 //!   audio only. For effects this means audio passes through; for
 //!   instruments the plugin emits silence unless a MIDI device is
@@ -51,29 +51,21 @@ pub mod state;
 pub mod transport;
 
 #[cfg(feature = "gui")]
-mod window;
-
-#[cfg(feature = "gui")]
 pub mod windowed;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod menu_macos;
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
-pub mod windowed_macos;
-
 #[cfg(all(target_os = "windows", feature = "gui"))]
 pub mod menu_windows;
-
-#[cfg(all(target_os = "windows", feature = "gui"))]
-pub mod windowed_windows;
-
-#[cfg(all(target_os = "linux", feature = "gui"))]
-pub mod windowed_x11;
 
 pub mod headless;
 
 pub use audio::{AudioOpened, on_audio_opened, reopen_audio};
+pub use moose_core::editor::{
+    StandaloneKeyCode, StandaloneKeyEvent, StandaloneResizeLimits, StandaloneWindowContext,
+    StandaloneWindowEvent, StandaloneWindowHandler, StandaloneWindowHost, StandaloneWindowOptions,
+};
 pub use moose_core::export::PluginExport;
 
 // ---------------------------------------------------------------------------
@@ -199,6 +191,32 @@ where
     I: IntoIterator,
     I::Item: Into<std::ffi::OsString>,
 {
+    run_with_args_and_window_host::<P, I>(defaults, args, None);
+}
+
+/// Run the plugin standalone with an explicit [`StandaloneWindowHost`] backend.
+pub fn run_with_window_host<P: PluginExport>(
+    defaults: Defaults,
+    window_host: Box<dyn StandaloneWindowHost>,
+) where
+    P::Params: 'static,
+{
+    run_with_args_and_window_host::<P, _>(defaults, std::env::args_os(), Some(window_host));
+}
+
+/// [`run_with_args`] with an optional explicit [`StandaloneWindowHost`] override.
+/// When `window_host` is `None`, the runner asks the plugin's [`moose_core::editor::Editor`]
+/// (or the process-wide registered default) for its window backend.
+pub fn run_with_args_and_window_host<P, I>(
+    defaults: Defaults,
+    args: I,
+    window_host: Option<Box<dyn StandaloneWindowHost>>,
+) where
+    P: PluginExport,
+    P::Params: 'static,
+    I: IntoIterator,
+    I::Item: Into<std::ffi::OsString>,
+{
     // Must run before any stdout/stderr output: Rust caches the
     // standard handles on first use, so attaching after the first
     // `eprintln!` would leave the cached null handles in place and
@@ -309,10 +327,14 @@ where
 
     #[cfg(feature = "gui")]
     if opts.headless {
+        drop(window_host);
         headless::run::<P>(&opts);
     } else {
-        windowed::run::<P>(&opts);
+        windowed::run_with_host::<P>(&opts, window_host);
     }
     #[cfg(not(feature = "gui"))]
-    headless::run::<P>(&opts);
+    {
+        drop(window_host);
+        headless::run::<P>(&opts);
+    }
 }
