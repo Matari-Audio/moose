@@ -1144,7 +1144,6 @@ dependencies = [
  "moose-derive",
  "moose-params",
  "moose-shim-types",
- "moose-test-fixtures",
 ]
 
 [[package]]
@@ -1190,7 +1189,6 @@ version = "7.1.0"
 dependencies = [
  "backtrace",
  "bitflags 2.13.0",
- "bolero",
  "crossbeam-queue",
  "crossbeam-utils",
  "keyboard-types",
@@ -1355,7 +1353,6 @@ dependencies = [
  "moose-clap",
  "moose-core",
  "moose-derive",
- "moose-font",
  "moose-loader",
  "moose-params",
  "moose-vst3",
@@ -1368,7 +1365,6 @@ name = "moose-params"
 version = "7.1.0"
 dependencies = [
  "bitflags 2.13.0",
- "bolero",
  "proptest",
 ]
 
