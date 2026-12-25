@@ -20,7 +20,6 @@ num-complex = { version = "0.4", optional = true, features = ["bytemuck"] }
 bytemuck = { version = "1", optional = true }
 
 [dev-dependencies]
-bolero = { workspace = true }
 proptest = { workspace = true }
 moose-simd = { workspace = true, features = ["test-support"] }
 

@@ -386,7 +386,7 @@ mod tests;
 pub use runtime::with_tier;
 
 /// Blocks shorter than this run the cheap gain/scale/mul/mac/mix ops as
-/// plain loops. Measured with `tests/tier_perf.rs` on Zen 4: a dispatched
+/// plain loops. Measured with `benches/tier_perf.rs` on Zen 4: a dispatched
 /// call loses at 16-32 samples on every tier (0.5-0.85x) and breaks even
 /// around 64, so the crossover sits between 64 and 128. They also stay
 /// plain loops at the SSE tiers, where LLVM already vectorizes them. The

@@ -37,8 +37,6 @@ moose-loader = { workspace = true }
 
 [dev-dependencies]
 moose-test = { workspace = true }
-# One-off, for the `audible_demo` test's WAV output only.
-hound = "3"
 
 [lints]
 workspace = true

@@ -454,63 +454,55 @@ proptest! {
             Ok(())
         })?;
     }
-}
 
-/// bolero drives the same bank contract from raw bytes (any `f32` bit
-/// pattern, NaN and inf included), so a fuzz engine can explore it too.
-#[test]
-fn biquad_bank_bit_exact_on_arbitrary_bits() {
-    bolero::check!()
-        .with_type::<(Vec<u32>, [u8; LANES])>()
-        .for_each(|(bits, pick)| {
-            let xs: Vec<f32> = bits
-                .iter()
-                .take(MAX_LEN)
-                .map(|&b| f32::from_bits(b))
-                .collect();
-            let presets = [
-                Coeffs {
-                    b0: 0.2,
-                    b1: 0.4,
-                    b2: 0.2,
-                    a1: -0.5,
-                    a2: 0.3,
-                },
-                Coeffs {
-                    b0: 1.0,
-                    b1: -1.9,
-                    b2: 0.95,
-                    a1: -1.8,
-                    a2: 0.85,
-                },
-                Coeffs {
-                    b0: 0.5,
-                    b1: 0.0,
-                    b2: -0.5,
-                    a1: 0.1,
-                    a2: -0.6,
-                },
-                Coeffs::default(),
-            ];
-            let coeffs: [Coeffs<f32>; LANES] =
-                core::array::from_fn(|l| presets[usize::from(pick[l]) % presets.len()]);
-            let want: Vec<Vec<f32>> = (0..LANES)
-                .map(|l| {
-                    let mut f = Biquad::new(coeffs[l]);
-                    xs.iter().map(|&x| f.process(x)).collect()
-                })
-                .collect();
-            for tier in Tier::available() {
-                with_tier(tier, || {
-                    let mut bank = BiquadBank::<f32, LANES>::new(coeffs);
-                    let mut ch: [Vec<f32>; LANES] = core::array::from_fn(|_| xs.clone());
-                    bank.process_block_planar(&mut as_planar(&mut ch));
-                    for l in 0..LANES {
-                        for (&g, &w) in ch[l].iter().zip(&want[l]) {
-                            assert!(same(g, w), "{tier:?} lane {l}: {g:e} != {w:e}");
-                        }
-                    }
-                });
+    /// Drives the same bank contract from arbitrary `f32` bit patterns (NaN
+    /// payloads, `±inf`, and subnormals included) across every CPU tier.
+    #[test]
+    fn biquad_bank_bit_exact_on_arbitrary_bits(
+        xs in vec32(),
+        pick in proptest::array::uniform4(0usize..4),
+    ) {
+        let presets = [
+            Coeffs {
+                b0: 0.2,
+                b1: 0.4,
+                b2: 0.2,
+                a1: -0.5,
+                a2: 0.3,
+            },
+            Coeffs {
+                b0: 1.0,
+                b1: -1.9,
+                b2: 0.95,
+                a1: -1.8,
+                a2: 0.85,
+            },
+            Coeffs {
+                b0: 0.5,
+                b1: 0.0,
+                b2: -0.5,
+                a1: 0.1,
+                a2: -0.6,
+            },
+            Coeffs::default(),
+        ];
+        let coeffs: [Coeffs<f32>; LANES] = core::array::from_fn(|l| presets[pick[l]]);
+        let want: Vec<Vec<f32>> = (0..LANES)
+            .map(|l| {
+                let mut f = Biquad::new(coeffs[l]);
+                xs.iter().map(|&x| f.process(x)).collect()
+            })
+            .collect();
+        on_tiers(|tier| {
+            let mut bank = BiquadBank::<f32, LANES>::new(coeffs);
+            let mut ch: [Vec<f32>; LANES] = core::array::from_fn(|_| xs.clone());
+            bank.process_block_planar(&mut as_planar(&mut ch));
+            for l in 0..LANES {
+                for (&g, &w) in ch[l].iter().zip(&want[l]) {
+                    prop_assert!(same(g, w), "{tier:?} lane {l}: {g:e} != {w:e}");
+                }
             }
-        });
+            Ok(())
+        })?;
+    }
 }

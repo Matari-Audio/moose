@@ -106,8 +106,7 @@ base64 = "0.22"
 # The one windows-sys version for Win32 imports in workspace crates;
 # members add the `Win32_*` features they call.
 windows-sys = "0.61"
-# Test-only property/fuzz engines (dev-dependencies only; never shipped).
-bolero = "0.13"
+# Test-only property engine (dev-dependencies only; never shipped).
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 # Custom profile for shell-mode (hot-reload) builds. `cargo moose

@@ -16,7 +16,6 @@ portable-simd = []
 test-support = []
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false }
 moose-params = { workspace = true }
 moose-core = { workspace = true }
 
@@ -27,6 +26,7 @@ workspace = true
 name = "audio_ops"
 harness = false
 
-[[test]]
+[[bench]]
 name = "tier_perf"
+harness = false
 required-features = ["test-support"]
