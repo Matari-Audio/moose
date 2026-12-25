@@ -40,6 +40,7 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
@@ -172,10 +173,10 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
         let free = len - (tail - head);
         let n = (interleaved.len().min(free) / self.channels) * self.channels;
         if n > 0 {
-            let start = tail % len;
-            let first = n.min(len - start);
-            self.write_slots(start, &interleaved[..first]);
-            self.write_slots(0, &interleaved[first..n]);
+            let (first_span, second_span) = ring_spans(tail, n, len);
+            let split = first_span.len();
+            self.write_slots(first_span.start, &interleaved[..split]);
+            self.write_slots(second_span.start, &interleaved[split..n]);
             self.tail.store(tail + n, Ordering::Release);
         }
         if let Some(worker) = self.waker.get() {
@@ -228,12 +229,8 @@ impl<S: Copy + Send + 'static> AudioTap<S> {
             return;
         }
         scratch.clear();
-        let start = head % len;
-        let first = n.min(len - start);
-        for slot in self.buf[start..start + first]
-            .iter()
-            .chain(&self.buf[..n - first])
-        {
+        let (first_span, second_span) = ring_spans(head, n, len);
+        for slot in self.buf[first_span].iter().chain(&self.buf[second_span]) {
             // SAFETY: consumer-only region `[head, tail)`, published by the
             // producer's Release store of `tail` (Acquire above) and fully
             // initialized by it.
@@ -332,6 +329,16 @@ impl Drop for StreamWorker {
             let _ = handle.join();
         }
     }
+}
+
+/// Split a circular-buffer span `[pos, pos + count)` on a ring of length `len`
+/// into two contiguous in-bounds physical ranges (the second is empty when no
+/// wrap occurs). Shared by [`AudioTap::push_frames`] and [`AudioTap::drain_with`].
+#[inline]
+fn ring_spans(pos: usize, count: usize, len: usize) -> (Range<usize>, Range<usize>) {
+    let start = pos % len;
+    let first = count.min(len - start);
+    (start..start + first, 0..count - first)
 }
 
 /// Triple-buffer index bit marking the middle slot as holding a frame the
@@ -724,5 +731,106 @@ mod tests {
         // the final publish landed after the last poll above.
         let _ = drain();
         assert_eq!(last, 200_000);
+    }
+}
+
+/// Surgical Kani formal proofs (`cargo kani -p moose-core`) for the unsafe
+/// ring-buffer span math in [`AudioTap`] and the wait-free triple-buffer slot
+/// ownership invariants in [`TelemetrySlot`].
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn span_contains(span: &Range<usize>, idx: usize) -> bool {
+        idx >= span.start && idx < span.end
+    }
+
+    /// Proves that [`AudioTap`]'s `ring_spans` wrap-around indexing always
+    /// stays strictly in bounds, never self-overlaps, preserves exact length,
+    /// keeps producer writes `[tail, tail + push_n)` disjoint from consumer
+    /// reads `[head, tail)` in physical ring space, and preserves frame
+    /// alignment. Contains zero `kani::assume` calls (non-vacuous).
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn audio_tap_ring_spans_in_bounds_and_disjoint() {
+        let channels = usize::from(kani::any::<u8>() & 3) + 1; // 1..=4
+        let frame_cap = usize::from(kani::any::<u8>() & 3) + 1; // 1..=4
+        let len = frame_cap * channels; // 1..=16
+
+        let head = usize::from(kani::any::<u8>() & 0x3f); // 0..=63
+        let buffered_frames = usize::from(kani::any::<u8>()) % (frame_cap + 1);
+        let buffered = buffered_frames * channels;
+        let tail = head + buffered;
+        let free = len - (tail - head);
+
+        let avail = usize::from(kani::any::<u8>() & 0x1f); // 0..=31
+        let push_n = (avail.min(free) / channels) * channels;
+        assert!(push_n <= free);
+        assert!(push_n <= avail);
+        assert_eq!(push_n % channels, 0);
+
+        let (p1, p2) = ring_spans(tail, push_n, len);
+        let (c1, c2) = ring_spans(head, buffered, len);
+
+        // Strict in-bounds and exact total length for both producer and consumer spans.
+        assert!(p1.start <= p1.end && p1.end <= len);
+        assert!(p2.start == 0 && p2.end <= len);
+        assert_eq!(p1.len() + p2.len(), push_n);
+        if !p2.is_empty() {
+            assert!(p2.end <= p1.start);
+        }
+
+        assert!(c1.start <= c1.end && c1.end <= len);
+        assert!(c2.start == 0 && c2.end <= len);
+        assert_eq!(c1.len() + c2.len(), buffered);
+        if !c2.is_empty() {
+            assert!(c2.end <= c1.start);
+        }
+
+        // Physical disjointness: no slot index is simultaneously written by the
+        // producer and read by the consumer.
+        for idx in 0..len {
+            let in_prod = span_contains(&p1, idx) || span_contains(&p2, idx);
+            let in_cons = span_contains(&c1, idx) || span_contains(&c2, idx);
+            assert!(!(in_prod && in_cons));
+        }
+    }
+
+    /// Proves that [`TelemetrySlot`] keeps `back`, `middle & TELEMETRY_INDEX`,
+    /// and `front` as a pairwise-distinct permutation of `{0, 1, 2}` across all
+    /// bounded symbolic publish/read sequences, and that every `read()` returns
+    /// the exact latest published payload with monotonic sequence numbers.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn telemetry_slot_disjoint_ownership_and_latest_value() {
+        let slot = TelemetrySlot::<u32>::new(|| 0);
+        let mut has_unread = false;
+        let mut latest: u32 = 0;
+        let mut expected_seq: u64 = 0;
+
+        for _ in 0..6 {
+            if kani::any::<bool>() {
+                let val: u32 = kani::any();
+                assert!(slot.publish(val));
+                latest = val;
+                has_unread = true;
+                expected_seq += 1;
+            } else {
+                let got = slot.read();
+                if has_unread {
+                    assert_eq!(got, Some(latest));
+                    has_unread = false;
+                } else {
+                    assert_eq!(got, None);
+                }
+            }
+
+            let back = slot.back.load(Ordering::Relaxed);
+            let mid = slot.middle.load(Ordering::Relaxed) & TELEMETRY_INDEX;
+            let front = slot.front.load(Ordering::Relaxed);
+            assert!(back < 3 && mid < 3 && front < 3);
+            assert!(back != mid && back != front && mid != front);
+            assert_eq!(slot.seq(), expected_seq);
+        }
     }
 }

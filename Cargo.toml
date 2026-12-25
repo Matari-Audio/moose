@@ -121,3 +121,9 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # `cargo build` / `cargo build --release`.
 [profile.shell]
 inherits = "release"
+
+# Fast diff-scoped mutation testing profile (`cargo mutants --in-diff --profile mutants`).
+# Inherits test settings while disabling debuginfo so mutant rebuilds link fast with mold.
+[profile.mutants]
+inherits = "test"
+debug = "none"
