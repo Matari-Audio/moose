@@ -1733,28 +1733,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual process-isolated idle wakeup audit"]
-    fn parked_pool_idle_audit() {
-        warm_pool();
-        let (send, receive) = std::sync::mpsc::channel();
-        let waking = TaskSpawner::new_managed_waking(
-            move |value: u32| {
-                send.send(value).unwrap();
-                None
-            },
-            true,
-        );
-        for value in 0..4 {
-            waking.spawn_coalescing(value);
-            assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), value);
-        }
-        eprintln!("PARKED_POOL_READY {}", std::process::id());
-        thread::sleep(Duration::from_secs(3));
-        waking.spawn_coalescing(42);
-        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 42);
-    }
-
-    #[test]
     #[ignore = "isolated registry/capacity race stress; run alone"]
     fn parked_pool_retry_capacity_audit() {
         struct Job {

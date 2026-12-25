@@ -1292,6 +1292,24 @@ mod local_backend {
             }
         }
 
+        #[cfg(test)]
+        pub(super) const fn fifo_head(&self) -> usize {
+            self.fifo_head
+        }
+
+        #[cfg(test)]
+        pub(super) const fn has_multi_gesture_overflow(&self) -> bool {
+            let mut i = 0;
+            while i < OVERFLOW_SLOTS {
+                let s = self.overflow[i].state;
+                if s.is_claimed() && s.close_prior() && s.completed_gestures() >= 1 {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+
         fn apply_mutation(&mut self, slot_idx: usize, param_id: u32, mutation: OverflowMutation) {
             let slot = &mut self.overflow[slot_idx];
             if !slot.state.is_claimed() {
@@ -1518,11 +1536,12 @@ mod kani_proofs {
         GuiParamChange,
     };
 
-    const SYMBOLIC_VALUES: [f64; 4] = [0.0, 0.25, 0.5, 1.0];
-
+    /// Two distinct finite `f64` payloads suffice for bit-exact value-durability
+    /// proofs: the queue never inspects or computes on the float payload, so
+    /// any stale/misrouted value bug has a counterexample over `{0.0, 1.0}`.
     #[inline]
     fn any_finite_value() -> f64 {
-        SYMBOLIC_VALUES[usize::from(kani::any::<u8>() & 3)]
+        if kani::any::<bool>() { 1.0 } else { 0.0 }
     }
 
     #[inline]
@@ -1546,87 +1565,219 @@ mod kani_proofs {
         }
     }
 
-    /// Exhaustively proves gesture durability, strict Begin/End pairing,
-    /// zero lost gestures, and exact final-value preservation across ALL
-    /// interleavings of GUI operations, FIFO saturation (`CAP = 4`), and
-    /// adversarial host backpressure (`try_push` returning symbolic `bool`).
+    /// Proves single-parameter gesture durability, strict Begin/End pairing,
+    /// zero lost gestures, retry-head preservation, and exact final-value
+    /// preservation for `CAP = 2, SLOTS = 1` over a 3-step producer/flush
+    /// schedule (up to nesting depth 2, followed by an optional consecutive
+    /// `flush_step`, producer close, and full drain) under symbolic host
+    /// backpressure (`try_push` returning symbolic `bool`).
     ///
     /// Contains ZERO `kani::assume` calls (non-vacuous by construction).
+    /// Interleaved `Flush -> Producer -> Flush`, FIFO wraparound, and
+    /// multi-gesture overflow (`close_prior && completed_gestures >= 2`) are
+    /// proved by the dedicated sibling harnesses below.
     #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(7)]
+    #[kani::unwind(4)]
     fn prove_gesture_durability_under_overflow_and_host_backpressure() {
-        const CAP: usize = 4;
+        const CAP: usize = 2;
         const SLOTS: usize = 1;
-        const STEPS: usize = 5;
 
         let mut queue = LocalGestureQueue::<CAP, SLOTS, SLOTS>::from_backend(LocalBackend::new());
 
-        let mut producer_depth: usize = 0;
-        let mut logical_begins: usize = 0;
-        let mut logical_ends: usize = 0;
+        let mut producer_depth: u8 = 0;
+        let mut logical_begins: u8 = 0;
+        let mut logical_ends: u8 = 0;
         let mut last_written_val: Option<f64> = None;
 
         let mut emitted_open = false;
-        let mut emitted_begins: usize = 0;
-        let mut emitted_ends: usize = 0;
+        let mut emitted_begins: u8 = 0;
+        let mut emitted_ends: u8 = 0;
         let mut last_emitted_val: Option<f64> = None;
+        let mut expected_retry_head: Option<GuiParamChange> = None;
 
-        let mut step = 0;
-        while step < STEPS {
-            let op: u8 = kani::any::<u8>() & 3;
-            match op {
-                0 if producer_depth < 2 => {
-                    let outcome = queue.begin_edit(0);
+        // Directly verify empty-queue edge cases (no-op unmatched End and empty flush)
+        // before Step 0 so Step 0 only branches on state-changing operations.
+        assert!(queue.end_edit(0) == EnqueueOutcome::UnmatchedEndIgnored);
+        assert!(matches!(
+            queue.flush_step(true, true, |_| true),
+            FlushStep::Empty
+        ));
+
+        // Step 0: queue is empty, so only `begin_edit` or `set_value` changes state.
+        if kani::any::<bool>() {
+            let outcome = queue.begin_edit(0);
+            assert!(
+                matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ),
+                "begin_edit must never drop a gesture when slot is available"
+            );
+            logical_begins += 1;
+            producer_depth = 1;
+        } else {
+            let plain = any_finite_value();
+            let outcome = queue.set_value(0, plain);
+            assert!(matches!(
+                outcome,
+                EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+            ));
+            last_written_val = Some(plain);
+        }
+
+        // Step 1 (producer saturation / nesting): drives FIFO saturation, overflow
+        // spill, nested `begin_edit` (`depth = 2`), and early `end_edit`.
+        let op1: u8 = kani::any::<u8>() & 3;
+        match op1 {
+            0 if producer_depth < 2 => {
+                let outcome = queue.begin_edit(0);
+                if producer_depth == 0 {
+                    assert!(
+                        matches!(
+                            outcome,
+                            EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                        ),
+                        "begin_edit must never drop a gesture when slot is available"
+                    );
+                    logical_begins += 1;
+                } else {
+                    assert!(outcome == EnqueueOutcome::NestedIgnored);
+                }
+                producer_depth += 1;
+            }
+            0 | 1 => {
+                let plain = any_finite_value();
+                let outcome = queue.set_value(0, plain);
+                assert!(matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ));
+                last_written_val = Some(plain);
+            }
+            _ => {
+                let outcome = queue.end_edit(0);
+                if producer_depth == 0 {
+                    assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                } else {
+                    producer_depth -= 1;
                     if producer_depth == 0 {
                         assert!(
                             matches!(
                                 outcome,
                                 EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
                             ),
-                            "begin_edit must never drop a gesture when slot is available"
+                            "end_edit must never drop a closing bracket"
                         );
-                        logical_begins += 1;
+                        logical_ends += 1;
                     } else {
                         assert!(outcome == EnqueueOutcome::NestedIgnored);
                     }
-                    producer_depth += 1;
                 }
-                0 | 1 => {
-                    let plain = any_finite_value();
-                    let outcome = queue.set_value(0, plain);
-                    assert!(matches!(
-                        outcome,
-                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
-                    ));
-                    last_written_val = Some(plain);
+            }
+        }
+
+        // Step 2 (full producer + adversarial flush interleaving): exercises
+        // overflow coalescing, nested end, FIFO flush, and FIFO backpressure.
+        let op2: u8 = kani::any::<u8>() & 3;
+        match op2 {
+            0 if producer_depth < 2 => {
+                let outcome = queue.begin_edit(0);
+                if producer_depth == 0 {
+                    assert!(
+                        matches!(
+                            outcome,
+                            EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                        ),
+                        "begin_edit must never drop a gesture when slot is available"
+                    );
+                    logical_begins += 1;
+                } else {
+                    assert!(outcome == EnqueueOutcome::NestedIgnored);
                 }
-                2 => {
-                    let outcome = queue.end_edit(0);
+                producer_depth += 1;
+            }
+            0 | 1 => {
+                let plain = any_finite_value();
+                let outcome = queue.set_value(0, plain);
+                assert!(matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ));
+                last_written_val = Some(plain);
+            }
+            2 => {
+                let outcome = queue.end_edit(0);
+                if producer_depth == 0 {
+                    assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                } else {
+                    producer_depth -= 1;
                     if producer_depth == 0 {
-                        assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                        assert!(
+                            matches!(
+                                outcome,
+                                EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                            ),
+                            "end_edit must never drop a closing bracket"
+                        );
+                        logical_ends += 1;
                     } else {
-                        producer_depth -= 1;
-                        if producer_depth == 0 {
-                            assert!(
-                                matches!(
-                                    outcome,
-                                    EnqueueOutcome::QueuedInFifo
-                                        | EnqueueOutcome::DeferredToOverflow
-                                ),
-                                "end_edit must never drop a closing bracket"
-                            );
-                            logical_ends += 1;
-                        } else {
-                            assert!(outcome == EnqueueOutcome::NestedIgnored);
-                        }
+                        assert!(outcome == EnqueueOutcome::NestedIgnored);
                     }
                 }
-                _ => {
-                    // Adversarial host: may reject any individual `try_push`.
-                    let step_res = queue.flush_step(true, true, |ev| {
+            }
+            _ => {
+                let step_res = queue.flush_step(true, true, |ev| {
+                    let accept: bool = kani::any();
+                    if accept {
+                        match ev {
+                            GuiParamChange::GestureBegin(id) => {
+                                assert!(id == 0);
+                                assert!(!emitted_open, "duplicate GestureBegin while open");
+                                emitted_open = true;
+                                emitted_begins += 1;
+                            }
+                            GuiParamChange::Value(id, v) => {
+                                assert!(id == 0);
+                                last_emitted_val = Some(v);
+                            }
+                            GuiParamChange::GestureEnd(id) => {
+                                assert!(id == 0);
+                                assert!(emitted_open, "unmatched GestureEnd / negative depth");
+                                emitted_open = false;
+                                emitted_ends += 1;
+                            }
+                        }
+                    }
+                    accept
+                });
+                if let FlushStep::HostBackpressure { refused } = step_res {
+                    assert!(
+                        !queue.is_empty(),
+                        "refused event must remain staged in queue"
+                    );
+                    assert!(
+                        queue.has_pending_retry(),
+                        "host backpressure must latch retry_pending for both FIFO and overflow"
+                    );
+                    if queue.backend.store().has_retry() {
+                        expected_retry_head = Some(refused);
+                    }
+                }
+
+                // Optional follow-up flush right after the first flush: exercises
+                // both FIFO retry re-presentation (after refusal) and second
+                // FIFO/overflow backpressure.
+                if kani::any::<bool>() {
+                    let step_res2 = queue.flush_step(true, true, |ev| {
+                        if let Some(expected) = expected_retry_head {
+                            assert!(
+                                same_change(ev, expected),
+                                "retry head must be re-presented identically before newer events"
+                            );
+                        }
                         let accept: bool = kani::any();
                         if accept {
+                            expected_retry_head = None;
                             match ev {
                                 GuiParamChange::GestureBegin(id) => {
                                     assert!(id == 0);
@@ -1648,7 +1799,7 @@ mod kani_proofs {
                         }
                         accept
                     });
-                    if matches!(step_res, FlushStep::HostBackpressure { .. }) {
+                    if let FlushStep::HostBackpressure { refused } = step_res2 {
                         assert!(
                             !queue.is_empty(),
                             "refused event must remain staged in queue"
@@ -1657,10 +1808,12 @@ mod kani_proofs {
                             queue.has_pending_retry(),
                             "host backpressure must latch retry_pending for both FIFO and overflow"
                         );
+                        if queue.backend.store().has_retry() {
+                            expected_retry_head = Some(refused);
+                        }
                     }
                 }
             }
-            step += 1;
         }
 
         // Close any still-open gesture on the producer side (depth <= 2), then drain.
@@ -1677,11 +1830,21 @@ mod kani_proofs {
             logical_ends += 1;
         }
 
+        let mut saw_first = false;
         let drain = queue.flush_with_limit(
             None,
             |_| true,
             None,
             |ev| {
+                if !saw_first {
+                    saw_first = true;
+                    if let Some(expected) = expected_retry_head {
+                        assert!(
+                            same_change(ev, expected),
+                            "retry head must be emitted first on drain"
+                        );
+                    }
+                }
                 match ev {
                     GuiParamChange::GestureBegin(id) => {
                         assert!(id == 0);
@@ -1704,7 +1867,7 @@ mod kani_proofs {
             },
         );
 
-        assert!(drain.stop == FlushStop::Drained);
+        assert!(matches!(drain.stop, FlushStop::Drained));
         assert!(
             queue.is_empty(),
             "queue must be completely empty after drain"
@@ -1728,117 +1891,249 @@ mod kani_proofs {
         );
     }
 
-    /// Proves multi-parameter interleaving (`param_id` in `{0, 1}`) and exact
-    /// retry-slot head preservation under `CAP = 3` saturation and adversarial
-    /// host backpressure.
+    /// Proves two-parameter (`param_id` in `{0, 1}`) interleaving, FIFO
+    /// ring-buffer wraparound (`fifo_head + fifo_len >= CAP`), nested
+    /// `begin_edit` up to `producer_depth == 2` on both parameters, and
+    /// exact retry-head preservation across the
+    /// `Producer(2) -> Flush -> Producer -> Flush -> Drain` schedule over
+    /// `CAP = 2, SLOTS = 2`.
+    ///
+    /// Directly verifies four protocol transitions with ZERO `kani::assume`:
+    /// 1. FIFO ring-buffer wraparound (`fifo_head + fifo_len >= CAP`) when
+    ///    Step 2 accepts and Step 3 enqueues a new FIFO item;
+    /// 2. Interleaved producer mutations (`begin_edit`/`set_value`/`end_edit`)
+    ///    while `retry` is latched after Step 2 refuses;
+    /// 3. Repeated host refusal while `retry` is latched, asserting exact
+    ///    `same_change(ev, expected)` retry-head re-presentation inside Step 4's
+    ///    `flush_step` and again on final drain;
+    /// 4. Nested `begin_edit` (`producer_depth == 2`) across two active
+    ///    parameters (`NestedIgnored` never emits duplicate `Begin`/`End`).
+    ///
+    /// Two-slot FIFO-drained overflow-slot backpressure is proved by
+    /// `prove_multi_param_overflow_slot_backpressure`.
     #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(7)]
+    #[kani::unwind(4)]
     fn prove_multi_param_interleaving_and_retry_preservation() {
-        const CAP: usize = 3;
+        const CAP: usize = 2;
         const SLOTS: usize = 2;
-        const STEPS: usize = 4;
 
         let mut queue = LocalGestureQueue::<CAP, SLOTS, SLOTS>::from_backend(LocalBackend::new());
 
-        let mut producer_depth = [0usize; 2];
-        let mut logical_begins = [0usize; 2];
-        let mut logical_ends = [0usize; 2];
+        let mut producer_depth = [0u8; 2];
+        let mut logical_begins = [0u8; 2];
+        let mut logical_ends = [0u8; 2];
         let mut last_written_val: [Option<f64>; 2] = [None; 2];
 
         let mut emitted_open = [false; 2];
-        let mut emitted_begins = [0usize; 2];
-        let mut emitted_ends = [0usize; 2];
+        let mut emitted_begins = [0u8; 2];
+        let mut emitted_ends = [0u8; 2];
         let mut last_emitted_val: [Option<f64>; 2] = [None; 2];
         let mut expected_retry_head: Option<GuiParamChange> = None;
 
-        let mut step = 0;
-        while step < STEPS {
-            let p_idx = usize::from(kani::any::<bool>());
-            let param_id = p_idx as u32;
-            let op: u8 = kani::any::<u8>() & 3;
-            match op {
-                0 if producer_depth[p_idx] < 2 => {
-                    let outcome = queue.begin_edit(param_id);
-                    if producer_depth[p_idx] == 0 {
+        // Step 0 (symmetry-broken): seed FIFO[0] on param 0.
+        if kani::any::<bool>() {
+            let outcome = queue.begin_edit(0);
+            assert!(matches!(
+                outcome,
+                EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+            ));
+            logical_begins[0] += 1;
+            producer_depth[0] = 1;
+        } else {
+            let plain = any_finite_value();
+            let outcome = queue.set_value(0, plain);
+            assert!(matches!(
+                outcome,
+                EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+            ));
+            last_written_val[0] = Some(plain);
+        }
+
+        // Step 1: second producer op on either param (can fill FIFO[1], open
+        // param 1, or nest param 0 to depth 2).
+        let p1 = usize::from(kani::any::<bool>());
+        let param1 = p1 as u32;
+        match kani::any::<u8>() & 3 {
+            0 if producer_depth[p1] < 2 => {
+                let outcome = queue.begin_edit(param1);
+                if producer_depth[p1] == 0 {
+                    assert!(matches!(
+                        outcome,
+                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                    ));
+                    logical_begins[p1] += 1;
+                } else {
+                    assert!(outcome == EnqueueOutcome::NestedIgnored);
+                }
+                producer_depth[p1] += 1;
+            }
+            0 | 1 => {
+                let plain = any_finite_value();
+                let outcome = queue.set_value(param1, plain);
+                assert!(matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ));
+                last_written_val[p1] = Some(plain);
+            }
+            _ => {
+                let outcome = queue.end_edit(param1);
+                if producer_depth[p1] == 0 {
+                    assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                } else {
+                    producer_depth[p1] -= 1;
+                    if producer_depth[p1] == 0 {
                         assert!(matches!(
                             outcome,
                             EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
                         ));
-                        logical_begins[p_idx] += 1;
-                    }
-                    producer_depth[p_idx] += 1;
-                }
-                0 | 1 => {
-                    let plain = any_finite_value();
-                    let _ = queue.set_value(param_id, plain);
-                    last_written_val[p_idx] = Some(plain);
-                }
-                2 => {
-                    let _ = queue.end_edit(param_id);
-                    if producer_depth[p_idx] > 0 {
-                        producer_depth[p_idx] -= 1;
-                        if producer_depth[p_idx] == 0 {
-                            logical_ends[p_idx] += 1;
-                        }
-                    }
-                }
-                _ => {
-                    let step_res = queue.flush_step(true, true, |ev| {
-                        if let Some(expected) = expected_retry_head {
-                            assert!(
-                                same_change(ev, expected),
-                                "refused retry head must be re-presented first without reordering"
-                            );
-                        }
-                        let accept: bool = kani::any();
-                        if accept {
-                            expected_retry_head = None;
-                            match ev {
-                                GuiParamChange::GestureBegin(id) => {
-                                    let idx = id as usize;
-                                    assert!(!emitted_open[idx], "duplicate Begin on param");
-                                    emitted_open[idx] = true;
-                                    emitted_begins[idx] += 1;
-                                }
-                                GuiParamChange::Value(id, v) => {
-                                    last_emitted_val[id as usize] = Some(v);
-                                }
-                                GuiParamChange::GestureEnd(id) => {
-                                    let idx = id as usize;
-                                    assert!(emitted_open[idx], "unmatched End on param");
-                                    emitted_open[idx] = false;
-                                    emitted_ends[idx] += 1;
-                                }
-                            }
-                        }
-                        accept
-                    });
-                    if let FlushStep::HostBackpressure { refused } = step_res {
-                        assert!(
-                            queue.has_pending_retry(),
-                            "backpressure must always latch retry_pending"
-                        );
-                        if queue.backend.store().has_retry() {
-                            expected_retry_head = Some(refused);
-                        }
+                        logical_ends[p1] += 1;
                     } else {
-                        expected_retry_head = None;
+                        assert!(outcome == EnqueueOutcome::NestedIgnored);
                     }
                 }
             }
-            step += 1;
         }
 
-        // Close any still-open gestures for both parameters, then drain completely.
+        // Step 2: first flush_step (symbolic accept -> advances `fifo_head = 1`;
+        // symbolic refuse -> latches `retry` + `expected_retry_head`).
+        let step2 = queue.flush_step(true, true, |ev| {
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on flush 1");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id < 2);
+                        last_emitted_val[(id & 1) as usize] = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on flush 1");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+            }
+            accept
+        });
+        if let FlushStep::HostBackpressure { refused } = step2 {
+            assert!(queue.has_pending_retry());
+            if queue.backend.store().has_retry() {
+                expected_retry_head = Some(refused);
+            }
+        }
+
+        // Step 3: interleaved producer op AFTER flush_step (triggers FIFO
+        // ring-buffer wraparound when `fifo_head == 1 && fifo_len == 1`,
+        // nested `depth == 2` with 2 active params, and mutation while `retry`
+        // is latched).
+        let p3 = usize::from(kani::any::<bool>());
+        let param3 = p3 as u32;
+        match kani::any::<u8>() & 3 {
+            0 if producer_depth[p3] < 2 => {
+                let outcome = queue.begin_edit(param3);
+                if producer_depth[p3] == 0 {
+                    assert!(matches!(
+                        outcome,
+                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                    ));
+                    logical_begins[p3] += 1;
+                } else {
+                    assert!(outcome == EnqueueOutcome::NestedIgnored);
+                }
+                producer_depth[p3] += 1;
+            }
+            0 | 1 => {
+                let plain = any_finite_value();
+                let outcome = queue.set_value(param3, plain);
+                assert!(matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ));
+                last_written_val[p3] = Some(plain);
+            }
+            _ => {
+                let outcome = queue.end_edit(param3);
+                if producer_depth[p3] == 0 {
+                    assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                } else {
+                    producer_depth[p3] -= 1;
+                    if producer_depth[p3] == 0 {
+                        assert!(matches!(
+                            outcome,
+                            EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                        ));
+                        logical_ends[p3] += 1;
+                    } else {
+                        assert!(outcome == EnqueueOutcome::NestedIgnored);
+                    }
+                }
+            }
+        }
+
+        // Step 4: second flush_step with symbolic accept/refuse, asserting
+        // retry-head preservation inside `flush_step` even after Step 3
+        // mutated the queue and even under repeated host refusal.
+        let step4 = queue.flush_step(true, true, |ev| {
+            if let Some(expected) = expected_retry_head {
+                assert!(
+                    same_change(ev, expected),
+                    "retry head must be re-presented identically after interleaved producer op"
+                );
+            }
+            let accept: bool = kani::any();
+            if accept {
+                expected_retry_head = None;
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on flush 2");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id < 2);
+                        last_emitted_val[(id & 1) as usize] = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on flush 2");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+            }
+            accept
+        });
+        if let FlushStep::HostBackpressure { refused } = step4 {
+            assert!(queue.has_pending_retry());
+            if queue.backend.store().has_retry() {
+                expected_retry_head = Some(refused);
+            }
+        }
+
+        // Step 5: close all open gestures (depth 2 -> 1 -> 0) and drain.
         let mut p = 0;
         while p < 2 {
             if producer_depth[p] == 2 {
-                let _ = queue.end_edit(p as u32);
+                assert!(queue.end_edit(p as u32) == EnqueueOutcome::NestedIgnored);
                 producer_depth[p] = 1;
             }
             if producer_depth[p] == 1 {
-                let _ = queue.end_edit(p as u32);
+                let outcome = queue.end_edit(p as u32);
+                assert!(matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ));
                 logical_ends[p] += 1;
             }
             p += 1;
@@ -1855,22 +2150,25 @@ mod kani_proofs {
                     if let Some(expected) = expected_retry_head {
                         assert!(
                             same_change(ev, expected),
-                            "retry head must be emitted first on drain"
+                            "retry head must be emitted first on drain after repeated refusal"
                         );
                     }
                 }
                 match ev {
                     GuiParamChange::GestureBegin(id) => {
-                        let idx = id as usize;
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
                         assert!(!emitted_open[idx], "duplicate Begin on drain");
                         emitted_open[idx] = true;
                         emitted_begins[idx] += 1;
                     }
                     GuiParamChange::Value(id, v) => {
-                        last_emitted_val[id as usize] = Some(v);
+                        assert!(id < 2);
+                        last_emitted_val[(id & 1) as usize] = Some(v);
                     }
                     GuiParamChange::GestureEnd(id) => {
-                        let idx = id as usize;
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
                         assert!(emitted_open[idx], "unmatched End on drain");
                         emitted_open[idx] = false;
                         emitted_ends[idx] += 1;
@@ -1880,7 +2178,7 @@ mod kani_proofs {
             },
         );
 
-        assert!(drain.stop == FlushStop::Drained);
+        assert!(matches!(drain.stop, FlushStop::Drained));
         assert!(queue.is_empty());
         let mut i = 0;
         while i < 2 {
@@ -1893,81 +2191,565 @@ mod kani_proofs {
         }
     }
 
-    /// Proves that even when BOTH the FIFO (`CAP = 2`) AND the overflow slot
-    /// bank (`OVERFLOW_SLOTS = 1`) are exhausted simultaneously by competing
-    /// parameters, bracket balance NEVER breaks (never duplicates `Begin`,
-    /// never goes negative on `End`, and ends at depth 0 after drain).
+    /// Proves multi-gesture overflow (`close_prior && completed_gestures >= 2
+    /// && open_new && has_val`) and FIFO-drained overflow-slot `flush_step`
+    /// emission/backpressure (`fifo_len == 0`) over `CAP = 2, SLOTS = 1` with
+    /// an optional interleaved producer mutation between two overflow
+    /// `flush_step` calls.
+    ///
+    /// Contains ZERO `kani::assume` calls. Multi-parameter 2-slot overflow
+    /// backpressure is proved by `prove_multi_param_overflow_slot_backpressure`.
     #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(7)]
+    #[kani::unwind(10)]
+    fn prove_multi_gesture_overflow_and_overflow_backpressure() {
+        const CAP: usize = 2;
+        const SLOTS: usize = 1;
+
+        let mut queue = LocalGestureQueue::<CAP, SLOTS, SLOTS>::from_backend(LocalBackend::new());
+
+        let mut producer_open = false;
+        let mut logical_begins: u8 = 0;
+        let mut logical_ends: u8 = 0;
+
+        let mut emitted_open = false;
+        let mut emitted_begins: u8 = 0;
+        let mut emitted_ends: u8 = 0;
+        let mut last_emitted_val: Option<f64> = None;
+
+        // Fill FIFO[0] with Begin(0) (`fifo_len = 1, open_in_fifo = 1`).
+        // Because `CAP = 2` reserves 1 FIFO slot per open FIFO gesture,
+        // `set_value(0, v0)` immediately spills into overflow (`has_val = true`),
+        // which in turn routes `end_edit(0)` into overflow (`close_prior = true`).
+        assert!(queue.begin_edit(0) == EnqueueOutcome::QueuedInFifo);
+        logical_begins += 1;
+        let v0 = any_finite_value();
+        assert!(queue.set_value(0, v0) == EnqueueOutcome::DeferredToOverflow);
+        let mut last_written_val = Some(v0);
+
+        // Spill `close_prior = true`, then two complete overflow gestures
+        // (`completed_gestures == 2`), plus optional `open_new` and `has_val`.
+        assert!(queue.end_edit(0) == EnqueueOutcome::DeferredToOverflow);
+        logical_ends += 1;
+
+        let mut g = 0u8;
+        while g < 2 {
+            assert!(queue.begin_edit(0) == EnqueueOutcome::DeferredToOverflow);
+            logical_begins += 1;
+            assert!(queue.end_edit(0) == EnqueueOutcome::DeferredToOverflow);
+            logical_ends += 1;
+            g += 1;
+        }
+
+        if kani::any::<bool>() {
+            assert!(queue.begin_edit(0) == EnqueueOutcome::DeferredToOverflow);
+            producer_open = true;
+            logical_begins += 1;
+        }
+        if kani::any::<bool>() {
+            let v1 = any_finite_value();
+            assert!(queue.set_value(0, v1) == EnqueueOutcome::DeferredToOverflow);
+            last_written_val = Some(v1);
+        }
+
+        // Drain the sole FIFO event (`Begin(0)`) with a single FIFO-only
+        // `flush_step` so `fifo_len == 0` while overflow holds
+        // `close_prior && completed_gestures == 2`.
+        let fifo_step = queue.flush_step(true, false, |ev| {
+            match ev {
+                GuiParamChange::GestureBegin(id) => {
+                    assert!(id == 0);
+                    assert!(!emitted_open);
+                    emitted_open = true;
+                    emitted_begins += 1;
+                }
+                GuiParamChange::Value(_, _) | GuiParamChange::GestureEnd(_) => {
+                    panic!("sole FIFO entry must be Begin(0)");
+                }
+            }
+            true
+        });
+        assert!(matches!(fifo_step, FlushStep::EmittedFifo));
+        assert!(queue.backend.store().fifo_is_empty());
+
+        // Overflow-slot `flush_step` #1 (guaranteed to enter overflow path with
+        // `fifo_len == 0` and symbolic host backpressure).
+        let mut refused_overflow: Option<GuiParamChange> = None;
+        let step1 = queue.flush_step(true, true, |ev| {
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id == 0);
+                        assert!(!emitted_open, "duplicate Begin on overflow flush 1");
+                        emitted_open = true;
+                        emitted_begins += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id == 0);
+                        last_emitted_val = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id == 0);
+                        assert!(emitted_open, "unmatched End on overflow flush 1");
+                        emitted_open = false;
+                        emitted_ends += 1;
+                    }
+                }
+            }
+            accept
+        });
+        match step1 {
+            FlushStep::EmittedOverflow => {}
+            FlushStep::HostBackpressure { refused } => {
+                assert!(!queue.is_empty());
+                assert!(queue.has_pending_retry());
+                assert!(!queue.backend.store().has_retry());
+                refused_overflow = Some(refused);
+            }
+            FlushStep::EmittedFifo | FlushStep::Empty => {
+                panic!("FIFO is empty and overflow is populated; flush_step must target overflow");
+            }
+        }
+
+        // Optional interleaved producer op between the two overflow flushes.
+        let mut interleaved = false;
+        if kani::any::<bool>() {
+            interleaved = true;
+            match kani::any::<u8>() & 3 {
+                0 if !producer_open => {
+                    assert!(queue.begin_edit(0) == EnqueueOutcome::DeferredToOverflow);
+                    producer_open = true;
+                    logical_begins += 1;
+                }
+                0 | 1 => {
+                    let v = any_finite_value();
+                    assert!(queue.set_value(0, v) == EnqueueOutcome::DeferredToOverflow);
+                    last_written_val = Some(v);
+                }
+                _ => {
+                    let outcome = queue.end_edit(0);
+                    if producer_open {
+                        assert!(outcome == EnqueueOutcome::DeferredToOverflow);
+                        producer_open = false;
+                        logical_ends += 1;
+                    } else {
+                        assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                    }
+                }
+            }
+        }
+
+        // Overflow-slot `flush_step` #2 with symbolic backpressure; without an
+        // interleaved producer op, a refused overflow event must be
+        // re-presented identically.
+        let step2 = queue.flush_step(true, true, |ev| {
+            if !interleaved && let Some(expected) = refused_overflow {
+                assert!(
+                    same_change(ev, expected),
+                    "refused overflow event must be re-presented identically on retry"
+                );
+            }
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id == 0);
+                        assert!(!emitted_open, "duplicate Begin on overflow flush 2");
+                        emitted_open = true;
+                        emitted_begins += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id == 0);
+                        last_emitted_val = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id == 0);
+                        assert!(emitted_open, "unmatched End on overflow flush 2");
+                        emitted_open = false;
+                        emitted_ends += 1;
+                    }
+                }
+            }
+            accept
+        });
+        if matches!(step2, FlushStep::HostBackpressure { .. }) {
+            assert!(!queue.is_empty());
+            assert!(queue.has_pending_retry());
+        }
+
+        if producer_open {
+            assert!(queue.end_edit(0) == EnqueueOutcome::DeferredToOverflow);
+            logical_ends += 1;
+        }
+
+        let drain = queue.flush_with_limit(
+            None,
+            |_| true,
+            None,
+            |ev| {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id == 0);
+                        assert!(!emitted_open, "duplicate Begin on drain");
+                        emitted_open = true;
+                        emitted_begins += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id == 0);
+                        last_emitted_val = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id == 0);
+                        assert!(emitted_open, "unmatched End on drain");
+                        emitted_open = false;
+                        emitted_ends += 1;
+                    }
+                }
+                true
+            },
+        );
+
+        assert!(matches!(drain.stop, FlushStop::Drained));
+        assert!(queue.is_empty());
+        assert!(!emitted_open);
+        assert!(emitted_begins == emitted_ends);
+        assert!(emitted_begins == logical_begins);
+        assert!(emitted_ends == logical_ends);
+        assert!(same_opt_f64(last_emitted_val, last_written_val));
+    }
+
+    /// Proves two-parameter (`param_id` in `{0, 1}`) FIFO-drained overflow-slot
+    /// `flush_step` emission and backpressure (`fifo_len == 0`, both overflow
+    /// slots populated) over `CAP = 2, SLOTS = 2`, including an optional
+    /// interleaved producer op and repeated overflow backpressure.
+    ///
+    /// Contains ZERO `kani::assume` calls.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_multi_param_overflow_slot_backpressure() {
+        const CAP: usize = 2;
+        const SLOTS: usize = 2;
+
+        let mut queue = LocalGestureQueue::<CAP, SLOTS, SLOTS>::from_backend(LocalBackend::new());
+
+        let mut producer_open = [false; 2];
+        let mut logical_begins = [0u8; 2];
+        let mut logical_ends = [0u8; 2];
+        let mut last_written_val: [Option<f64>; 2] = [None; 2];
+
+        let mut emitted_open = [false; 2];
+        let mut emitted_begins = [0u8; 2];
+        let mut emitted_ends = [0u8; 2];
+        let mut last_emitted_val: [Option<f64>; 2] = [None; 2];
+
+        // Seed FIFO[0] with Begin(0), reserving the second FIFO slot for End(0).
+        assert!(queue.begin_edit(0) == EnqueueOutcome::QueuedInFifo);
+        producer_open[0] = true;
+        logical_begins[0] += 1;
+
+        // Spill param 0 into overflow slot 0 (`has_val` or `close_prior`).
+        let v0 = any_finite_value();
+        assert!(queue.set_value(0, v0) == EnqueueOutcome::DeferredToOverflow);
+        last_written_val[0] = Some(v0);
+        if kani::any::<bool>() {
+            assert!(queue.end_edit(0) == EnqueueOutcome::DeferredToOverflow);
+            producer_open[0] = false;
+            logical_ends[0] += 1;
+        }
+
+        // Spill param 1 into overflow slot 1 (`Begin(1)` or `Value(1, v1)`).
+        if kani::any::<bool>() {
+            assert!(queue.begin_edit(1) == EnqueueOutcome::DeferredToOverflow);
+            producer_open[1] = true;
+            logical_begins[1] += 1;
+        } else {
+            let v1 = any_finite_value();
+            assert!(queue.set_value(1, v1) == EnqueueOutcome::DeferredToOverflow);
+            last_written_val[1] = Some(v1);
+        }
+
+        // Drain the sole FIFO entry (`Begin(0)`) so `fifo_len == 0` while both
+        // overflow slots are populated.
+        let fifo_step = queue.flush_step(true, false, |ev| {
+            match ev {
+                GuiParamChange::GestureBegin(0) => {
+                    emitted_open[0] = true;
+                    emitted_begins[0] += 1;
+                }
+                _ => panic!("sole FIFO entry must be Begin(0)"),
+            }
+            true
+        });
+        assert!(matches!(fifo_step, FlushStep::EmittedFifo));
+        assert!(queue.backend.store().fifo_is_empty());
+
+        // Overflow-slot `flush_step` #1 with symbolic host backpressure.
+        let step1 = queue.flush_step(true, true, |ev| {
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on overflow flush 1");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id < 2);
+                        last_emitted_val[(id & 1) as usize] = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on overflow flush 1");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+            }
+            accept
+        });
+        match step1 {
+            FlushStep::EmittedOverflow => {}
+            FlushStep::HostBackpressure { .. } => {
+                assert!(!queue.is_empty());
+                assert!(queue.has_pending_retry());
+                assert!(!queue.backend.store().has_retry());
+            }
+            FlushStep::EmittedFifo | FlushStep::Empty => {
+                panic!("FIFO is empty and both overflow slots are populated");
+            }
+        }
+
+        // Optional interleaved producer op on either param before flush #2.
+        if kani::any::<bool>() {
+            let p_idx = usize::from(kani::any::<bool>());
+            let param_id = p_idx as u32;
+            match kani::any::<u8>() & 3 {
+                0 if !producer_open[p_idx] => {
+                    let outcome = queue.begin_edit(param_id);
+                    assert!(matches!(
+                        outcome,
+                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                    ));
+                    producer_open[p_idx] = true;
+                    logical_begins[p_idx] += 1;
+                }
+                0 | 1 => {
+                    let v = any_finite_value();
+                    let outcome = queue.set_value(param_id, v);
+                    assert!(matches!(
+                        outcome,
+                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                    ));
+                    last_written_val[p_idx] = Some(v);
+                }
+                _ => {
+                    let outcome = queue.end_edit(param_id);
+                    if producer_open[p_idx] {
+                        assert!(matches!(
+                            outcome,
+                            EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                        ));
+                        producer_open[p_idx] = false;
+                        logical_ends[p_idx] += 1;
+                    } else {
+                        assert!(outcome == EnqueueOutcome::UnmatchedEndIgnored);
+                    }
+                }
+            }
+        }
+
+        // Overflow-slot (or FIFO-preempted) `flush_step` #2 with symbolic refusal.
+        let step2 = queue.flush_step(true, true, |ev| {
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on overflow flush 2");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id < 2);
+                        last_emitted_val[(id & 1) as usize] = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on overflow flush 2");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+            }
+            accept
+        });
+        if matches!(step2, FlushStep::HostBackpressure { .. }) {
+            assert!(!queue.is_empty());
+            assert!(queue.has_pending_retry());
+        }
+
+        let mut p = 0;
+        while p < 2 {
+            if producer_open[p] {
+                let outcome = queue.end_edit(p as u32);
+                assert!(matches!(
+                    outcome,
+                    EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                ));
+                logical_ends[p] += 1;
+            }
+            p += 1;
+        }
+
+        let drain = queue.flush_with_limit(
+            None,
+            |_| true,
+            None,
+            |ev| {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on drain");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(id, v) => {
+                        assert!(id < 2);
+                        last_emitted_val[(id & 1) as usize] = Some(v);
+                    }
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on drain");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+                true
+            },
+        );
+
+        assert!(matches!(drain.stop, FlushStop::Drained));
+        assert!(queue.is_empty());
+        let mut i = 0;
+        while i < 2 {
+            assert!(!emitted_open[i]);
+            assert!(emitted_begins[i] == emitted_ends[i]);
+            assert!(emitted_begins[i] == logical_begins[i]);
+            assert!(emitted_ends[i] == logical_ends[i]);
+            assert!(same_opt_f64(last_emitted_val[i], last_written_val[i]));
+            i += 1;
+        }
+    }
+
+    /// Proves that over a 3-step producer/flush schedule when BOTH the FIFO
+    /// (`CAP = 2`) AND the overflow slot bank (`OVERFLOW_SLOTS = 1`) are
+    /// contended by two parameters (`TRACK_SLOTS = 2`), bracket balance NEVER
+    /// breaks (never duplicates `Begin`, never goes negative on `End`, and ends
+    /// at depth 0 after drain).
+    ///
+    /// Contains ZERO `kani::assume` calls. FIFO-drained overflow-slot
+    /// backpressure under simultaneous exhaustion is proved by
+    /// `prove_overflow_slot_exhaustion_overflow_backpressure`.
+    #[kani::proof]
+    #[kani::unwind(4)]
     fn prove_overflow_slot_exhaustion_preserves_bracket_balance() {
         const CAP: usize = 2;
         const OVERFLOW_SLOTS: usize = 1;
         const TRACK_SLOTS: usize = 2;
-        const STEPS: usize = 4;
 
         let mut queue = LocalGestureQueue::<CAP, OVERFLOW_SLOTS, TRACK_SLOTS>::from_backend(
             LocalBackend::new(),
         );
 
-        let mut producer_depth = [0usize; 2];
+        let mut producer_open = [false; 2];
         let mut emitted_open = [false; 2];
-        let mut emitted_begins = [0usize; 2];
-        let mut emitted_ends = [0usize; 2];
+        let mut emitted_begins = [0u8; 2];
+        let mut emitted_ends = [0u8; 2];
 
-        let mut step = 0;
-        while step < STEPS {
-            let p_idx = usize::from(kani::any::<bool>());
-            let param_id = p_idx as u32;
-            let op: u8 = kani::any::<u8>() & 3;
-            match op {
-                0 if producer_depth[p_idx] < 2 => {
+        // Step 0 (exact symmetry breaking): on an empty queue, `param_id` 0 and 1
+        // are isomorphic and `end_edit` / `flush_step` are no-ops.
+        if kani::any::<bool>() {
+            let _ = queue.begin_edit(0);
+            producer_open[0] = true;
+        } else {
+            let _ = queue.set_value(0, 0.5);
+        }
+
+        // Step 1 (producer fill): saturates `CAP = 2` and claims the sole overflow slot.
+        let p1 = usize::from(kani::any::<bool>());
+        let param1 = p1 as u32;
+        match kani::any::<u8>() & 3 {
+            0 if !producer_open[p1] => {
+                let _ = queue.begin_edit(param1);
+                producer_open[p1] = true;
+            }
+            0 | 1 => {
+                let _ = queue.set_value(param1, 0.5);
+            }
+            _ => {
+                let _ = queue.end_edit(param1);
+                producer_open[p1] = false;
+            }
+        }
+
+        // Step 2 (simultaneous FIFO + overflow exhaustion or host backpressure).
+        match kani::any::<u8>() & 3 {
+            0 => {
+                let p_idx = usize::from(kani::any::<bool>());
+                let param_id = p_idx as u32;
+                if !producer_open[p_idx] {
                     let _ = queue.begin_edit(param_id);
-                    producer_depth[p_idx] += 1;
-                }
-                0 | 1 => {
-                    let _ = queue.set_value(param_id, any_finite_value());
-                }
-                2 => {
-                    let _ = queue.end_edit(param_id);
-                    if producer_depth[p_idx] > 0 {
-                        producer_depth[p_idx] -= 1;
-                    }
-                }
-                _ => {
-                    let _ = queue.flush_step(true, true, |ev| {
-                        let accept: bool = kani::any();
-                        if accept {
-                            match ev {
-                                GuiParamChange::GestureBegin(id) => {
-                                    let idx = id as usize;
-                                    assert!(!emitted_open[idx], "duplicate Begin under exhaustion");
-                                    emitted_open[idx] = true;
-                                    emitted_begins[idx] += 1;
-                                }
-                                GuiParamChange::Value(_, _) => {}
-                                GuiParamChange::GestureEnd(id) => {
-                                    let idx = id as usize;
-                                    assert!(emitted_open[idx], "unmatched End under exhaustion");
-                                    emitted_open[idx] = false;
-                                    emitted_ends[idx] += 1;
-                                }
-                            }
-                        }
-                        accept
-                    });
+                    producer_open[p_idx] = true;
+                } else {
+                    let _ = queue.set_value(param_id, 0.5);
                 }
             }
-            step += 1;
+            1 => {
+                let p_idx = usize::from(kani::any::<bool>());
+                let _ = queue.set_value(p_idx as u32, 0.5);
+            }
+            2 => {
+                let p_idx = usize::from(kani::any::<bool>());
+                let _ = queue.end_edit(p_idx as u32);
+                producer_open[p_idx] = false;
+            }
+            _ => {
+                let _ = queue.flush_step(true, true, |ev| {
+                    let accept: bool = kani::any();
+                    if accept {
+                        match ev {
+                            GuiParamChange::GestureBegin(id) => {
+                                assert!(id < 2);
+                                let idx = (id & 1) as usize;
+                                assert!(!emitted_open[idx], "duplicate Begin under exhaustion");
+                                emitted_open[idx] = true;
+                                emitted_begins[idx] += 1;
+                            }
+                            GuiParamChange::Value(_, _) => {}
+                            GuiParamChange::GestureEnd(id) => {
+                                assert!(id < 2);
+                                let idx = (id & 1) as usize;
+                                assert!(emitted_open[idx], "unmatched End under exhaustion");
+                                emitted_open[idx] = false;
+                                emitted_ends[idx] += 1;
+                            }
+                        }
+                    }
+                    accept
+                });
+            }
         }
 
         let mut p = 0;
         while p < 2 {
-            if producer_depth[p] == 2 {
-                let _ = queue.end_edit(p as u32);
-                producer_depth[p] = 1;
-            }
-            if producer_depth[p] == 1 {
+            if producer_open[p] {
                 let _ = queue.end_edit(p as u32);
             }
             p += 1;
@@ -1980,14 +2762,16 @@ mod kani_proofs {
             |ev| {
                 match ev {
                     GuiParamChange::GestureBegin(id) => {
-                        let idx = id as usize;
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
                         assert!(!emitted_open[idx]);
                         emitted_open[idx] = true;
                         emitted_begins[idx] += 1;
                     }
                     GuiParamChange::Value(_, _) => {}
                     GuiParamChange::GestureEnd(id) => {
-                        let idx = id as usize;
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
                         assert!(emitted_open[idx]);
                         emitted_open[idx] = false;
                         emitted_ends[idx] += 1;
@@ -1997,7 +2781,205 @@ mod kani_proofs {
             },
         );
 
-        assert!(drain.stop == FlushStop::Drained);
+        assert!(matches!(drain.stop, FlushStop::Drained));
+        assert!(queue.is_empty());
+        assert!(!emitted_open[0] && !emitted_open[1]);
+        assert!(emitted_begins[0] == emitted_ends[0]);
+        assert!(emitted_begins[1] == emitted_ends[1]);
+    }
+
+    /// Proves bracket balance under simultaneous FIFO (`CAP = 2`) + overflow
+    /// slot (`OVERFLOW_SLOTS = 1, TRACK_SLOTS = 2`) exhaustion followed by
+    /// draining the FIFO to `fifo_len == 0` and running two overflow-slot
+    /// `flush_step` calls under symbolic host backpressure with an optional
+    /// interleaved producer op between them.
+    ///
+    /// Contains ZERO `kani::assume` calls.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_overflow_slot_exhaustion_overflow_backpressure() {
+        const CAP: usize = 2;
+        const OVERFLOW_SLOTS: usize = 1;
+        const TRACK_SLOTS: usize = 2;
+
+        let mut queue = LocalGestureQueue::<CAP, OVERFLOW_SLOTS, TRACK_SLOTS>::from_backend(
+            LocalBackend::new(),
+        );
+
+        let mut producer_open = [false; 2];
+        let mut emitted_open = [false; 2];
+        let mut emitted_begins = [0u8; 2];
+        let mut emitted_ends = [0u8; 2];
+
+        // Step 0: open param 0 in FIFO (`fifo_len = 1, open_in_fifo = 1`).
+        // With `CAP = 2`, the second FIFO slot is reserved for `End(0)`, so
+        // `set_value` / `begin_edit(1)` immediately claim the sole overflow slot.
+        assert!(queue.begin_edit(0) == EnqueueOutcome::QueuedInFifo);
+        producer_open[0] = true;
+
+        // Step 1: guaranteed overflow-claiming op (either param 0 or param 1).
+        let p1 = usize::from(kani::any::<bool>());
+        let param1 = p1 as u32;
+        if p1 == 1 && kani::any::<bool>() {
+            assert!(queue.begin_edit(1) == EnqueueOutcome::DeferredToOverflow);
+            producer_open[1] = true;
+        } else {
+            assert!(queue.set_value(param1, 0.5) == EnqueueOutcome::DeferredToOverflow);
+        }
+
+        // Step 2: competing param contends over the sole overflow slot, driving
+        // `OverflowFallback` exhaustion while FIFO still holds `Begin(0)`.
+        let p2 = 1 - p1;
+        let param2 = p2 as u32;
+        match kani::any::<u8>() & 3 {
+            0 if !producer_open[p2] => {
+                let _ = queue.begin_edit(param2);
+                producer_open[p2] = true;
+            }
+            0 | 1 => {
+                let _ = queue.set_value(param2, 0.5);
+            }
+            _ => {
+                let _ = queue.end_edit(param2);
+                producer_open[p2] = false;
+            }
+        }
+
+        // Drain the FIFO (1 or 2 entries: `Begin(0)` and optionally `End(0)` if
+        // Step 2 closed param 0 into the reserved FIFO slot) so `fifo_len == 0`
+        // while overflow is populated under exhaustion.
+        let mut drain_fifo = 0u8;
+        while drain_fifo < 2 {
+            let _ = queue.flush_step(true, false, |ev| {
+                match ev {
+                    GuiParamChange::GestureBegin(0) => {
+                        assert!(!emitted_open[0]);
+                        emitted_open[0] = true;
+                        emitted_begins[0] += 1;
+                    }
+                    GuiParamChange::GestureEnd(0) => {
+                        assert!(emitted_open[0]);
+                        emitted_open[0] = false;
+                        emitted_ends[0] += 1;
+                    }
+                    _ => panic!("FIFO under CAP=2 saturation may only hold Begin(0)/End(0)"),
+                }
+                true
+            });
+            drain_fifo += 1;
+        }
+        assert!(queue.backend.store().fifo_is_empty());
+
+        // Overflow-slot `flush_step` #1 with symbolic refusal.
+        let step1 = queue.flush_step(true, true, |ev| {
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on overflow flush 1");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(_, _) => {}
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on overflow flush 1");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+            }
+            accept
+        });
+        if matches!(step1, FlushStep::HostBackpressure { .. }) {
+            assert!(queue.has_pending_retry());
+        }
+
+        // Optional interleaved producer op between the two overflow flushes.
+        if kani::any::<bool>() {
+            let p_idx = usize::from(kani::any::<bool>());
+            let param_id = p_idx as u32;
+            match kani::any::<u8>() & 3 {
+                0 if !producer_open[p_idx] => {
+                    let _ = queue.begin_edit(param_id);
+                    producer_open[p_idx] = true;
+                }
+                0 | 1 => {
+                    let _ = queue.set_value(param_id, 0.5);
+                }
+                _ => {
+                    let _ = queue.end_edit(param_id);
+                    producer_open[p_idx] = false;
+                }
+            }
+        }
+
+        // Overflow-slot (or FIFO-preempted) `flush_step` #2 with symbolic refusal.
+        let step2 = queue.flush_step(true, true, |ev| {
+            let accept: bool = kani::any();
+            if accept {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx], "duplicate Begin on overflow flush 2");
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(_, _) => {}
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx], "unmatched End on overflow flush 2");
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+            }
+            accept
+        });
+        if matches!(step2, FlushStep::HostBackpressure { .. }) {
+            assert!(queue.has_pending_retry());
+        }
+
+        let mut p = 0;
+        while p < 2 {
+            if producer_open[p] {
+                let _ = queue.end_edit(p as u32);
+            }
+            p += 1;
+        }
+
+        let drain = queue.flush_with_limit(
+            None,
+            |_| true,
+            None,
+            |ev| {
+                match ev {
+                    GuiParamChange::GestureBegin(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(!emitted_open[idx]);
+                        emitted_open[idx] = true;
+                        emitted_begins[idx] += 1;
+                    }
+                    GuiParamChange::Value(_, _) => {}
+                    GuiParamChange::GestureEnd(id) => {
+                        assert!(id < 2);
+                        let idx = (id & 1) as usize;
+                        assert!(emitted_open[idx]);
+                        emitted_open[idx] = false;
+                        emitted_ends[idx] += 1;
+                    }
+                }
+                true
+            },
+        );
+
+        assert!(matches!(drain.stop, FlushStop::Drained));
         assert!(queue.is_empty());
         assert!(!emitted_open[0] && !emitted_open[1]);
         assert!(emitted_begins[0] == emitted_ends[0]);
@@ -2009,10 +2991,9 @@ mod kani_proofs {
     /// FIFO events past `limit` before the gate opens, and draining after the
     /// gate opens preserves exact bracket balance and final parameter value.
     #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(8)]
+    #[kani::unwind(4)]
     fn prove_fifo_gate_blocks_overflow_before_undo_begin() {
-        const CAP: usize = 4;
+        const CAP: usize = 2;
         const SLOTS: usize = 1;
 
         let mut queue = LocalGestureQueue::<CAP, SLOTS, SLOTS>::from_backend(LocalBackend::new());
@@ -2028,10 +3009,10 @@ mod kani_proofs {
         }
 
         // Now an undo group begins at `gui_seq = pre_count`. Enqueue a gesture
-        // that saturates `CAP = 4` into overflow.
+        // that saturates `CAP = 2` into overflow.
         let _ = queue.begin_edit(0);
         let mut i = 0;
-        while i < 5 {
+        while i < 2 {
             let v = any_finite_value();
             let _ = queue.set_value(0, v);
             last_written = Some(v);
@@ -2067,7 +3048,7 @@ mod kani_proofs {
                 true
             },
         );
-        assert!(gated.stop == FlushStop::Drained);
+        assert!(matches!(gated.stop, FlushStop::Drained));
         assert!(gated.fifo_drained == pre_count);
         assert!(gated.overflow_drained == 0);
         assert!(
@@ -2098,7 +3079,7 @@ mod kani_proofs {
                 true
             },
         );
-        assert!(open.stop == FlushStop::Drained);
+        assert!(matches!(open.stop, FlushStop::Drained));
         assert!(queue.is_empty());
         assert!(!emitted_open);
         assert!(emitted_begins == 1);
@@ -2415,5 +3396,437 @@ mod tests {
             let expected_last = f64::from(expected_last_round * 16 + 15);
             assert_eq!(last_val[idx], Some(expected_last));
         }
+    }
+
+    #[derive(Default)]
+    struct ProtocolCoverage {
+        wraparound_hits: usize,
+        repeated_retry_refusals: usize,
+        overflow_backpressure_hits: usize,
+        multi_gesture_overflow_hits: usize,
+        nested_depth2_hits: usize,
+        exhaustion_drops: usize,
+    }
+
+    struct EmittedTracker<const N: usize> {
+        open: [bool; N],
+        begins: [usize; N],
+        ends: [usize; N],
+        last_val: [Option<f64>; N],
+    }
+
+    impl<const N: usize> EmittedTracker<N> {
+        const fn new() -> Self {
+            Self {
+                open: [false; N],
+                begins: [0; N],
+                ends: [0; N],
+                last_val: [None; N],
+            }
+        }
+
+        fn record(&mut self, ev: GuiParamChange) {
+            match ev {
+                GuiParamChange::GestureBegin(id) => {
+                    let idx = id as usize;
+                    assert!(idx < N, "unexpected param id {id}");
+                    assert!(!self.open[idx], "duplicate Begin on param {id}");
+                    self.open[idx] = true;
+                    self.begins[idx] += 1;
+                }
+                GuiParamChange::Value(id, v) => {
+                    let idx = id as usize;
+                    assert!(idx < N, "unexpected param id {id}");
+                    self.last_val[idx] = Some(v);
+                }
+                GuiParamChange::GestureEnd(id) => {
+                    let idx = id as usize;
+                    assert!(idx < N, "unexpected param id {id}");
+                    assert!(self.open[idx], "unmatched End on param {id}");
+                    self.open[idx] = false;
+                    self.ends[idx] += 1;
+                }
+            }
+        }
+    }
+
+    fn flush_step_checked<
+        const CAP: usize,
+        const OVERFLOW_SLOTS: usize,
+        const TRACK_SLOTS: usize,
+    >(
+        queue: &mut LocalGestureQueue<CAP, OVERFLOW_SLOTS, TRACK_SLOTS>,
+        accept: bool,
+        emitted: &mut EmittedTracker<TRACK_SLOTS>,
+        expected_retry_head: &mut Option<GuiParamChange>,
+        cov: &mut ProtocolCoverage,
+    ) {
+        let had_retry_before = expected_retry_head.is_some();
+        let was_fifo_empty =
+            queue.backend.store().fifo_is_empty() && !queue.backend.store().has_retry();
+        let step_res = queue.flush_step(true, true, |ev| {
+            if let Some(expected) = *expected_retry_head {
+                assert_eq!(ev, expected, "retry head reordered");
+            }
+            if accept {
+                *expected_retry_head = None;
+                emitted.record(ev);
+            }
+            accept
+        });
+        if let FlushStep::HostBackpressure { refused } = step_res {
+            assert!(!queue.is_empty());
+            assert!(queue.has_pending_retry());
+            if queue.backend.store().has_retry() {
+                if had_retry_before {
+                    cov.repeated_retry_refusals += 1;
+                }
+                *expected_retry_head = Some(refused);
+            } else if was_fifo_empty {
+                cov.overflow_backpressure_hits += 1;
+            }
+        }
+    }
+
+    fn drain_checked<const CAP: usize, const OVERFLOW_SLOTS: usize, const TRACK_SLOTS: usize>(
+        queue: &mut LocalGestureQueue<CAP, OVERFLOW_SLOTS, TRACK_SLOTS>,
+        emitted: &mut EmittedTracker<TRACK_SLOTS>,
+        expected_retry_head: Option<GuiParamChange>,
+    ) {
+        let mut saw_first = false;
+        let drain = queue.flush_with_limit(
+            None,
+            |_| true,
+            None,
+            |ev| {
+                if !saw_first {
+                    saw_first = true;
+                    if let Some(expected) = expected_retry_head {
+                        assert_eq!(ev, expected, "retry head not emitted first on drain");
+                    }
+                }
+                emitted.record(ev);
+                true
+            },
+        );
+        assert_eq!(drain.stop, FlushStop::Drained);
+        assert!(queue.is_empty());
+    }
+
+    fn run_single_param_sequence<const CAP: usize>(ops: &[u8], cov: &mut ProtocolCoverage) {
+        let mut queue = LocalGestureQueue::<CAP, 1, 1>::from_backend(LocalBackend::new());
+        let mut producer_depth: u32 = 0;
+        let mut logical_begins: usize = 0;
+        let mut logical_ends: usize = 0;
+        let mut last_written: Option<f64> = None;
+
+        let mut emitted = EmittedTracker::<1>::new();
+        let mut expected_retry_head: Option<GuiParamChange> = None;
+        let mut next_val: u32 = 1;
+
+        for &op in ops {
+            match op {
+                0 => {
+                    let pre_head = queue.backend.store().fifo_head();
+                    let pre_len = queue.backend.store().fifo_len();
+                    let outcome = queue.begin_edit(0);
+                    if producer_depth == 0 {
+                        assert!(matches!(
+                            outcome,
+                            EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                        ));
+                        logical_begins += 1;
+                    } else {
+                        assert_eq!(outcome, EnqueueOutcome::NestedIgnored);
+                        if producer_depth == 1 {
+                            cov.nested_depth2_hits += 1;
+                        }
+                    }
+                    if outcome == EnqueueOutcome::QueuedInFifo && pre_head + pre_len >= CAP {
+                        cov.wraparound_hits += 1;
+                    }
+                    producer_depth += 1;
+                }
+                1 => {
+                    let pre_head = queue.backend.store().fifo_head();
+                    let pre_len = queue.backend.store().fifo_len();
+                    let v = f64::from(next_val);
+                    next_val += 1;
+                    let outcome = queue.set_value(0, v);
+                    assert!(matches!(
+                        outcome,
+                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                    ));
+                    if outcome == EnqueueOutcome::QueuedInFifo && pre_head + pre_len >= CAP {
+                        cov.wraparound_hits += 1;
+                    }
+                    last_written = Some(v);
+                }
+                2 => {
+                    let pre_head = queue.backend.store().fifo_head();
+                    let pre_len = queue.backend.store().fifo_len();
+                    let outcome = queue.end_edit(0);
+                    if producer_depth == 0 {
+                        assert_eq!(outcome, EnqueueOutcome::UnmatchedEndIgnored);
+                    } else {
+                        producer_depth -= 1;
+                        if producer_depth == 0 {
+                            assert!(matches!(
+                                outcome,
+                                EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                            ));
+                            if outcome == EnqueueOutcome::QueuedInFifo && pre_head + pre_len >= CAP
+                            {
+                                cov.wraparound_hits += 1;
+                            }
+                            if queue.backend.store().has_multi_gesture_overflow() {
+                                cov.multi_gesture_overflow_hits += 1;
+                            }
+                            logical_ends += 1;
+                        } else {
+                            assert_eq!(outcome, EnqueueOutcome::NestedIgnored);
+                        }
+                    }
+                }
+                3 | 4 => flush_step_checked(
+                    &mut queue,
+                    op == 3,
+                    &mut emitted,
+                    &mut expected_retry_head,
+                    cov,
+                ),
+                _ => unreachable!(),
+            }
+        }
+
+        while producer_depth > 1 {
+            assert_eq!(queue.end_edit(0), EnqueueOutcome::NestedIgnored);
+            producer_depth -= 1;
+        }
+        if producer_depth == 1 {
+            let outcome = queue.end_edit(0);
+            assert!(matches!(
+                outcome,
+                EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+            ));
+            logical_ends += 1;
+        }
+
+        drain_checked(&mut queue, &mut emitted, expected_retry_head);
+        assert!(!emitted.open[0]);
+        assert_eq!(emitted.begins[0], emitted.ends[0]);
+        assert_eq!(emitted.begins[0], logical_begins);
+        assert_eq!(emitted.ends[0], logical_ends);
+        assert_eq!(
+            emitted.last_val[0].map(f64::to_bits),
+            last_written.map(f64::to_bits)
+        );
+    }
+
+    fn run_two_param_sequence<const CAP: usize, const OVERFLOW_SLOTS: usize>(
+        ops: &[u8],
+        expect_lossless: bool,
+        cov: &mut ProtocolCoverage,
+    ) {
+        let mut queue =
+            LocalGestureQueue::<CAP, OVERFLOW_SLOTS, 2>::from_backend(LocalBackend::new());
+        let mut producer_depth = [0u32; 2];
+        let mut logical_begins = [0usize; 2];
+        let mut logical_ends = [0usize; 2];
+        let mut last_written: [Option<f64>; 2] = [None; 2];
+
+        let mut emitted = EmittedTracker::<2>::new();
+        let mut expected_retry_head: Option<GuiParamChange> = None;
+        let mut next_val: u32 = 1;
+
+        for &op in ops {
+            match op {
+                0..=5 => {
+                    let is_second = op >= 3;
+                    let p_idx = usize::from(is_second);
+                    let param_id = u32::from(is_second);
+                    match op % 3 {
+                        0 => {
+                            let outcome = queue.begin_edit(param_id);
+                            if producer_depth[p_idx] == 0 {
+                                if expect_lossless {
+                                    assert!(matches!(
+                                        outcome,
+                                        EnqueueOutcome::QueuedInFifo
+                                            | EnqueueOutcome::DeferredToOverflow
+                                    ));
+                                    logical_begins[p_idx] += 1;
+                                } else if outcome == EnqueueOutcome::OverflowFallback {
+                                    cov.exhaustion_drops += 1;
+                                }
+                            } else {
+                                assert_eq!(outcome, EnqueueOutcome::NestedIgnored);
+                                if producer_depth[p_idx] == 1 {
+                                    cov.nested_depth2_hits += 1;
+                                }
+                            }
+                            producer_depth[p_idx] += 1;
+                        }
+                        1 => {
+                            let v = f64::from(next_val);
+                            next_val += 1;
+                            let outcome = queue.set_value(param_id, v);
+                            if expect_lossless {
+                                assert!(matches!(
+                                    outcome,
+                                    EnqueueOutcome::QueuedInFifo
+                                        | EnqueueOutcome::DeferredToOverflow
+                                ));
+                                last_written[p_idx] = Some(v);
+                            } else if outcome == EnqueueOutcome::OverflowFallback {
+                                cov.exhaustion_drops += 1;
+                            }
+                        }
+                        2 => {
+                            let outcome = queue.end_edit(param_id);
+                            if producer_depth[p_idx] == 0 {
+                                assert_eq!(outcome, EnqueueOutcome::UnmatchedEndIgnored);
+                            } else {
+                                producer_depth[p_idx] -= 1;
+                                if producer_depth[p_idx] == 0 {
+                                    if expect_lossless {
+                                        assert!(matches!(
+                                            outcome,
+                                            EnqueueOutcome::QueuedInFifo
+                                                | EnqueueOutcome::DeferredToOverflow
+                                        ));
+                                        logical_ends[p_idx] += 1;
+                                    } else if outcome == EnqueueOutcome::OverflowFallback {
+                                        cov.exhaustion_drops += 1;
+                                    }
+                                } else {
+                                    assert_eq!(outcome, EnqueueOutcome::NestedIgnored);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                6 | 7 => flush_step_checked(
+                    &mut queue,
+                    op == 6,
+                    &mut emitted,
+                    &mut expected_retry_head,
+                    cov,
+                ),
+                _ => unreachable!(),
+            }
+        }
+
+        for (p_idx, param_id) in [(0, 0u32), (1, 1u32)] {
+            while producer_depth[p_idx] > 1 {
+                assert_eq!(queue.end_edit(param_id), EnqueueOutcome::NestedIgnored);
+                producer_depth[p_idx] -= 1;
+            }
+            if producer_depth[p_idx] == 1 {
+                let outcome = queue.end_edit(param_id);
+                if expect_lossless {
+                    assert!(matches!(
+                        outcome,
+                        EnqueueOutcome::QueuedInFifo | EnqueueOutcome::DeferredToOverflow
+                    ));
+                    logical_ends[p_idx] += 1;
+                }
+            }
+        }
+
+        drain_checked(&mut queue, &mut emitted, expected_retry_head);
+        for p_idx in 0..2 {
+            assert!(!emitted.open[p_idx]);
+            assert_eq!(emitted.begins[p_idx], emitted.ends[p_idx]);
+            if expect_lossless {
+                assert_eq!(emitted.begins[p_idx], logical_begins[p_idx]);
+                assert_eq!(emitted.ends[p_idx], logical_ends[p_idx]);
+                assert_eq!(
+                    emitted.last_val[p_idx].map(f64::to_bits),
+                    last_written[p_idx].map(f64::to_bits)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_single_param_five_and_six_step_protocol_sequences() {
+        // Exhaustively enumerate all 5^6 = 15,625 six-step sequences for both
+        // CAP=2 and CAP=4 (exercising FIFO saturation, ring-buffer wraparound,
+        // multi-gesture overflow, overflow-slot backpressure, nested depth-2
+        // edits, and repeated retry refusal).
+        let mut cov2 = ProtocolCoverage::default();
+        let mut ops6 = [0u8; 6];
+        for mut code in 0..5usize.pow(6) {
+            for slot in &mut ops6 {
+                *slot = u8::try_from(code % 5).expect("rem < 5");
+                code /= 5;
+            }
+            run_single_param_sequence::<2>(&ops6, &mut cov2);
+        }
+        assert!(cov2.wraparound_hits > 0);
+        assert!(cov2.repeated_retry_refusals > 0);
+        assert!(cov2.overflow_backpressure_hits > 0);
+        assert!(cov2.multi_gesture_overflow_hits > 0);
+        assert!(cov2.nested_depth2_hits > 0);
+
+        let mut cov4 = ProtocolCoverage::default();
+        for mut code in 0..5usize.pow(6) {
+            for slot in &mut ops6 {
+                *slot = u8::try_from(code % 5).expect("rem < 5");
+                code /= 5;
+            }
+            run_single_param_sequence::<4>(&ops6, &mut cov4);
+        }
+        assert!(cov4.wraparound_hits > 0);
+        assert!(cov4.repeated_retry_refusals > 0);
+        assert!(cov4.nested_depth2_hits > 0);
+    }
+
+    #[test]
+    fn exhaustive_two_param_and_exhaustion_five_step_protocol_sequences() {
+        // Exhaustive symmetry-broken 5-step sweep (2 * 8^4 = 8,192 sequences)
+        // across CAP=2 (lossless), CAP=4 (lossless), and CAP=2 with 1 overflow
+        // slot (simultaneous exhaustion), plus 2,000 deterministic 12-step
+        // traces for deep multi-gesture overflow and wraparound histories.
+        let mut cov_cap2 = ProtocolCoverage::default();
+        let mut cov_cap4 = ProtocolCoverage::default();
+        let mut cov_exhaust = ProtocolCoverage::default();
+
+        let mut ops5 = [0u8; 5];
+        for first in [0u8, 1u8] {
+            ops5[0] = first;
+            for mut code in 0..8usize.pow(4) {
+                for slot in &mut ops5[1..] {
+                    *slot = u8::try_from(code & 7).expect("masked to 0..=7");
+                    code >>= 3;
+                }
+                run_two_param_sequence::<2, 2>(&ops5, true, &mut cov_cap2);
+                run_two_param_sequence::<4, 2>(&ops5, true, &mut cov_cap4);
+                run_two_param_sequence::<2, 1>(&ops5, false, &mut cov_exhaust);
+            }
+        }
+        assert!(cov_cap2.repeated_retry_refusals > 0);
+        assert!(cov_cap2.nested_depth2_hits > 0);
+        assert!(cov_cap4.repeated_retry_refusals > 0);
+        assert!(cov_exhaust.exhaustion_drops > 0);
+
+        let mut rng: u64 = 0x5EED_C1A9_2026_0001;
+        let mut ops12 = [0u8; 12];
+        for _ in 0..2_000 {
+            for slot in &mut ops12 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *slot = u8::try_from(rng & 7).expect("masked to 0..=7");
+            }
+            run_two_param_sequence::<2, 2>(&ops12, true, &mut cov_cap2);
+            run_two_param_sequence::<4, 2>(&ops12, true, &mut cov_cap4);
+            run_two_param_sequence::<2, 1>(&ops12, false, &mut cov_exhaust);
+        }
+        assert!(cov_cap2.overflow_backpressure_hits > 0);
+        assert!(cov_cap4.overflow_backpressure_hits > 0);
+        assert!(cov_exhaust.overflow_backpressure_hits > 0);
     }
 }

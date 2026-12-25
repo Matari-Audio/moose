@@ -10,8 +10,8 @@
 //! - Every transcendental beats `libm` at every tier and `N`, and AVX2 /
 //!   AVX-512 beat the SSE2/NEON baseline on 512-sample blocks.
 //!
-//! `#[ignore]`d: timings need `--release`.
-//! `cargo test --release -p moose-simd --features test-support --test tier_perf -- --ignored --nocapture`
+//! Run with:
+//! `cargo bench -p moose-simd --features test-support --bench tier_perf`
 #![allow(clippy::cast_precision_loss)]
 
 use std::hint::black_box;
@@ -127,9 +127,23 @@ const MATH: [(&str, Unary, Unary); 9] = [
     ("sin_cos", sin_simd, sin_libm),
 ];
 
-#[test]
-#[ignore = "timing; run with --release --ignored"]
-fn tiers_never_regress_small_blocks_and_wider_tiers_pay_off() {
+fn main() {
+    let bench_mode = std::env::args().skip(1).any(|a| a == "--bench") && !cfg!(debug_assertions);
+    if !bench_mode {
+        // Smoke mode invoked via `cargo test --benches` or debug builds: exercise
+        // one small block per tier without asserting release-only timing ratios.
+        let src = [0.5_f32; 16];
+        let mut out = [0.0_f32; 16];
+        for tier in Tier::available() {
+            with_tier(tier, || {
+                ops::scale_block(&mut out, &src, 0.5);
+                math::exp2_block(&mut out, &src);
+                black_box(&out);
+            });
+        }
+        return;
+    }
+
     let mut failures = Vec::new();
     let mut verdict = |what: String, ratio: f64, floor: f64| {
         eprintln!("{what}: {ratio:.2}x");

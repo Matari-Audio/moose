@@ -159,8 +159,9 @@ jobs:
 
       # One test build: lib/bin/test/example targets plus doctests (the
       # old `build --all-targets` + `test` pair compiled everything twice).
-      # Benches are the one target `cargo test` skips; only moose-simd has
-      # any, so build and smoke-run them on their own.
+      # Benches are the one target `cargo test` skips; smoke-run both
+      # moose-simd (including feature-gated tier_perf) and moose-example-gain
+      # benches on their own so they stay build- and runtime-checked.
       - name: test
         # Windows runs cargo-moose's tests (scaffold_e2e: ~6 min of
         # scaffolded cargo builds) in the parallel `cargo-moose tests
@@ -172,9 +173,11 @@ jobs:
         run: cargo test -p moose-install --lib -- --ignored the_administrator_step
       - name: CLAP activation allocation checks
         run: cargo test --locked -p moose-clap --features rt-paranoid --lib lifecycle_tests
-          -- --ignored --test-threads=1
+          -- --test-threads=1
       - name: benches (test mode)
-        run: cargo test -p moose-simd --benches
+        run: |
+          cargo test -p moose-simd --features test-support --benches
+          cargo test -p moose-example-gain --benches
 
       # Ratio guard: gain_simd_fast must run >= 5x faster than the naive
       # gain shape on the same runner (~22x locally).

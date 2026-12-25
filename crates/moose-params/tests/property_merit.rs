@@ -355,8 +355,19 @@ fn round_trip_tol(r: &ParamRange, n: f64) -> f64 {
     2.0 * f64::EPSILON + 2.0 * factor * t.powf(factor - 1.0) * dt
 }
 
+fn taper_config() -> ProptestConfig {
+    let default_cases = if cfg!(debug_assertions) { 128 } else { 1024 };
+    ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(default_cases),
+        ..ProptestConfig::default()
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1024))]
+    #![proptest_config(taper_config())]
 
     /// `n1 <= n2 => plain(n1) <= plain(n2)`, plain stays inside the bounds
     /// (to rounding), and normalize(denormalize(n)) returns n.

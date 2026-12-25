@@ -44,10 +44,14 @@ moose-loader = { workspace = true }
 [dev-dependencies]
 moose-test = { workspace = true }
 # `moose-driver` is the offline-render harness `moose-test::driver!`
-# wraps. The `chunker_perf` integration test uses `moose_driver::Script`
+# wraps. The `chunker_perf` benchmark uses `moose_driver::Script`
 # directly to script per-block automation densities.
 moose-driver = { workspace = true }
 hound = "3"
+
+[[bench]]
+name = "chunker_perf"
+harness = false
 
 [lints]
 workspace = true
