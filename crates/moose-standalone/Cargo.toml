@@ -23,16 +23,7 @@ hound = { version = "3", optional = true }
 # with `playback`, the only build that has a capture sink to finalize.
 ctrlc = { version = "3", optional = true }
 
-baseview = { workspace = true, optional = true }
-raw-window-handle = { version = "0.6", optional = true }
 keyboard-types = { version = "0.8", optional = true }
-
-# Linux/X11 size-hint helper for `gui`-enabled standalone hosts.
-# Plugin editors don't expose resize yet, so we pin WM min == max
-# size on the outer baseview window. `x11-dl` is dlopen-based so
-# we don't force libX11 to link on Wayland-only systems.
-[target.'cfg(target_os = "linux")'.dependencies]
-x11-dl = { version = "2", optional = true }
 
 # macOS native-menu bridge for `gui`-enabled standalone hosts.
 # Hand-rolled `objc2` runtime calls - no `cocoa` / `cacao` dep
@@ -61,11 +52,8 @@ rfd = { version = "0.15", default-features = false, optional = true }
 [features]
 default = []
 gui = [
-    "dep:baseview",
-    "dep:raw-window-handle",
     "dep:keyboard-types",
     "dep:objc2",
-    "dep:x11-dl",
     "windows-sys/Win32_Foundation",
     "windows-sys/Win32_Graphics_Gdi",
     "windows-sys/Win32_System_LibraryLoader",
