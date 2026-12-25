@@ -4,6 +4,8 @@ Notable changes per release.
 
 ## Unreleased
 
+- feat(core): `ScopeTap`, `EditorGate`, and `AudioBuffer::output_ref`.
+- feat(dsp): Cached FFT plans, `RealFft`, `OverlapAdd`, more windows, note names and SplitMix64.
 - **fix: CLAP main-thread callbacks cannot nest without end.** A host that calls
   `on_main_thread` from inside one of our notifications could make the calls
   nest until the stack was full. Calls deeper than four levels are now put off;

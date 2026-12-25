@@ -1,25 +1,81 @@
-//! Planned complex FFTs over `rustfft` that own their scratch, so the
-//! transform itself never allocates.
+//! Real and complex FFTs that own their scratch, so the transform itself never allocates.
+//!
+//! Each size is planned once per process, and every transform of it shares the tables. Planning
+//! takes a lock and allocates, so it must not happen on the audio thread.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-pub use rustfft::FftNum;
-pub use rustfft::num_complex::Complex;
+pub use realfft::{ComplexToReal, FftError, RealToComplex};
+pub use rustfft::num_complex::{Complex, Complex32, Complex64};
+pub use rustfft::{Fft as Plan, FftNum};
 
 /// The sample types an [`Fft`] runs at: `f32` and `f64`.
 pub trait FftFloat: FftNum + crate::Float {
     /// `values[i] *= k`, through the runtime-dispatched SIMD kernel.
     #[doc(hidden)]
     fn scale(values: &mut [Complex<Self>], k: Self);
+    #[doc(hidden)]
+    fn planners() -> &'static Mutex<Planners<Self>>;
+}
+
+#[doc(hidden)]
+pub struct Planners<T: FftNum> {
+    complex: rustfft::FftPlanner<T>,
+    real: realfft::RealFftPlanner<T>,
+}
+
+impl<T: FftNum> Planners<T> {
+    fn new() -> Mutex<Self> {
+        Mutex::new(Self {
+            complex: rustfft::FftPlanner::new(),
+            real: realfft::RealFftPlanner::new(),
+        })
+    }
+}
+
+fn plan<T: FftFloat, R>(make: impl FnOnce(&mut Planners<T>) -> R) -> R {
+    make(&mut T::planners().lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The shared complex plan for `len` points, for code that keeps its own scratch.
+#[must_use]
+pub fn complex_forward<T: FftFloat>(len: usize) -> Arc<dyn Plan<T>> {
+    plan(|p| p.complex.plan_fft_forward(len))
+}
+
+/// The way back from [`complex_forward`], which comes out `len` times too loud.
+#[must_use]
+pub fn complex_inverse<T: FftFloat>(len: usize) -> Arc<dyn Plan<T>> {
+    plan(|p| p.complex.plan_fft_inverse(len))
+}
+
+/// The shared plan from `len` samples to `len / 2 + 1` bins, for code that keeps its own scratch.
+#[must_use]
+pub fn real_forward<T: FftFloat>(len: usize) -> Arc<dyn RealToComplex<T>> {
+    plan(|p| p.real.plan_fft_forward(len))
+}
+
+/// The shared plan from `len / 2 + 1` bins to `len` samples, which come out `len` times too loud.
+#[must_use]
+pub fn real_inverse<T: FftFloat>(len: usize) -> Arc<dyn ComplexToReal<T>> {
+    plan(|p| p.real.plan_fft_inverse(len))
 }
 
 impl FftFloat for f32 {
+    fn planners() -> &'static Mutex<Planners<Self>> {
+        static PLANNERS: LazyLock<Mutex<Planners<f32>>> = LazyLock::new(Planners::new);
+        &PLANNERS
+    }
     fn scale(values: &mut [Complex<Self>], k: Self) {
         moose_simd::ops::gain_block(bytemuck::cast_slice_mut(values), k);
     }
 }
 
 impl FftFloat for f64 {
+    fn planners() -> &'static Mutex<Planners<Self>> {
+        static PLANNERS: LazyLock<Mutex<Planners<f64>>> = LazyLock::new(Planners::new);
+        &PLANNERS
+    }
     fn scale(values: &mut [Complex<Self>], k: Self) {
         moose_simd::ops64::gain_block(bytemuck::cast_slice_mut(values), k);
     }
@@ -29,9 +85,10 @@ impl FftFloat for f64 {
 ///
 /// Forward uses `exp(-iωt)`; [`Fft::inverse`] uses `exp(+iωt)` and scales
 /// by `1/N`, so `inverse(forward(x)) == x`.
+#[derive(Clone)]
 pub struct Fft<T: FftFloat> {
-    forward: Arc<dyn rustfft::Fft<T>>,
-    inverse: Arc<dyn rustfft::Fft<T>>,
+    forward: Arc<dyn Plan<T>>,
+    inverse: Arc<dyn Plan<T>>,
     scratch: Vec<Complex<T>>,
     scale: T,
 }
@@ -40,9 +97,10 @@ impl<T: FftFloat> Fft<T> {
     /// Plans both directions for `len` points. Allocates.
     #[must_use]
     pub fn new(len: usize) -> Self {
-        let mut planner = rustfft::FftPlanner::new();
-        let forward = planner.plan_fft_forward(len);
-        let inverse = planner.plan_fft_inverse(len);
+        let (forward, inverse) = plan(|p| {
+            let planner = &mut p.complex;
+            (planner.plan_fft_forward(len), planner.plan_fft_inverse(len))
+        });
         let scratch = forward
             .get_inplace_scratch_len()
             .max(inverse.get_inplace_scratch_len());
@@ -109,6 +167,83 @@ impl<T: FftFloat> core::fmt::Debug for Fft<T> {
     }
 }
 
+/// An FFT between `len` real samples and the `len / 2 + 1` bins from 0 Hz to half the sample rate.
+/// It takes about half the time of a complex one.
+#[derive(Clone)]
+pub struct RealFft<T: FftFloat> {
+    forward: Arc<dyn RealToComplex<T>>,
+    inverse: Arc<dyn ComplexToReal<T>>,
+    scratch: Vec<Complex<T>>,
+    scale: T,
+}
+
+impl<T: FftFloat> RealFft<T> {
+    /// Plans both directions for `len` samples. Allocates.
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        let (forward, inverse) = (real_forward::<T>(len), real_inverse::<T>(len));
+        let scratch = forward.get_scratch_len().max(inverse.get_scratch_len());
+        Self {
+            forward,
+            inverse,
+            scratch: vec![Complex::new(T::zero(), T::zero()); scratch],
+            scale: T::one() / T::from_usize(len.max(1)).unwrap_or_else(T::one),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.forward.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Transforms `time` into `bins`. What is in `time` afterwards is of no use.
+    ///
+    /// # Panics
+    /// If a length is not the planned one.
+    pub fn forward(&mut self, time: &mut [T], bins: &mut [Complex<T>]) {
+        let done = self
+            .forward
+            .process_with_scratch(time, bins, &mut self.scratch);
+        assert!(done.is_ok(), "FFT buffers do not match their plan");
+    }
+
+    /// Transforms `bins` back into `time`, scaled by `1/len`. What is in `bins` afterwards is of
+    /// no use. The first bin counts as real, and for an even length the last one too.
+    ///
+    /// # Panics
+    /// If a length is not the planned one.
+    pub fn inverse(&mut self, bins: &mut [Complex<T>], time: &mut [T]) {
+        if let Some(first) = bins.first_mut() {
+            first.im = T::zero();
+        }
+        if self.len().is_multiple_of(2)
+            && let Some(last) = bins.last_mut()
+        {
+            last.im = T::zero();
+        }
+        let done = self
+            .inverse
+            .process_with_scratch(bins, time, &mut self.scratch);
+        assert!(done.is_ok(), "FFT buffers do not match their plan");
+        for x in time {
+            *x = *x * self.scale;
+        }
+    }
+}
+
+impl<T: FftFloat> core::fmt::Debug for RealFft<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RealFft")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,7 +291,7 @@ mod tests {
                     let src: Vec<Complex<T>> = (0..n)
                         .map(|i| {
                             let i = i as f64;
-                            let v = |x: f64| T::from_f64(x).unwrap_or_else(T::zero);
+                            let v = |x: f64| <T as crate::Float>::from_f64(x);
                             Complex::new(v((i * 0.37).sin()), v((i * 0.11).cos()))
                         })
                         .collect();
