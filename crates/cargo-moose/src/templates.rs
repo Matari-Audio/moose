@@ -124,17 +124,24 @@ int main() {
 // AU v3 template files
 // ---------------------------------------------------------------------------
 
-// AU is macOS-only. Gating the module silences dead-code warnings on
-// other platforms for the embedded `include_str!` constants.
-#[cfg(target_os = "macos")]
+// AU is macOS-only; also compiled under `cfg(test)` so plist template
+// regression tests execute on every platform.
+#[cfg(any(target_os = "macos", test))]
 pub mod au3 {
+    #[cfg(target_os = "macos")]
     pub use moose_shim_types::AU_SHIM_TYPES_H as SHIM_TYPES_H;
+    #[cfg(target_os = "macos")]
     pub const SWIFT_SOURCE: &str = include_str!("../templates/au3/AudioUnitFactory.swift");
+    #[cfg(target_os = "macos")]
     pub const BRIDGING_HEADER: &str = include_str!("../templates/au3/BridgingHeader.h");
+    #[cfg(target_os = "macos")]
     pub const APP_MAIN_M: &str = include_str!("../templates/au3/main.m");
+    #[cfg(target_os = "macos")]
     pub const APPEX_ENTITLEMENTS: &str = include_str!("../templates/au3/AUExt.entitlements");
+    #[cfg(target_os = "macos")]
     pub const APP_ENTITLEMENTS: &str = include_str!("../templates/au3/App.entitlements");
     pub const APPEX_INFO_PLIST: &str = include_str!("../templates/au3/AUExt-Info.plist");
+    #[cfg(target_os = "macos")]
     pub const APP_INFO_PLIST: &str = include_str!("../templates/au3/App-Info.plist");
 
     /// Values substituted into `APPEX_INFO_PLIST` by
@@ -150,6 +157,8 @@ pub mod au3 {
         pub au_mfr: &'a str,
         pub au_tag: &'a str,
         pub au_ver: &'a str,
+        pub short_version: &'a str,
+        pub packed_version: u32,
         pub min_os: &'a str,
         pub supported_platform: &'a str,
     }
@@ -160,15 +169,29 @@ pub mod au3 {
     /// was renamed to `MIN_OS` (or vice versa) before they ship as a
     /// literal token in the bundle.
     pub fn render_appex_info_plist(values: &AppexPlistValues<'_>) -> String {
-        let subs: [(&str, &str); 8] = [
-            ("AUNAME", values.au_name),
-            ("AUTYPE", values.au_type),
-            ("AUSUB", values.au_sub),
-            ("AUMFR", values.au_mfr),
-            ("AUTAG", values.au_tag),
-            ("AUVER", values.au_ver),
-            ("MINIOS", values.min_os),
-            ("SUPPORTEDPLAT", values.supported_platform),
+        use crate::preset_codec::xml_escape;
+
+        let au_name = xml_escape(values.au_name);
+        let au_type = xml_escape(values.au_type);
+        let au_sub = xml_escape(values.au_sub);
+        let au_mfr = xml_escape(values.au_mfr);
+        let au_tag = xml_escape(values.au_tag);
+        let au_ver = xml_escape(values.au_ver);
+        let short_version = xml_escape(values.short_version);
+        let packed = values.packed_version.to_string();
+        let min_os = xml_escape(values.min_os);
+        let supported_platform = xml_escape(values.supported_platform);
+        let subs: [(&str, &str); 10] = [
+            ("AUNAME", &au_name),
+            ("AUTYPE", &au_type),
+            ("AUSUB", &au_sub),
+            ("AUMFR", &au_mfr),
+            ("AUTAG", &au_tag),
+            ("AUVER", &au_ver),
+            ("AUSHORTVER", &short_version),
+            ("AUPACKEDVER", &packed),
+            ("MINIOS", &min_os),
+            ("SUPPORTEDPLAT", &supported_platform),
         ];
         let mut plist = APPEX_INFO_PLIST.to_string();
         for (placeholder, value) in &subs {
@@ -196,6 +219,8 @@ pub mod au3 {
                 au_mfr: "Acme",
                 au_tag: "Effect",
                 au_ver: "1",
+                short_version: "1.4.2",
+                packed_version: (1 << 16) | (4 << 8) | 2,
                 min_os: "13.0",
                 supported_platform: "MacOSX",
             }
@@ -225,6 +250,20 @@ pub mod au3 {
             assert!(plist.contains("<string>Acme</string>"));
             assert!(plist.contains("<string>Effect</string>"));
             assert!(plist.contains("<string>Acme: Tremolo</string>"));
+            assert!(plist.contains("<string>1.4.2</string>"));
+            assert!(plist.contains("<integer>66562</integer>"));
+        }
+
+        #[test]
+        fn render_xml_escapes_appex_fields() {
+            let mut vals = macos_values();
+            vals.au_name = "Acme & Co: Dry < Wet";
+            vals.au_mfr = "A&C";
+            vals.au_tag = "FX & Tools";
+            let plist = render_appex_info_plist(&vals);
+            assert!(plist.contains("<string>Acme &amp; Co: Dry &lt; Wet</string>"));
+            assert!(plist.contains("<string>A&amp;C</string>"));
+            assert!(plist.contains("<string>FX &amp; Tools</string>"));
         }
     }
 }

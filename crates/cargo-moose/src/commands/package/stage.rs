@@ -6,8 +6,9 @@ use super::PkgFormat;
 use crate::commands::install::presets;
 #[cfg(target_os = "macos")]
 use crate::install_scope::PkgScope;
-// Every `xml_escape` call site here is a macOS plist writer.
-#[cfg(target_os = "macos")]
+// Every `xml_escape` call site here is a macOS plist renderer (compiled on
+// macOS and in cross-platform unit tests).
+#[cfg(any(target_os = "macos", test))]
 use crate::preset_codec::xml_escape;
 use crate::{Config, PluginDef, Res};
 #[cfg(target_os = "macos")]
@@ -101,6 +102,161 @@ pub(crate) fn stage_clap(
     }
 }
 
+/// Return Apple's period-separated numeric core (`MAJOR.MINOR.PATCH`) for
+/// `CFBundleVersion` by stripping any `-prerelease` or `+build` suffix, while
+/// `CFBundleShortVersionString` retains the full `SemVer` string.
+#[cfg(any(target_os = "macos", test))]
+fn cf_bundle_version(version: &str) -> &str {
+    version.split(['-', '+']).next().unwrap_or(version)
+}
+
+/// Render the `pkgbuild --component-plist` manifest for a native macOS bundle.
+///
+/// Sets `BundleIsRelocatable = false` (so Installer always writes to the
+/// declared `install_location` instead of relocating into a build tree) and
+/// `BundleIsVersionChecked = false` (so installing a real `0.x` bundle over a
+/// legacy `"1"` / `"1.0"` install is never skipped as a downgrade after
+/// `preinstall` has removed the prior bundle).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_pkgbuild_component_plist(bundle_name: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+    <dict>
+        <key>RootRelativeBundlePath</key>
+        <string>{bundle_name_escaped}</string>
+        <key>BundleIsRelocatable</key>
+        <false/>
+        <key>BundleIsVersionChecked</key>
+        <false/>
+        <key>BundleHasStrictIdentifier</key>
+        <true/>
+        <key>BundleOverwriteAction</key>
+        <string>upgrade</string>
+    </dict>
+</array>
+</plist>
+"#,
+        bundle_name_escaped = xml_escape(bundle_name),
+    )
+}
+
+/// Render `Contents/Info.plist` for a macOS CLAP or VST3 bundle, stamping the
+/// plugin's full `SemVer` into `CFBundleShortVersionString` and its numeric
+/// `MAJOR.MINOR.PATCH` core into `CFBundleVersion`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_bundle_info_plist(
+    p: &PluginDef,
+    config: &Config,
+    exec_name: &str,
+    version: &str,
+) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>{exec_name}</string>
+    <key>CFBundleIdentifier</key>
+    <string>{vendor_id}.{bundle_id}</string>
+    <key>CFBundleName</key>
+    <string>{display_name}</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{short_version}</string>
+    <key>CFBundleVersion</key>
+    <string>{bundle_version}</string>
+</dict>
+</plist>"#,
+        display_name = xml_escape(&p.name),
+        bundle_id = xml_escape(&p.bundle_id),
+        vendor_id = xml_escape(&config.vendor.id),
+        exec_name = xml_escape(exec_name),
+        short_version = xml_escape(version),
+        bundle_version = xml_escape(cf_bundle_version(version)),
+    )
+}
+
+/// Render `Contents/Info.plist` for a macOS AU v2 `.component` bundle,
+/// stamping `CFBundleShortVersionString` (full `SemVer`), `CFBundleVersion`
+/// (numeric `MAJOR.MINOR.PATCH` core), and the checked 32-bit packed
+/// `AudioComponents[0].version` integer.
+///
+/// # Errors
+///
+/// Returns `Err` when `version` is malformed or overflows AU's 16/8/8-bit
+/// packed bounds (`major <= 65535`, `minor <= 255`, `patch <= 255`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_au2_info_plist(
+    p: &PluginDef,
+    config: &Config,
+    exec_name: &str,
+    version: &str,
+) -> Result<String, crate::CargoMooseError> {
+    let packed_version = moose_utils::version::try_pack_semver(version)
+        .map_err(|err| format!("invalid AU v2 version {version:?} for `{}`: {err}", p.name))?;
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>{exec_name}</string>
+    <key>CFBundleIdentifier</key>
+    <string>{vendor_id}.{bundle_id}.component</string>
+    <key>CFBundleName</key>
+    <string>{display_name}</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{short_version}</string>
+    <key>CFBundleVersion</key>
+    <string>{bundle_version}</string>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>type</key>
+            <string>{au_type}</string>
+            <key>subtype</key>
+            <string>{au_subtype}</string>
+            <key>manufacturer</key>
+            <string>{au_mfr}</string>
+            <key>name</key>
+            <string>{vendor}: {display_name}</string>
+            <key>description</key>
+            <string>{display_name}</string>
+            <key>version</key>
+            <integer>{packed_version}</integer>
+            <key>factoryFunction</key>
+            <string>MooseAUFactory</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>tags</key>
+            <array>
+                <string>{au_tag}</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>"#,
+        display_name = xml_escape(&p.name),
+        bundle_id = xml_escape(&p.bundle_id),
+        vendor_id = xml_escape(&config.vendor.id),
+        vendor = xml_escape(&config.vendor.name),
+        au_type = xml_escape(p.resolved_au_type()),
+        au_subtype = xml_escape(p.resolved_fourcc()),
+        au_mfr = xml_escape(&config.vendor.au_manufacturer),
+        au_tag = xml_escape(&p.au_tag),
+        exec_name = xml_escape(exec_name),
+        short_version = xml_escape(version),
+        bundle_version = xml_escape(cf_bundle_version(version)),
+    ))
+}
+
 /// macOS `.clap`: an `MH_BUNDLE` under `Contents/MacOS` + plist + sealed
 /// factory presets + codesign. Needs a macOS host (`clang -bundle` +
 /// `codesign`).
@@ -116,33 +272,13 @@ fn stage_clap_macos(
     if !dylib.exists() {
         return Err(format!("Missing: {}", dylib.display()).into());
     }
+    let version = crate::resolve_plugin_version(root, p)?;
     let macos_dir = bundle.join("Contents/MacOS");
     fs::create_dir_all(&macos_dir)?;
     let exec_name = p.file_stem();
     fs::copy(&dylib, macos_dir.join(&exec_name))?;
 
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>{exec_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>{vendor_id}.{bundle_id}</string>
-    <key>CFBundleName</key>
-    <string>{display_name}</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-</dict>
-</plist>"#,
-        display_name = xml_escape(&p.name),
-        bundle_id = p.bundle_id,
-        vendor_id = xml_escape(&config.vendor.id),
-        exec_name = xml_escape(&exec_name),
-    );
+    let plist = render_bundle_info_plist(p, config, &exec_name, &version);
     fs::write(bundle.join("Contents/Info.plist"), &plist)?;
     // Presets are part of the bundle's sealed Resources - emit before
     // codesign so the signature covers them.
@@ -231,33 +367,13 @@ fn stage_vst3_macos(root: &Path, p: &PluginDef, config: &Config, bundle: &Path) 
     if !dylib.exists() {
         return Err(format!("Missing: {}", dylib.display()).into());
     }
+    let version = crate::resolve_plugin_version(root, p)?;
     let macos_dir = bundle.join("Contents/MacOS");
     fs::create_dir_all(&macos_dir)?;
     let exec_name = p.file_stem();
     fs::copy(&dylib, macos_dir.join(&exec_name))?;
 
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>{exec_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>{vendor_id}.{bundle_id}</string>
-    <key>CFBundleName</key>
-    <string>{display_name}</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-</dict>
-</plist>"#,
-        display_name = xml_escape(&p.name),
-        bundle_id = p.bundle_id,
-        vendor_id = xml_escape(&config.vendor.id),
-        exec_name = xml_escape(&exec_name),
-    );
+    let plist = render_bundle_info_plist(p, config, &exec_name, &version);
     fs::write(bundle.join("Contents/Info.plist"), &plist)?;
     // Before signing: the seal covers Contents/Resources.
     if let Some(json) =
@@ -346,64 +462,13 @@ pub(crate) fn stage_au2(
     if !dylib.exists() {
         return Err(format!("Missing: {}", dylib.display()).into());
     }
+    let version = crate::resolve_plugin_version(root, p)?;
+    let exec_name = p.file_stem();
+    let plist = render_au2_info_plist(p, config, &exec_name, &version)?;
     let bundle = staging.join(format!("{}.component", p.file_stem()));
     let macos_dir = bundle.join("Contents/MacOS");
     fs::create_dir_all(&macos_dir)?;
-    let exec_name = p.file_stem();
     fs::copy(&dylib, macos_dir.join(&exec_name))?;
-
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>{exec_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>{vendor_id}.{bundle_id}.component</string>
-    <key>CFBundleName</key>
-    <string>{display_name}</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>AudioComponents</key>
-    <array>
-        <dict>
-            <key>type</key>
-            <string>{au_type}</string>
-            <key>subtype</key>
-            <string>{au_subtype}</string>
-            <key>manufacturer</key>
-            <string>{au_mfr}</string>
-            <key>name</key>
-            <string>{vendor}: {display_name}</string>
-            <key>description</key>
-            <string>{display_name}</string>
-            <key>version</key>
-            <integer>65536</integer>
-            <key>factoryFunction</key>
-            <string>MooseAUFactory</string>
-            <key>sandboxSafe</key>
-            <true/>
-            <key>tags</key>
-            <array>
-                <string>{au_tag}</string>
-            </array>
-        </dict>
-    </array>
-</dict>
-</plist>"#,
-        display_name = xml_escape(&p.name),
-        bundle_id = p.bundle_id,
-        vendor_id = xml_escape(&config.vendor.id),
-        vendor = xml_escape(&config.vendor.name),
-        au_type = xml_escape(p.resolved_au_type()),
-        au_subtype = xml_escape(p.resolved_fourcc()),
-        au_mfr = xml_escape(&config.vendor.au_manufacturer),
-        au_tag = xml_escape(&p.au_tag),
-        exec_name = xml_escape(&exec_name),
-    );
     fs::write(bundle.join("Contents/Info.plist"), &plist)?;
     // The shim's kAudioUnitProperty_FactoryPresets handler enumerates
     // these from the sealed bundle - emit before codesign.
@@ -556,7 +621,15 @@ pub(crate) fn stage_standalone(root: &Path, p: &PluginDef, config: &Config, stag
         false
     };
 
-    write_standalone_info_plist(&staged_app, p, &bin_stem, &config.vendor, icon_present)?;
+    let version = crate::resolve_plugin_version(root, p)?;
+    write_standalone_info_plist(
+        &staged_app,
+        p,
+        &bin_stem,
+        &config.vendor,
+        icon_present,
+        &version,
+    )?;
 
     // Factory presets into Contents/Resources/Presets, before
     // codesign so the seal covers them. The installed app resolves
@@ -572,19 +645,16 @@ pub(crate) fn stage_standalone(root: &Path, p: &PluginDef, config: &Config, stag
     Ok(())
 }
 
-/// Write a `.app/Contents/Info.plist` for a standalone host bundle.
-/// Shared between `commands::run` (dev iteration) and the packaging
-/// pipeline so the live-run app and the installed app present
-/// identically to the OS - same Dock name, same mic-permission prompt,
-/// same hi-DPI flag.
-#[cfg(target_os = "macos")]
-pub(crate) fn write_standalone_info_plist(
-    bundle_root: &Path,
+/// Render a `.app/Contents/Info.plist` for a standalone host bundle, stamping
+/// `CFBundleShortVersionString` and `CFBundleVersion` with `version`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_standalone_info_plist(
     plugin: &PluginDef,
     bin_stem: &str,
     vendor: &crate::config::VendorConfig,
     icon_present: bool,
-) -> Res {
+    version: &str,
+) -> String {
     let mic_usage = format!(
         "{} would like to use the microphone for plugin audio input.",
         plugin.name
@@ -597,7 +667,7 @@ pub(crate) fn write_standalone_info_plist(
     } else {
         ""
     };
-    let plist = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -613,9 +683,9 @@ pub(crate) fn write_standalone_info_plist(
 {icon_key}    <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>{bundle_version}</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>{short_version}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
@@ -627,10 +697,29 @@ pub(crate) fn write_standalone_info_plist(
 "#,
         name = xml_escape(&plugin.name),
         vendor_id = xml_escape(&vendor.id),
-        bundle_id = plugin.bundle_id,
+        bundle_id = xml_escape(&plugin.bundle_id),
         exe = xml_escape(bin_stem),
+        bundle_version = xml_escape(cf_bundle_version(version)),
+        short_version = xml_escape(version),
         mic_usage = xml_escape(&mic_usage),
-    );
+    )
+}
+
+/// Write a `.app/Contents/Info.plist` for a standalone host bundle.
+/// Shared between `commands::run` (dev iteration) and the packaging
+/// pipeline so the live-run app and the installed app present
+/// identically to the OS - same Dock name, same mic-permission prompt,
+/// same hi-DPI flag.
+#[cfg(target_os = "macos")]
+pub(crate) fn write_standalone_info_plist(
+    bundle_root: &Path,
+    plugin: &PluginDef,
+    bin_stem: &str,
+    vendor: &crate::config::VendorConfig,
+    icon_present: bool,
+    version: &str,
+) -> Res {
+    let plist = render_standalone_info_plist(plugin, bin_stem, vendor, icon_present, version);
     fs::write(bundle_root.join("Contents/Info.plist"), plist)?;
     Ok(())
 }
@@ -956,4 +1045,360 @@ pub(crate) fn write_format_scripts(
     }
 
     Ok(scripts_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_config() -> Config {
+        toml::from_str(
+            r#"
+[vendor]
+name = "Acme Audio"
+id = "com.acme"
+au_manufacturer = "Acme"
+
+[[plugin]]
+name = "Acme Gain"
+bundle_id = "gain"
+crate = "acme-gain"
+category = "effect"
+fourcc = "AGan"
+"#,
+        )
+        .expect("parse sample moose.toml")
+    }
+
+    fn parse_plist_dict(xml: &str) -> plist::Dictionary {
+        plist::Value::from_reader_xml(Cursor::new(xml.as_bytes()))
+            .expect("generated plist must be valid XML")
+            .into_dictionary()
+            .expect("plist root must be a dictionary")
+    }
+
+    #[test]
+    fn bundle_plist_stamps_real_version() {
+        let cfg = sample_config();
+        let p = &cfg.plugin[0];
+        let xml = render_bundle_info_plist(p, &cfg, "Acme Gain", "1.4.2");
+        let dict = parse_plist_dict(&xml);
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(plist::Value::as_string),
+            Some("1.4.2")
+        );
+        assert_eq!(
+            dict.get("CFBundleVersion")
+                .and_then(plist::Value::as_string),
+            Some("1.4.2")
+        );
+    }
+
+    #[test]
+    fn au2_plist_stamps_version_and_packed_integer() {
+        let cfg = sample_config();
+        let p = &cfg.plugin[0];
+        let xml = render_au2_info_plist(p, &cfg, "Acme Gain", "1.4.2")
+            .expect("valid SemVer must render AU v2 plist");
+        let dict = parse_plist_dict(&xml);
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(plist::Value::as_string),
+            Some("1.4.2")
+        );
+        assert_eq!(
+            dict.get("CFBundleVersion")
+                .and_then(plist::Value::as_string),
+            Some("1.4.2")
+        );
+        let comps = dict
+            .get("AudioComponents")
+            .and_then(plist::Value::as_array)
+            .expect("AudioComponents array");
+        let comp = comps[0].as_dictionary().expect("component dict");
+        assert_eq!(
+            comp.get("version")
+                .and_then(plist::Value::as_unsigned_integer),
+            Some((1_u64 << 16) | (4_u64 << 8) | 2_u64)
+        );
+    }
+
+    #[test]
+    fn au2_plist_handles_prerelease_and_rejects_overflow() {
+        let cfg = sample_config();
+        let p = &cfg.plugin[0];
+
+        let pre_xml = render_au2_info_plist(p, &cfg, "Acme Gain", "1.2.3-beta.1")
+            .expect("prerelease SemVer must render AU v2 plist");
+        let pre_dict = parse_plist_dict(&pre_xml);
+        assert_eq!(
+            pre_dict
+                .get("CFBundleShortVersionString")
+                .and_then(plist::Value::as_string),
+            Some("1.2.3-beta.1")
+        );
+        assert_eq!(
+            pre_dict
+                .get("CFBundleVersion")
+                .and_then(plist::Value::as_string),
+            Some("1.2.3")
+        );
+        let comps = pre_dict
+            .get("AudioComponents")
+            .and_then(plist::Value::as_array)
+            .expect("AudioComponents array");
+        assert_eq!(
+            comps[0]
+                .as_dictionary()
+                .and_then(|c| c.get("version"))
+                .and_then(plist::Value::as_unsigned_integer),
+            Some(0x0001_0203)
+        );
+
+        let err_minor = render_au2_info_plist(p, &cfg, "Acme Gain", "0.256.0")
+            .expect_err("minor=256 must fail AU v2 plist generation");
+        assert!(
+            err_minor.to_string().contains("minor"),
+            "unexpected error: {err_minor}"
+        );
+
+        let err_patch = render_au2_info_plist(p, &cfg, "Acme Gain", "0.7.256")
+            .expect_err("patch=256 must fail AU v2 plist generation");
+        assert!(
+            err_patch.to_string().contains("patch"),
+            "unexpected error: {err_patch}"
+        );
+
+        let err_major = render_au2_info_plist(p, &cfg, "Acme Gain", "65536.0.0")
+            .expect_err("major=65536 must fail AU v2 plist generation");
+        assert!(
+            err_major.to_string().contains("major"),
+            "unexpected error: {err_major}"
+        );
+    }
+
+    #[test]
+    fn standalone_plist_stamps_real_version() {
+        let cfg = sample_config();
+        let p = &cfg.plugin[0];
+        let xml = render_standalone_info_plist(
+            p,
+            "acme-gain-standalone",
+            &cfg.vendor,
+            false,
+            "1.4.2-rc.1+2026",
+        );
+        let dict = parse_plist_dict(&xml);
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(plist::Value::as_string),
+            Some("1.4.2-rc.1+2026")
+        );
+        assert_eq!(
+            dict.get("CFBundleVersion")
+                .and_then(plist::Value::as_string),
+            Some("1.4.2")
+        );
+    }
+
+    #[test]
+    fn pkgbuild_component_plist_disables_version_check_for_0x_upgrades() {
+        let xml = render_pkgbuild_component_plist("Acme Dry & Wet.component");
+        let entries = plist::Value::from_reader_xml(Cursor::new(xml.as_bytes()))
+            .expect("component plist must be valid XML")
+            .into_array()
+            .expect("component plist root must be an array");
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0]
+            .as_dictionary()
+            .expect("component entry must be a dict");
+        assert_eq!(
+            entry
+                .get("RootRelativeBundlePath")
+                .and_then(plist::Value::as_string),
+            Some("Acme Dry & Wet.component")
+        );
+        assert_eq!(
+            entry
+                .get("BundleIsRelocatable")
+                .and_then(plist::Value::as_boolean),
+            Some(false)
+        );
+        assert_eq!(
+            entry
+                .get("BundleIsVersionChecked")
+                .and_then(plist::Value::as_boolean),
+            Some(false)
+        );
+        assert_eq!(
+            entry
+                .get("BundleHasStrictIdentifier")
+                .and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+        assert_eq!(
+            entry
+                .get("BundleOverwriteAction")
+                .and_then(plist::Value::as_string),
+            Some("upgrade")
+        );
+    }
+
+    #[test]
+    fn resolve_plugin_version_reads_workspace_and_respects_override() {
+        let mut cfg = sample_config();
+        let tmp = std::env::temp_dir().join(format!(
+            "cargo_moose_ver_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[workspace]\n[workspace.package]\nversion = \"1.4.2\"\n",
+        )
+        .expect("write temp Cargo.toml");
+
+        let resolved =
+            crate::resolve_plugin_version(&tmp, &cfg.plugin[0]).expect("read workspace version");
+        assert_eq!(resolved, "1.4.2");
+
+        cfg.plugin[0].shared.version = Some("2.0.1".to_string());
+        let overridden =
+            crate::resolve_plugin_version(&tmp, &cfg.plugin[0]).expect("plugin override wins");
+        assert_eq!(overridden, "2.0.1");
+
+        // Leading/trailing whitespace is rejected identically to `moose::plugin_info!()`.
+        cfg.plugin[0].shared.version = Some(" 2.0.1 ".to_string());
+        assert!(
+            crate::resolve_plugin_version(&tmp, &cfg.plugin[0]).is_err(),
+            "whitespace-padded moose.toml override must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_package_metadata_skips_dependency_entries_before_package() {
+        // Regression: a dependent workspace crate listed earlier in `packages`
+        // contains `"name":"acme-plugin"` inside its `"dependencies"` array.
+        // We must skip that dependency entry and return the actual package's
+        // version and manifest_path (not the dependent's `0.0.0` manifest).
+        let json = r#"{
+            "packages": [
+                {
+                    "name": "acme-window",
+                    "version": "0.0.0",
+                    "dependencies": [
+                        {"name": "acme-plugin", "source": null, "req": "*", "path": "/ws/plugin"}
+                    ],
+                    "targets": [
+                        {"kind": ["bin"], "name": "acme-window", "src_path": "/ws/tools/window/src/main.rs"}
+                    ],
+                    "manifest_path": "/ws/tools/window/Cargo.toml"
+                },
+                {
+                    "name": "acme-plugin",
+                    "version": "1.2.1",
+                    "dependencies": [],
+                    "targets": [
+                        {"kind": ["lib"], "name": "acme-plugin", "src_path": "/ws/plugin/src/lib.rs"}
+                    ],
+                    "manifest_path": "/ws/plugin/Cargo.toml"
+                }
+            ]
+        }"#;
+        let parsed = crate::util::parse_package_metadata(json, "acme-plugin");
+        assert_eq!(
+            parsed,
+            Some((
+                "1.2.1".to_string(),
+                std::path::PathBuf::from("/ws/plugin/Cargo.toml")
+            ))
+        );
+
+        // Escaped Windows path round-trips cleanly.
+        let win_json = r#"{"packages":[{"name":"acme-plugin","version":"1.2.1","manifest_path":"C:\\ws\\plugin\\Cargo.toml"}]}"#;
+        assert_eq!(
+            crate::util::parse_package_metadata(win_json, "acme-plugin"),
+            Some((
+                "1.2.1".to_string(),
+                std::path::PathBuf::from(r"C:\ws\plugin\Cargo.toml")
+            ))
+        );
+    }
+
+    #[test]
+    fn resolve_plugin_version_prefers_crate_override_over_workspace_version() {
+        let cfg: Config = toml::from_str(
+            r#"
+[vendor]
+name = "Acme Audio"
+id = "com.acme"
+au_manufacturer = "Acme"
+
+[[plugin]]
+name = "Acme Gain"
+bundle_id = "gain"
+crate = "acme-gain"
+category = "effect"
+fourcc = "AGan"
+
+[[plugin]]
+name = "Acme EQ"
+bundle_id = "eq"
+crate = "acme-eq"
+category = "effect"
+fourcc = "AcEq"
+"#,
+        )
+        .expect("parse multi-plugin moose.toml");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cargo_moose_ws_override_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(tmp.join("crates/acme-gain/src")).expect("create gain crate");
+        fs::create_dir_all(tmp.join("crates/acme-eq/src")).expect("create eq crate");
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/acme-gain\", \"crates/acme-eq\"]\n\
+             [workspace.package]\nversion = \"1.0.0\"\n",
+        )
+        .expect("write workspace Cargo.toml");
+        fs::write(
+            tmp.join("crates/acme-gain/Cargo.toml"),
+            "[package]\nname = \"acme-gain\"\nversion = \"2.3.4\"\nedition = \"2024\"\n",
+        )
+        .expect("write gain Cargo.toml");
+        fs::write(tmp.join("crates/acme-gain/src/lib.rs"), "").expect("write gain lib.rs");
+        fs::write(
+            tmp.join("crates/acme-eq/Cargo.toml"),
+            "[package]\nname = \"acme-eq\"\nversion.workspace = true\nedition = \"2024\"\n",
+        )
+        .expect("write eq Cargo.toml");
+        fs::write(tmp.join("crates/acme-eq/src/lib.rs"), "").expect("write eq lib.rs");
+
+        // Crate-level `[package] version = "2.3.4"` overrides `[workspace.package] version = "1.0.0"`.
+        assert_eq!(
+            crate::resolve_plugin_version(&tmp, &cfg.plugin[0]).expect("resolve overridden crate"),
+            "2.3.4"
+        );
+        // Crate with `version.workspace = true` resolves to `"1.0.0"`.
+        assert_eq!(
+            crate::resolve_plugin_version(&tmp, &cfg.plugin[1]).expect("resolve inherited crate"),
+            "1.0.0"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

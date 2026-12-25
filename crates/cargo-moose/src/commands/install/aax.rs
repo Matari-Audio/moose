@@ -125,7 +125,9 @@ pub(crate) fn emit_aax_bundle(
 
     let file_stem = p.file_stem();
     let bundle_id = format!("{}.{}.aax", config.vendor.id, p.bundle_id);
-    let version = p.version.as_deref().unwrap_or("1.0.0");
+    let version = crate::resolve_plugin_version(root, p)?;
+    moose_utils::version::try_pack_semver(&version)
+        .map_err(|err| format!("invalid AAX version {version:?} for `{}`: {err}", p.name))?;
 
     let mut configure = Command::new("cmake");
     configure

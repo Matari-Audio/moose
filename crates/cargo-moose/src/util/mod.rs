@@ -469,20 +469,10 @@ pub(crate) fn common_program_files() -> PathBuf {
     }
 }
 
-/// Read the version from `Cargo.toml`.
-/// Checks `[workspace.package] version` first, then `[package] version`.
-/// Consumed by the package pipelines (macOS .pkg, Windows .exe, Linux
-/// tarball).
-///
-/// # Errors
-///
-/// Returns `Err` when the manifest can't be read, parsed, or doesn't
-/// declare a version anywhere - callers want the IO/parse case
-/// distinguishable from the "no version key" case so the user can
-/// fix the right thing.
-pub(crate) fn read_workspace_version(root: &Path) -> Result<String, crate::CargoMooseError> {
-    let path = root.join("Cargo.toml");
-    let content = fs::read_to_string(&path).map_err(|e| -> crate::CargoMooseError {
+/// Read `[workspace.package] version` or `[package] version` from a single
+/// `Cargo.toml` file.
+fn read_manifest_version(path: &Path) -> Result<String, crate::CargoMooseError> {
+    let content = fs::read_to_string(path).map_err(|e| -> crate::CargoMooseError {
         format!("read {}: {e}", path.display()).into()
     })?;
     let doc: toml::Table = content.parse().map_err(|e| -> crate::CargoMooseError {
@@ -510,10 +500,149 @@ pub(crate) fn read_workspace_version(root: &Path) -> Result<String, crate::Cargo
     .into())
 }
 
-/// Resolve a plugin crate's `Cargo.toml` path via `cargo metadata`.
-/// Used by `detect_default_features` to find the manifest in
-/// workspace layouts where plugins live in arbitrary subdirectories.
-pub(crate) fn locate_plugin_manifest(project_root: &Path, crate_name: &str) -> Option<PathBuf> {
+/// Read the version from `Cargo.toml`.
+/// Checks `[workspace.package] version` first, then `[package] version`.
+/// Consumed by the package pipelines (macOS .pkg, Windows .exe, Linux
+/// tarball).
+///
+/// # Errors
+///
+/// Returns `Err` when the manifest can't be read, parsed, or doesn't
+/// declare a version anywhere - callers want the IO/parse case
+/// distinguishable from the "no version key" case so the user can
+/// fix the right thing.
+pub(crate) fn read_workspace_version(root: &Path) -> Result<String, crate::CargoMooseError> {
+    read_manifest_version(&root.join("Cargo.toml"))
+}
+
+/// Resolve the `SemVer` string to stamp into a plugin's bundle metadata
+/// (`Info.plist`, AAX `CMake` metadata, etc.).
+///
+/// Precedence mirrors `moose::plugin_info!()` / Cargo:
+/// 1. Explicit `[[plugin]].version` override in `moose.toml` (validated against
+///    strict `SemVer` 2.0.0 packed bounds, matching `moose::plugin_info!()`).
+/// 2. Cargo's resolved package `version` from `cargo metadata` for
+///    `p.crate_name` (exact parity with `CARGO_PKG_VERSION`, covering
+///    `version.workspace = true`, per-crate version overrides, and virtual
+///    workspaces).
+/// 3. Fallback to `[workspace.package].version` or `[package].version` in
+///    `root/Cargo.toml` when `cargo metadata` is unavailable (e.g. synthetic
+///    temp-dir fixtures without a real Cargo crate).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn resolve_plugin_version(
+    root: &Path,
+    p: &crate::PluginDef,
+) -> Result<String, crate::CargoMooseError> {
+    if let Some(version) = p.version.as_deref() {
+        moose_utils::version::try_pack_semver(version).map_err(|err| {
+            format!(
+                "invalid plugin version {version:?} in moose.toml for `{}`: {err}",
+                p.name
+            )
+        })?;
+        return Ok(version.to_string());
+    }
+    if let Some((version, _)) = locate_plugin_metadata(root, &p.crate_name) {
+        return Ok(version);
+    }
+    read_workspace_version(root)
+}
+
+/// Parse a JSON string starting immediately after its opening `"`, decoding
+/// standard JSON escape sequences so Windows paths (`C:\\...`) and escaped
+/// quotes round-trip cleanly without pulling `serde_json` into runtime deps.
+fn parse_json_string_body(s: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &s[idx + 1..])),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            let (_, h) = chars.next()?;
+                            hex.push(h);
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+/// Extract `(version, manifest_path)` for the workspace package named
+/// `crate_name` from `cargo metadata --no-deps --format-version=1` JSON.
+///
+/// Matches package objects specifically (`"name":"<crate>","version":"..."`),
+/// because dependency objects inside other packages' `"dependencies"` arrays
+/// also carry `"name":"<crate>"` (with `"source":` instead of `"version":`)
+/// and can appear earlier in the JSON stream than the package itself.
+pub(crate) fn parse_package_metadata(text: &str, crate_name: &str) -> Option<(String, PathBuf)> {
+    let mut rest = text;
+    while let Some(idx) = rest.find("\"name\"") {
+        let after_key = &rest[idx + "\"name\"".len()..];
+        let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
+            rest = after_key;
+            continue;
+        };
+        let Some(after_open) = after_colon.trim_start().strip_prefix('"') else {
+            rest = after_colon;
+            continue;
+        };
+        let (name, after_name) = parse_json_string_body(after_open)?;
+        if name != crate_name {
+            rest = after_name;
+            continue;
+        }
+        let Some(after_comma) = after_name.trim_start().strip_prefix(',') else {
+            rest = after_name;
+            continue;
+        };
+        let Some(after_ver_key) = after_comma.trim_start().strip_prefix("\"version\"") else {
+            // Dependency or target entry (next field is `"source"` or `"src_path"`, not `"version"`).
+            rest = after_comma;
+            continue;
+        };
+        let after_ver_colon = after_ver_key.trim_start().strip_prefix(':')?.trim_start();
+        let after_ver_open = after_ver_colon.strip_prefix('"')?;
+        let (version, after_ver) = parse_json_string_body(after_ver_open)?;
+        // `manifest_path` only appears at the package level (after `version`,
+        // never inside `dependencies` or `targets`, which use `path`/`src_path`).
+        let mp_key = "\"manifest_path\"";
+        let mp_idx = after_ver.find(mp_key)?;
+        let mp_after_colon = after_ver[mp_idx + mp_key.len()..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        let mp_after_open = mp_after_colon.strip_prefix('"')?;
+        let (manifest_path, _) = parse_json_string_body(mp_after_open)?;
+        return Some((version, PathBuf::from(manifest_path)));
+    }
+    None
+}
+
+/// Resolve a plugin crate's Cargo `(version, manifest_path)` via
+/// `cargo metadata --no-deps --format-version=1`.
+pub(crate) fn locate_plugin_metadata(
+    project_root: &Path,
+    crate_name: &str,
+) -> Option<(String, PathBuf)> {
     let out = Command::new("cargo")
         .args([
             "metadata",
@@ -527,26 +656,15 @@ pub(crate) fn locate_plugin_manifest(project_root: &Path, crate_name: &str) -> O
     if !out.status.success() {
         return None;
     }
-    // Cheap substring parse - avoids depending on serde_json here. We
-    // only need `"name":"crate_name"` and the package's `"manifest_path"`.
-    //
-    // `cargo metadata` emits each package as
-    // `{"name":..., "version":..., ..., "manifest_path":..., ...}` -
-    // `manifest_path` is always *after* `name` within the same object,
-    // and only appears at the package level (not in `dependencies` /
-    // `targets`). So scanning forward from the matched `name` lands on
-    // the right package's path. The earlier symmetric window scan
-    // could see the *previous* package's `manifest_path` (which sits
-    // right before the next `name` field) and silently return it.
     let text = String::from_utf8_lossy(&out.stdout);
-    let name_needle = format!("\"name\":\"{crate_name}\"");
-    let idx = text.find(&name_needle)?;
-    let after = &text[idx + name_needle.len()..];
-    let mp_marker = "\"manifest_path\":\"";
-    let mp_idx = after.find(mp_marker)?;
-    let rest = &after[mp_idx + mp_marker.len()..];
-    let end = rest.find('"')?;
-    Some(PathBuf::from(&rest[..end]))
+    parse_package_metadata(&text, crate_name)
+}
+
+/// Resolve a plugin crate's `Cargo.toml` path via `cargo metadata`.
+/// Used by `detect_default_features` to find the manifest in
+/// workspace layouts where plugins live in arbitrary subdirectories.
+pub(crate) fn locate_plugin_manifest(project_root: &Path, crate_name: &str) -> Option<PathBuf> {
+    locate_plugin_metadata(project_root, crate_name).map(|(_, manifest_path)| manifest_path)
 }
 
 /// Resolve the Cargo *workspace* root for a manifest via `cargo

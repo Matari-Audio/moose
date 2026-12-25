@@ -94,9 +94,9 @@ pub use moose_params::sample;
 pub use moose_params::sample::{Float, Sample};
 pub use util::{db_to_linear, linear_to_db, meter_display, midi_note_to_freq};
 
-// `cast`, `shell_sidecar`, and `slugify` are hosted in `moose-utils`
+// `cast`, `shell_sidecar`, `slugify`, and `version` are hosted in `moose-utils`
 // (a dependency-free crate) so build-time consumers like `cargo-moose`
 // can use them without inheriting `moose-core`'s `moose-params` and
 // runtime concurrency chain. Re-exported here under `moose_core::cast::*`
 // etc. for callers that already depend on moose-core.
-pub use moose_utils::{cast, compare, shell_sidecar, slugify};
+pub use moose_utils::{cast, compare, shell_sidecar, slugify, version};

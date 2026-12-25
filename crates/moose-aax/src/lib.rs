@@ -72,31 +72,32 @@ pub fn aax_category_for(info: &PluginInfo) -> u32 {
     }
 }
 
-/// Pack a semver string `"MAJOR.MINOR.PATCH"` into AAX's 32-bit package
-/// version (`(major << 16) | (minor << 8) | patch`).
+/// Parse and pack a `"MAJOR.MINOR.PATCH[-prerelease][+build]"` `SemVer` string
+/// into AAX's 32-bit package version (`(major << 16) | (minor << 8) | patch`).
+///
+/// # Errors
+///
+/// Returns [`moose_core::version::PackedVersionError`] if `version` is not a
+/// valid `MAJOR.MINOR.PATCH` string or exceeds `65535.255.255`.
+pub const fn try_aax_version_packed(
+    version: &str,
+) -> Result<u32, moose_core::version::PackedVersionError> {
+    moose_core::version::try_pack_semver(version)
+}
+
+/// Pack a `SemVer` string `"MAJOR.MINOR.PATCH[-prerelease][+build]"` into AAX's
+/// 32-bit package version (`(major << 16) | (minor << 8) | patch`).
+///
+/// Strips optional `-prerelease` and `+build` metadata suffixes and rejects
+/// out-of-range components instead of silently clamping `minor` or `patch`.
+///
+/// # Panics
+///
+/// Panics if `version` is malformed or if `major > 65535`, `minor > 255`, or
+/// `patch > 255`.
 #[must_use]
-pub fn aax_version_packed(version: &str) -> u32 {
-    let mut parts = version.split('.');
-    let major = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1)
-        .min(0xFFFF);
-    let minor = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(0xFF);
-    let patch = parts
-        .next()
-        .and_then(|s| {
-            s.split(['-', '+'])
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-        })
-        .unwrap_or(0)
-        .min(0xFF);
-    (major << 16) | (minor << 8) | patch
+pub const fn aax_version_packed(version: &str) -> u32 {
+    moose_core::version::pack_semver_const(version)
 }
 
 fn leak_c_string(s: &str) -> *const std::os::raw::c_char {
@@ -180,7 +181,12 @@ fn build_descriptor<P: PluginExport>() -> &'static MooseAaxDescriptor {
         name: leak_c_string(info.name),
         vendor: leak_c_string(info.vendor),
         plugin_id: leak_c_string(info.clap_id),
-        version_packed: aax_version_packed(info.version),
+        version_packed: try_aax_version_packed(info.version).unwrap_or_else(|err| {
+            panic!(
+                "invalid AAX plugin version {:?} for {}: {err}",
+                info.version, info.name
+            )
+        }),
         manufacturer_id,
         product_id: fourcc_id,
         plugin_type_id: fourcc_id,
@@ -530,6 +536,54 @@ mod tests {
         assert!(AAX_SHIM_TYPES_H.contains("moose_aax_descriptor"));
         assert!(AAX_SHIM_TYPES_H.contains("moose_aax_callbacks"));
         assert_eq!(aax_version_packed("2.3.4"), (2 << 16) | (3 << 8) | 4);
+    }
+
+    #[test]
+    fn aax_version_packs_semver_and_prerelease() {
+        assert_eq!(aax_version_packed("1.4.0"), (1 << 16) | (4 << 8));
+        assert_eq!(aax_version_packed("65535.255.255"), 0xFFFF_FFFF);
+        assert_eq!(aax_version_packed("1.2.3-beta.1"), 0x0001_0203);
+        assert_eq!(aax_version_packed("1.2.3+build.9"), 0x0001_0203);
+    }
+
+    #[test]
+    #[should_panic(expected = "minor")]
+    fn aax_version_rejects_minor_overflow() {
+        let _ = aax_version_packed("0.256.0");
+    }
+
+    #[test]
+    #[should_panic(expected = "patch")]
+    fn aax_version_rejects_patch_overflow() {
+        let _ = aax_version_packed("0.7.256");
+    }
+
+    #[test]
+    fn try_aax_version_reports_exact_bounds_errors() {
+        use moose_core::version::PackedVersionError;
+
+        const CONST_CHECK: u32 = aax_version_packed("1.4.0");
+        assert_eq!(CONST_CHECK, (1 << 16) | (4 << 8));
+
+        assert_eq!(try_aax_version_packed("1.4.0"), Ok((1 << 16) | (4 << 8)));
+        assert_eq!(try_aax_version_packed("65535.255.255"), Ok(0xFFFF_FFFF));
+        assert_eq!(try_aax_version_packed("1.2.3-beta.1"), Ok(0x0001_0203));
+        assert_eq!(
+            try_aax_version_packed("0.256.0"),
+            Err(PackedVersionError::MinorOutOfRange { minor: 256 })
+        );
+        assert_eq!(
+            try_aax_version_packed("0.7.256"),
+            Err(PackedVersionError::PatchOutOfRange { patch: 256 })
+        );
+        assert_eq!(
+            try_aax_version_packed("65536.0.0"),
+            Err(PackedVersionError::MajorOutOfRange { major: 65536 })
+        );
+        assert_eq!(
+            try_aax_version_packed(""),
+            Err(PackedVersionError::InvalidFormat)
+        );
     }
 
     #[test]

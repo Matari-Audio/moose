@@ -5,8 +5,9 @@
 
 use super::PkgFormat;
 use super::stage::{
-    ExtraComponent, build_preset_component, generate_distribution_xml, stage_aax, stage_au2,
-    stage_au3, stage_clap, stage_standalone, stage_vst3, write_format_scripts,
+    ExtraComponent, build_preset_component, generate_distribution_xml,
+    render_pkgbuild_component_plist, stage_aax, stage_au2, stage_au3, stage_clap, stage_standalone,
+    stage_vst3, write_format_scripts,
 };
 use crate::commands::build_dylibs::BuildFormat;
 use crate::commands::install::presets;
@@ -17,6 +18,7 @@ use crate::{
     cargo_build_multi_arch_with_profile, copy_dir_recursive, deployment_target,
     detect_default_features, link_macos_bundle, lipo_into, load_config, project_root,
     read_workspace_version, release_bundle_bin, release_lib_for_target, release_static_for_target,
+    resolve_plugin_version,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -188,10 +190,16 @@ pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelecti
     let dist_dir = moose_build::target_dir(&root).join("dist");
     fs::create_dir_all(&dist_dir)?;
 
-    let version = read_workspace_version(&root).unwrap_or_else(|e| {
-        eprintln!("WARNING: {e}; defaulting package version to 0.0.0");
-        "0.0.0".to_string()
-    });
+    let version = plugins
+        .first()
+        .map_or_else(
+            || read_workspace_version(&root),
+            |p| resolve_plugin_version(&root, p),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("WARNING: {e}; defaulting package version to 0.0.0");
+            "0.0.0".to_string()
+        });
 
     let opts = PackageOpts {
         config: &config,
@@ -1270,28 +1278,7 @@ fn run_pkgbuild_for_format(
     ];
     if fmt.is_native_bundle() {
         let plist_path = staging.join(format!("_component_plist_{}.plist", fmt.label()));
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<array>
-    <dict>
-        <key>RootRelativeBundlePath</key>
-        <string>{bundle_name_escaped}</string>
-        <key>BundleIsRelocatable</key>
-        <false/>
-        <key>BundleIsVersionChecked</key>
-        <true/>
-        <key>BundleHasStrictIdentifier</key>
-        <true/>
-        <key>BundleOverwriteAction</key>
-        <string>upgrade</string>
-    </dict>
-</array>
-</plist>
-"#,
-            bundle_name_escaped = bundle_name.replace('&', "&amp;").replace('<', "&lt;"),
-        );
+        let plist = render_pkgbuild_component_plist(&bundle_name);
         fs::write(&plist_path, plist)?;
         pkgbuild_args.push("--component-plist".to_string());
         pkgbuild_args.push(plist_path.to_str().unwrap().to_string());
