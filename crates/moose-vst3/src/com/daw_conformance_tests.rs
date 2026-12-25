@@ -39,22 +39,22 @@ use vst3::Steinberg::Vst::MediaTypes_::{kAudio, kEvent};
 use vst3::Steinberg::Vst::SymbolicSampleSizes_::{kSample32, kSample64};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, BusInfo, Event, IAudioProcessor, IAudioProcessorTrait, IComponent,
-    IComponentTrait, IEditController, IEditControllerTrait, IEventList, IEventListTrait,
-    IHostApplication, IHostApplicationTrait, IUnitInfo, IUnitInfoTrait, NoteOnEvent, ParameterInfo,
-    ProcessData, ProcessSetup, SpeakerArrangement, String128, UnitInfo,
+    IComponentTrait, IEditController, IEditControllerTrait, IUnitInfo, IUnitInfoTrait, NoteOnEvent,
+    ParameterInfo, ProcessData, ProcessSetup, SpeakerArrangement, UnitInfo,
 };
 use vst3::Steinberg::{
-    FUnknown, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginCompatibility,
-    IPluginCompatibilityTrait, IPluginFactory2, IPluginFactory2Trait, IPluginFactory3,
-    IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo,
-    int32, int64, kInvalidArgument, kNotImplemented, kResultFalse, kResultOk, tresult,
+    IPluginBase, IPluginBaseTrait, IPluginCompatibility, IPluginCompatibilityTrait,
+    IPluginFactory2, IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait,
+    IPluginFactoryTrait, PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo, kInvalidArgument,
+    kNotImplemented, kResultFalse, kResultOk,
 };
 use vst3::com_scrape_types::Interface;
-use vst3::{Class, ComPtr, ComWrapper};
+use vst3::{ComPtr, ComWrapper};
 
 use super::component::{Component, Host};
 use super::factory::{compatibility_cid, new_test_factory};
-use super::{FACTORY_LATCH, Registration, utf16_from, utf16_into};
+use super::test_host::{HostApp, MemStream, TestEventList};
+use super::{FACTORY_LATCH, Registration, utf16_from};
 use crate::backend::{ParamDescriptor, PluginDescriptor, Vst3Backend, Vst3FactoryBackend};
 use crate::instance::Vst3Instance;
 use crate::lifecycle::{
@@ -140,94 +140,6 @@ fn component_for<P: PluginExport>() -> ComWrapper<Component> {
     ComWrapper::new(Component {
         host: Host::new(reg, None, Some("ConformanceHost")).expect("create component"),
     })
-}
-
-struct HostApp(&'static str);
-
-impl Class for HostApp {
-    type Interfaces = (IHostApplication,);
-}
-
-impl IHostApplicationTrait for HostApp {
-    unsafe fn getName(&self, name: *mut String128) -> tresult {
-        // SAFETY: `name` is the caller's writable `String128` out-buffer.
-        if let Some(dst) = unsafe { name.as_mut() } {
-            utf16_into(dst, self.0);
-            kResultOk
-        } else {
-            kInvalidArgument
-        }
-    }
-
-    unsafe fn createInstance(
-        &self,
-        _cid: *mut [i8; 16],
-        _iid: *mut [i8; 16],
-        _obj: *mut *mut c_void,
-    ) -> tresult {
-        kNotImplemented
-    }
-}
-
-struct CaptureStream(Mutex<Vec<u8>>);
-
-impl Class for CaptureStream {
-    type Interfaces = (IBStream,);
-}
-
-impl IBStreamTrait for CaptureStream {
-    unsafe fn read(&self, _buf: *mut c_void, _n: int32, _read: *mut int32) -> tresult {
-        kNotImplemented
-    }
-
-    unsafe fn write(&self, buf: *mut c_void, n: int32, written: *mut int32) -> tresult {
-        if buf.is_null() || n < 0 {
-            return kInvalidArgument;
-        }
-        // SAFETY: `buf` is non-null and readable for `n` bytes per `IBStream::write`.
-        let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), n as usize) };
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        if !written.is_null() {
-            // SAFETY: `written` is non-null and writable per `IBStream::write`.
-            unsafe { *written = n };
-        }
-        kResultOk
-    }
-
-    unsafe fn seek(&self, _pos: int64, _mode: int32, _result: *mut int64) -> tresult {
-        kNotImplemented
-    }
-
-    unsafe fn tell(&self, _pos: *mut int64) -> tresult {
-        kNotImplemented
-    }
-}
-
-struct HostEventList(Vec<Event>);
-
-impl Class for HostEventList {
-    type Interfaces = (IEventList,);
-}
-
-impl IEventListTrait for HostEventList {
-    unsafe fn getEventCount(&self) -> int32 {
-        self.0.len() as int32
-    }
-
-    unsafe fn getEvent(&self, index: int32, out: *mut Event) -> tresult {
-        match self.0.get(index as usize) {
-            Some(ev) if !out.is_null() => {
-                // SAFETY: `out` is non-null and writable per `IEventList::getEvent`.
-                unsafe { out.write(*ev) };
-                kResultOk
-            }
-            _ => kResultFalse,
-        }
-    }
-
-    unsafe fn addEvent(&self, _e: *mut Event) -> tresult {
-        kResultFalse
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -807,13 +719,13 @@ fn factory_cid_and_metadata_stay_deterministic_across_repeated_scans() {
                 kResultOk
             );
             let compat = ComPtr::<IPluginCompatibility>::from_raw(raw_compat.cast()).unwrap();
-            let stream = ComWrapper::new(CaptureStream(Mutex::new(Vec::new())));
+            let stream = MemStream::empty();
             assert_eq!(
-                compat.getCompatibilityJSON(stream.as_com_ref::<IBStream>().unwrap().as_ptr()),
+                compat.getCompatibilityJSON(MemStream::as_raw(&stream)),
                 kResultOk
             );
             assert_eq!(
-                String::from_utf8(stream.0.lock().unwrap().clone()).unwrap(),
+                String::from_utf8(stream.bytes()).unwrap(),
                 ScannerProbePlugin::vst3_compatibility_json().unwrap()
             );
         }
@@ -830,14 +742,11 @@ fn daw_scanner_probe_without_setup_or_activation_tears_down_cleanly() {
     for cycle in 0..3 {
         let factory = new_test_factory(reg);
         let f3 = factory.as_com_ref::<IPluginFactory3>().unwrap();
-        let app = ComWrapper::new(HostApp("ScannerHost"));
+        let app = HostApp::new("ScannerHost");
         // SAFETY: All COM interfaces and local out-slots are live for this cycle.
         unsafe {
             if cycle > 0 {
-                assert_eq!(
-                    f3.setHostContext(app.as_com_ref::<FUnknown>().unwrap().as_ptr()),
-                    kResultOk
-                );
+                assert_eq!(f3.setHostContext(HostApp::as_context(&app)), kResultOk);
             }
             let mut c0: PClassInfo2 = std::mem::zeroed();
             assert_eq!(f3.getClassInfo2(0, &raw mut c0), kResultOk);
@@ -863,7 +772,7 @@ fn daw_scanner_probe_without_setup_or_activation_tears_down_cleanly() {
             let ctx = if cycle == 0 {
                 std::ptr::null_mut()
             } else {
-                app.as_com_ref::<FUnknown>().unwrap().as_ptr()
+                HostApp::as_context(&app)
             };
             assert_eq!(base.initialize(ctx), kResultOk);
 
@@ -1042,7 +951,7 @@ fn vst3_synth_and_effect_produce_audible_output_across_silence_flags_and_lifecyc
             length: 480,
             noteId: 101,
         };
-        let events = ComWrapper::new(HostEventList(vec![note_on]));
+        let events = TestEventList::input(vec![note_on]);
 
         // 32-bit host wire (widening to plugin's f64 Sample) without setProcessing(1).
         let mut setup32 = ProcessSetup {
@@ -1066,7 +975,7 @@ fn vst3_synth_and_effect_produce_audible_output_across_silence_flags_and_lifecyc
         data32.numSamples = 32;
         data32.numOutputs = 1;
         data32.outputs = &raw mut out32;
-        data32.inputEvents = events.as_com_ref::<IEventList>().unwrap().as_ptr();
+        data32.inputEvents = TestEventList::as_raw(&events);
 
         assert_eq!(synth.process(&raw mut data32), kResultOk);
         assert!(SYNTH_SAW_NOTE_ON.load(Ordering::SeqCst));
@@ -1098,7 +1007,7 @@ fn vst3_synth_and_effect_produce_audible_output_across_silence_flags_and_lifecyc
         data64.numSamples = 32;
         data64.numOutputs = 1;
         data64.outputs = &raw mut out64;
-        data64.inputEvents = events.as_com_ref::<IEventList>().unwrap().as_ptr();
+        data64.inputEvents = TestEventList::as_raw(&events);
 
         assert_eq!(synth.process(&raw mut data64), kResultOk);
         assert_eq!(out64.silenceFlags, 0);

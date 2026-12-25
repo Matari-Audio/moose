@@ -69,99 +69,14 @@ impl Block {
 
 // --- Parameter-change host objects ----------------------------------------
 
-struct Queue {
-    id: u32,
-    points: Vec<(i32, f64)>,
-    added: std::sync::Mutex<Vec<(i32, f64)>>,
-}
-impl Class for Queue {
-    type Interfaces = (IParamValueQueue,);
-}
-impl IParamValueQueueTrait for Queue {
-    unsafe fn getParameterId(&self) -> ParamID {
-        self.id
-    }
-    unsafe fn getPointCount(&self) -> i32 {
-        self.points.len() as i32
-    }
-    unsafe fn getPoint(&self, index: i32, offset: *mut i32, value: *mut f64) -> tresult {
-        let Some(&(o, v)) = self.points.get(index as usize) else {
-            return kResultFalse;
-        };
-        // SAFETY: The component passes writable `offset` / `value` slots.
-        unsafe {
-            offset.write(o);
-            value.write(v);
-        }
-        kResultOk
-    }
-    unsafe fn addPoint(&self, offset: i32, value: f64, index: *mut i32) -> tresult {
-        let mut added = self.added.lock().unwrap();
-        added.push((offset, value));
-        // SAFETY: The component passes a writable index slot.
-        unsafe { index.write(added.len() as i32 - 1) };
-        kResultOk
-    }
+use super::super::test_host::{NoopHandler, ParamChanges};
+
+fn changes(queues: &[(u32, &[(i32, f64)])]) -> ComWrapper<ParamChanges> {
+    ParamChanges::from_queues(queues)
 }
 
-/// Input changes (`queues`) or an output list that grows on `addParameterData`.
-struct Changes(std::sync::Mutex<Vec<ComWrapper<Queue>>>);
-impl Class for Changes {
-    type Interfaces = (IParameterChanges,);
-}
-impl IParameterChangesTrait for Changes {
-    unsafe fn getParameterCount(&self) -> i32 {
-        self.0.lock().unwrap().len() as i32
-    }
-    unsafe fn getParameterData(&self, index: i32) -> *mut IParamValueQueue {
-        self.0
-            .lock()
-            .unwrap()
-            .get(index as usize)
-            .and_then(ComWrapper::as_com_ref::<IParamValueQueue>)
-            .map_or(std::ptr::null_mut(), |q| q.as_ptr())
-    }
-    unsafe fn addParameterData(
-        &self,
-        id: *const ParamID,
-        index: *mut i32,
-    ) -> *mut IParamValueQueue {
-        let mut queues = self.0.lock().unwrap();
-        // SAFETY: The component passes a readable id and a writable index.
-        let id = unsafe { *id };
-        let at = queues.iter().position(|q| q.id == id).unwrap_or_else(|| {
-            queues.push(ComWrapper::new(Queue {
-                id,
-                points: Vec::new(),
-                added: std::sync::Mutex::new(Vec::new()),
-            }));
-            queues.len() - 1
-        });
-        // SAFETY: as above.
-        unsafe { index.write(at as i32) };
-        queues[at]
-            .as_com_ref::<IParamValueQueue>()
-            .map_or(std::ptr::null_mut(), |q| q.as_ptr())
-    }
-}
-
-fn changes(queues: &[(u32, &[(i32, f64)])]) -> ComWrapper<Changes> {
-    ComWrapper::new(Changes(std::sync::Mutex::new(
-        queues
-            .iter()
-            .map(|&(id, points)| {
-                ComWrapper::new(Queue {
-                    id,
-                    points: points.to_vec(),
-                    added: std::sync::Mutex::new(Vec::new()),
-                })
-            })
-            .collect(),
-    )))
-}
-
-fn changes_ptr(c: &ComWrapper<Changes>) -> *mut IParameterChanges {
-    c.as_com_ref::<IParameterChanges>().unwrap().as_ptr()
+fn changes_ptr(c: &ComWrapper<ParamChanges>) -> *mut IParameterChanges {
+    ParamChanges::as_raw(c)
 }
 
 // --- 1. String128 is read in bounds ----------------------------------------
@@ -736,31 +651,12 @@ mod latched_teardown {
         }
     }
 
-    struct Handler;
-    impl Class for Handler {
-        type Interfaces = (IComponentHandler,);
-    }
-    impl IComponentHandlerTrait for Handler {
-        unsafe fn beginEdit(&self, _: ParamID) -> tresult {
-            kResultOk
-        }
-        unsafe fn performEdit(&self, _: ParamID, _: ParamValue) -> tresult {
-            kResultOk
-        }
-        unsafe fn endEdit(&self, _: ParamID) -> tresult {
-            kResultOk
-        }
-        unsafe fn restartComponent(&self, _: int32) -> tresult {
-            kResultOk
-        }
-    }
-
     #[test]
     fn teardown_after_a_latched_panic_closes_the_editor_and_frees_the_host() {
         let com = component(registration::<B>(descriptor(), Vec::new()));
         let host = Arc::downgrade(&com.host);
-        let handler = ComWrapper::new(Handler);
-        let hp = handler.as_com_ref::<IComponentHandler>().unwrap().as_ptr();
+        let handler = NoopHandler::new();
+        let hp = NoopHandler::as_raw(&handler);
         let frame = ComWrapper::new(Frame(FrameCore::new(100, 100)));
         let fp = frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr();
         let (handler_refs, frame_refs) = (refs(hp), refs(fp));
@@ -936,25 +832,6 @@ mod live_units {
         }
     }
 
-    struct Handler;
-    impl Class for Handler {
-        type Interfaces = (IComponentHandler,);
-    }
-    impl IComponentHandlerTrait for Handler {
-        unsafe fn beginEdit(&self, _: ParamID) -> tresult {
-            kResultOk
-        }
-        unsafe fn performEdit(&self, _: ParamID, _: ParamValue) -> tresult {
-            kResultOk
-        }
-        unsafe fn endEdit(&self, _: ParamID) -> tresult {
-            kResultOk
-        }
-        unsafe fn restartComponent(&self, _: int32) -> tresult {
-            kResultOk
-        }
-    }
-
     fn params() -> Vec<ParamDescriptor> {
         [1, 2]
             .map(|id| ParamDescriptor {
@@ -1000,8 +877,8 @@ mod live_units {
     #[test]
     fn moving_a_parameter_between_groups_updates_units_and_info() {
         let com = component(registration::<B>(descriptor(), params()));
-        let handler = ComWrapper::new(Handler);
-        let hp = handler.as_com_ref::<IComponentHandler>().unwrap().as_ptr();
+        let handler = NoopHandler::new();
+        let hp = NoopHandler::as_raw(&handler);
         // SAFETY: `com` is live and `hp` is the test's live handler.
         assert_eq!(unsafe { com.setComponentHandler(hp) }, kResultOk);
         let before = units(&com);

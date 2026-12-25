@@ -1341,42 +1341,13 @@ mod floating_gui_tests {
 mod inactive_recall_tests {
     use super::host_value_fixture::TestPlugin;
     use super::*;
-    struct Stream {
-        bytes: Vec<u8>,
-        offset: usize,
-    }
-    unsafe extern "C" fn write(stream: *const clap_ostream, bytes: *const c_void, len: u64) -> i64 {
-        // SAFETY: the test retains its stream storage and CLAP supplies len bytes.
-        unsafe {
-            let stream = &mut *(*stream).ctx.cast::<Stream>();
-            stream.bytes.extend_from_slice(std::slice::from_raw_parts(
-                bytes.cast(),
-                usize::try_from(len).expect("test buffer length fits usize"),
-            ));
-            i64::try_from(len).expect("test byte count fits i64")
-        }
-    }
-    unsafe extern "C" fn read(stream: *const clap_istream, bytes: *mut c_void, len: u64) -> i64 {
-        // SAFETY: the test retains its stream storage; CLAP supplies len writable bytes.
-        unsafe {
-            let stream = &mut *(*stream).ctx.cast::<Stream>();
-            let len = (usize::try_from(len).expect("test buffer length fits usize"))
-                .min(stream.bytes.len() - stream.offset);
-            ptr::copy_nonoverlapping(stream.bytes.as_ptr().add(stream.offset), bytes.cast(), len);
-            stream.offset += len;
-            i64::try_from(len).expect("test byte count fits i64")
-        }
-    }
-    unsafe extern "C" fn no_extension(_: *const clap_host, _: *const c_char) -> *const c_void {
-        ptr::null()
-    }
+    use crate::test_host::{MemStream, bare_host};
+
     #[test]
     fn inactive_recall_discards_a_stopped_transport_flush() {
         // SAFETY: own the plugin, host, descriptor and stream through destruction.
         unsafe {
-            let mut host: clap_host = std::mem::zeroed();
-            host.clap_version = CLAP_VERSION;
-            host.get_extension = Some(no_extension);
+            let host = bare_host();
             let descriptor = DescriptorHolder::new(&TestPlugin::info());
             let plugin = create_plugin_instance::<TestPlugin>(
                 &raw const descriptor.descriptor,
@@ -1385,21 +1356,12 @@ mod inactive_recall_tests {
             assert!(clap_plugin_init::<TestPlugin>(plugin));
             let data = data_from_plugin::<TestPlugin>(plugin);
             let original = data.params_arc.get_plain(0).unwrap();
-            let mut storage = Stream {
-                bytes: Vec::new(),
-                offset: 0,
-            };
-            let output = clap_ostream {
-                ctx: (&raw mut storage).cast(),
-                write: Some(write),
-            };
+            let mut storage = MemStream::new();
+            let output = storage.as_ostream();
             assert!(state_save::<TestPlugin>(plugin, &raw const output));
             data.params_arc.set_plain(0, 6.);
             defer_param_change(&mut data.audio.enter().deferred_params, 0, 6.);
-            let input = clap_istream {
-                ctx: (&raw mut storage).cast(),
-                read: Some(read),
-            };
+            let input = storage.as_istream();
             assert!(state_load::<TestPlugin>(plugin, &raw const input));
             assert_eq!(data.params_arc.get_plain(0), Some(original));
             assert!(
@@ -1442,15 +1404,11 @@ use clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN;
 #[cfg(test)]
 use clap_sys::ext::audio_ports::CLAP_AUDIO_PORTS_RESCAN_LIST;
 #[cfg(test)]
-use clap_sys::ext::audio_ports::CLAP_EXT_AUDIO_PORTS;
-#[cfg(test)]
 use clap_sys::ext::audio_ports::CLAP_PORT_MONO;
 #[cfg(test)]
 use clap_sys::ext::audio_ports::CLAP_PORT_STEREO;
 #[cfg(test)]
 use clap_sys::ext::audio_ports::clap_audio_port_info;
-#[cfg(test)]
-use clap_sys::ext::audio_ports::clap_host_audio_ports;
 #[cfg(test)]
 use clap_sys::ext::audio_ports_activation::CLAP_EXT_AUDIO_PORTS_ACTIVATION;
 #[cfg(test)]
@@ -1512,10 +1470,6 @@ use clap_sys::ext::remote_controls::clap_plugin_remote_controls;
 #[cfg(test)]
 use clap_sys::ext::remote_controls::clap_remote_controls_page;
 #[cfg(test)]
-use clap_sys::ext::state::CLAP_EXT_STATE;
-#[cfg(test)]
-use clap_sys::ext::state::clap_host_state;
-#[cfg(test)]
 use clap_sys::ext::surround::CLAP_EXT_SURROUND;
 #[cfg(test)]
 use clap_sys::ext::surround::CLAP_PORT_SURROUND;
@@ -1523,8 +1477,6 @@ use clap_sys::ext::surround::CLAP_PORT_SURROUND;
 use clap_sys::ext::surround::clap_plugin_surround;
 #[cfg(test)]
 use clap_sys::ext::track_info::CLAP_EXT_TRACK_INFO;
-#[cfg(test)]
-use clap_sys::ext::track_info::clap_host_track_info;
 #[cfg(test)]
 use clap_sys::ext::track_info::clap_plugin_track_info;
 #[cfg(test)]
@@ -1534,15 +1486,11 @@ use clap_sys::ext::voice_info::clap_plugin_voice_info;
 #[cfg(test)]
 use clap_sys::fixedpoint::CLAP_SECTIME_FACTOR;
 #[cfg(test)]
-use clap_sys::id::clap_id;
-#[cfg(test)]
 use clap_sys::process::CLAP_PROCESS_CONTINUE;
 #[cfg(test)]
 use clap_sys::process::CLAP_PROCESS_ERROR;
 #[cfg(test)]
 use clap_sys::process::clap_process;
-#[cfg(test)]
-use clap_sys::stream::clap_istream;
 #[cfg(test)]
 use clap_sys::stream::clap_ostream;
 #[cfg(test)]
@@ -3099,71 +3047,41 @@ mod large_state_tests {
     use super::large_state_fixture::{LargePlugin, payload};
     use super::*;
     type Large = LargePlugin<{ 64 * 1024 * 1024 }>;
-    struct Stream {
-        bytes: Vec<u8>,
-        offset: usize,
-    }
-    unsafe extern "C" fn write(s: *const clap_ostream, bytes: *const c_void, size: u64) -> i64 {
-        // SAFETY: `s` is the test's stream, whose `ctx` is the unique live `Stream` local; the
-        // plugin never re-enters the stream.
-        let s = unsafe { &mut *((*s).ctx.cast::<Stream>()) };
-        let n = (usize::try_from(size).expect("test buffer length fits usize")).min(317);
-        s.bytes
-            // SAFETY: The plugin passes `size` readable bytes, and `n <= size`.
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), n) });
-        i64::try_from(n).expect("test byte count fits i64")
-    }
-    unsafe extern "C" fn read(s: *const clap_istream, dst: *mut c_void, size: u64) -> i64 {
-        // SAFETY: `s` is the test's stream, whose `ctx` is the unique live `Stream` local; the
-        // plugin never re-enters the stream.
-        let s = unsafe { &mut *((*s).ctx.cast::<Stream>()) };
-        let n = (usize::try_from(size).expect("test buffer length fits usize"))
-            .min(311)
-            .min(s.bytes.len() - s.offset);
-        // SAFETY: `n` is at most both the bytes left after `offset` and `size`, and `dst` is the
-        // plugin's buffer of `size` bytes, separate from `s.bytes`.
-        unsafe { std::ptr::copy_nonoverlapping(s.bytes.as_ptr().add(s.offset), dst.cast(), n) };
-        s.offset += n;
-        i64::try_from(n).expect("test byte count fits i64")
-    }
+    use crate::test_host::{MemStream, bare_host};
+
     #[test]
     fn large_host_state_roundtrips_and_default_bound_rejects() {
-        // SAFETY: The zeroed `clap_host` is a valid all-null vtable (every callback is `Option`),
-        // filled in below. The host, plugin and buffers are locals that outlive every call the
-        // plugin makes through them.
+        // SAFETY: The host, plugin and buffers are locals that outlive every call the plugin
+        // makes through them.
         unsafe {
-            let mut host: clap_host = std::mem::zeroed();
-            host.clap_version = CLAP_VERSION;
+            let host = bare_host();
             let descriptor = DescriptorHolder::new(&Large::info());
             let plugin =
                 create_plugin_instance::<Large>(&raw const descriptor.descriptor, &raw const host);
             assert!(clap_plugin_init::<Large>(plugin));
             let data = data_from_plugin::<Large>(plugin);
             *data.params_arc.payload.lock().unwrap() = payload();
-            let mut s = Stream {
-                bytes: Vec::new(),
-                offset: 0,
-            };
-            let out = clap_ostream {
-                ctx: (&raw mut s).cast(),
-                write: Some(write),
-            };
+            let mut s = MemStream::new()
+                .with_max_write_chunk(317)
+                .with_max_read_chunk(311);
+            let out = s.as_ostream();
             assert!(state_save::<Large>(plugin, &raw const out));
             assert!(s.bytes.len() > 32 * 1024 * 1024);
             data.params_arc.payload.lock().unwrap().clear();
-            let input = clap_istream {
-                ctx: (&raw mut s).cast(),
-                read: Some(read),
-            };
+            let input = s.as_istream();
             assert!(state_load::<Large>(plugin, &raw const input));
             assert_eq!(*data.params_arc.payload.lock().unwrap(), payload());
             s.offset = 0;
             s.bytes.pop();
+            let input = s.as_istream();
             assert!(!state_load::<Large>(plugin, &raw const input));
             clap_plugin_destroy::<Large>(plugin);
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_host;
 
 #[cfg(test)]
 mod persist_notify_tests;

@@ -17,6 +17,12 @@ behavior, state persistence, and editor lifecycle.
   rendered audio, output events, and meter readings.
 - **`screenshot!(MyPlugin)`** macro returns a `ScreenshotTest` builder
   for golden-image regression tests on the plugin editor.
+- **`TempDir`** (`moose_test::temp::TempDir`) provides an RAII unique
+  temporary directory with automatic cleanup on drop.
+- **`moose_test::wav`** provides a dependency-free RIFF/WAVE reader and
+  writer (PCM 16-bit, PCM 24-bit read, IEEE 32-bit float).
+- **`moose_test::dsp`** provides slice-based RMS, peak, dBFS, null-RMS,
+  SNR, finite, and denormal metrics/assertions.
 
 ## Assertions
 
