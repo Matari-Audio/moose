@@ -20,11 +20,11 @@ pub use dynamic::{
     DynamicParams, ResizeKindMismatch, ResizeValuePolicy, Slot, SlotDef, SlotEdit, SlotRange,
 };
 pub use info::{
-    MidiSource, ParamFlags, ParamFunction, ParamInfo, ParamUnit, ParamValueKind,
-    map_source_to_param,
+    MidiSource, ParamFlags, ParamFunction, ParamHints, ParamInfo, ParamSnap, ParamUnit,
+    ParamValueKind, map_source_to_param,
 };
 pub use param_index::{ParamIndexRow, param_index, param_index_toml, render_param_index_toml};
-pub use param_text::parse_formatted_value;
+pub use param_text::{ValueParser, parse_formatted_value, parse_param_value};
 pub use persist_write::{KeyedPersistWrite, PreparedPersistWrite, write_prepared_persist};
 pub use projection::{ParamProjection, ProjectedValue, append_projected_infos};
 pub use range::ParamRange;
@@ -361,6 +361,23 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// `#[nested]` group that answers.
     fn parameter_function(&self, _id: u32) -> Option<ParamFunction> {
         None
+    }
+
+    /// Optional UI/editor hints (description, resting detents, coarse snap grid) for `id`.
+    /// Defaults to [`ParamHints::DEFAULT`] when a parameter declares no `desc`/`detents`/`snap`.
+    #[must_use]
+    fn param_hints(&self, _id: u32) -> ParamHints {
+        ParamHints::DEFAULT
+    }
+
+    /// Static counterpart to [`Self::param_hints`] for editors and tooling that inspect parameter
+    /// metadata without constructing a plugin instance.
+    #[must_use]
+    fn param_hints_static(_id: u32) -> ParamHints
+    where
+        Self: Sized,
+    {
+        ParamHints::DEFAULT
     }
 
     /// Bound once by the format wrapper. A runtime parameter set (such as

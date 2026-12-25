@@ -11,6 +11,7 @@ use crate::fields::name_hash_id;
 use crate::fields::parse_params_struct_attrs;
 use crate::fields::persist_key;
 use crate::tokens::gen_field_constructor;
+use crate::tokens::gen_param_hints_literal;
 use crate::tokens::gen_param_info_literal;
 
 use moose_params::METER_ID_BASE;
@@ -22,24 +23,27 @@ use syn::ext::IdentExt;
 use syn::{Data, DeriveInput, Fields};
 
 // Compile-time proc-macro only (never runs in a plugin binary or DAW thread).
-#[allow(clippy::too_many_lines, clippy::large_stack_frames)]
 pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
     let ast: DeriveInput = syn::parse(input).expect("Failed to parse input for Params derive");
+    derive_params_tokens(&ast).into()
+}
+
+#[allow(clippy::too_many_lines, clippy::large_stack_frames)]
+pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
     let struct_name = &ast.ident;
 
     let fields = match &ast.data {
         Data::Struct(data) => &data.fields,
         _ => {
-            return syn::Error::new_spanned(&ast, "Params can only be derived on structs")
-                .to_compile_error()
-                .into();
+            return syn::Error::new_spanned(ast, "Params can only be derived on structs")
+                .to_compile_error();
         }
     };
 
     let (mut param_fields, nested_fields, mut meter_fields, skip_fields) =
         match collect_fields(fields) {
             Ok(fields) => fields,
-            Err(e) => return e.to_compile_error().into(),
+            Err(e) => return e.to_compile_error(),
         };
 
     // `#[persist]` fields are non-params the host saves alongside param
@@ -71,11 +75,10 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
         && !empty_named
     {
         return syn::Error::new_spanned(
-            &ast,
+            ast,
             "Params derive: no recognized fields (FloatParam, BoolParam, IntParam, EnumParam, MeterSlot, #[nested], #[persist], or #[skip])",
         )
-        .to_compile_error()
-        .into();
+        .to_compile_error();
     }
 
     // --- Auto-assign parameter IDs ---
@@ -85,7 +88,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
     // `#[params(id_scheme = "ordinal")]`). See `IdScheme`.
     let struct_attrs = match parse_params_struct_attrs(&ast.attrs) {
         Ok(attrs) => attrs,
-        Err(e) => return e.to_compile_error().into(),
+        Err(e) => return e.to_compile_error(),
     };
     let scheme = struct_attrs.id_scheme;
     match scheme {
@@ -142,11 +145,11 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                          Param IDs must be <= {}.",
                         ::moose_params::PARAM_ID_MAX
                     );
-                    return syn::Error::new_spanned(&ast, msg).to_compile_error().into();
+                    return syn::Error::new_spanned(ast, msg).to_compile_error();
                 }
                 if !seen_ids.insert(id) {
                     let msg = format!("Duplicate parameter ID: {id}");
-                    return syn::Error::new_spanned(&ast, msg).to_compile_error().into();
+                    return syn::Error::new_spanned(ast, msg).to_compile_error();
                 }
             }
         }
@@ -155,7 +158,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                 && !seen_ids.insert(id)
             {
                 let msg = format!("Meter ID {id} collides with a parameter ID.");
-                return syn::Error::new_spanned(&ast, msg).to_compile_error().into();
+                return syn::Error::new_spanned(ast, msg).to_compile_error();
             }
         }
     }
@@ -169,11 +172,10 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
             .any(|f| f.id() as usize >= param_fields.len())
     {
         return syn::Error::new_spanned(
-            &ast,
+            ast,
             "ordinal Params with sparse parent IDs require explicit #[nested(base = N)] bases",
         )
-        .to_compile_error()
-        .into();
+        .to_compile_error();
     }
 
     // Variant conversion can fold distinct field paths to the same spelling,
@@ -195,8 +197,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                     "fields `{previous}` and `{path}` generate the same ParamId variant `{variant}`"
                 ),
             )
-            .to_compile_error()
-            .into();
+            .to_compile_error();
         }
     }
 
@@ -225,7 +226,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                         "conflicting MIDI binding: parameters `{na}` and `{nb}` map the \
                          same source on overlapping channels"
                     );
-                    return syn::Error::new_spanned(&ast, msg).to_compile_error().into();
+                    return syn::Error::new_spanned(ast, msg).to_compile_error();
                 }
             }
         }
@@ -254,7 +255,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
                     "duplicate persist key `{key}`: `#[persist]` keys and `#[nested]` \
                      field names share one saved-state list and must be unique"
                 );
-                return syn::Error::new(ident.span(), msg).to_compile_error().into();
+                return syn::Error::new(ident.span(), msg).to_compile_error();
             }
         }
     }
@@ -267,7 +268,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
         let keys: Vec<String> = param_fields.iter().map(ParamField::string_key).collect();
         let nested: Vec<String> = nested_fields.iter().map(|n| n.ident.to_string()).collect();
         if let Some(msg) = string_key_conflict(&keys, &nested) {
-            return syn::Error::new_spanned(&ast, msg).to_compile_error().into();
+            return syn::Error::new_spanned(ast, msg).to_compile_error();
         }
     }
 
@@ -420,6 +421,106 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
     } else {
         static_infos_body
     };
+    let param_hints_impl = {
+        let own_hint_arms: Vec<proc_macro2::TokenStream> = param_fields
+            .iter()
+            .filter_map(|f| {
+                let hints = gen_param_hints_literal(f)?;
+                let ident = f.access();
+                Some(quote! { x if x == self.#ident.id() => #hints, })
+            })
+            .collect();
+        let own_static_arms: Vec<proc_macro2::TokenStream> = param_fields
+            .iter()
+            .filter_map(|f| {
+                let hints = gen_param_hints_literal(f)?;
+                let id = f.id();
+                Some(quote! { #id => #hints, })
+            })
+            .collect();
+
+        if own_hint_arms.is_empty() && nested_fields.is_empty() {
+            quote! {}
+        } else {
+            let instance_fallthrough = if nested_fields.is_empty() {
+                quote! { _ => ::moose::params::ParamHints::DEFAULT, }
+            } else {
+                quote! {
+                    _ => {
+                        #(
+                            let __h = ::moose::params::Params::param_hints(&self.#nested_idents, id);
+                            if !__h.is_default() {
+                                return __h;
+                            }
+                        )*
+                        ::moose::params::ParamHints::DEFAULT
+                    }
+                }
+            };
+
+            let static_fallthrough = if nested_fields.is_empty() {
+                quote! { _ => ::moose::params::ParamHints::DEFAULT, }
+            } else {
+                let nested_hint_collectors: Vec<proc_macro2::TokenStream> = nested_fields
+                    .iter()
+                    .zip(&nested_base_exprs)
+                    .map(|(n, base_expr)| {
+                        let ty = &n.ty;
+                        quote! {
+                            {
+                                let __base: u32 = #base_expr;
+                                for __info in <#ty as ::moose::params::Params>::param_infos_static() {
+                                    let __h = <#ty as ::moose::params::Params>::param_hints_static(__info.id);
+                                    if !__h.is_default() {
+                                        let __rebased = ::moose::params::rebase_nested_param_id(
+                                            __info.id,
+                                            __base,
+                                        );
+                                        out.push((__rebased, __h));
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+                quote! {
+                    _ => {
+                        static NESTED_HINTS: ::std::sync::LazyLock<
+                            Vec<(u32, ::moose::params::ParamHints)>,
+                        > = ::std::sync::LazyLock::new(|| {
+                            let mut out = Vec::new();
+                            #(#nested_hint_collectors)*
+                            out.sort_unstable_by_key(|(k, _)| *k);
+                            out
+                        });
+                        NESTED_HINTS
+                            .binary_search_by_key(&id, |(k, _)| *k)
+                            .map_or(::moose::params::ParamHints::DEFAULT, |idx| NESTED_HINTS[idx].1)
+                    }
+                }
+            };
+
+            quote! {
+                fn param_hints(&self, id: u32) -> ::moose::params::ParamHints {
+                    match id {
+                        #(#own_hint_arms)*
+                        #instance_fallthrough
+                    }
+                }
+
+                fn param_hints_static(id: u32) -> ::moose::params::ParamHints
+                where
+                    Self: ::std::marker::Sized,
+                {
+                    match id {
+                        #(#own_static_arms)*
+                        #static_fallthrough
+                    }
+                }
+            }
+        }
+    };
+
     let param_infos_static_impl = quote! {
         fn param_infos_static() -> Vec<::moose::params::ParamInfo>
         where
@@ -1934,6 +2035,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
             #append_infos_impl
 
             #param_infos_static_impl
+            #param_hints_impl
             #param_index_static_impl
 
             #presentation_impl
@@ -2100,7 +2202,7 @@ pub(crate) fn derive_params(input: TokenStream) -> TokenStream {
         }
     };
 
-    expanded.into()
+    expanded
 }
 
 /// Convert a `snake_case` field name to a `PascalCase` enum variant ident.
@@ -2256,6 +2358,90 @@ mod snake_to_pascal_tests {
         // `___` must not collapse to reserved token `_`.
         assert_eq!(convert("___"), "___");
         assert_eq!(convert("__"), "__");
+    }
+}
+
+#[cfg(test)]
+mod param_hints_derive_tests {
+    use super::derive_params_tokens;
+    use syn::DeriveInput;
+
+    #[test]
+    fn flat_and_nested_derive_emits_valid_param_hints_and_static() {
+        let flat: DeriveInput = syn::parse_quote! {
+            struct FilterParams {
+                #[param(
+                    id = 1,
+                    name = "Cutoff",
+                    range = "log(20, 20000)",
+                    default = 1000.0,
+                    unit = "Hz",
+                    desc = "Filter cutoff",
+                    detents = [440.0, 1000.0, 1000.0],
+                    snap = "cutoff"
+                )]
+                cutoff: FloatParam,
+                #[param(
+                    id = 2,
+                    name = "Mix",
+                    range = "linear(0, 1)",
+                    default = 0.5,
+                    snap = "auto"
+                )]
+                mix: FloatParam,
+            }
+        };
+        let flat_tokens = derive_params_tokens(&flat);
+        syn::parse2::<syn::File>(flat_tokens.clone())
+            .expect("flat derive output must be valid Rust syntax");
+        let flat_str = flat_tokens.to_string();
+        assert!(flat_str.contains("fn param_hints"));
+        assert!(flat_str.contains("fn param_hints_static"));
+        assert!(flat_str.contains("Filter cutoff"));
+        assert!(flat_str.contains("ParamSnap :: Cutoff"));
+        // Duplicate 1000.0 detent was deduped; `mix` with `snap = "auto"` emitted no arm.
+        assert!(flat_str.contains("& [440.0 , 1000.0]"));
+        assert!(!flat_str.contains("self . mix . id () => :: moose :: params :: ParamHints"));
+
+        let nested: DeriveInput = syn::parse_quote! {
+            struct SynthParams {
+                #[param(
+                    id = 10,
+                    name = "Gain",
+                    range = "linear(-24, 24)",
+                    default = 0.0,
+                    unit = "dB",
+                    snap = "db"
+                )]
+                gain: FloatParam,
+                #[nested(base = 100)]
+                filter: FilterParams,
+            }
+        };
+        let nested_tokens = derive_params_tokens(&nested);
+        syn::parse2::<syn::File>(nested_tokens.clone())
+            .expect("nested derive output must be valid Rust syntax");
+        let nested_str = nested_tokens.to_string();
+        assert!(nested_str.contains("NESTED_HINTS"));
+        assert!(nested_str.contains("rebase_nested_param_id"));
+        assert!(nested_str.contains("param_hints (& self . filter , id)"));
+        assert!(nested_str.contains("param_hints_static (__info . id)"));
+    }
+
+    #[test]
+    fn invalid_snap_emits_single_compile_error() {
+        let bad: DeriveInput = syn::parse_quote! {
+            struct BadSnap {
+                #[param(id = 1, name = "X", range = "linear(0, 1)", default = 0.0, snap = "bogus")]
+                x: FloatParam,
+            }
+        };
+        let rendered = derive_params_tokens(&bad).to_string();
+        assert_eq!(
+            rendered.matches("compile_error !").count(),
+            1,
+            "invalid snap should emit exactly one spanned compile_error!: {rendered}"
+        );
     }
 }
 

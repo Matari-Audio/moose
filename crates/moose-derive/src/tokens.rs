@@ -5,6 +5,7 @@ use crate::fields::DefaultExpr;
 use crate::fields::F64_CONSTS;
 use crate::fields::ParamField;
 use crate::fields::ParamKind;
+use crate::fields::SnapKind;
 
 use quote::quote;
 
@@ -577,6 +578,34 @@ pub(crate) fn parse_smooth_tokens(smooth: &str) -> proc_macro2::TokenStream {
     ))
 }
 
+/// Build the `ParamHints { ... }` literal for a field that declares at least one non-default
+/// hint (`desc`, `detents`, or non-`Auto` `snap`). Returns `None` when all hints are default.
+pub(crate) fn gen_param_hints_literal(f: &ParamField) -> Option<proc_macro2::TokenStream> {
+    let a = &f.attrs;
+    let has_desc = a.desc.as_deref().is_some_and(|d| !d.is_empty());
+    let has_detents = a.detents.as_ref().is_some_and(|d| !d.is_empty());
+    let has_non_auto_snap = a.snap.is_some_and(|s| s != SnapKind::Auto);
+    if !has_desc && !has_detents && !has_non_auto_snap {
+        return None;
+    }
+    let desc = a.desc.as_deref().unwrap_or("");
+    let detents: Vec<proc_macro2::TokenStream> = a
+        .detents
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|&v| f64_lit(v))
+        .collect();
+    let snap = a.snap.unwrap_or(SnapKind::Auto).to_tokens();
+    Some(quote! {
+        ::moose::params::ParamHints {
+            description: #desc,
+            detents: &[#(#detents),*],
+            snap: #snap,
+        }
+    })
+}
+
 /// Build the `ParamInfo { ... }` literal for a `#[param(...)]` field.
 ///
 /// Shared between [`gen_field_constructor`] (which wraps it in a
@@ -962,5 +991,48 @@ mod parse_default_tests {
             default_range_error(&make_field("offset_log(0.0, 100.0, 1.0)", Some(bad_off)))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn snap_kind_and_param_hints_literal() {
+        use crate::fields::ParamAttrs;
+        assert_eq!(SnapKind::parse_str("cutoff"), Ok(SnapKind::Cutoff));
+        assert_eq!(
+            SnapKind::parse_str("divisions(12)"),
+            Ok(SnapKind::Divisions(12))
+        );
+        assert!(SnapKind::parse_str("divisions(0)").is_err());
+        assert!(SnapKind::parse_str("bogus").is_err());
+
+        let auto_only = ParamField {
+            ident: syn::Ident::new("gain", proc_macro2::Span::call_site()),
+            kind: ParamKind::Float,
+            enum_type: None,
+            index: None,
+            attrs: ParamAttrs {
+                snap: Some(SnapKind::Auto),
+                ..ParamAttrs::default()
+            },
+        };
+        assert!(gen_param_hints_literal(&auto_only).is_none());
+
+        let hinted = ParamField {
+            ident: syn::Ident::new("gain", proc_macro2::Span::call_site()),
+            kind: ParamKind::Float,
+            enum_type: None,
+            index: None,
+            attrs: ParamAttrs {
+                desc: Some("Output gain".into()),
+                detents: Some(vec![-6.0, 0.0, 6.0]),
+                snap: Some(SnapKind::Db),
+                ..ParamAttrs::default()
+            },
+        };
+        let tokens = gen_param_hints_literal(&hinted)
+            .expect("hinted field emits ParamHints")
+            .to_string();
+        assert!(tokens.contains("Output gain"));
+        assert!(tokens.contains("- 6.0"));
+        assert!(tokens.contains("ParamSnap :: Db"));
     }
 }
