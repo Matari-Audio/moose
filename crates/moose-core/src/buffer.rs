@@ -205,6 +205,12 @@ impl<'a, S: Sample> AudioBuffer<'a, S> {
         &mut self.outputs[channel][self.offset..end]
     }
 
+    /// What is in an output channel now, for meters and scopes of more than one channel.
+    #[must_use]
+    pub fn output_ref(&self, channel: usize) -> &[S] {
+        &self.outputs[channel][self.offset..self.offset + self.num_samples]
+    }
+
     /// Number of channels (min of input and output).
     #[must_use]
     pub fn channels(&self) -> usize {

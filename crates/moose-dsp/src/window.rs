@@ -25,6 +25,37 @@ pub fn hann_symmetric(n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The periodic 4-term Blackman-Harris window. Its side lobes are 92 dB down.
+#[must_use]
+pub fn blackman_harris(n: usize) -> Vec<f32> {
+    let step = TAU / n as f32;
+    (0..n)
+        .map(|i| {
+            let at = i as f32;
+            0.358_72 - 0.488_32 * (at * step).cos() + 0.141_28 * (at * 2.0 * step).cos()
+                - 0.011_68 * (at * 3.0 * step).cos()
+        })
+        .collect()
+}
+
+/// The modified Bessel function of the first kind and order zero, `I0(x)`: what a Kaiser window
+/// is made of. Exact to the last bits up to an `x` of about 30.
+#[inline]
+#[must_use]
+pub fn bessel_i0(x: f64) -> f64 {
+    let half = 0.5 * x;
+    let (mut sum, mut term) = (1.0, 1.0);
+    for k in 1..=64 {
+        let ratio = half / f64::from(k);
+        term *= ratio * ratio;
+        sum += term;
+        if term <= sum * 1.0e-16 {
+            break;
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

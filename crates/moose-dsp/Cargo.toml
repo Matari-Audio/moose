@@ -8,12 +8,13 @@ repository.workspace = true
 description = "Realtime-safe DSP primitives shared by moose plugins: time constants, smoothers, followers, biquads, SVFs, windows and FFTs"
 
 [features]
-# Complex FFTs over rustfft. Off by default: most plugins need only the filters.
-fft = ["dep:rustfft", "dep:num-complex", "dep:bytemuck"]
+# FFTs over rustfft and realfft. Off by default: most plugins need only the filters.
+fft = ["dep:rustfft", "dep:realfft", "dep:num-complex", "dep:bytemuck"]
 
 [dependencies]
 moose-simd = { workspace = true }
 rustfft = { version = "6.4", optional = true }
+realfft = { version = "3.5", optional = true }
 # Safe `&mut [Complex<T>]` -> `&mut [T]` views for the SIMD inverse scaling.
 num-complex = { version = "0.4", optional = true, features = ["bytemuck"] }
 bytemuck = { version = "1", optional = true }

@@ -10,6 +10,7 @@ pub mod delay;
 pub mod denormal;
 pub mod diagnostics;
 pub mod editor;
+pub mod editor_gate;
 pub mod editor_host;
 pub mod events;
 pub mod export;
@@ -28,6 +29,7 @@ pub mod presets;
 pub mod process;
 pub mod rt;
 pub mod rt_pool;
+pub mod scope_tap;
 pub mod screenshot;
 pub mod snapshot;
 pub mod state;
@@ -55,6 +57,7 @@ pub use editor::{
     HostKeyModifiers, HostViewEvent, HostVirtualKey, IntoEditor, NoEditor, ParamModulation,
     PluginContext,
 };
+pub use editor_gate::EditorGate;
 pub use events::{
     AuEventMetadata, Event, EventBody, EventList, ExactAddress, ExactEvent, ExactEventBody,
     ExactEventMetadata, ExactEventQualifiers, ExactEventRef, ExactEventToken, ExactNoteAddress,
@@ -72,6 +75,7 @@ pub use plugin::PluginRuntime;
 pub use process::{ProcessContext, ProcessStatus};
 pub use rt::{RtSection, RtWorkerSection, allow_alloc};
 pub use rt_pool::{ParallelHint, RtWorkerPool};
+pub use scope_tap::{ScopeSpan, ScopeTap};
 pub use snapshot::SnapshotSlot;
 pub use tasks::InstanceContext;
 pub use undo::{

@@ -1238,6 +1238,7 @@ dependencies = [
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
+source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#623edb14ac8c9925a33e055879e7c13d3a8be06b"
 dependencies = [
  "libc",
  "objc2",
@@ -1454,6 +1455,7 @@ dependencies = [
  "moose-simd",
  "num-complex",
  "proptest",
+ "realfft",
  "rustfft",
 ]
 
@@ -2188,6 +2190,15 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
+name = "realfft"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+dependencies = [
+ "rustfft",
+]
 
 [[package]]
 name = "redox_syscall"

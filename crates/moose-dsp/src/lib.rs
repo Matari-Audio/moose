@@ -21,8 +21,10 @@
 //! - [`biquad`]: transposed direct form II sections, cookbook designs and
 //!   BS.1770 K-weighting.
 //! - [`svf`]: the trapezoidal (TPT) state-variable filter.
-//! - [`window`]: Hann windows.
-//! - `fft` (feature `fft`): planned complex FFTs with owned scratch.
+//! - [`window`]: Hann, Blackman-Harris and Kaiser windows.
+//! - `fft` (feature `fft`): real and complex FFTs whose plans are made once per size.
+//! - `overlap` (feature `fft`): real-time overlap-add.
+//! - [`note`] and [`rng`]: names of notes, and random numbers.
 //! - [`simd`]: `moose-simd`'s runtime-dispatched block ops and
 //!   transcendentals, for block-rate code next to these primitives.
 //!
@@ -40,6 +42,10 @@ pub mod biquad;
 pub mod fft;
 pub mod follower;
 pub mod heap_array;
+pub mod note;
+#[cfg(feature = "fft")]
+pub mod overlap;
+pub mod rng;
 pub mod smooth;
 pub mod svf;
 pub mod time;
