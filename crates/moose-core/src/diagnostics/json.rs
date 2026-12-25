@@ -217,6 +217,33 @@ fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
         push_kv_u64(out, &mut nf, "module_base", native.module_base);
         push_kv_u64(out, &mut nf, "fault_address", native.fault_address);
         push_kv_str(out, &mut nf, "module_name", &native.module_name);
+        if !native.thread_name.is_empty() {
+            push_kv_str(out, &mut nf, "thread_name", &native.thread_name);
+        }
+        if native.stack_base != 0 {
+            push_kv_u64(out, &mut nf, "stack_base", native.stack_base);
+        }
+        if native.stack_limit != 0 {
+            push_kv_u64(out, &mut nf, "stack_limit", native.stack_limit);
+        }
+        if native.rsp != 0 {
+            push_kv_u64(out, &mut nf, "rsp", native.rsp);
+        }
+        if !native.caller_rvas.is_empty() {
+            out.push_str(",\"caller_rvas\":[");
+            for (idx, rva) in native
+                .caller_rvas
+                .iter()
+                .take(super::veh::MAX_CALLER_RVAS)
+                .enumerate()
+            {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{rva}");
+            }
+            out.push(']');
+        }
         out.push('}');
     }
 
@@ -434,6 +461,21 @@ fn parse_native_crash(value: JsonValue) -> Option<NativeCrashDetail> {
             "module_base" => detail.module_base = v.as_u64()?,
             "fault_address" => detail.fault_address = v.as_u64()?,
             "module_name" => detail.module_name = v.into_string()?,
+            "thread_name" => detail.thread_name = v.into_string()?,
+            "stack_base" => detail.stack_base = v.as_u64()?,
+            "stack_limit" => detail.stack_limit = v.as_u64()?,
+            "rsp" => detail.rsp = v.as_u64()?,
+            "caller_rvas" => {
+                let JsonValue::Array(items) = v else {
+                    return None;
+                };
+                detail
+                    .caller_rvas
+                    .reserve(items.len().min(super::veh::MAX_CALLER_RVAS));
+                for item in items.into_iter().take(super::veh::MAX_CALLER_RVAS) {
+                    detail.caller_rvas.push(item.as_u64()?);
+                }
+            }
             _ => {}
         }
     }

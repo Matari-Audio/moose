@@ -552,6 +552,7 @@ pub(crate) fn redact_report(report: &DiagnosticsReport) -> DiagnosticsReport {
     }
     if let Some(nc) = &mut r.native_crash {
         nc.module_name = redact_text(&nc.module_name);
+        nc.thread_name = redact_text(&nc.thread_name);
     }
     r
 }

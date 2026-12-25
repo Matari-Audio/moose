@@ -274,16 +274,29 @@ pub struct PanicDetail {
     pub backtrace: String,
 }
 
-/// Structured details for a native crash captured by the scoped Windows VEH.
+/// Structured details for a native crash captured by the scoped OS crash handler
+/// (Windows VEH or Unix synchronous-fault signal handler).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeCrashDetail {
     pub exception_code: u32,
     pub exception_name: String,
-    /// Relative Virtual Address (`fault_address - module_base`) for `.pdb` symbolization.
+    /// Relative Virtual Address (`fault_address - module_base`) for symbolization.
     pub rva: u64,
     pub module_base: u64,
     pub fault_address: u64,
     pub module_name: String,
+    /// OS thread name at crash time (empty when unnamed or unavailable).
+    pub thread_name: String,
+    /// High address of the faulting thread's stack (`0` when unavailable).
+    pub stack_base: u64,
+    /// Low address of the faulting thread's stack (`0` when unavailable).
+    pub stack_limit: u64,
+    /// Faulting stack pointer (`rsp` on x86_64, `sp` on aarch64, `esp` on x86; `0` when unavailable).
+    pub rsp: u64,
+    /// Bounded list of heuristic in-module return-address candidate RVAs scanned from the
+    /// faulting thread's stack (filtered to executable code sections; not a full DWARF/SEH
+    /// unwind backtrace).
+    pub caller_rvas: Vec<u64>,
 }
 
 /// Self-contained, transport-agnostic diagnostic record for a crash, panic, or freeze-kill.
