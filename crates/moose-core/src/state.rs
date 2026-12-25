@@ -686,9 +686,11 @@ fn route_parsed_state(
 /// so a blob the store can't read never leaves it half-restored.
 ///
 /// # Errors
-/// The failing migration step's error, or [`StateLoadError::Malformed`] when
-/// the saved schema is newer than the plugin, a step is missing, or the
-/// persist block fails validation.
+/// The failing migration step's error, [`StateLoadError::Malformed`] when
+/// the saved schema is newer than the plugin, a step is missing, or
+/// [`moose_params::Params::validate_persist_detail`] returns a static reason,
+/// or [`StateLoadError::Other`] when `validate_persist_detail` returns an
+/// owned dynamic reason.
 pub fn migrate_to_current<P: PluginExport>(
     state: &mut DeserializedState,
 ) -> Result<(), StateLoadError> {
@@ -696,10 +698,13 @@ pub fn migrate_to_current<P: PluginExport>(
     if state.schema_version != chain.target_version() {
         chain.run(state)?;
     }
-    if !<P::Params as moose_params::Params>::validate_persist(&state.persist) {
-        return Err(StateLoadError::Malformed(
-            "saved #[persist] state failed validation",
-        ));
+    if let Err(reason) =
+        <P::Params as moose_params::Params>::validate_persist_detail(&state.persist)
+    {
+        return Err(match reason {
+            std::borrow::Cow::Borrowed(msg) => StateLoadError::Malformed(msg),
+            std::borrow::Cow::Owned(msg) => StateLoadError::Other(msg),
+        });
     }
     Ok(())
 }
@@ -799,7 +804,7 @@ pub fn read_and_apply_params<P: PluginExport>(
 /// `String` / `Vec`). Running it on the host thread keeps both off the
 /// real-time path.
 pub fn apply_params<P: moose_params::Params>(params: &P, state: &DeserializedState) {
-    if !P::validate_persist(&state.persist) {
+    if P::validate_persist_detail(&state.persist).is_err() {
         return;
     }
     if state.named_params.is_empty() {

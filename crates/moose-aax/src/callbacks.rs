@@ -38,7 +38,7 @@ use moose_core::tasks::InstanceContext;
 use moose_core::thread::MainThreadCell;
 use moose_core::wrapper::{
     PanicLatch, PluginCell, apply_or_queue_state, apply_queued_state, copy_c_str, enter_plugin,
-    run_audio_block_latched, run_extern_callback_latched, run_extern_callback_with,
+    run_audio_block_latched_for_mode, run_extern_callback_latched, run_extern_callback_with,
 };
 use moose_params::{
     CatalogChange, CatalogSignal, ParamFlags, ParamRange, ParameterPresentation, Params,
@@ -489,211 +489,218 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
         return MOOSE_AAX_EVENT_END;
     }
 
-    let result = run_audio_block_latched::<P, u32>(&inst.panic_latch, "aax", || {
-        let Some(mut plugin) = inst.plugin.try_enter() else {
-            // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
-            // samples long.
-            unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
-            return MOOSE_AAX_EVENT_INVALID;
-        };
-        let Some(mut audio) = inst.audio.try_enter() else {
-            // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
-            // samples long.
-            unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
-            return MOOSE_AAX_EVENT_INVALID;
-        };
+    let process_mode = load_render_mode(&inst.render_mode);
+    let result =
+        run_audio_block_latched_for_mode::<P, u32>(&inst.panic_latch, "aax", process_mode, || {
+            let Some(mut plugin) = inst.plugin.try_enter() else {
+                // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
+                // samples long.
+                unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
+                return MOOSE_AAX_EVENT_INVALID;
+            };
+            let Some(mut audio) = inst.audio.try_enter() else {
+                // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
+                // samples long.
+                unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
+                return MOOSE_AAX_EVENT_INVALID;
+            };
 
-        // Run queued state loads before entering `RtSection`: `load_state`
-        // may allocate, matching CLAP, VST3, and AU.
-        inst.pending_state.record_audio_block();
-        apply_queued_state(&mut *plugin, &inst.pending_state);
+            // Run queued state loads before entering `RtSection`: `load_state`
+            // may allocate, matching CLAP, VST3, and AU.
+            inst.pending_state.record_audio_block();
+            apply_queued_state(&mut *plugin, &inst.pending_state);
 
-        let _rt = RtSection::enter();
-        // Wait-free, alloc-free: adopt the newest published catalog.
-        inst.render_catalog.adopt_if_updated(&mut audio.catalog);
+            let _rt = (!process_mode.is_offline()).then(RtSection::enter);
+            // Wait-free, alloc-free: adopt the newest published catalog.
+            inst.render_catalog.adopt_if_updated(&mut audio.catalog);
 
-        if !audio.prepared || num_frames > audio.max_frames {
-            // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
-            // samples long.
-            unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
+            if !audio.prepared || num_frames > audio.max_frames {
+                // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
+                // samples long.
+                unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
+                audio.output_events.clear();
+                audio.staging_status = MOOSE_AAX_EVENT_INVALID;
+                return MOOSE_AAX_EVENT_INVALID;
+            }
+            let _block_timing = inst.panic_latch.begin_audio_block_timing_for_mode(
+                nf,
+                audio.sample_rate,
+                process_mode,
+            );
+
+            audio.event_list.clear();
             audio.output_events.clear();
-            audio.staging_status = MOOSE_AAX_EVENT_INVALID;
-            return MOOSE_AAX_EVENT_INVALID;
-        }
-        let _block_timing = inst
-            .panic_latch
-            .begin_audio_block_timing(nf, audio.sample_rate);
+            audio.output_tx = None;
 
-        audio.event_list.clear();
-        audio.output_events.clear();
-        audio.output_tx = None;
-
-        let mut stage_status = input_status;
-        if stage_status == MOOSE_AAX_EVENT_END && num_events > 0 {
-            if events.is_null() || num_events > MOOSE_AAX_NATIVE_EVENT_CAP {
-                stage_status = if events.is_null() {
-                    MOOSE_AAX_EVENT_INVALID
+            let mut stage_status = input_status;
+            if stage_status == MOOSE_AAX_EVENT_END && num_events > 0 {
+                if events.is_null() || num_events > MOOSE_AAX_NATIVE_EVENT_CAP {
+                    stage_status = if events.is_null() {
+                        MOOSE_AAX_EVENT_INVALID
+                    } else {
+                        MOOSE_AAX_EVENT_QUEUE_FULL
+                    };
                 } else {
-                    MOOSE_AAX_EVENT_QUEUE_FULL
-                };
-            } else {
-                // SAFETY: `events` is non-null and `num_events` is within
-                // `MOOSE_AAX_NATIVE_EVENT_CAP` (both checked above); the shim owns the array for
-                // this call.
-                let ev_slice = unsafe { slice::from_raw_parts(events, num_events as usize) };
-                for ev in ev_slice {
-                    if ev.sample_offset >= num_frames {
-                        stage_status = MOOSE_AAX_EVENT_INVALID;
-                        break;
-                    }
-                    match ev.kind {
-                        MOOSE_AAX_NATIVE_EVENT_MIDI1 => {
-                            let len = ev.data_len as usize;
-                            if len == 0 || len > 3 {
-                                stage_status = MOOSE_AAX_EVENT_INVALID;
-                                break;
-                            }
-                            let bytes = &ev.midi[..len];
-                            let d1 = if len > 1 { bytes[1] } else { 0 };
-                            let d2 = if len > 2 { bytes[2] } else { 0 };
-                            let Some(body) = decode_short_message(bytes[0], d1, d2) else {
-                                stage_status = MOOSE_AAX_EVENT_INVALID;
-                                break;
-                            };
-                            #[allow(clippy::cast_possible_truncation)]
-                            let Some(raw) = RawMidi1::new([bytes[0], d1, d2], len as u8) else {
-                                stage_status = MOOSE_AAX_EVENT_INVALID;
-                                break;
-                            };
-                            let exact = ExactEvent::new(
-                                ev.sample_offset,
-                                ExactEventBody::Midi1 {
-                                    port: 0,
-                                    message: raw,
-                                },
-                            );
-                            if audio
-                                .event_list
-                                .try_push_with_exact(
-                                    Event {
-                                        sample_offset: ev.sample_offset,
-                                        port: 0,
-                                        body,
-                                    },
-                                    exact,
-                                )
-                                .is_err()
-                            {
-                                stage_status = MOOSE_AAX_EVENT_QUEUE_FULL;
-                                break;
-                            }
-                        }
-                        MOOSE_AAX_NATIVE_EVENT_SYSEX => {
-                            let len = ev.data_len as usize;
-                            let payload = if len == 0 {
-                                &[][..]
-                            } else if len > crate::ffi::MOOSE_AAX_SYSEX_POOL_CAP as usize {
-                                stage_status = MOOSE_AAX_EVENT_QUEUE_FULL;
-                                break;
-                            } else if ev.sysex.is_null() {
-                                stage_status = MOOSE_AAX_EVENT_INVALID;
-                                break;
-                            } else {
-                                // SAFETY: `ev.sysex` is non-null and `len` is bounded by
-                                // `MOOSE_AAX_SYSEX_POOL_CAP` (both checked above); the shim owns
-                                // the `data_len` bytes for this call.
-                                unsafe { slice::from_raw_parts(ev.sysex, len) }
-                            };
-                            let exact = ExactEvent::new(
-                                ev.sample_offset,
-                                ExactEventBody::SysEx { port: 0 },
-                            );
-                            if audio
-                                .event_list
-                                .try_push_sysex_with_exact_on_port(
-                                    ev.sample_offset,
-                                    0,
-                                    payload,
-                                    exact,
-                                )
-                                .is_err()
-                            {
-                                stage_status = MOOSE_AAX_EVENT_QUEUE_FULL;
-                                break;
-                            }
-                        }
-                        _ => {
+                    // SAFETY: `events` is non-null and `num_events` is within
+                    // `MOOSE_AAX_NATIVE_EVENT_CAP` (both checked above); the shim owns the array for
+                    // this call.
+                    let ev_slice = unsafe { slice::from_raw_parts(events, num_events as usize) };
+                    for ev in ev_slice {
+                        if ev.sample_offset >= num_frames {
                             stage_status = MOOSE_AAX_EVENT_INVALID;
                             break;
+                        }
+                        match ev.kind {
+                            MOOSE_AAX_NATIVE_EVENT_MIDI1 => {
+                                let len = ev.data_len as usize;
+                                if len == 0 || len > 3 {
+                                    stage_status = MOOSE_AAX_EVENT_INVALID;
+                                    break;
+                                }
+                                let bytes = &ev.midi[..len];
+                                let d1 = if len > 1 { bytes[1] } else { 0 };
+                                let d2 = if len > 2 { bytes[2] } else { 0 };
+                                let Some(body) = decode_short_message(bytes[0], d1, d2) else {
+                                    stage_status = MOOSE_AAX_EVENT_INVALID;
+                                    break;
+                                };
+                                #[allow(clippy::cast_possible_truncation)]
+                                let Some(raw) = RawMidi1::new([bytes[0], d1, d2], len as u8) else {
+                                    stage_status = MOOSE_AAX_EVENT_INVALID;
+                                    break;
+                                };
+                                let exact = ExactEvent::new(
+                                    ev.sample_offset,
+                                    ExactEventBody::Midi1 {
+                                        port: 0,
+                                        message: raw,
+                                    },
+                                );
+                                if audio
+                                    .event_list
+                                    .try_push_with_exact(
+                                        Event {
+                                            sample_offset: ev.sample_offset,
+                                            port: 0,
+                                            body,
+                                        },
+                                        exact,
+                                    )
+                                    .is_err()
+                                {
+                                    stage_status = MOOSE_AAX_EVENT_QUEUE_FULL;
+                                    break;
+                                }
+                            }
+                            MOOSE_AAX_NATIVE_EVENT_SYSEX => {
+                                let len = ev.data_len as usize;
+                                let payload = if len == 0 {
+                                    &[][..]
+                                } else if len > crate::ffi::MOOSE_AAX_SYSEX_POOL_CAP as usize {
+                                    stage_status = MOOSE_AAX_EVENT_QUEUE_FULL;
+                                    break;
+                                } else if ev.sysex.is_null() {
+                                    stage_status = MOOSE_AAX_EVENT_INVALID;
+                                    break;
+                                } else {
+                                    // SAFETY: `ev.sysex` is non-null and `len` is bounded by
+                                    // `MOOSE_AAX_SYSEX_POOL_CAP` (both checked above); the shim owns
+                                    // the `data_len` bytes for this call.
+                                    unsafe { slice::from_raw_parts(ev.sysex, len) }
+                                };
+                                let exact = ExactEvent::new(
+                                    ev.sample_offset,
+                                    ExactEventBody::SysEx { port: 0 },
+                                );
+                                if audio
+                                    .event_list
+                                    .try_push_sysex_with_exact_on_port(
+                                        ev.sample_offset,
+                                        0,
+                                        payload,
+                                        exact,
+                                    )
+                                    .is_err()
+                                {
+                                    stage_status = MOOSE_AAX_EVENT_QUEUE_FULL;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                stage_status = MOOSE_AAX_EVENT_INVALID;
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
-        if stage_status != MOOSE_AAX_EVENT_END {
-            audio.event_list.clear();
-        }
+            if stage_status != MOOSE_AAX_EVENT_END {
+                audio.event_list.clear();
+            }
 
-        let transport_info = if transport.is_null() {
-            TransportInfo::default()
-        } else {
-            // SAFETY: `transport` is non-null and points to the shim's snapshot for this call.
-            build_transport(unsafe { &*transport }).unwrap_or_default()
-        };
-        inst.transport_slot.write(&transport_info);
+            let transport_info = if transport.is_null() {
+                TransportInfo::default()
+            } else {
+                // SAFETY: `transport` is non-null and points to the shim's snapshot for this call.
+                build_transport(unsafe { &*transport }).unwrap_or_default()
+            };
+            inst.transport_slot.write(&transport_info);
 
-        let bus_routing = build_single_sidechain_bus_routing(
-            inst.input_bus_count,
-            inst.output_bus_count,
-            num_input_channels,
-            num_output_channels,
-            inst.sidechain_channels,
-            Some((input_bus_active, output_bus_active)),
-        );
+            let bus_routing = build_single_sidechain_bus_routing(
+                inst.input_bus_count,
+                inst.output_bus_count,
+                num_input_channels,
+                num_output_channels,
+                inst.sidechain_channels,
+                Some((input_bus_active, output_bus_active)),
+            );
 
-        let AaxAudio {
-            scratch,
-            event_list,
-            sub_event_scratch,
-            output_events,
-            sample_rate,
-            catalog,
-            ..
-        } = &mut *audio;
+            let AaxAudio {
+                scratch,
+                event_list,
+                sub_event_scratch,
+                output_events,
+                sample_rate,
+                catalog,
+                ..
+            } = &mut *audio;
 
-        let mut block = CAbiAudioBlock {
-            plugin: &mut *plugin,
-            params: inst.params_arc.as_ref(),
-            scratch,
-            inputs,
-            outputs,
-            num_input_channels,
-            num_output_channels,
-            num_frames,
-            event_list,
-            sub_event_scratch,
-            output_events,
-            transport: transport_info,
-            sample_rate: *sample_rate,
-            process_mode: load_render_mode(&inst.render_mode),
-            catalog: catalog.as_ref(),
-            automation: inst.automation,
-            bus_routing,
-        };
-        // SAFETY: `block` carries the shim's channel pointer arrays and counts unchanged, and
-        // `num_frames` was checked against the prepared `max_frames`, which is
-        // `run_c_abi_audio_block`'s contract.
-        unsafe { run_c_abi_audio_block(&mut block) };
-        inst.delay
-            .observe_and_signal_no_wake(plugin.latency(), plugin.tail(), &inst.host_queue);
+            let mut block = CAbiAudioBlock {
+                plugin: &mut *plugin,
+                params: inst.params_arc.as_ref(),
+                scratch,
+                inputs,
+                outputs,
+                num_input_channels,
+                num_output_channels,
+                num_frames,
+                event_list,
+                sub_event_scratch,
+                output_events,
+                transport: transport_info,
+                sample_rate: *sample_rate,
+                process_mode,
+                catalog: catalog.as_ref(),
+                automation: inst.automation,
+                bus_routing,
+            };
+            // SAFETY: `block` carries the shim's channel pointer arrays and counts unchanged, and
+            // `num_frames` was checked against the prepared `max_frames`, which is
+            // `run_c_abi_audio_block`'s contract.
+            unsafe { run_c_abi_audio_block(&mut block) };
+            inst.delay.observe_and_signal_no_wake(
+                plugin.latency(),
+                plugin.tail(),
+                &inst.host_queue,
+            );
 
-        if audio.output_events.overflow().is_some() {
-            audio.staging_status = MOOSE_AAX_EVENT_QUEUE_FULL;
-        } else {
-            audio.staging_status = stage_status;
-        }
-        stage_status
-    });
+            if audio.output_events.overflow().is_some() {
+                audio.staging_status = MOOSE_AAX_EVENT_QUEUE_FULL;
+            } else {
+                audio.staging_status = stage_status;
+            }
+            stage_status
+        });
 
     if inst.panic_latch.is_failed() {
         // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf` samples

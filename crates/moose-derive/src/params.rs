@@ -1631,6 +1631,25 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
             fn validate_persist(data: &[u8]) -> bool where Self: Sized { Self::#m(data) }
         }
     });
+    let validate_detail_impl = struct_attrs.validate_persist_detail.as_ref().map(|m| {
+        quote! {
+            fn validate_persist_detail(
+                data: &[u8],
+            ) -> ::core::result::Result<(), ::std::borrow::Cow<'static, str>>
+            where
+                Self: Sized,
+            {
+                Self::#m(data).map_err(::std::borrow::Cow::from)
+            }
+
+            fn validate_persist(data: &[u8]) -> bool
+            where
+                Self: Sized,
+            {
+                <Self as ::moose::params::Params>::validate_persist_detail(data).is_ok()
+            }
+        }
+    });
     let restore_impl = struct_attrs.restore_state.as_ref().map(|m| {
         quote! {
             fn restore_state(&self, values: &[(u32, f64)], persist: &[u8]) {
@@ -1831,8 +1850,8 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
 
     // Nothing to carry: leave the empty-`Vec` trait default so a plugin
     // without persisted config adds no bytes to its saved state. A
-    // `pre_save` / `post_load` / `validate_persist` hook still needs the
-    // methods so the hook runs.
+    // `pre_save` / `post_load` / `validate_persist` / `validate_persist_detail`
+    // hook still needs the methods so the hook runs.
     let persist_impl = if persist_fields.is_empty() && nested_idents.is_empty() {
         let save = pre_save.as_ref().map(|pre| {
             quote! {
@@ -1842,10 +1861,15 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
                 }
             }
         });
-        let load = (post_load.is_some() || validate_impl.is_some()).then(|| {
+        let load = (post_load.is_some()
+            || validate_impl.is_some()
+            || validate_detail_impl.is_some())
+        .then(|| {
             quote! {
                 fn load_persist(&self, __data: &[u8]) {
-                    if !<Self as ::moose::params::Params>::validate_persist(__data) { return; }
+                    if <Self as ::moose::params::Params>::validate_persist_detail(__data).is_err() {
+                        return;
+                    }
                     #post_load
                 }
             }
@@ -1862,7 +1886,7 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
         }
 
         fn load_persist(&self, __data: &[u8]) {
-            if !<Self as ::moose::params::Params>::validate_persist(__data) { return; }
+            if <Self as ::moose::params::Params>::validate_persist_detail(__data).is_err() { return; }
             #(let mut #persist_missing_seen = false;)*
             // Early exits on a truncated blob still run the
             // missing-field migrations and `post_load` below.
@@ -2047,6 +2071,7 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
             #live_param_range_impl
             #catalog_impl
             #validate_impl
+            #validate_detail_impl
             #restore_impl
             #prepare_stream_impl
 
@@ -2441,6 +2466,67 @@ mod param_hints_derive_tests {
             rendered.matches("compile_error !").count(),
             1,
             "invalid snap should emit exactly one spanned compile_error!: {rendered}"
+        );
+    }
+
+    #[test]
+    fn validate_persist_detail_derive_emits_both_methods_and_load_persist() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[params(validate_persist_detail = "check_blob")]
+            struct DetailParams {
+                #[param(id = 1, name = "Gain", range = "linear(0, 1)", default = 0.5)]
+                gain: FloatParam,
+            }
+        };
+        let tokens = derive_params_tokens(&input);
+        syn::parse2::<syn::File>(tokens.clone())
+            .expect("validate_persist_detail derive output must be valid Rust syntax");
+        let rendered = tokens.to_string();
+        assert!(rendered.contains("fn validate_persist_detail"));
+        assert!(rendered.contains("fn validate_persist"));
+        assert!(rendered.contains("fn load_persist"));
+        assert!(rendered.contains("Self :: check_blob (data) . map_err"));
+    }
+
+    #[test]
+    fn validate_persist_and_detail_together_is_compile_error() {
+        let same_attr: DeriveInput = syn::parse_quote! {
+            #[params(validate_persist = "check_bool", validate_persist_detail = "check_detail")]
+            struct BothInOne {
+                #[param(id = 1, name = "X", range = "linear(0, 1)", default = 0.0)]
+                x: FloatParam,
+            }
+        };
+        let same_rendered = derive_params_tokens(&same_attr).to_string();
+        assert_eq!(
+            same_rendered.matches("compile_error !").count(),
+            1,
+            "same-attr conflict must emit one compile_error!: {same_rendered}"
+        );
+        assert!(
+            same_rendered.contains("validate_persist")
+                && same_rendered.contains("validate_persist_detail"),
+            "error message should mention both attributes: {same_rendered}"
+        );
+
+        let split_attr: DeriveInput = syn::parse_quote! {
+            #[params(validate_persist = "check_bool")]
+            #[params(validate_persist_detail = "check_detail")]
+            struct BothSplit {
+                #[param(id = 1, name = "X", range = "linear(0, 1)", default = 0.0)]
+                x: FloatParam,
+            }
+        };
+        let split_rendered = derive_params_tokens(&split_attr).to_string();
+        assert_eq!(
+            split_rendered.matches("compile_error !").count(),
+            1,
+            "split-attr conflict must emit one compile_error!: {split_rendered}"
+        );
+        assert!(
+            split_rendered.contains("validate_persist")
+                && split_rendered.contains("validate_persist_detail"),
+            "error message should mention both attributes: {split_rendered}"
         );
     }
 }

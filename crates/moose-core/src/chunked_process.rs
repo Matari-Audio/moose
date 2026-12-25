@@ -246,10 +246,11 @@ where
     // spanning the whole per-host-block run, so it covers not just the
     // plugin's `process` but the framework glue around it - event
     // dispatch / rebasing, sub-block slicing, output re-basing - which
-    // all run on the audio thread and must be allocation-free too. No-op
-    // and zero-sized when the feature is off. This is the single site
-    // every format wrapper and the test driver route through.
-    let _rt = crate::rt::RtSection::enter();
+    // all run on the audio thread and must be allocation-free too. Skipped
+    // in `ProcessMode::Offline`, where freewheeling plugins are explicitly
+    // permitted to allocate. No-op and zero-sized when the feature is off.
+    // This is the single site every format wrapper and the test driver route through.
+    let _rt = (!process_mode.is_offline()).then(crate::rt::RtSection::enter);
 
     while block_start < total {
         // Find the next split-eligible event at or past
@@ -922,5 +923,139 @@ mod tests {
         // indices against an empty pool, so this access panicked
         // out-of-bounds. It now resolves against the scratch's own pool.
         assert_eq!(scratch.sysex_bytes(&ev.body), &[0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn offline_chunked_process_skips_rt_section_while_realtime_enters_it() {
+        use crate::buffer::AudioBuffer;
+        use crate::config::{AudioConfig, ProcessMode};
+        use crate::events::EventList;
+        use crate::info::{Automation, MidiDialect, PluginCategory, PluginInfo};
+        use crate::plugin::PluginRuntime;
+        use crate::process::{ProcessContext, ProcessStatus};
+        use crate::rt::{Mutex as RtMutex, audit};
+
+        struct ProbePlugin {
+            lock: RtMutex<u32>,
+        }
+
+        impl PluginRuntime for ProbePlugin {
+            type Sample = f32;
+            fn info() -> PluginInfo {
+                PluginInfo {
+                    name: "OfflineRtProbe",
+                    vendor: "moose",
+                    url: "https://example.com",
+                    version: "0.0.0",
+                    category: PluginCategory::Effect,
+                    description: None,
+                    clap_manual_url: None,
+                    clap_support_url: None,
+                    clap_features: &[],
+                    accepts_midi_in: false,
+                    emits_midi: false,
+                    midi_input_dialect: MidiDialect::Midi1,
+                    midi_output_dialect: MidiDialect::Midi1,
+                    midi_input_ports: 0,
+                    midi_output_ports: 0,
+                    bundle_id: "offline-rt-probe",
+                    vst3_id: "com.example.offline_rt_probe",
+                    clap_id: "com.example.offline_rt_probe",
+                    fourcc: *b"OrPr",
+                    au_type: *b"aufx",
+                    au_manufacturer: *b"Moos",
+                    vst3_subcategory: None,
+                    preset_user_dir: None,
+                    preset_extension: "preset",
+                    vst3_name: None,
+                    clap_name: None,
+                    au_name: None,
+                    au3_name: None,
+                    mute_preview_output: false,
+                    automation: Automation::DEFAULT,
+                    legacy_au_keys: &[],
+                    legacy_aax_chunks: &[],
+                }
+            }
+            fn reset(&mut self, _config: &AudioConfig) {}
+            fn process(
+                &mut self,
+                _buffer: &mut AudioBuffer<f32>,
+                _events: &EventList,
+                _context: &mut ProcessContext,
+            ) -> ProcessStatus {
+                // Acquiring an instrumented `RtMutex` records a violation if and only
+                // if `process_chunked` entered an active `RtSection`.
+                *self.lock.lock().expect("probe lock") += 1;
+                ProcessStatus::Normal
+            }
+        }
+
+        let params = moose_params::DynamicParams::<0>::new();
+        let events = EventList::with_capacity(4);
+        let mut sub_events = EventList::with_capacity(4);
+        let mut out_events = EventList::with_capacity(4);
+        let mut transport = TransportInfo::default();
+        let mut plugin = ProbePlugin {
+            lock: RtMutex::new(0),
+        };
+        let (_, offline_violations) = audit(|| {
+            let mut out = [0.0f32; 8];
+            let mut out_slices: [&mut [f32]; 1] = [&mut out];
+            // SAFETY: `out_slices` has 1 channel of 8 samples and is exclusive for this block.
+            let mut buf = unsafe { AudioBuffer::from_slices(&[], &mut out_slices, 8) };
+            process_chunked(
+                &mut plugin,
+                &params,
+                &mut buf,
+                ChunkedProcess {
+                    events: &events,
+                    sub_event_scratch: &mut sub_events,
+                    transport: &mut transport,
+                    sample_rate: 48_000.0,
+                    process_mode: ProcessMode::Offline,
+                    output_events: &mut out_events,
+                    params_fn: None,
+                    meters_fn: None,
+                    latency_change_request: None,
+                    param_infos: &[],
+                    automation: Automation::DEFAULT,
+                },
+            )
+        });
+        assert_eq!(
+            offline_violations, 0,
+            "ProcessMode::Offline must not enter RtSection"
+        );
+
+        let (_, rt_violations) = audit(|| {
+            let mut out = [0.0f32; 8];
+            let mut out_slices: [&mut [f32]; 1] = [&mut out];
+            // SAFETY: `out_slices` has 1 channel of 8 samples and is exclusive for this block.
+            let mut buf = unsafe { AudioBuffer::from_slices(&[], &mut out_slices, 8) };
+            process_chunked(
+                &mut plugin,
+                &params,
+                &mut buf,
+                ChunkedProcess {
+                    events: &events,
+                    sub_event_scratch: &mut sub_events,
+                    transport: &mut transport,
+                    sample_rate: 48_000.0,
+                    process_mode: ProcessMode::Realtime,
+                    output_events: &mut out_events,
+                    params_fn: None,
+                    meters_fn: None,
+                    latency_change_request: None,
+                    param_infos: &[],
+                    automation: Automation::DEFAULT,
+                },
+            )
+        });
+        assert_eq!(
+            rt_violations > 0,
+            cfg!(feature = "rt-paranoid"),
+            "ProcessMode::Realtime must enter RtSection when rt-paranoid is enabled"
+        );
     }
 }

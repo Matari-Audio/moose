@@ -18,4 +18,5 @@ mod param_infos_static_test;
 mod param_range_shapes_test;
 mod param_sync_test;
 mod state_derive_test;
+mod validate_persist_detail_test;
 mod value_list_and_state_v2;

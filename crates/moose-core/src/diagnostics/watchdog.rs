@@ -28,8 +28,10 @@ const SUSPEND_GAP_MS: u64 = 2_500;
 
 /// Stall threshold for UI frame / event handling.
 pub const UI_HANG_MS: u64 = 5_000;
-/// Stall threshold for one audio block or latched audio-adjacent callback.
+/// Stall threshold for one realtime audio block or latched audio-adjacent callback.
 pub const AUDIO_HANG_MS: u64 = 3_000;
+/// Stall threshold for one offline audio block (freewheeling render).
+pub const OFFLINE_AUDIO_HANG_MS: u64 = 60_000;
 /// Stall threshold for host main-thread callbacks (state load/save, activation).
 pub const HOST_CALLBACK_HANG_MS: u64 = 10_000;
 

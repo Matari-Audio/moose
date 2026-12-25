@@ -735,32 +735,44 @@ pub struct PanicLatch {
     failed: std::sync::atomic::AtomicBool,
     message: std::sync::Mutex<String>,
     location: std::sync::Mutex<String>,
-    /// Watchdog probe covering each audio block (`diagnostics` `hang` report on a stall).
+    /// Watchdog probe covering each realtime audio block (`diagnostics` `hang` report on a stall).
     hang: crate::diagnostics::HangProbe,
+    /// Watchdog probe covering each offline audio block (higher threshold for freewheeling renders).
+    offline_hang: crate::diagnostics::HangProbe,
     /// Wait-free atomic audio callback duration and deadline-overrun tracker.
     audio_perf: std::sync::Arc<crate::diagnostics::AudioPerfTracker>,
 }
 
-/// RAII timing guard returned by [`PanicLatch::begin_audio_block_timing`].
+/// RAII timing guard returned by [`PanicLatch::begin_audio_block_timing`] and
+/// [`PanicLatch::begin_audio_block_timing_for_mode`].
 ///
-/// Measures the enclosed audio block and records elapsed duration against the block
-/// deadline budget (`frames / sample_rate`) using strictly wait-free atomics (zero
-/// allocations, zero locks).
+/// In realtime/buffered modes, measures the enclosed audio block and records elapsed
+/// duration against the block deadline budget (`frames / sample_rate`) using strictly
+/// wait-free atomics (zero allocations, zero locks). In [`crate::config::ProcessMode::Offline`],
+/// records offline block completion without polluting realtime deadline-overrun or CPU%
+/// counters.
 #[must_use = "audio block duration is measured until this guard is dropped"]
 pub struct AudioBlockTimingGuard<'a> {
     tracker: &'a crate::diagnostics::AudioPerfTracker,
     #[cfg(not(miri))]
-    start: std::time::Instant,
+    start: Option<std::time::Instant>,
     frames: usize,
     sample_rate: f64,
+    offline: bool,
 }
 
 impl Drop for AudioBlockTimingGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        if self.offline {
+            self.tracker.record_offline_block();
+            return;
+        }
         #[cfg(not(miri))]
-        self.tracker
-            .record_block_duration(self.start.elapsed(), self.frames, self.sample_rate);
+        if let Some(start) = self.start {
+            self.tracker
+                .record_block_duration(start.elapsed(), self.frames, self.sample_rate);
+        }
         #[cfg(miri)]
         let _ = (self.tracker, self.frames, self.sample_rate);
     }
@@ -784,31 +796,58 @@ impl PanicLatch {
                 "audio.process",
                 crate::diagnostics::AUDIO_HANG_MS,
             ),
+            offline_hang: crate::diagnostics::HangProbe::new(
+                "audio.process.offline",
+                crate::diagnostics::OFFLINE_AUDIO_HANG_MS,
+            ),
             audio_perf: std::sync::Arc::new(crate::diagnostics::AudioPerfTracker::new()),
         }
     }
 
-    /// Binds this latch's audio hang probe and deadline-overrun tracker to its owning
+    /// Binds this latch's audio hang probes and deadline-overrun tracker to its owning
     /// plugin diagnostics session. Cold path only.
     pub fn bind_session(&self, session: &crate::diagnostics::SessionHandle) {
         self.hang.bind_session(session);
+        self.offline_hang.bind_session(session);
         session.attach_audio_perf(std::sync::Arc::clone(&self.audio_perf));
     }
 
-    /// Starts measuring one audio block on the audio thread. Strictly wait-free; zero
-    /// allocations, zero locks.
+    /// Starts measuring one realtime audio block on the audio thread. Strictly wait-free;
+    /// zero allocations, zero locks.
     #[inline]
     pub fn begin_audio_block_timing(
         &self,
         frames: usize,
         sample_rate: f64,
     ) -> AudioBlockTimingGuard<'_> {
+        self.begin_audio_block_timing_for_mode(
+            frames,
+            sample_rate,
+            crate::config::ProcessMode::Realtime,
+        )
+    }
+
+    /// Starts measuring one audio block for `process_mode` on the audio thread.
+    ///
+    /// In [`crate::config::ProcessMode::Offline`], skips realtime deadline-overrun and
+    /// CPU% accounting while still counting completed offline blocks so the startup
+    /// sentinel disarms after the first clean offline block. Strictly wait-free; zero
+    /// allocations, zero locks.
+    #[inline]
+    pub fn begin_audio_block_timing_for_mode(
+        &self,
+        frames: usize,
+        sample_rate: f64,
+        process_mode: crate::config::ProcessMode,
+    ) -> AudioBlockTimingGuard<'_> {
+        let offline = process_mode.is_offline();
         AudioBlockTimingGuard {
             tracker: &self.audio_perf,
             #[cfg(not(miri))]
-            start: std::time::Instant::now(),
+            start: (!offline).then(std::time::Instant::now),
             frames,
             sample_rate,
+            offline,
         }
     }
 
@@ -957,23 +996,50 @@ impl Drop for PanicLatch {
 /// printed on the audio thread). Wrappers check
 /// [`PanicLatch::is_failed`] inside `body` and output silence without
 /// calling the plugin.
+///
+/// Assumes [`crate::config::ProcessMode::Realtime`]. Format wrappers that know
+/// the active render mode should call [`run_audio_block_latched_for_mode`].
 pub fn run_audio_block_latched<P, R>(
     latch: &PanicLatch,
     format: &str,
     body: impl FnOnce() -> R,
 ) -> Option<R> {
-    // Two wait-free atomics; the watchdog thread reports a block stuck past AUDIO_HANG_MS.
-    let _busy = latch.hang.enter();
+    run_audio_block_latched_for_mode::<P, R>(
+        latch,
+        format,
+        crate::config::ProcessMode::Realtime,
+        body,
+    )
+}
+
+/// Like [`run_audio_block_latched`], selecting the offline watchdog probe
+/// (`audio.process.offline`, [`crate::diagnostics::OFFLINE_AUDIO_HANG_MS`]) when
+/// `process_mode.is_offline()` so legitimate slower-than-realtime bounces do not
+/// trigger false-positive realtime hang reports while genuine offline deadlocks
+/// are still caught.
+pub fn run_audio_block_latched_for_mode<P, R>(
+    latch: &PanicLatch,
+    format: &str,
+    process_mode: crate::config::ProcessMode,
+    body: impl FnOnce() -> R,
+) -> Option<R> {
+    // Two wait-free atomics; the watchdog thread reports a block stuck past
+    // AUDIO_HANG_MS (realtime/buffered) or OFFLINE_AUDIO_HANG_MS (offline).
+    let _busy = if process_mode.is_offline() {
+        latch.offline_hang.enter()
+    } else {
+        latch.hang.enter()
+    };
     let blocks_before = if latch.audio_perf.is_first_block_ok_marked() {
         None
     } else {
-        Some(latch.audio_perf.block_count())
+        Some(latch.audio_perf.completed_block_count())
     };
     let result = run_extern_callback_latched::<P, R>(latch, format, "process()", body);
     if let Some(before) = blocks_before
         && result.is_some()
         && !latch.is_failed()
-        && latch.audio_perf.block_count() > before
+        && latch.audio_perf.completed_block_count() > before
     {
         latch.audio_perf.mark_first_block_ok();
     }

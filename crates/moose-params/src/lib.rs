@@ -678,6 +678,30 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
         true
     }
 
+    /// Check a saved `#[persist]` blob before anything is restored, returning a
+    /// diagnostic reason on failure so state-migration telemetry surfaces why
+    /// the blob was rejected.
+    ///
+    /// Runs on the host thread. Static reasons (`Cow::Borrowed`) map to
+    /// `StateLoadError::Malformed` and dynamic reasons (`Cow::Owned`) map to
+    /// `StateLoadError::Other`. Default delegates to [`Self::validate_persist`]
+    /// (derive: `#[params(validate_persist_detail = "function")]`).
+    ///
+    /// # Errors
+    /// Returns a static or owned diagnostic reason when `data` cannot be restored.
+    fn validate_persist_detail(data: &[u8]) -> Result<(), std::borrow::Cow<'static, str>>
+    where
+        Self: Sized,
+    {
+        if Self::validate_persist(data) {
+            Ok(())
+        } else {
+            Err(std::borrow::Cow::Borrowed(
+                "saved #[persist] state failed validation",
+            ))
+        }
+    }
+
     /// Serialize this store's `#[persist]` fields into a keyed blob the
     /// host saves alongside the parameter values. Default: empty (no
     /// persist fields). The `#[derive(Params)]` macro overrides it when

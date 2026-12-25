@@ -56,7 +56,7 @@ use moose_core::process::ProcessStatus;
 use moose_core::rt::{RtSection, audit};
 use moose_core::ump::encode_ump_channel_voice_2;
 use moose_core::wrapper::{
-    apply_queued_state, run_audio_block_latched, run_extern_callback_latched,
+    apply_queued_state, run_audio_block_latched_for_mode, run_extern_callback_latched,
 };
 use moose_params::Params;
 use std::ffi::{c_char, c_void};
@@ -292,755 +292,761 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
         return CLAP_PROCESS_ERROR;
     };
     let latch = &data.panic_latch;
+    let process_mode = ProcessMode::from_u8(data.render_mode.load(Ordering::Relaxed));
     // SAFETY: The host calls `process` with our live instance on the audio thread. `process` is
     // null-checked, and its buffers and event lists are valid for this call.
-    let result = run_audio_block_latched::<P, i32>(latch, "CLAP", || unsafe {
-        if process.is_null() || !data.active.load(Ordering::Acquire) {
-            return CLAP_PROCESS_ERROR;
-        }
+    let result =
+        run_audio_block_latched_for_mode::<P, i32>(latch, "CLAP", process_mode, || unsafe {
+            if process.is_null() || !data.active.load(Ordering::Acquire) {
+                return CLAP_PROCESS_ERROR;
+            }
 
-        let proc = &*process;
-        data.host.debug_assert_audio_thread(data.host_thread_check);
-        let num_frames = proc.frames_count as usize;
+            let proc = &*process;
+            data.host.debug_assert_audio_thread(data.host_thread_check);
+            let num_frames = proc.frames_count as usize;
 
-        if num_frames == 0 {
+            if num_frames == 0 {
+                if data.panic_latch.is_failed() {
+                    return CLAP_PROCESS_SLEEP;
+                }
+                params_flush::<P>(plugin, proc.in_events, proc.out_events);
+                return CLAP_PROCESS_CONTINUE;
+            }
+
+            // Strictly wait-free audio entry: if a misbehaving host overlaps a
+            // main-thread lifecycle call (`activate`/`deactivate`) with `process`,
+            // we cannot read `audio.bus_routing` to validate `proc.audio_outputs`
+            // channel counts, so returning `CLAP_PROCESS_ERROR` without touching
+            // unvalidated buffer pointers is the only sound option. Once validated
+            // below, contention on `data.plugin` zeroes outputs and returns
+            // `CLAP_PROCESS_CONTINUE` so the host graph stays alive.
+            let Some(mut audio) = data.audio.try_enter() else {
+                return CLAP_PROCESS_ERROR;
+            };
+            if num_frames > audio.max_block_size
+                || !audio_bus_channels_match(
+                    proc.audio_inputs,
+                    proc.audio_inputs_count,
+                    audio.bus_routing.inputs().map(BusRoute::channel_count),
+                )
+                || !audio_bus_channels_match(
+                    proc.audio_outputs,
+                    proc.audio_outputs_count,
+                    audio.bus_routing.outputs().map(BusRoute::channel_count),
+                )
+            {
+                return CLAP_PROCESS_ERROR;
+            }
+            audio_buffers_valid = true;
+
+            // Panicked earlier and not re-activated since: don't re-enter a
+            // plugin in an unknown state. Silence; the error was reported once.
             if data.panic_latch.is_failed() {
+                zero_clap_output_buffers(process);
                 return CLAP_PROCESS_SLEEP;
             }
-            params_flush::<P>(plugin, proc.in_events, proc.out_events);
-            return CLAP_PROCESS_CONTINUE;
-        }
 
-        // Strictly wait-free audio entry: if a misbehaving host overlaps a
-        // main-thread lifecycle call (`activate`/`deactivate`) with `process`,
-        // we cannot read `audio.bus_routing` to validate `proc.audio_outputs`
-        // channel counts, so returning `CLAP_PROCESS_ERROR` without touching
-        // unvalidated buffer pointers is the only sound option. Once validated
-        // below, contention on `data.plugin` zeroes outputs and returns
-        // `CLAP_PROCESS_CONTINUE` so the host graph stays alive.
-        let Some(mut audio) = data.audio.try_enter() else {
-            return CLAP_PROCESS_ERROR;
-        };
-        if num_frames > audio.max_block_size
-            || !audio_bus_channels_match(
-                proc.audio_inputs,
-                proc.audio_inputs_count,
-                audio.bus_routing.inputs().map(BusRoute::channel_count),
-            )
-            || !audio_bus_channels_match(
-                proc.audio_outputs,
-                proc.audio_outputs_count,
-                audio.bus_routing.outputs().map(BusRoute::channel_count),
-            )
-        {
-            return CLAP_PROCESS_ERROR;
-        }
-        audio_buffers_valid = true;
-
-        // Panicked earlier and not re-activated since: don't re-enter a
-        // plugin in an unknown state. Silence; the error was reported once.
-        if data.panic_latch.is_failed() {
-            zero_clap_output_buffers(process);
-            return CLAP_PROCESS_SLEEP;
-        }
-
-        // Strictly wait-free plugin entry: an uncontended `Acquire`, never
-        // parking the audio thread. If a misbehaving host overlaps a
-        // main-thread callback with `process`, output silence for this block.
-        let Some(mut instance) = data.plugin.try_enter() else {
-            zero_clap_output_buffers(process);
-            return CLAP_PROCESS_CONTINUE;
-        };
-
-        // Apply any state-load that the host or editor handed us
-        // since the last block. Runs before per-block work so the
-        // plugin sees consistent params for the entire block. The
-        // single-slot queue means a rapid double-recall lands the
-        // newest blob and the older one is dropped - preferred to
-        // the audio thread chasing stale state across blocks.
-        data.pending_state.record_audio_block();
-        let state_loaded = apply_queued_state(&mut *instance, &data.pending_state).is_some();
-
-        // Paranoid allocation check (the `rt-paranoid` feature): guard the
-        // wrapper's per-block glue - event conversion, transport, process,
-        // output encode, snapshot publish - as well as the plugin. Placed
-        // after the state-load apply above, since `load_state` legitimately
-        // allocates. No-op and zero-sized when the feature is off.
-        let _rt = RtSection::enter();
-
-        // One reborrow so the disjoint scratch fields (event list, slices,
-        // output events, build scratch) can be borrowed simultaneously -
-        // the guard's `Deref` can't split-borrow.
-        let scr = &mut *audio;
-        let _block_timing = latch.begin_audio_block_timing(num_frames, scr.sample_rate);
-
-        // Convert CLAP input events to our EventList - sort by
-        // sample offset so the plugin sees them in time order.
-        // `state_loaded` causes ParamValue/ParamMod events to be
-        // dropped because they predate the state-load intent.
-        convert_input_events::<P>(
-            scr,
-            &data.info,
-            proc.in_events,
-            true,
-            state_loaded,
-            Some(proc.frames_count),
-        );
-
-        // Track polyphonic modulation ranges and wake any open 0 Hz editor on
-        // host automation or modulation events (RT-safe: pure atomics, zero allocs).
-        let mut wake_editor = false;
-        let mut saw_poly_mod = false;
-        for event in scr.event_list.iter() {
-            match event.body {
-                EventBody::ParamChange { .. } => {
-                    wake_editor = true;
-                }
-                EventBody::ParamMod { id, note_id, value } => {
-                    if note_id >= 0 {
-                        if !saw_poly_mod {
-                            data.feedback.begin_poly_mod_block();
-                            saw_poly_mod = true;
-                        }
-                        data.feedback.record_poly_mod(id, value);
-                    }
-                    wake_editor = true;
-                }
-                _ => {}
-            }
-        }
-        if !saw_poly_mod
-            && scr.sounding_notes.voices.is_empty()
-            && scr.sounding_notes.complete
-            && data.feedback.clear_poly_mod()
-        {
-            wake_editor = true;
-        }
-        if wake_editor && data.feedback.has_waker() {
-            data.host_queue.signal(HostSignal::EDITOR_WAKE);
-        }
-
-        // Build transport info from the CLAP transport event (or default).
-        let transport = if proc.transport.is_null() {
-            TransportInfo::default()
-        } else {
-            build_transport_info(&*proc.transport, scr.sample_rate)
-        };
-
-        // Build AudioBuffer from CLAP audio buffers.
-        //
-        // Three soundness considerations matching the format-wrapper
-        // pattern in `RawBufferScratch::build`:
-        //
-        // 1. **No per-block heap allocation.** We reuse `data.input_slices`
-        //    and `data.output_slices` (cleared each call) so the audio
-        //    thread doesn't `Vec::new()` per process.
-        // 2. **Channel indexing preserved.** A null channel pointer
-        //    becomes an empty slice at the same flat-channel index
-        //    rather than being dropped; densifying the channel list
-        //    would silently re-map indices when only some channels
-        //    were null.
-        // 3. **No auto input→output copy.** Plugins that want
-        //    pass-through must do `output.copy_from_slice(input)`
-        //    themselves; auto-copying clobbers the previous-block tail
-        //    that delay/reverb feedback paths read back from the output.
-        // Build per-channel slices preserving channel index across
-        // every bus. A null bus (neither data pointer set) emits
-        // empty slices for each of its declared channels rather than
-        // being skipped - skipping would shift downstream buses'
-        // channel indices and silently re-route audio onto the wrong
-        // bus for multi-bus plugins.
-        //
-        // The host picks the wire precision per port: `data64` is
-        // only set on ports that advertised
-        // `CLAP_AUDIO_PORT_SUPPORTS_64BITS` (f64 plugins). When the
-        // wire matches `P::Sample`, slices point straight at host
-        // memory (zero-copy); otherwise the channel is converted
-        // through the matching `input_widen` / `output_narrow` slot
-        // and copied back after `process()` returns.
-        scr.input_slices.clear();
-        // Reset each inner scratch buffer's length to 0 (preserves
-        // its heap allocation), don't `.clear()` the outer
-        // `Vec<Vec<_>>` - that would drop every inner Vec and force
-        // the per-channel push below to re-allocate every block,
-        // defeating the activate-time pre-grow.
-        for buf in &mut scr.input_widen {
-            buf.clear();
-        }
-        let mut flat_in_idx = 0usize;
-        let bus_routing = scr.bus_routing;
-        for bus_idx in 0..proc.audio_inputs_count {
-            let buf = &*proc.audio_inputs.add(bus_idx as usize);
-            let bus_is_f64 = !buf.data64.is_null();
-            for ch in 0..buf.channel_count {
-                let scratch = &mut scr.input_widen[flat_in_idx];
-                let slice: &'static [P::Sample] = if bus_is_f64 {
-                    let host_ptr: *const f64 = *buf.data64.add(ch as usize);
-                    input_channel_slice::<P::Sample, f64>(
-                        host_ptr,
-                        num_frames,
-                        scratch,
-                        input_overlaps_outputs(
-                            host_ptr.cast(),
-                            num_frames * size_of::<f64>(),
-                            proc,
-                        ),
-                    )
-                } else if buf.data32.is_null() {
-                    // Whole input port disconnected (null channel-pointer
-                    // array): feed this channel block-length silence.
-                    input_channel_slice::<P::Sample, f32>(
-                        std::ptr::null(),
-                        num_frames,
-                        scratch,
-                        false,
-                    )
-                } else {
-                    let host_ptr: *const f32 = *buf.data32.add(ch as usize);
-                    input_channel_slice::<P::Sample, f32>(
-                        host_ptr,
-                        num_frames,
-                        scratch,
-                        input_overlaps_outputs(
-                            host_ptr.cast(),
-                            num_frames * size_of::<f32>(),
-                            proc,
-                        ),
-                    )
-                };
-                scr.input_slices.push(slice);
-                flat_in_idx += 1;
-            }
-        }
-
-        scr.output_slices.clear();
-        // Same reasoning as `input_widen` above: clear each inner
-        // scratch buffer in place so its heap allocation survives.
-        for buf in &mut scr.output_narrow {
-            buf.clear();
-        }
-        scr.host_out_ptrs.clear();
-        let mut flat_out_idx = 0usize;
-        for bus_idx in 0..proc.audio_outputs_count {
-            let buf = &mut *proc.audio_outputs.add(bus_idx as usize);
-            let bus_is_f64 = !buf.data64.is_null();
-            for ch in 0..buf.channel_count {
-                let scratch = &mut scr.output_narrow[flat_out_idx];
-                let slice: &'static mut [P::Sample] = if bus_is_f64 {
-                    let host_ptr: *mut f64 = *buf.data64.add(ch as usize);
-                    scr.host_out_ptrs.push(if host_ptr.is_null() {
-                        HostOutPtr::Null
-                    } else {
-                        HostOutPtr::F64(host_ptr)
-                    });
-                    output_channel_slice::<P::Sample, f64>(host_ptr, num_frames, scratch)
-                } else {
-                    let host_ptr: *mut f32 = if buf.data32.is_null() {
-                        std::ptr::null_mut()
-                    } else {
-                        *buf.data32.add(ch as usize)
-                    };
-                    scr.host_out_ptrs.push(if host_ptr.is_null() {
-                        HostOutPtr::Null
-                    } else {
-                        HostOutPtr::F32(host_ptr)
-                    });
-                    output_channel_slice::<P::Sample, f32>(host_ptr, num_frames, scratch)
-                };
-                scr.output_slices.push(slice);
-                flat_out_idx += 1;
-            }
-        }
-
-        // Construct the AudioBuffer with a borrow scope tied to this
-        // call only. Without the transmute, the borrow checker
-        // propagates the `'static` lifetimes inside `input_slices`
-        // out to the AudioBuffer's lifetime parameter - which would
-        // pin the scratch mutably for the rest of the function. Same
-        // pattern as `RawBufferScratch::build`.
-        let scr_ptr: *mut ClapAudio<P> = scr;
-        let s = &mut *scr_ptr;
-        let mut audio_buffer =
-            transmute::<AudioBuffer<'static, P::Sample>, AudioBuffer<'_, P::Sample>>(
-                AudioBuffer::from_slices(&s.input_slices, &mut s.output_slices, num_frames),
-            );
-
-        scr.output_events.clear();
-        scr.output_events.clear_overflow();
-
-        // Publish transport to the editor slot before the plugin runs.
-        data.transport_slot.write(&transport);
-
-        // Sample-accurate parameter chunking: split the audio block
-        // at every chunkable param-change / transport event, deferring
-        // the `set_plain` apply to the sub-block boundary the event
-        // sits on. On blocks with no chunkable events this runs
-        // `plugin.process` exactly once - the splitting machinery is
-        // inert. See `chunked_process` for the per-sub-block contract.
-        let mut transport_snap = transport;
-        let request_latency_change = || data.host_queue.signal(HostSignal::LATENCY);
-        let chunk_args = ChunkedProcess {
-            events: &scr.event_list,
-            sub_event_scratch: &mut scr.sub_event_scratch,
-            transport: &mut transport_snap,
-            sample_rate: scr.sample_rate,
-            process_mode: ProcessMode::from_u8(data.render_mode.load(Ordering::Relaxed)),
-            output_events: &mut scr.output_events,
-            params_fn: None,
-            meters_fn: None,
-            latency_change_request: Some(&request_latency_change),
-            param_infos: &scr.catalog,
-            automation: data.info.automation,
-        };
-        let thread_pool_exec = |num_tasks: u32, f: &(dyn Fn(u32) + Sync)| -> bool {
-            let ext = data.host_thread_pool;
-            if ext.is_null() {
-                return false;
-            }
-            let Some(request_exec) = (*ext).request_exec else {
-                return false;
+            // Strictly wait-free plugin entry: an uncontended `Acquire`, never
+            // parking the audio thread. If a misbehaving host overlaps a
+            // main-thread callback with `process`, output silence for this block.
+            let Some(mut instance) = data.plugin.try_enter() else {
+                zero_clap_output_buffers(process);
+                return CLAP_PROCESS_CONTINUE;
             };
-            let host_ptr = data.host.as_ptr();
-            if host_ptr.is_null() {
-                return false;
-            }
-            let task = PoolTask { f };
-            let ptr = (&raw const task).cast_mut().cast::<c_void>();
-            if data
-                .active_pool_task
-                .compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed)
-                .is_err()
-            {
-                return false;
-            }
-            let _clear = ClearPoolTask(&data.active_pool_task);
-            request_exec(host_ptr, num_tasks)
-        };
-        let pool_arg: Option<moose_core::process::ThreadPoolExec<'_>> =
-            (!chunk_args.process_mode.is_offline() && !data.host_thread_pool.is_null())
-                .then_some(&thread_pool_exec);
-        let status = process_chunked_with_bus_routing_catalog_and_pool(
-            &mut *instance,
-            data.params_arc.as_ref() as &dyn Params,
-            &mut audio_buffer,
-            chunk_args,
-            bus_routing,
-            &scr.catalog,
-            pool_arg,
-        );
-        if data.panic_latch.is_failed() {
-            // A host thread-pool worker panicked during `parallel_for`: do not
-            // emit partially written scratch buffers or audio; return
-            // `CLAP_PROCESS_ERROR` so `zero_clap_output_buffers` silences this
-            // block and `request_callback` reports the latched panic.
-            scr.input_slices.clear();
-            scr.output_slices.clear();
-            data.host.on_audio_thread().as_any().request_callback();
-            return CLAP_PROCESS_ERROR;
-        }
 
-        // Parameters have reached their sample offsets before discovery is
-        // scheduled. No metadata lookup or catalog walk runs on audio.
-        request_changed_presentation(data, &scr.event_list);
+            // Apply any state-load that the host or editor handed us
+            // since the last block. Runs before per-block work so the
+            // plugin sees consistent params for the entire block. The
+            // single-slot queue means a rapid double-recall lands the
+            // newest blob and the older one is dropped - preferred to
+            // the audio thread chasing stale state across blocks.
+            data.pending_state.record_audio_block();
+            let state_loaded = apply_queued_state(&mut *instance, &data.pending_state).is_some();
 
-        // Convert + copy back to host outputs for every channel that
-        // rendered into scratch (wire precision differed from
-        // `P::Sample`). Zero-copy channels leave their scratch slot
-        // empty and are skipped - the plugin already wrote host
-        // memory. `zip` over the two vectors instead of indexing -
-        // if either is shorter (it shouldn't be, but a future drift
-        // would hit this), iteration stops at the min cleanly rather
-        // than panicking on an out-of-bounds index.
-        for (host_ptr, plugin) in scr.host_out_ptrs.iter().zip(scr.output_narrow.iter()) {
-            if plugin.is_empty() {
-                continue;
-            }
-            match *host_ptr {
-                HostOutPtr::Null => {}
-                HostOutPtr::F32(p) => {
-                    let host = std::slice::from_raw_parts_mut(p, num_frames);
-                    for (h, &s) in host.iter_mut().zip(plugin.iter()) {
-                        *h = s.to_f32();
-                    }
-                }
-                HostOutPtr::F64(p) => {
-                    let host = std::slice::from_raw_parts_mut(p, num_frames);
-                    for (h, &s) in host.iter_mut().zip(plugin.iter()) {
-                        *h = s.to_f64();
-                    }
-                }
-            }
-        }
+            // Paranoid allocation check (the `rt-paranoid` feature): guard the
+            // wrapper's per-block glue - event conversion, transport, process,
+            // output encode, snapshot publish - as well as the plugin. Placed
+            // after the state-load apply above, since `load_state` legitimately
+            // allocates, and skipped in `ProcessMode::Offline`, where freewheeling
+            // plugins are permitted to allocate. No-op and zero-sized when the
+            // feature is off.
+            let _rt = (!process_mode.is_offline()).then(RtSection::enter);
 
-        // Latency cannot change while active (`clap.latency`), so signal the
-        // main thread to request a restart; the new latency publishes on the
-        // next `activate`. Tail changes are `[audio-thread]` in CLAP 1.2
-        // (`clap/ext/tail.h`): publish atomically and notify `clap.tail.changed`
-        // directly without forcing a disruptive restart.
-        data.delay
-            .observe_latency_and_signal(instance.latency(), &data.host_queue);
-        if data.delay.publish_tail(instance.tail()) {
-            data.host.on_audio_thread().tail_changed(data.host_tail);
-        }
+            // One reborrow so the disjoint scratch fields (event list, slices,
+            // output events, build scratch) can be borrowed simultaneously -
+            // the guard's `Deref` can't split-borrow.
+            let scr = &mut *audio;
+            let _block_timing =
+                latch.begin_audio_block_timing_for_mode(num_frames, scr.sample_rate, process_mode);
 
-        // GUI delivery has its own queue semantics. The public status belongs
-        // to the plugin output lane, so an unrelated GUI refusal cannot hide
-        // a staging BufferFull root cause.
-        let _ = flush_gui_changes::<P>(data, proc.out_events);
-        let mut output_status = scr
-            .output_events
-            .overflow()
-            .map_or(OutputEventStatus::Success, OutputEventStatus::BufferFull);
-        if output_status == OutputEventStatus::Success && !scr.output_events.is_empty() {
-            // CLAP requires globally time-sorted output. Preflight the exact
-            // sequence the host will see before allowing the first push.
-            scr.output_events.ensure_sorted_by_offset();
-            output_status = preflight_clap_output(
-                &scr.output_events,
+            // Convert CLAP input events to our EventList - sort by
+            // sample offset so the plugin sees them in time order.
+            // `state_loaded` causes ParamValue/ParamMod events to be
+            // dropped because they predate the state-load intent.
+            convert_input_events::<P>(
+                scr,
                 &data.info,
-                &scr.catalog,
-                proc.frames_count,
+                proc.in_events,
+                true,
+                state_loaded,
+                Some(proc.frames_count),
             );
-        }
 
-        // Forward plugin output events (MIDI output from instruments/effects)
-        if output_status == OutputEventStatus::Success && !scr.output_events.is_empty() {
-            let try_push = if proc.out_events.is_null() {
-                None
+            // Track polyphonic modulation ranges and wake any open 0 Hz editor on
+            // host automation or modulation events (RT-safe: pure atomics, zero allocs).
+            let mut wake_editor = false;
+            let mut saw_poly_mod = false;
+            for event in scr.event_list.iter() {
+                match event.body {
+                    EventBody::ParamChange { .. } => {
+                        wake_editor = true;
+                    }
+                    EventBody::ParamMod { id, note_id, value } => {
+                        if note_id >= 0 {
+                            if !saw_poly_mod {
+                                data.feedback.begin_poly_mod_block();
+                                saw_poly_mod = true;
+                            }
+                            data.feedback.record_poly_mod(id, value);
+                        }
+                        wake_editor = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !saw_poly_mod
+                && scr.sounding_notes.voices.is_empty()
+                && scr.sounding_notes.complete
+                && data.feedback.clear_poly_mod()
+            {
+                wake_editor = true;
+            }
+            if wake_editor && data.feedback.has_waker() {
+                data.host_queue.signal(HostSignal::EDITOR_WAKE);
+            }
+
+            // Build transport info from the CLAP transport event (or default).
+            let transport = if proc.transport.is_null() {
+                TransportInfo::default()
             } else {
-                (*proc.out_events).try_push
+                build_transport_info(&*proc.transport, scr.sample_rate)
             };
-            let Some(try_push) = try_push else {
-                scr.output_events
-                    .set_output_status(OutputEventStatus::Unsupported);
+
+            // Build AudioBuffer from CLAP audio buffers.
+            //
+            // Three soundness considerations matching the format-wrapper
+            // pattern in `RawBufferScratch::build`:
+            //
+            // 1. **No per-block heap allocation.** We reuse `data.input_slices`
+            //    and `data.output_slices` (cleared each call) so the audio
+            //    thread doesn't `Vec::new()` per process.
+            // 2. **Channel indexing preserved.** A null channel pointer
+            //    becomes an empty slice at the same flat-channel index
+            //    rather than being dropped; densifying the channel list
+            //    would silently re-map indices when only some channels
+            //    were null.
+            // 3. **No auto input→output copy.** Plugins that want
+            //    pass-through must do `output.copy_from_slice(input)`
+            //    themselves; auto-copying clobbers the previous-block tail
+            //    that delay/reverb feedback paths read back from the output.
+            // Build per-channel slices preserving channel index across
+            // every bus. A null bus (neither data pointer set) emits
+            // empty slices for each of its declared channels rather than
+            // being skipped - skipping would shift downstream buses'
+            // channel indices and silently re-route audio onto the wrong
+            // bus for multi-bus plugins.
+            //
+            // The host picks the wire precision per port: `data64` is
+            // only set on ports that advertised
+            // `CLAP_AUDIO_PORT_SUPPORTS_64BITS` (f64 plugins). When the
+            // wire matches `P::Sample`, slices point straight at host
+            // memory (zero-copy); otherwise the channel is converted
+            // through the matching `input_widen` / `output_narrow` slot
+            // and copied back after `process()` returns.
+            scr.input_slices.clear();
+            // Reset each inner scratch buffer's length to 0 (preserves
+            // its heap allocation), don't `.clear()` the outer
+            // `Vec<Vec<_>>` - that would drop every inner Vec and force
+            // the per-channel push below to re-allocate every block,
+            // defeating the activate-time pre-grow.
+            for buf in &mut scr.input_widen {
+                buf.clear();
+            }
+            let mut flat_in_idx = 0usize;
+            let bus_routing = scr.bus_routing;
+            for bus_idx in 0..proc.audio_inputs_count {
+                let buf = &*proc.audio_inputs.add(bus_idx as usize);
+                let bus_is_f64 = !buf.data64.is_null();
+                for ch in 0..buf.channel_count {
+                    let scratch = &mut scr.input_widen[flat_in_idx];
+                    let slice: &'static [P::Sample] = if bus_is_f64 {
+                        let host_ptr: *const f64 = *buf.data64.add(ch as usize);
+                        input_channel_slice::<P::Sample, f64>(
+                            host_ptr,
+                            num_frames,
+                            scratch,
+                            input_overlaps_outputs(
+                                host_ptr.cast(),
+                                num_frames * size_of::<f64>(),
+                                proc,
+                            ),
+                        )
+                    } else if buf.data32.is_null() {
+                        // Whole input port disconnected (null channel-pointer
+                        // array): feed this channel block-length silence.
+                        input_channel_slice::<P::Sample, f32>(
+                            std::ptr::null(),
+                            num_frames,
+                            scratch,
+                            false,
+                        )
+                    } else {
+                        let host_ptr: *const f32 = *buf.data32.add(ch as usize);
+                        input_channel_slice::<P::Sample, f32>(
+                            host_ptr,
+                            num_frames,
+                            scratch,
+                            input_overlaps_outputs(
+                                host_ptr.cast(),
+                                num_frames * size_of::<f32>(),
+                                proc,
+                            ),
+                        )
+                    };
+                    scr.input_slices.push(slice);
+                    flat_in_idx += 1;
+                }
+            }
+
+            scr.output_slices.clear();
+            // Same reasoning as `input_widen` above: clear each inner
+            // scratch buffer in place so its heap allocation survives.
+            for buf in &mut scr.output_narrow {
+                buf.clear();
+            }
+            scr.host_out_ptrs.clear();
+            let mut flat_out_idx = 0usize;
+            for bus_idx in 0..proc.audio_outputs_count {
+                let buf = &mut *proc.audio_outputs.add(bus_idx as usize);
+                let bus_is_f64 = !buf.data64.is_null();
+                for ch in 0..buf.channel_count {
+                    let scratch = &mut scr.output_narrow[flat_out_idx];
+                    let slice: &'static mut [P::Sample] = if bus_is_f64 {
+                        let host_ptr: *mut f64 = *buf.data64.add(ch as usize);
+                        scr.host_out_ptrs.push(if host_ptr.is_null() {
+                            HostOutPtr::Null
+                        } else {
+                            HostOutPtr::F64(host_ptr)
+                        });
+                        output_channel_slice::<P::Sample, f64>(host_ptr, num_frames, scratch)
+                    } else {
+                        let host_ptr: *mut f32 = if buf.data32.is_null() {
+                            std::ptr::null_mut()
+                        } else {
+                            *buf.data32.add(ch as usize)
+                        };
+                        scr.host_out_ptrs.push(if host_ptr.is_null() {
+                            HostOutPtr::Null
+                        } else {
+                            HostOutPtr::F32(host_ptr)
+                        });
+                        output_channel_slice::<P::Sample, f32>(host_ptr, num_frames, scratch)
+                    };
+                    scr.output_slices.push(slice);
+                    flat_out_idx += 1;
+                }
+            }
+
+            // Construct the AudioBuffer with a borrow scope tied to this
+            // call only. Without the transmute, the borrow checker
+            // propagates the `'static` lifetimes inside `input_slices`
+            // out to the AudioBuffer's lifetime parameter - which would
+            // pin the scratch mutably for the rest of the function. Same
+            // pattern as `RawBufferScratch::build`.
+            let scr_ptr: *mut ClapAudio<P> = scr;
+            let s = &mut *scr_ptr;
+            let mut audio_buffer =
+                transmute::<AudioBuffer<'static, P::Sample>, AudioBuffer<'_, P::Sample>>(
+                    AudioBuffer::from_slices(&s.input_slices, &mut s.output_slices, num_frames),
+                );
+
+            scr.output_events.clear();
+            scr.output_events.clear_overflow();
+
+            // Publish transport to the editor slot before the plugin runs.
+            data.transport_slot.write(&transport);
+
+            // Sample-accurate parameter chunking: split the audio block
+            // at every chunkable param-change / transport event, deferring
+            // the `set_plain` apply to the sub-block boundary the event
+            // sits on. On blocks with no chunkable events this runs
+            // `plugin.process` exactly once - the splitting machinery is
+            // inert. See `chunked_process` for the per-sub-block contract.
+            let mut transport_snap = transport;
+            let request_latency_change = || data.host_queue.signal(HostSignal::LATENCY);
+            let chunk_args = ChunkedProcess {
+                events: &scr.event_list,
+                sub_event_scratch: &mut scr.sub_event_scratch,
+                transport: &mut transport_snap,
+                sample_rate: scr.sample_rate,
+                process_mode,
+                output_events: &mut scr.output_events,
+                params_fn: None,
+                meters_fn: None,
+                latency_change_request: Some(&request_latency_change),
+                param_infos: &scr.catalog,
+                automation: data.info.automation,
+            };
+            let thread_pool_exec = |num_tasks: u32, f: &(dyn Fn(u32) + Sync)| -> bool {
+                let ext = data.host_thread_pool;
+                if ext.is_null() {
+                    return false;
+                }
+                let Some(request_exec) = (*ext).request_exec else {
+                    return false;
+                };
+                let host_ptr = data.host.as_ptr();
+                if host_ptr.is_null() {
+                    return false;
+                }
+                let task = PoolTask { f };
+                let ptr = (&raw const task).cast_mut().cast::<c_void>();
+                if data
+                    .active_pool_task
+                    .compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed)
+                    .is_err()
+                {
+                    return false;
+                }
+                let _clear = ClearPoolTask(&data.active_pool_task);
+                request_exec(host_ptr, num_tasks)
+            };
+            let pool_arg: Option<moose_core::process::ThreadPoolExec<'_>> =
+                (!chunk_args.process_mode.is_offline() && !data.host_thread_pool.is_null())
+                    .then_some(&thread_pool_exec);
+            let status = process_chunked_with_bus_routing_catalog_and_pool(
+                &mut *instance,
+                data.params_arc.as_ref() as &dyn Params,
+                &mut audio_buffer,
+                chunk_args,
+                bus_routing,
+                &scr.catalog,
+                pool_arg,
+            );
+            if data.panic_latch.is_failed() {
+                // A host thread-pool worker panicked during `parallel_for`: do not
+                // emit partially written scratch buffers or audio; return
+                // `CLAP_PROCESS_ERROR` so `zero_clap_output_buffers` silences this
+                // block and `request_callback` reports the latched panic.
                 scr.input_slices.clear();
                 scr.output_slices.clear();
-                return match status {
-                    ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
-                    ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
-                    ProcessStatus::Tail(_) => CLAP_PROCESS_TAIL,
-                };
-            };
-            // Exact payloads are authoritative. `lossless_iter` suppresses a
-            // linked typed view, and an unsupported exact representation is
-            // never replayed through a lossy compatibility conversion.
-            macro_rules! push_output {
-                ($queue:ident, $header:expr) => {
-                    $queue = try_push(proc.out_events, $header);
-                    if !$queue {
-                        output_status = OutputEventStatus::HostQueueFull;
-                    }
-                };
+                data.host.on_audio_thread().as_any().request_callback();
+                return CLAP_PROCESS_ERROR;
             }
-            'output_events: for replay in scr.output_events.lossless_iter() {
-                let queue_open;
-                let event = match replay {
-                    LosslessEventRef::Typed(event) => event,
-                    LosslessEventRef::Exact(exact) => {
-                        let note_end = outbound_note_end_pattern(exact, &data.info);
-                        match emit_exact_clap(
-                            proc.out_events,
-                            try_push,
-                            exact,
-                            &data.info,
-                            proc.frames_count,
-                        ) {
-                            ExactEmit::Emitted => {
-                                if let Some(pattern) = note_end {
-                                    scr.sounding_notes.remove_pattern(pattern);
+
+            // Parameters have reached their sample offsets before discovery is
+            // scheduled. No metadata lookup or catalog walk runs on audio.
+            request_changed_presentation(data, &scr.event_list);
+
+            // Convert + copy back to host outputs for every channel that
+            // rendered into scratch (wire precision differed from
+            // `P::Sample`). Zero-copy channels leave their scratch slot
+            // empty and are skipped - the plugin already wrote host
+            // memory. `zip` over the two vectors instead of indexing -
+            // if either is shorter (it shouldn't be, but a future drift
+            // would hit this), iteration stops at the min cleanly rather
+            // than panicking on an out-of-bounds index.
+            for (host_ptr, plugin) in scr.host_out_ptrs.iter().zip(scr.output_narrow.iter()) {
+                if plugin.is_empty() {
+                    continue;
+                }
+                match *host_ptr {
+                    HostOutPtr::Null => {}
+                    HostOutPtr::F32(p) => {
+                        let host = std::slice::from_raw_parts_mut(p, num_frames);
+                        for (h, &s) in host.iter_mut().zip(plugin.iter()) {
+                            *h = s.to_f32();
+                        }
+                    }
+                    HostOutPtr::F64(p) => {
+                        let host = std::slice::from_raw_parts_mut(p, num_frames);
+                        for (h, &s) in host.iter_mut().zip(plugin.iter()) {
+                            *h = s.to_f64();
+                        }
+                    }
+                }
+            }
+
+            // Latency cannot change while active (`clap.latency`), so signal the
+            // main thread to request a restart; the new latency publishes on the
+            // next `activate`. Tail changes are `[audio-thread]` in CLAP 1.2
+            // (`clap/ext/tail.h`): publish atomically and notify `clap.tail.changed`
+            // directly without forcing a disruptive restart.
+            data.delay
+                .observe_latency_and_signal(instance.latency(), &data.host_queue);
+            if data.delay.publish_tail(instance.tail()) {
+                data.host.on_audio_thread().tail_changed(data.host_tail);
+            }
+
+            // GUI delivery has its own queue semantics. The public status belongs
+            // to the plugin output lane, so an unrelated GUI refusal cannot hide
+            // a staging BufferFull root cause.
+            let _ = flush_gui_changes::<P>(data, proc.out_events);
+            let mut output_status = scr
+                .output_events
+                .overflow()
+                .map_or(OutputEventStatus::Success, OutputEventStatus::BufferFull);
+            if output_status == OutputEventStatus::Success && !scr.output_events.is_empty() {
+                // CLAP requires globally time-sorted output. Preflight the exact
+                // sequence the host will see before allowing the first push.
+                scr.output_events.ensure_sorted_by_offset();
+                output_status = preflight_clap_output(
+                    &scr.output_events,
+                    &data.info,
+                    &scr.catalog,
+                    proc.frames_count,
+                );
+            }
+
+            // Forward plugin output events (MIDI output from instruments/effects)
+            if output_status == OutputEventStatus::Success && !scr.output_events.is_empty() {
+                let try_push = if proc.out_events.is_null() {
+                    None
+                } else {
+                    (*proc.out_events).try_push
+                };
+                let Some(try_push) = try_push else {
+                    scr.output_events
+                        .set_output_status(OutputEventStatus::Unsupported);
+                    scr.input_slices.clear();
+                    scr.output_slices.clear();
+                    return match status {
+                        ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
+                        ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
+                        ProcessStatus::Tail(_) => CLAP_PROCESS_TAIL,
+                    };
+                };
+                // Exact payloads are authoritative. `lossless_iter` suppresses a
+                // linked typed view, and an unsupported exact representation is
+                // never replayed through a lossy compatibility conversion.
+                macro_rules! push_output {
+                    ($queue:ident, $header:expr) => {
+                        $queue = try_push(proc.out_events, $header);
+                        if !$queue {
+                            output_status = OutputEventStatus::HostQueueFull;
+                        }
+                    };
+                }
+                'output_events: for replay in scr.output_events.lossless_iter() {
+                    let queue_open;
+                    let event = match replay {
+                        LosslessEventRef::Typed(event) => event,
+                        LosslessEventRef::Exact(exact) => {
+                            let note_end = outbound_note_end_pattern(exact, &data.info);
+                            match emit_exact_clap(
+                                proc.out_events,
+                                try_push,
+                                exact,
+                                &data.info,
+                                proc.frames_count,
+                            ) {
+                                ExactEmit::Emitted => {
+                                    if let Some(pattern) = note_end {
+                                        scr.sounding_notes.remove_pattern(pattern);
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                ExactEmit::Invalid => {
+                                    output_status = OutputEventStatus::Invalid;
+                                    break 'output_events;
+                                }
+                                ExactEmit::Unsupported => {
+                                    output_status = OutputEventStatus::Unsupported;
+                                    break 'output_events;
+                                }
+                                ExactEmit::QueueFull => {
+                                    output_status = OutputEventStatus::HostQueueFull;
+                                    break 'output_events;
+                                }
                             }
-                            ExactEmit::Invalid => {
+                        }
+                    };
+                    if event.sample_offset >= proc.frames_count {
+                        output_status = OutputEventStatus::Invalid;
+                        break 'output_events;
+                    }
+                    if !typed_output_body_is_valid(&event.body) {
+                        output_status = OutputEventStatus::Invalid;
+                        break 'output_events;
+                    }
+                    if !is_portless_output_body(&event.body)
+                        && (data.info.midi_output_ports == 0
+                            || event.port >= data.info.midi_output_ports)
+                    {
+                        output_status = OutputEventStatus::Invalid;
+                        break 'output_events;
+                    }
+                    let out_port = event.port;
+                    match &event.body {
+                        EventBody::NoteOn {
+                            channel,
+                            note,
+                            velocity,
+                            ..
+                        } => {
+                            let ev = clap_event_note {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_note>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_NOTE_ON,
+                                    flags: 0,
+                                },
+                                note_id: -1,
+                                port_index: i16::from(out_port),
+                                channel: i16::from(*channel),
+                                key: i16::from(*note),
+                                velocity: f64::from(*velocity) / 127.0,
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::NoteOff {
+                            channel,
+                            note,
+                            velocity,
+                            ..
+                        } => {
+                            let ev = clap_event_note {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_note>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_NOTE_OFF,
+                                    flags: 0,
+                                },
+                                note_id: -1,
+                                port_index: i16::from(out_port),
+                                channel: i16::from(*channel),
+                                key: i16::from(*note),
+                                velocity: f64::from(*velocity) / 127.0,
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        // CLAP carries MIDI 1.0 control / channel events as
+                        // `CLAP_EVENT_MIDI` 3-byte packets. The host
+                        // demuxes them on the receiving side; we just
+                        // build the standard MIDI status byte and pass
+                        // the data bytes through.
+                        EventBody::ControlChange {
+                            channel, cc, value, ..
+                        } => {
+                            let ev = clap_event_midi {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                data: [0xB0 | *channel, *cc, *value],
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::Aftertouch {
+                            channel,
+                            note,
+                            pressure,
+                            ..
+                        } => {
+                            let ev = clap_event_midi {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                data: [0xA0 | *channel, *note, *pressure],
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::ChannelPressure {
+                            channel, pressure, ..
+                        } => {
+                            let ev = clap_event_midi {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                data: [0xD0 | *channel, *pressure, 0],
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::PitchBend { channel, value, .. } => {
+                            let (lsb, msb) = pitch_bend_to_bytes(*value);
+                            let ev = clap_event_midi {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                data: [0xE0 | *channel, lsb, msb],
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::ProgramChange {
+                            channel, program, ..
+                        } => {
+                            let ev = clap_event_midi {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                data: [0xC0 | *channel, *program, 0],
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::ParamChange { id, value } => {
+                            // CLAP params are global, not tied to a specific
+                            // note/audio port - every key uses the `-1`
+                            // wildcard so hosts that route automation by
+                            // port_index match GUI-driven and process-driven
+                            // param events on the same key. The
+                            // `flush_gui_changes` path uses the same shape.
+                            let ev = clap_event_param_value {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_param_value>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_PARAM_VALUE,
+                                    flags: 0,
+                                },
+                                param_id: *id,
+                                cookie: scr.catalog.index_of(*id).map_or(ptr::null_mut(), |idx| {
+                                    ptr::without_provenance_mut(
+                                        moose_params::ParamCatalog::cookie_for_index(idx),
+                                    )
+                                }),
+                                note_id: -1,
+                                port_index: -1,
+                                channel: -1,
+                                key: -1,
+                                value: *value,
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        EventBody::SysEx { .. } => {
+                            // CLAP's contract for the output direction
+                            // is narrower than the input's: the
+                            // `buffer` pointer needs to stay valid for
+                            // the duration of the `try_push` call only
+                            // (the host is expected to copy before
+                            // returning). Our pool is cleared at the
+                            // *start* of the next block, so pointing
+                            // the host at `pool_offset` satisfies that
+                            // strictly - and any future host that
+                            // defers the copy until later in
+                            // `process()` is still fine because the
+                            // pool stays valid through the whole block.
+                            let Some(bytes) = scr.output_events.sysex_bytes_checked(&event.body)
+                            else {
                                 output_status = OutputEventStatus::Invalid;
                                 break 'output_events;
-                            }
-                            ExactEmit::Unsupported => {
+                            };
+                            let ev = clap_event_midi_sysex {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi_sysex>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI_SYSEX,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                buffer: bytes.as_ptr(),
+                                size: len_u32(bytes.len()),
+                            };
+                            push_output!(queue_open, &raw const ev.header);
+                        }
+                        // Typed MIDI 2.0 remains native UMP. The strict domain
+                        // check above makes the shared encoder's masks inert, so
+                        // group, attributes, banks, controllers, and wide values
+                        // reach the host unchanged.
+                        body @ (EventBody::NoteOn2 { .. }
+                        | EventBody::NoteOff2 { .. }
+                        | EventBody::PolyPressure2 { .. }
+                        | EventBody::PerNoteCC { .. }
+                        | EventBody::PerNotePitchBend { .. }
+                        | EventBody::PerNoteManagement { .. }
+                        | EventBody::ControlChange2 { .. }
+                        | EventBody::ChannelPressure2 { .. }
+                        | EventBody::PitchBend2 { .. }
+                        | EventBody::ProgramChange2 { .. }
+                        | EventBody::RegisteredController { .. }
+                        | EventBody::AssignableController { .. }) => {
+                            if data.info.midi_output_dialect != MidiDialect::Midi2 {
                                 output_status = OutputEventStatus::Unsupported;
                                 break 'output_events;
                             }
-                            ExactEmit::QueueFull => {
-                                output_status = OutputEventStatus::HostQueueFull;
+                            let Some(words) = encode_ump_channel_voice_2(body) else {
+                                output_status = OutputEventStatus::Invalid;
                                 break 'output_events;
-                            }
+                            };
+                            let ev = clap_event_midi2 {
+                                header: clap_event_header {
+                                    size: size_of_u32::<clap_event_midi2>(),
+                                    time: event.sample_offset,
+                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                                    type_: CLAP_EVENT_MIDI2,
+                                    flags: 0,
+                                },
+                                port_index: u16::from(out_port),
+                                data: words,
+                            };
+                            push_output!(queue_open, &raw const ev.header);
                         }
-                    }
-                };
-                if event.sample_offset >= proc.frames_count {
-                    output_status = OutputEventStatus::Invalid;
-                    break 'output_events;
-                }
-                if !typed_output_body_is_valid(&event.body) {
-                    output_status = OutputEventStatus::Invalid;
-                    break 'output_events;
-                }
-                if !is_portless_output_body(&event.body)
-                    && (data.info.midi_output_ports == 0
-                        || event.port >= data.info.midi_output_ports)
-                {
-                    output_status = OutputEventStatus::Invalid;
-                    break 'output_events;
-                }
-                let out_port = event.port;
-                match &event.body {
-                    EventBody::NoteOn {
-                        channel,
-                        note,
-                        velocity,
-                        ..
-                    } => {
-                        let ev = clap_event_note {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_note>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_NOTE_ON,
-                                flags: 0,
-                            },
-                            note_id: -1,
-                            port_index: i16::from(out_port),
-                            channel: i16::from(*channel),
-                            key: i16::from(*note),
-                            velocity: f64::from(*velocity) / 127.0,
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::NoteOff {
-                        channel,
-                        note,
-                        velocity,
-                        ..
-                    } => {
-                        let ev = clap_event_note {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_note>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_NOTE_OFF,
-                                flags: 0,
-                            },
-                            note_id: -1,
-                            port_index: i16::from(out_port),
-                            channel: i16::from(*channel),
-                            key: i16::from(*note),
-                            velocity: f64::from(*velocity) / 127.0,
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    // CLAP carries MIDI 1.0 control / channel events as
-                    // `CLAP_EVENT_MIDI` 3-byte packets. The host
-                    // demuxes them on the receiving side; we just
-                    // build the standard MIDI status byte and pass
-                    // the data bytes through.
-                    EventBody::ControlChange {
-                        channel, cc, value, ..
-                    } => {
-                        let ev = clap_event_midi {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            data: [0xB0 | *channel, *cc, *value],
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::Aftertouch {
-                        channel,
-                        note,
-                        pressure,
-                        ..
-                    } => {
-                        let ev = clap_event_midi {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            data: [0xA0 | *channel, *note, *pressure],
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::ChannelPressure {
-                        channel, pressure, ..
-                    } => {
-                        let ev = clap_event_midi {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            data: [0xD0 | *channel, *pressure, 0],
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::PitchBend { channel, value, .. } => {
-                        let (lsb, msb) = pitch_bend_to_bytes(*value);
-                        let ev = clap_event_midi {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            data: [0xE0 | *channel, lsb, msb],
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::ProgramChange {
-                        channel, program, ..
-                    } => {
-                        let ev = clap_event_midi {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            data: [0xC0 | *channel, *program, 0],
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::ParamChange { id, value } => {
-                        // CLAP params are global, not tied to a specific
-                        // note/audio port - every key uses the `-1`
-                        // wildcard so hosts that route automation by
-                        // port_index match GUI-driven and process-driven
-                        // param events on the same key. The
-                        // `flush_gui_changes` path uses the same shape.
-                        let ev = clap_event_param_value {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_param_value>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_PARAM_VALUE,
-                                flags: 0,
-                            },
-                            param_id: *id,
-                            cookie: scr.catalog.index_of(*id).map_or(ptr::null_mut(), |idx| {
-                                ptr::without_provenance_mut(
-                                    moose_params::ParamCatalog::cookie_for_index(idx),
-                                )
-                            }),
-                            note_id: -1,
-                            port_index: -1,
-                            channel: -1,
-                            key: -1,
-                            value: *value,
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    EventBody::SysEx { .. } => {
-                        // CLAP's contract for the output direction
-                        // is narrower than the input's: the
-                        // `buffer` pointer needs to stay valid for
-                        // the duration of the `try_push` call only
-                        // (the host is expected to copy before
-                        // returning). Our pool is cleared at the
-                        // *start* of the next block, so pointing
-                        // the host at `pool_offset` satisfies that
-                        // strictly - and any future host that
-                        // defers the copy until later in
-                        // `process()` is still fine because the
-                        // pool stays valid through the whole block.
-                        let Some(bytes) = scr.output_events.sysex_bytes_checked(&event.body) else {
-                            output_status = OutputEventStatus::Invalid;
-                            break 'output_events;
-                        };
-                        let ev = clap_event_midi_sysex {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi_sysex>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI_SYSEX,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            buffer: bytes.as_ptr(),
-                            size: len_u32(bytes.len()),
-                        };
-                        push_output!(queue_open, &raw const ev.header);
-                    }
-                    // Typed MIDI 2.0 remains native UMP. The strict domain
-                    // check above makes the shared encoder's masks inert, so
-                    // group, attributes, banks, controllers, and wide values
-                    // reach the host unchanged.
-                    body @ (EventBody::NoteOn2 { .. }
-                    | EventBody::NoteOff2 { .. }
-                    | EventBody::PolyPressure2 { .. }
-                    | EventBody::PerNoteCC { .. }
-                    | EventBody::PerNotePitchBend { .. }
-                    | EventBody::PerNoteManagement { .. }
-                    | EventBody::ControlChange2 { .. }
-                    | EventBody::ChannelPressure2 { .. }
-                    | EventBody::PitchBend2 { .. }
-                    | EventBody::ProgramChange2 { .. }
-                    | EventBody::RegisteredController { .. }
-                    | EventBody::AssignableController { .. }) => {
-                        if data.info.midi_output_dialect != MidiDialect::Midi2 {
+                        EventBody::ParamMod { .. }
+                        | EventBody::ParamRamp { .. }
+                        | EventBody::Transport(_) => {
                             output_status = OutputEventStatus::Unsupported;
                             break 'output_events;
                         }
-                        let Some(words) = encode_ump_channel_voice_2(body) else {
-                            output_status = OutputEventStatus::Invalid;
-                            break 'output_events;
-                        };
-                        let ev = clap_event_midi2 {
-                            header: clap_event_header {
-                                size: size_of_u32::<clap_event_midi2>(),
-                                time: event.sample_offset,
-                                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                type_: CLAP_EVENT_MIDI2,
-                                flags: 0,
-                            },
-                            port_index: u16::from(out_port),
-                            data: words,
-                        };
-                        push_output!(queue_open, &raw const ev.header);
                     }
-                    EventBody::ParamMod { .. }
-                    | EventBody::ParamRamp { .. }
-                    | EventBody::Transport(_) => {
-                        output_status = OutputEventStatus::Unsupported;
+                    if !queue_open {
                         break 'output_events;
                     }
                 }
-                if !queue_open {
-                    break 'output_events;
-                }
             }
-        }
-        scr.output_events.set_output_status(output_status);
+            scr.output_events.set_output_status(output_status);
 
-        // Drop the channel-slice borrows we transmuted to `'static`
-        // for the duration of this call. The host's `audio_inputs` /
-        // `audio_outputs` buffers may be reused or freed once
-        // `clap_plugin_process` returns; leaving the slice scratch
-        // populated would pin dangling pointers across blocks. Clear
-        // does NOT shrink capacity, so the next block reuses the
-        // same allocation without touching the global allocator.
-        scr.input_slices.clear();
-        scr.output_slices.clear();
+            // Drop the channel-slice borrows we transmuted to `'static`
+            // for the duration of this call. The host's `audio_inputs` /
+            // `audio_outputs` buffers may be reused or freed once
+            // `clap_plugin_process` returns; leaving the slice scratch
+            // populated would pin dangling pointers across blocks. Clear
+            // does NOT shrink capacity, so the next block reuses the
+            // same allocation without touching the global allocator.
+            scr.input_slices.clear();
+            scr.output_slices.clear();
 
-        match status {
-            ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
-            ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
-            ProcessStatus::Tail(_) => CLAP_PROCESS_TAIL,
-        }
-    });
+            match status {
+                ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
+                ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
+                ProcessStatus::Tail(_) => CLAP_PROCESS_TAIL,
+            }
+        });
     let result = result.unwrap_or_else(|| {
         // First panic: print the latched message from the main thread.
         // SAFETY: the wrapper retains the host for the instance's lifetime;

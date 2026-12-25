@@ -53,7 +53,7 @@ use moose_core::ump::{
 };
 use moose_core::wrapper::{
     PluginCell, apply_or_queue_state, apply_queued_state, copy_c_str, enter_plugin,
-    run_audio_block_latched, run_extern_callback_with,
+    run_audio_block_latched_for_mode, run_extern_callback_with,
 };
 use moose_params::{CatalogSignal, Params};
 use std::ffi::{CStr, CString};
@@ -1511,13 +1511,19 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
         return AU_PROCESS_INVALID;
     }
     // SAFETY: `ctx` is non-null (checked above), so it is this wrapper's live instance.
-    let latch = unsafe { &(*ctx.cast::<AuInstance<P>>()).panic_latch };
+    let (latch, process_mode) = unsafe {
+        let inst = &*ctx.cast::<AuInstance<P>>();
+        (
+            &inst.panic_latch,
+            moose_core::c_abi_driver::load_render_mode(&inst.render_mode),
+        )
+    };
     // SAFETY: `ctx` is the live instance and only a shared reference is formed; per-block state
     // goes through `try_enter` cells. Each `outputs.add(ch)` stays below `num_output_channels`, and
     // each non-null channel holds `num_frames` samples. Every event slice is built only after its
     // pointer was null-checked against a non-zero length, and `transport_ptr` is read only when
     // non-null.
-    let ok = run_audio_block_latched::<P, ()>(latch, "AU", || unsafe {
+    let ok = run_audio_block_latched_for_mode::<P, ()>(latch, "AU", process_mode, || unsafe {
         // Shared `&AuInstance` (never a whole-struct `&mut`) - the audio
         // scratch is reached through its ownership cell, so a concurrent
         // host-thread `&*ctx` (param reads, GUI) can't alias us.
@@ -1610,15 +1616,18 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
         // wrapper's per-block glue - event conversion, transport, process,
         // output encode, snapshot publish - as well as the plugin. Placed
         // after the state-load apply above, since `load_state` legitimately
-        // allocates. No-op and zero-sized when the feature is off.
-        let _rt = RtSection::enter();
+        // allocates, and skipped in `ProcessMode::Offline`, where freewheeling
+        // plugins are permitted to allocate. No-op and zero-sized when the
+        // feature is off.
+        let _rt = (!process_mode.is_offline()).then(RtSection::enter);
 
         // One reborrow of the scratch so the disjoint fields below (event
         // list, assembler, sub-block scratch, output events, build scratch)
         // can be borrowed simultaneously - the guard's `Deref` can't
         // split-borrow.
         let scr = &mut *audio;
-        let _block_timing = latch.begin_audio_block_timing(num_frames, scr.sample_rate);
+        let _block_timing =
+            latch.begin_audio_block_timing_for_mode(num_frames, scr.sample_rate, process_mode);
         if inst.render_catalog.install(&mut scr.catalog) {
             inst.render_signals.mark();
         }
@@ -1902,7 +1911,7 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
                 output_events: &mut scr.output_events,
                 transport,
                 sample_rate: scr.sample_rate,
-                process_mode: moose_core::c_abi_driver::load_render_mode(&inst.render_mode),
+                process_mode,
                 catalog: &scr.catalog,
                 automation: if (exact_ramp_boundaries || exact_step_boundaries)
                     && matches!(inst.automation, Automation::BlockSplit { .. })
