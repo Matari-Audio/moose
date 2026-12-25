@@ -60,8 +60,8 @@ pub use transport::{
 };
 pub(crate) use watchdog::enter_host_callback_probe;
 pub use watchdog::{
-    AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, StageScope, SuspendScope,
-    UI_HANG_MS, WatchdogStage,
+    AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, OFFLINE_AUDIO_HANG_MS, StageScope,
+    SuspendScope, UI_HANG_MS, WatchdogStage,
 };
 
 /// Schema version of serialized [`DiagnosticsReport`] documents.

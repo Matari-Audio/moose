@@ -468,6 +468,7 @@ fn round_non_negative_u64(v: f64) -> u64 {
 #[derive(Debug)]
 pub struct AudioPerfTracker {
     blocks: AtomicU64,
+    offline_blocks: AtomicU64,
     total_block_ns: AtomicU64,
     deadline_overruns: AtomicU64,
     host_xrun_count: AtomicU64,
@@ -495,6 +496,7 @@ impl AudioPerfTracker {
     pub const fn new() -> Self {
         Self {
             blocks: AtomicU64::new(0),
+            offline_blocks: AtomicU64::new(0),
             total_block_ns: AtomicU64::new(0),
             deadline_overruns: AtomicU64::new(0),
             host_xrun_count: AtomicU64::new(0),
@@ -509,11 +511,35 @@ impl AudioPerfTracker {
         }
     }
 
-    /// Returns the total number of timed audio blocks recorded so far. Wait-free.
+    /// Returns the total number of timed realtime audio blocks recorded so far. Wait-free.
     #[inline]
     #[must_use]
     pub fn block_count(&self) -> u64 {
         self.blocks.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of completed offline audio blocks recorded so far. Wait-free.
+    #[inline]
+    #[must_use]
+    pub fn offline_block_count(&self) -> u64 {
+        self.offline_blocks.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of completed audio blocks across realtime and offline modes.
+    /// Wait-free.
+    #[inline]
+    #[must_use]
+    pub fn completed_block_count(&self) -> u64 {
+        self.blocks
+            .load(Ordering::Relaxed)
+            .saturating_add(self.offline_blocks.load(Ordering::Relaxed))
+    }
+
+    /// Audio thread: records that an offline audio block completed without contributing to
+    /// realtime deadline-overrun or CPU% statistics. Wait-free; zero allocations, zero locks.
+    #[inline]
+    pub fn record_offline_block(&self) {
+        self.offline_blocks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns `true` once a clean first audio block has been marked (either pending

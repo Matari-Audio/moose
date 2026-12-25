@@ -724,6 +724,9 @@ pub(crate) struct ParamsStructAttrs {
     pub(crate) pre_save: Option<syn::Ident>,
     /// Inherent `fn(&[u8]) -> bool` behind `Params::validate_persist`.
     pub(crate) validate_persist: Option<syn::Ident>,
+    /// Inherent `fn(&[u8]) -> Result<(), E>` (`Cow<'static, str>: From<E>`)
+    /// behind `Params::validate_persist_detail` (and delegating `validate_persist`).
+    pub(crate) validate_persist_detail: Option<syn::Ident>,
     /// Inherent `fn(&self, &[(u32, f64)], &[u8])` behind
     /// `Params::restore_state`.
     pub(crate) restore_state: Option<syn::Ident>,
@@ -757,6 +760,7 @@ pub(crate) fn parse_params_struct_attrs(
         post_load: None,
         pre_save: None,
         validate_persist: None,
+        validate_persist_detail: None,
         restore_state: None,
         prepare_persist_stream: None,
         presentation: None,
@@ -804,6 +808,7 @@ pub(crate) fn parse_params_struct_attrs(
                 "post_load" => &mut parsed.post_load,
                 "pre_save" => &mut parsed.pre_save,
                 "validate_persist" => &mut parsed.validate_persist,
+                "validate_persist_detail" => &mut parsed.validate_persist_detail,
                 "restore_state" => &mut parsed.restore_state,
                 "prepare_persist_stream" => &mut parsed.prepare_persist_stream,
                 "presentation" => &mut parsed.presentation,
@@ -815,8 +820,9 @@ pub(crate) fn parse_params_struct_attrs(
                 _ => {
                     return Err(meta.error(
                         "unknown `#[params]` key (expected `id_scheme`, `post_load`, `pre_save`, \
-                         `validate_persist`, `restore_state`, `persist_changed`, `presentation`, \
-                         `presentation_revision`, `presentation_change`, `function`, `projection`, `value_format`, or `value_parse`)",
+                         `validate_persist`, `validate_persist_detail`, `restore_state`, \
+                         `persist_changed`, `presentation`, `presentation_revision`, \
+                         `presentation_change`, `function`, `projection`, `value_format`, or `value_parse`)",
                     ));
                 }
             };
@@ -825,6 +831,13 @@ pub(crate) fn parse_params_struct_attrs(
                     "`{key}` must name an inherent method on the Params struct"
                 ))
             })?);
+            if parsed.validate_persist.is_some() && parsed.validate_persist_detail.is_some() {
+                return Err(meta.error(
+                    "`#[params]` cannot specify both `validate_persist` and \
+                     `validate_persist_detail`; use `validate_persist_detail` alone \
+                     (it also implements `validate_persist`)",
+                ));
+            }
             Ok(())
         })?;
     }

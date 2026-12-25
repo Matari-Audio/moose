@@ -2297,3 +2297,196 @@ fn flush_wakes_promptly_under_continuous_submits_and_never_returns_early_on_evic
     assert!(first_done.load(Ordering::Acquire));
     assert!(writer2.shutdown(Duration::from_secs(2)));
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn offline_audio_block_uses_offline_hang_probe_and_ignores_rt_threshold() {
+    let _global = read_global_state();
+    let _scan_guard = super::watchdog::scan_lock();
+    let tmp = TempDir::new("offline-watchdog-probe");
+
+    let offline_id = "com.example.hang.offline_mode";
+    let rt_id = "com.example.hang.realtime_mode";
+    let guard_offline = SessionGuard::begin_in(&tmp.0, sample_info(offline_id));
+    let guard_rt = SessionGuard::begin_in(&tmp.0, sample_info(rt_id));
+    let handle_offline = guard_offline.handle();
+    let handle_rt = guard_rt.handle();
+
+    let latch_offline = crate::wrapper::PanicLatch::new();
+    latch_offline.bind_session(&handle_offline);
+    let latch_rt = crate::wrapper::PanicLatch::new();
+    latch_rt.bind_session(&handle_rt);
+
+    let fired_for =
+        |entries: &[super::watchdog::FiredHang], id: &str| -> Vec<(&'static str, u64)> {
+            entries
+                .iter()
+                .filter(|h| {
+                    h.session
+                        .as_ref()
+                        .is_some_and(|s| s.snapshot().plugin_id == id)
+                })
+                .map(|h| (h.stage, h.stalled_ms))
+                .collect()
+        };
+
+    // Offline block must enter `audio.process.offline` (60 s), NOT `audio.process` (3 s).
+    let offline_done = crate::wrapper::run_audio_block_latched_for_mode::<(), ()>(
+        &latch_offline,
+        "CLAP",
+        crate::config::ProcessMode::Offline,
+        || {
+            // Prime last_seq after enter().
+            let _ = super::watchdog::scan_entries(500, false);
+
+            // Exceeding the realtime 3 s threshold must NOT fire any hang in Offline mode.
+            let at_rt = super::watchdog::scan_entries(super::AUDIO_HANG_MS, false);
+            assert_eq!(
+                fired_for(&at_rt, offline_id),
+                vec![],
+                "offline block must not trip the 3 s realtime watchdog"
+            );
+
+            // Just shy of the 60 s offline threshold must still not fire.
+            let remaining_before_fire = super::OFFLINE_AUDIO_HANG_MS - super::AUDIO_HANG_MS - 500;
+            let just_shy = super::watchdog::scan_entries(remaining_before_fire, false);
+            assert_eq!(fired_for(&just_shy, offline_id), vec![]);
+
+            // Reaching OFFLINE_AUDIO_HANG_MS fires `audio.process.offline` once.
+            let at_offline = super::watchdog::scan_entries(500, false);
+            assert_eq!(
+                fired_for(&at_offline, offline_id),
+                vec![("audio.process.offline", super::OFFLINE_AUDIO_HANG_MS)]
+            );
+        },
+    );
+    assert!(offline_done.is_some());
+
+    // Realtime block must still enter `audio.process` (3 s) and fire at AUDIO_HANG_MS.
+    let rt_done = crate::wrapper::run_audio_block_latched_for_mode::<(), ()>(
+        &latch_rt,
+        "CLAP",
+        crate::config::ProcessMode::Realtime,
+        || {
+            let _ = super::watchdog::scan_entries(500, false);
+            let shy = super::watchdog::scan_entries(super::AUDIO_HANG_MS - 500, false);
+            assert_eq!(fired_for(&shy, rt_id), vec![]);
+
+            let at_rt = super::watchdog::scan_entries(500, false);
+            assert_eq!(
+                fired_for(&at_rt, rt_id),
+                vec![("audio.process", super::AUDIO_HANG_MS)]
+            );
+        },
+    );
+    assert!(rt_done.is_some());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn offline_audio_block_skips_rt_overruns_and_still_disarms_first_block_sentinel() {
+    let _global = read_global_state();
+    let _scan_guard = super::watchdog::scan_lock();
+    let tmp = TempDir::new("offline-audio-ok-disarm");
+
+    let plugin_id = "com.example.headless.offline.ok";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+    let sentinel = guard.sentinel_path().to_path_buf();
+    let latch = crate::wrapper::PanicLatch::new();
+    latch.bind_session(&handle);
+
+    guard.milestone(Milestone::AudioProcessEnter, "vst3");
+    assert!(super::flush_diagnostics());
+    assert!(sentinel.exists(), "AudioProcessEnter must arm sentinel");
+
+    // Deliberately exceed a 1-frame @ 48 kHz budget (~20.8 us) by ~100x in Offline mode.
+    let res = crate::wrapper::run_audio_block_latched_for_mode::<(), ()>(
+        &latch,
+        "VST3",
+        crate::config::ProcessMode::Offline,
+        || {
+            let _timing = latch.begin_audio_block_timing_for_mode(
+                1,
+                48_000.0,
+                crate::config::ProcessMode::Offline,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        },
+    );
+    assert!(res.is_some());
+
+    // Realtime perf counters must remain completely untouched by offline blocks.
+    let snap = latch.dsp_perf_snapshot();
+    assert_eq!(snap.blocks, 0);
+    assert_eq!(snap.deadline_overruns, 0);
+    assert_eq!(snap.peak_cpu_pct, 0.0);
+    assert_eq!(snap.worst_overrun_ratio, 0.0);
+    assert_eq!(snap.worst_block_us, 0.0);
+    assert_eq!(snap.overrun_streak, 0);
+    assert_eq!(snap.max_overrun_streak, 0);
+    assert_eq!(snap.total_avg_us, 0.0);
+    assert_eq!(snap.history_len, 0);
+
+    // Cold watchdog drain must still disarm the startup sentinel after the clean offline block.
+    super::watchdog::drain_audio_process_ok();
+    assert!(super::flush_diagnostics());
+    assert!(
+        !sentinel.exists(),
+        "first clean offline audio block must still disarm the startup sentinel"
+    );
+    assert_eq!(
+        handle.snapshot().last_milestone,
+        Milestone::AudioProcessOk.as_str()
+    );
+
+    // A subsequent realtime block must record `blocks == 1` (not inflated by the offline block).
+    let rt_res = crate::wrapper::run_audio_block_latched_for_mode::<(), ()>(
+        &latch,
+        "VST3",
+        crate::config::ProcessMode::Realtime,
+        || {
+            let _timing = latch.begin_audio_block_timing_for_mode(
+                128,
+                48_000.0,
+                crate::config::ProcessMode::Realtime,
+            );
+        },
+    );
+    assert!(rt_res.is_some());
+    assert_eq!(latch.dsp_perf_snapshot().blocks, 1);
+    drop(guard);
+
+    // An offline block that panics must NOT disarm the sentinel.
+    let crash_id = "com.example.headless.offline.crash";
+    let guard_crash = SessionGuard::begin_in(&tmp.0, sample_info(crash_id));
+    let handle_crash = guard_crash.handle();
+    let sentinel_crash = guard_crash.sentinel_path().to_path_buf();
+    let latch_crash = crate::wrapper::PanicLatch::new();
+    latch_crash.bind_session(&handle_crash);
+
+    guard_crash.milestone(Milestone::AudioProcessEnter, "au");
+    assert!(super::flush_diagnostics());
+    assert!(sentinel_crash.exists());
+    let panicked = crate::wrapper::run_audio_block_latched_for_mode::<(), ()>(
+        &latch_crash,
+        "AU",
+        crate::config::ProcessMode::Offline,
+        || {
+            let _timing = latch_crash.begin_audio_block_timing_for_mode(
+                64,
+                48_000.0,
+                crate::config::ProcessMode::Offline,
+            );
+            panic!("offline boom");
+        },
+    );
+    assert!(panicked.is_none());
+    super::watchdog::drain_audio_process_ok();
+    assert!(super::flush_diagnostics());
+    assert!(
+        sentinel_crash.exists(),
+        "panicking offline block must leave sentinel armed"
+    );
+    drop(guard_crash);
+}
