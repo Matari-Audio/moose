@@ -25,12 +25,13 @@ use moose_core::editor::{
     StandaloneWindowOptions, default_standalone_window_host,
 };
 use moose_core::events::EventBody;
-use moose_core::export::{PluginExport, read_custom_state_offthread};
+use moose_core::export::PluginExport;
 use moose_core::info::PluginCategory;
+use moose_core::snapshot::SnapshotSlot;
 use moose_core::tasks::AnyTaskSpawner;
 use moose_params::Params;
 
-use crate::audio::{self, InputController, MidiEvent, OutputController};
+use crate::audio::{self, InputController, MidiEvent, OutputController, StateLoader};
 use crate::cli::Options;
 use crate::keyboard;
 use crate::midi::{MidiController, MidiInputThread};
@@ -140,7 +141,7 @@ pub fn run_with_host<P: PluginExport>(
 
     let plugin = Arc::clone(&audio_handles.plugin);
     let pending = Arc::clone(&audio_handles.pending);
-    let pending_state = Arc::clone(&audio_handles.pending_state);
+    let state_loader = audio_handles.state.clone();
     let transport = audio_handles.transport.clone();
 
     let input_ctrl = audio_handles.input.clone();
@@ -190,9 +191,10 @@ pub fn run_with_host<P: PluginExport>(
             is_effect,
             qwerty_enabled: Arc::clone(&qwerty_enabled),
             octave_offset: 0,
-            presets: crate::presets::PresetController::new::<P>(
+            presets: crate::presets::PresetController::with_state_loader::<P>(
                 Arc::clone(&plugin),
                 opts.presets_dir.clone(),
+                Some(state_loader.clone()),
             ),
         };
         let (wake_tx, wake_rx) = std::sync::mpsc::channel::<WaylandWake>();
@@ -201,7 +203,7 @@ pub fn run_with_host<P: PluginExport>(
         let ctx = synthesize_editor_context::<P>(
             &plugin,
             &transport,
-            Arc::clone(&pending_state),
+            state_loader.clone(),
             Arc::clone(&pending_resize),
             Some(Box::new(move || {
                 let _ = resize_tx.send(WaylandWake::Resize);
@@ -279,8 +281,11 @@ pub fn run_with_host<P: PluginExport>(
         window_options,
         Box::new(move |window: &mut dyn StandaloneWindowContext| {
             let moose_parent = window.raw_window_handle();
-            let preset_ctrl =
-                crate::presets::PresetController::new::<P>(Arc::clone(&plugin), presets_dir);
+            let preset_ctrl = crate::presets::PresetController::with_state_loader::<P>(
+                Arc::clone(&plugin),
+                presets_dir,
+                Some(state_loader.clone()),
+            );
 
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             let bus_layouts: Vec<(u16, u16)> = {
@@ -330,7 +335,7 @@ pub fn run_with_host<P: PluginExport>(
             let ctx = synthesize_editor_context::<P>(
                 &plugin,
                 &transport,
-                Arc::clone(&pending_state),
+                state_loader.clone(),
                 Arc::clone(&pending_resize),
                 None,
                 None,
@@ -827,8 +832,9 @@ type ResizeWake = Box<dyn Fn() + Send + Sync>;
 struct StandaloneHost<P: PluginExport> {
     plugin: Arc<Mutex<P>>,
     params: Arc<P::Params>,
+    snapshot_slot: Arc<SnapshotSlot>,
     transport: Transport,
-    pending_state: Arc<ArrayQueue<Vec<u8>>>,
+    state: StateLoader,
     pending_resize: Arc<PendingSize>,
     resize_wake: Option<ResizeWake>,
     unhandled_key: Option<UnhandledKey>,
@@ -872,14 +878,11 @@ impl<P: PluginExport> EditorBridge for StandaloneHost<P> {
     }
 
     fn get_state(&self) -> Vec<u8> {
-        self.plugin
-            .lock()
-            .map(|p| read_custom_state_offthread(&*p))
-            .unwrap_or_default()
+        self.state.read_state(&self.plugin, &self.snapshot_slot)
     }
 
     fn set_state(&self, data: Vec<u8>) {
-        let _ = self.pending_state.force_push(data);
+        self.state.enqueue(data);
     }
 
     fn transport(&self) -> Option<moose_core::events::TransportInfo> {
@@ -900,7 +903,7 @@ impl<P: PluginExport> HostContext for StandaloneHost<P> {
 fn synthesize_editor_context<P: PluginExport>(
     plugin: &Arc<Mutex<P>>,
     transport: &Transport,
-    pending_state: Arc<ArrayQueue<Vec<u8>>>,
+    state: StateLoader,
     pending_resize: Arc<PendingSize>,
     resize_wake: Option<ResizeWake>,
     unhandled_key: Option<UnhandledKey>,
@@ -908,17 +911,26 @@ fn synthesize_editor_context<P: PluginExport>(
 where
     P::Params: 'static,
 {
-    let (params, tasks): (Arc<P::Params>, Option<AnyTaskSpawner>) = {
+    let (params, tasks, snapshot_slot): (
+        Arc<P::Params>,
+        Option<AnyTaskSpawner>,
+        Arc<SnapshotSlot>,
+    ) = {
         let guard = plugin
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.params_arc(), guard.task_spawner())
+        (
+            guard.params_arc(),
+            guard.task_spawner(),
+            guard.snapshot_slot(),
+        )
     };
     let host = StandaloneHost {
         plugin: Arc::clone(plugin),
         params: Arc::clone(&params),
+        snapshot_slot,
         transport: transport.clone(),
-        pending_state,
+        state,
         pending_resize,
         resize_wake,
         unhandled_key,
@@ -1022,5 +1034,281 @@ mod wayland_idle_tests {
             "expected startup + timeout + key-wake idle() calls, got {}",
             idle_calls.load(Ordering::Acquire)
         );
+    }
+}
+
+#[cfg(test)]
+mod state_host_tests {
+    use super::*;
+    use std::sync::Condvar;
+
+    struct LoadGate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl LoadGate {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn enter_and_wait(&self, timeout: std::time::Duration) {
+            let mut g = self.state.lock().unwrap();
+            g.0 = true;
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + timeout;
+            while !g.1 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+            let mut g = self.state.lock().unwrap();
+            let deadline = std::time::Instant::now() + timeout;
+            while !g.0 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                if rem.is_zero() {
+                    return false;
+                }
+                let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+                if res.timed_out() {
+                    return g.0;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct TestStatePlugin {
+        params: Arc<moose_params::DynamicParams<0>>,
+        meters: Arc<moose_core::meters::MeterStore>,
+        snapshots: Arc<moose_core::snapshot::SnapshotSlot>,
+        state: Vec<u8>,
+        load_gate: Option<Arc<LoadGate>>,
+        load_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    }
+
+    impl moose_core::plugin::PluginRuntime for TestStatePlugin {
+        type Sample = f32;
+        fn info() -> moose_core::info::PluginInfo {
+            moose_core::info::PluginInfo {
+                name: "StateHostTest",
+                vendor: "Test",
+                url: "",
+                version: "0.0.1",
+                category: moose_core::info::PluginCategory::Effect,
+                description: None,
+                clap_manual_url: None,
+                clap_support_url: None,
+                clap_features: &[],
+                accepts_midi_in: false,
+                emits_midi: false,
+                midi_input_dialect: moose_core::info::MidiDialect::default(),
+                midi_output_dialect: moose_core::info::MidiDialect::default(),
+                midi_input_ports: 0,
+                midi_output_ports: 0,
+                bundle_id: "test.statehost",
+                vst3_id: "test.statehost",
+                clap_id: "test.statehost",
+                fourcc: *b"StHs",
+                au_type: *b"aufx",
+                au_manufacturer: *b"Test",
+                vst3_subcategory: None,
+                preset_user_dir: None,
+                preset_extension: "test",
+                vst3_name: None,
+                clap_name: None,
+                au_name: None,
+                au3_name: None,
+                mute_preview_output: false,
+                automation: moose_core::info::Automation::DEFAULT,
+                legacy_au_keys: &[],
+                legacy_aax_chunks: &[],
+            }
+        }
+        fn bus_layouts() -> Vec<moose_core::bus::BusLayout> {
+            vec![moose_core::bus::BusLayout::stereo()]
+        }
+        fn reset(&mut self, _: &moose_core::config::AudioConfig) {}
+        fn process(
+            &mut self,
+            _buffer: &mut moose_core::buffer::AudioBuffer<f32>,
+            _events: &moose_core::events::EventList,
+            _ctx: &mut moose_core::process::ProcessContext,
+        ) -> moose_core::process::ProcessStatus {
+            moose_core::process::ProcessStatus::Normal
+        }
+        fn save_state(&self) -> Vec<u8> {
+            self.state.clone()
+        }
+        fn load_state(&mut self, data: &[u8]) -> Result<(), moose_core::state::StateLoadError> {
+            *self.load_thread.lock().unwrap() = Some(std::thread::current().id());
+            if let Some(gate) = self.load_gate.take() {
+                gate.enter_and_wait(std::time::Duration::from_secs(5));
+            }
+            self.state = data.to_vec();
+            Ok(())
+        }
+    }
+
+    impl PluginExport for TestStatePlugin {
+        type Params = moose_params::DynamicParams<0>;
+        fn create() -> Self {
+            Self {
+                params: Arc::new(moose_params::DynamicParams::default()),
+                meters: moose_core::meters::MeterStore::new(),
+                snapshots: moose_core::snapshot::SnapshotSlot::new(),
+                state: b"initial-host-state".to_vec(),
+                load_gate: None,
+                load_thread: Arc::new(Mutex::new(None)),
+            }
+        }
+        fn params(&self) -> &Self::Params {
+            &self.params
+        }
+        fn params_arc(&self) -> Arc<Self::Params> {
+            Arc::clone(&self.params)
+        }
+        fn meter_store(&self) -> Arc<moose_core::meters::MeterStore> {
+            Arc::clone(&self.meters)
+        }
+        fn snapshot_slot(&self) -> Arc<moose_core::snapshot::SnapshotSlot> {
+            Arc::clone(&self.snapshots)
+        }
+    }
+
+    #[test]
+    fn get_state_does_not_block_or_return_empty_when_plugin_locked() {
+        let plugin = Arc::new(Mutex::new(TestStatePlugin::create()));
+        let initial = moose_core::export::read_custom_state_offthread(&*plugin.lock().unwrap());
+        let (state_loader, state_worker) = StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(moose_core::wrapper::PanicLatch::new()),
+            initial,
+        )
+        .expect("spawn state worker");
+        let transport = Transport::new(120.0, 48_000.0);
+        let pending_resize = Arc::new(PendingSize::default());
+        let ctx = synthesize_editor_context::<TestStatePlugin>(
+            &plugin,
+            &transport,
+            state_loader.clone(),
+            pending_resize,
+            None,
+            None,
+        );
+
+        let held = Arc::clone(&plugin);
+        let release_gate = Arc::new(LoadGate::new());
+        let holder_gate = Arc::clone(&release_gate);
+        let holder = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            holder_gate.enter_and_wait(std::time::Duration::from_secs(5));
+        });
+        assert!(release_gate.wait_entered(std::time::Duration::from_secs(2)));
+
+        let start = std::time::Instant::now();
+        let got = ctx.get_state();
+        let elapsed = start.elapsed();
+        // Bounded fallback must return promptly (~AUDIO_HANDSHAKE_WAIT = 50 ms)
+        // while the holder is STILL holding the lock (well below the 5 s gate).
+        assert!(
+            !holder.is_finished(),
+            "get_state must fall back without waiting for the long lock holder"
+        );
+        release_gate.release();
+        holder.join().unwrap();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "StandaloneHost::get_state blocked UI thread for {elapsed:?}"
+        );
+        assert_eq!(got, b"initial-host-state");
+
+        state_loader.shutdown();
+        state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn standalone_host_slow_load_state_round_trips_without_blocking_ui() {
+        let plugin = Arc::new(Mutex::new(TestStatePlugin::create()));
+        let gate = Arc::new(LoadGate::new());
+        let (initial, load_thread) = {
+            let mut p = plugin.lock().unwrap();
+            p.load_gate = Some(Arc::clone(&gate));
+            (
+                moose_core::export::read_custom_state_offthread(&*p),
+                Arc::clone(&p.load_thread),
+            )
+        };
+        let (state_loader, state_worker) = StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(moose_core::wrapper::PanicLatch::new()),
+            initial,
+        )
+        .expect("spawn state worker");
+        let transport = Transport::new(120.0, 48_000.0);
+        let pending_resize = Arc::new(PendingSize::default());
+        let ctx = synthesize_editor_context::<TestStatePlugin>(
+            &plugin,
+            &transport,
+            state_loader.clone(),
+            pending_resize,
+            None,
+            None,
+        );
+
+        let ui_tid = std::thread::current().id();
+        ctx.set_state(b"preset-v2".to_vec());
+        assert!(
+            gate.wait_entered(std::time::Duration::from_secs(2)),
+            "state worker must start load_state off the UI thread"
+        );
+
+        // While the slow load_state holds the plugin mutex, get_state on the UI
+        // thread must return promptly with the real state (never empty).
+        let start = std::time::Instant::now();
+        let during = ctx.get_state();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "get_state stalled UI thread for {elapsed:?} during slow load_state"
+        );
+        assert_eq!(during, b"preset-v2");
+
+        gate.release();
+        assert!(state_loader.wait_idle(std::time::Duration::from_secs(2)));
+        assert_ne!(
+            *load_thread.lock().unwrap(),
+            Some(ui_tid),
+            "load_state must not execute on the UI thread"
+        );
+        assert_eq!(ctx.get_state(), b"preset-v2");
+        assert_eq!(plugin.lock().unwrap().state, b"preset-v2");
+
+        state_loader.shutdown();
+        state_worker.join().unwrap();
     }
 }

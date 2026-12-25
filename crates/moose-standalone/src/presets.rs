@@ -76,9 +76,17 @@ fn installed_factory_root() -> Option<PathBuf> {
 /// plugin directly before it goes behind the `Arc<Mutex>`) and the
 /// runtime path ([`load_into`]) call. Logs one line either way.
 pub fn apply_selected<P: PluginExport>(store: &PresetStore, plugin: &mut P, sel: &str) -> bool {
+    apply_selected_inner(store, plugin, sel).is_some()
+}
+
+fn apply_selected_inner<P: PluginExport>(
+    store: &PresetStore,
+    plugin: &mut P,
+    sel: &str,
+) -> Option<Vec<u8>> {
     let Some(preset) = store.find(sel) else {
         eprintln!("no preset matching {sel:?}");
-        return false;
+        return None;
     };
     // Migration-aware: runs the plugin's `StateMigrationChain` and resolves
     // v2 string IDs before anything touches the live params.
@@ -89,16 +97,18 @@ pub fn apply_selected<P: PluginExport>(store: &PresetStore, plugin: &mut P, sel:
             // on the calling thread. Harmless double-write of params.
             apply_params(plugin.params(), &state);
             apply_state(plugin, &state);
+            plugin.snapshot_slot().mark_state_loaded();
+            plugin.republish_snapshot();
             vlog!(
                 "loaded preset \"{}\" ({})",
                 preset.name,
                 scope_label(preset.scope)
             );
-            true
+            Some(state.extra.unwrap_or_default())
         }
         Err(e) => {
             eprintln!("failed to load preset {:?}: {e}", preset.name);
-            false
+            None
         }
     }
 }
@@ -119,11 +129,35 @@ pub fn apply_on_launch<P: PluginExport>(
 /// most one block while held. For the (deferred) preset menu /
 /// key bindings.
 pub fn load_into<P: PluginExport>(store: &PresetStore, plugin: &Arc<Mutex<P>>, sel: &str) -> bool {
+    load_into_with_state(store, plugin, sel, None)
+}
+
+/// Like [`load_into`], and also refreshes `state`'s cached custom-state
+/// snapshot immediately after the preset applies so non-blocking `get_state`
+/// calls never observe stale pre-preset bytes or a sticky async fallback.
+pub fn load_into_with_state<P: PluginExport>(
+    store: &PresetStore,
+    plugin: &Arc<Mutex<P>>,
+    sel: &str,
+    state: Option<&crate::audio::StateLoader>,
+) -> bool {
     let Ok(mut guard) = plugin.lock() else {
         eprintln!("could not lock plugin to load preset");
         return false;
     };
-    apply_selected(store, &mut *guard, sel)
+    let Some(extra_bytes) = apply_selected_inner(store, &mut *guard, sel) else {
+        return false;
+    };
+    if let Some(loader) = state {
+        let refreshed = read_custom_state_offthread(&*guard);
+        if !refreshed.is_empty() || extra_bytes.is_empty() {
+            loader.sync_cached(refreshed, None);
+        } else {
+            let generation = guard.snapshot_slot().generation();
+            loader.sync_cached(extra_bytes, Some(generation));
+        }
+    }
+    true
 }
 
 /// Snapshot the live plugin (params + custom state) and write it to
@@ -250,6 +284,17 @@ impl PresetController {
     /// every menu open, not snapshotted here.
     #[must_use]
     pub fn new<P: PluginExport>(plugin: Arc<Mutex<P>>, presets_dir: Option<PathBuf>) -> Self {
+        Self::with_state_loader(plugin, presets_dir, None)
+    }
+
+    /// Like [`Self::new`], wiring `state` so native preset loads refresh the
+    /// [`crate::audio::StateLoader`] cache immediately.
+    #[must_use]
+    pub fn with_state_loader<P: PluginExport>(
+        plugin: Arc<Mutex<P>>,
+        presets_dir: Option<PathBuf>,
+        state: Option<crate::audio::StateLoader>,
+    ) -> Self {
         // The factory-root override is needed by every store the
         // controller builds, so clone it into each closure.
         let enum_dir = presets_dir.clone();
@@ -273,7 +318,12 @@ impl PresetController {
         let load_plugin = Arc::clone(&plugin);
         let load_dir = presets_dir;
         let load = Box::new(move |uri: &str| {
-            load_into(&store::<P>(load_dir.as_deref()), &load_plugin, uri)
+            load_into_with_state(
+                &store::<P>(load_dir.as_deref()),
+                &load_plugin,
+                uri,
+                state.as_ref(),
+            )
         });
 
         let save_plugin = Arc::clone(&plugin);
@@ -603,5 +653,177 @@ mod tests {
         c.step(1);
         c.step(-1);
         assert!(log.borrow().is_empty());
+    }
+
+    struct PresetSyncPlugin {
+        params: Arc<moose_params::DynamicParams<0>>,
+        meters: Arc<moose_core::meters::MeterStore>,
+        snapshots: Arc<moose_core::snapshot::SnapshotSlot>,
+        state: Vec<u8>,
+        empty_save_state: bool,
+    }
+
+    impl moose_core::plugin::PluginRuntime for PresetSyncPlugin {
+        type Sample = f32;
+        fn info() -> moose_core::info::PluginInfo {
+            moose_core::info::PluginInfo {
+                name: "PresetSyncTest",
+                vendor: "Test",
+                url: "",
+                version: "0.0.1",
+                category: moose_core::info::PluginCategory::Effect,
+                description: None,
+                clap_manual_url: None,
+                clap_support_url: None,
+                clap_features: &[],
+                accepts_midi_in: false,
+                emits_midi: false,
+                midi_input_dialect: moose_core::info::MidiDialect::default(),
+                midi_output_dialect: moose_core::info::MidiDialect::default(),
+                midi_input_ports: 0,
+                midi_output_ports: 0,
+                bundle_id: "test.preset.sync",
+                vst3_id: "test.preset.sync",
+                clap_id: "test.preset.sync",
+                fourcc: *b"PrSy",
+                au_type: *b"aufx",
+                au_manufacturer: *b"Test",
+                vst3_subcategory: None,
+                preset_user_dir: None,
+                preset_extension: "testpreset",
+                vst3_name: None,
+                clap_name: None,
+                au_name: None,
+                au3_name: None,
+                mute_preview_output: false,
+                automation: moose_core::info::Automation::DEFAULT,
+                legacy_au_keys: &[],
+                legacy_aax_chunks: &[],
+            }
+        }
+        fn bus_layouts() -> Vec<moose_core::bus::BusLayout> {
+            vec![moose_core::bus::BusLayout::stereo()]
+        }
+        fn reset(&mut self, _: &moose_core::config::AudioConfig) {}
+        fn process(
+            &mut self,
+            _buffer: &mut moose_core::buffer::AudioBuffer<f32>,
+            _events: &moose_core::events::EventList,
+            _ctx: &mut moose_core::process::ProcessContext,
+        ) -> moose_core::process::ProcessStatus {
+            moose_core::process::ProcessStatus::Normal
+        }
+        fn save_state(&self) -> Vec<u8> {
+            if self.empty_save_state {
+                Vec::new()
+            } else {
+                self.state.clone()
+            }
+        }
+        fn load_state(&mut self, data: &[u8]) -> Result<(), moose_core::state::StateLoadError> {
+            self.state = data.to_vec();
+            Ok(())
+        }
+    }
+
+    impl PluginExport for PresetSyncPlugin {
+        type Params = moose_params::DynamicParams<0>;
+        fn create() -> Self {
+            Self {
+                params: Arc::new(moose_params::DynamicParams::default()),
+                meters: moose_core::meters::MeterStore::new(),
+                snapshots: moose_core::snapshot::SnapshotSlot::new(),
+                state: b"initial".to_vec(),
+                empty_save_state: false,
+            }
+        }
+        fn params(&self) -> &Self::Params {
+            &self.params
+        }
+        fn params_arc(&self) -> Arc<Self::Params> {
+            Arc::clone(&self.params)
+        }
+        fn meter_store(&self) -> Arc<moose_core::meters::MeterStore> {
+            Arc::clone(&self.meters)
+        }
+        fn snapshot_slot(&self) -> Arc<moose_core::snapshot::SnapshotSlot> {
+            Arc::clone(&self.snapshots)
+        }
+    }
+
+    #[test]
+    fn load_into_with_state_refreshes_cache_and_clears_sticky_fallback() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("moose-standalone-preset-sync-{}", mint_uuid())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let plugin = Arc::new(Mutex::new(PresetSyncPlugin::create()));
+        let snaps = plugin.lock().unwrap().snapshot_slot();
+        let params = plugin.lock().unwrap().params_arc();
+
+        let write_preset = |name: &str, extra: &[u8]| {
+            let envelope = serialize_preset::<PresetSyncPlugin>(&*params, extra);
+            let meta = moose_utils::preset::PresetMeta {
+                uuid: mint_uuid(),
+                name: name.to_string(),
+                ..Default::default()
+            };
+            let path = dir.0.join(format!("{name}.testpreset"));
+            std::fs::write(&path, write_preset_file(&meta, &envelope)).unwrap();
+        };
+        write_preset("PresetCustom", b"from-menu-preset");
+        write_preset("PresetEmpty", b"");
+
+        let preset_store = store::<PresetSyncPlugin>(Some(&dir.0));
+        let (state, worker) = crate::audio::StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(moose_core::wrapper::PanicLatch::new()),
+            b"initial".to_vec(),
+        )
+        .expect("spawn state worker");
+
+        // 1. Native preset load updates StateLoader's cached snapshot even if
+        //    the plugin mutex is held immediately afterward.
+        assert!(load_into_with_state(
+            &preset_store,
+            &plugin,
+            "PresetCustom",
+            Some(&state),
+        ));
+        {
+            let held = plugin.lock().unwrap();
+            assert_eq!(state.read_state(&plugin, &snaps), b"from-menu-preset");
+            drop(held);
+        }
+
+        // 2. Async-publisher plugin with fallback active: loading an empty-extra
+        //    preset must clear the fallback so get_state returns empty rather
+        //    than sticking on the prior payload.
+        plugin.lock().unwrap().empty_save_state = true;
+        state.enqueue(b"async-payload".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(state.read_state(&plugin, &snaps), b"async-payload");
+
+        assert!(load_into_with_state(
+            &preset_store,
+            &plugin,
+            "PresetEmpty",
+            Some(&state),
+        ));
+        assert!(
+            state.read_state(&plugin, &snaps).is_empty(),
+            "loading an empty-state preset must clear fallback_gen"
+        );
+
+        state.shutdown();
+        worker.join().unwrap();
     }
 }
