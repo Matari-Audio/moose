@@ -2,7 +2,7 @@
 //! place in one step. A reader sees the old file or the new one, never half
 //! of either, and two writers never share a temporary file.
 //!
-//! - [`write`] replaces a file. [`create_new`] never replaces one.
+//! - [`write()`] replaces a file. [`create_new`] never replaces one.
 //! - [`lock`] is the advisory lock for a read, change, write sequence that
 //!   other instances and other processes also do.
 //!
@@ -40,10 +40,10 @@ pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     })
 }
 
-/// [`write`] with [`Options`] and the content streamed by `content`.
+/// [`write()`] with [`Options`] and the content streamed by `content`.
 ///
 /// # Errors
-/// As [`write`], or `content` failed.
+/// As [`write()`], or `content` failed.
 pub fn write_with(
     path: &Path,
     options: Options,
@@ -72,7 +72,7 @@ pub fn write_with(
 /// link. The complete file appears in one step where hard links exist.
 ///
 /// # Errors
-/// [`ErrorKind::AlreadyExists`] when the name is taken, else as [`write`].
+/// [`ErrorKind::AlreadyExists`] when the name is taken, else as [`write()`].
 pub fn create_new(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     let bytes = bytes.as_ref();
     let (_, temporary) = temporary_with(path, Options::default(), |file| file.write_all(bytes))?;
@@ -155,7 +155,7 @@ fn at(action: &str, path: &Path, source: &io::Error) -> io::Error {
 }
 
 /// Waits up to `wait` for the advisory lock that belongs to `path`, held until
-/// the returned file is dropped. [`write`] itself needs no lock.
+/// the returned file is dropped. [`write()`] itself needs no lock.
 ///
 /// # Errors
 /// Another holder kept the lock for longer than `wait`
