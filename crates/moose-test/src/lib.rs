@@ -57,6 +57,7 @@ pub mod block;
 pub use block::{BlockOutput, BlockRunner, assert_reset_realtime};
 
 pub mod dsp;
+pub use dsp::{NullReport, null_report};
 pub mod temp;
 pub use temp::TempDir;
 pub mod wav;
@@ -207,6 +208,242 @@ pub fn assert_state_round_trip<P: PluginExport>() {
             pi.name
         );
     }
+}
+
+/// Default duration for [`assert_render_consistent`] renders (`250 ms`), long
+/// enough to cover multiple 512- and 61-sample blocks while staying fast.
+const CONSISTENCY_DURATION: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Number of pre-generated deterministic excitation frames per channel
+/// (1.0 s at 48 kHz / 0.25 s at 192 kHz).
+const CONSISTENCY_EXCITATION_FRAMES: usize = 48_000;
+
+/// Reference block size for the canary, partition, and restore stages.
+const CONSISTENCY_REF_BLOCK_SIZE: usize = 512;
+
+/// Prime block size for the partition (block-size invariance) stage.
+const CONSISTENCY_PRIME_BLOCK_SIZE: usize = 61;
+
+/// Maximum lag searched when generating a diagnostic [`NullReport`].
+const CONSISTENCY_MAX_DIAGNOSTIC_LAG: usize = 512;
+
+fn deterministic_excitation(channels: usize, frames: usize) -> Vec<Vec<f32>> {
+    (0..channels)
+        .map(|ch| {
+            let mut rng = 0x9E37_79B9_7F4A_7C15_u64
+                .wrapping_add((ch as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let impulse_frame = 16 + (ch % 2) * 7;
+            let impulse_sign = if ch % 2 == 0 { 0.5_f32 } else { -0.5_f32 };
+            #[allow(clippy::cast_precision_loss)]
+            let f1 = 220.0_f64 + 37.0 * ch as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let f2 = 1318.5_f64 + 113.0 * ch as f64;
+            let mut buf = Vec::with_capacity(frames);
+            for frame in 0..frames {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                let bits = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                #[allow(clippy::cast_precision_loss)]
+                let noise = ((bits >> 40) as f32 / ((1_u32 << 24) as f32)) * 2.0 - 1.0;
+                #[allow(clippy::cast_precision_loss)]
+                let t = frame as f64 / 44_100.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let tone = (0.22 * (std::f64::consts::TAU * f1 * t).sin()
+                    + 0.14 * (std::f64::consts::TAU * f2 * t).sin())
+                    as f32;
+                let impulse = if frame == impulse_frame {
+                    impulse_sign
+                } else {
+                    0.0
+                };
+                buf.push((tone + 0.12 * noise + impulse).clamp(-1.0, 1.0));
+            }
+            buf
+        })
+        .collect()
+}
+
+fn assert_outputs_consistent(
+    stage: &str,
+    reference: &[Vec<f32>],
+    candidate: &[Vec<f32>],
+    max_null_db: f64,
+) {
+    assert!(
+        !reference.is_empty(),
+        "assert_render_consistent: {stage} produced zero output channels"
+    );
+    assert_eq!(
+        reference.len(),
+        candidate.len(),
+        "assert_render_consistent: {stage} output channel count mismatch ({} vs {})",
+        reference.len(),
+        candidate.len()
+    );
+    for (ch, (ref_ch, cand_ch)) in reference.iter().zip(candidate.iter()).enumerate() {
+        assert!(
+            !ref_ch.is_empty() && !cand_ch.is_empty(),
+            "assert_render_consistent: {stage} produced empty audio on channel {ch} \
+             (check `.duration(...)` in configure)"
+        );
+        let report = dsp::null_report(ref_ch, cand_ch, CONSISTENCY_MAX_DIAGNOSTIC_LAG);
+        // CRITICAL: pass/fail is strictly judged on `raw_db`, never `aligned_db`,
+        // so latency or scalar gain bugs are never masked.
+        assert!(
+            report.raw_db <= max_null_db,
+            "assert_render_consistent: {stage} failed on channel {ch}: raw_db={:.2} dBFS > \
+             max_null_db={max_null_db:.2} dBFS ({report})",
+            report.raw_db
+        );
+    }
+}
+
+fn perturb_all_params<P: PluginExport>(plugin: &P) {
+    let infos = plugin.params().param_infos();
+    for pi in &infos {
+        let current = plugin.params().get_normalized(pi.id).unwrap_or(0.5);
+        let perturbed = if current < 0.5 { 1.0 } else { 0.0 };
+        plugin.params().set_normalized(pi.id, perturbed);
+    }
+    plugin.params().snap_smoothers();
+}
+
+/// Assert three-stage render consistency for a plugin: determinism (canary),
+/// block-size invariance (partition), and state round-trip invariance (restore).
+///
+/// The driver is pre-seeded with a deterministic stereo (or default-bus-width)
+/// broadband + impulse + multi-tone excitation and a 250 ms duration before
+/// invoking `configure`, so callers only need to specify plugin-specific
+/// parameters, MIDI scripts, or sample rate overrides.
+///
+/// Stages:
+///
+/// 1. **Canary:** renders two fresh configured instances identically at block
+///    size `512`. Any divergence fails with `"nondeterministic"` and the full
+///    [`NullReport`].
+/// 2. **Partition:** renders fresh configured instances at block size `512` vs
+///    prime block size `61` over the same total frames and excitation.
+/// 3. **Restore:** snapshots the configured state blob, perturbs every
+///    parameter on a live instance, strictly restores the saved blob and
+///    resets cleanly, and asserts its render matches both a fresh instance
+///    loaded strictly with the same blob and the original configured render.
+///
+/// Pass/fail in every stage is judged strictly on [`NullReport::raw_db`]
+/// (`<= max_null_db`), never [`NullReport::aligned_db`]; lag, gain, aligned
+/// residual, and first diverging frame are reported as diagnostics only.
+///
+/// Note: scripted mid-render parameter automation (`.script(|s| s.set_param(...))`)
+/// is not guaranteed invariant across `512` vs `61` block sizes unless the
+/// plugin splits automation sample-accurately (`Automation::BlockSplit { min: 1 }`
+/// on `CHUNKED` params, or per-sample ramping); `Automation::DEFAULT`
+/// (`BlockSplit { min: 32 }`) coalesces points near block boundaries.
+///
+/// # Panics
+///
+/// Panics if `max_null_db` is `NaN`, if the rendered buffers are empty (e.g.,
+/// `.duration(Duration::ZERO)` in `configure`), if state restoration fails, or
+/// if any stage exceeds `max_null_db` (reporting the failing stage, channel,
+/// and [`NullReport`]).
+pub fn assert_render_consistent<P: PluginExport>(
+    configure: impl Fn(PluginDriver<P>) -> PluginDriver<P>,
+    max_null_db: f64,
+) {
+    assert!(
+        !max_null_db.is_nan(),
+        "assert_render_consistent: max_null_db must not be NaN"
+    );
+
+    let default_channels = P::bus_layouts()
+        .first()
+        .map_or(0, |l| l.total_output_channels() as usize);
+    let default_channels = if default_channels > 0 {
+        default_channels
+    } else {
+        2
+    };
+    let excitation = deterministic_excitation(default_channels, CONSISTENCY_EXCITATION_FRAMES);
+
+    let make_driver = || {
+        let base = PluginDriver::<P>::new()
+            .duration(CONSISTENCY_DURATION)
+            .input(InputSource::Buffer(excitation.clone()));
+        configure(base).capture_audio(true)
+    };
+
+    // Stage 1: Canary (determinism).
+    let canary_a = make_driver().block_size(CONSISTENCY_REF_BLOCK_SIZE).run();
+    let canary_b = make_driver().block_size(CONSISTENCY_REF_BLOCK_SIZE).run();
+    assert_outputs_consistent(
+        "canary (nondeterministic)",
+        &canary_a.output,
+        &canary_b.output,
+        max_null_db,
+    );
+
+    // Stage 2: Partition (block-size invariance: 512 vs prime 61).
+    let partition_ref = make_driver().block_size(CONSISTENCY_REF_BLOCK_SIZE).run();
+    let partition_prime = make_driver().block_size(CONSISTENCY_PRIME_BLOCK_SIZE).run();
+    assert_outputs_consistent(
+        "partition (block size 512 vs 61)",
+        &partition_ref.output,
+        &partition_prime.output,
+        max_null_db,
+    );
+
+    // Stage 3: Restore (state round-trip invariance).
+    // Capture the exact post-configure, pre-process state blob. Apply
+    // `Duration::ZERO` *after* `configure` so a custom `.duration(...)` inside
+    // `configure` cannot cause audio/script events to run before snapshotting.
+    let configured =
+        configure(PluginDriver::<P>::new().input(InputSource::Buffer(excitation.clone())))
+            .duration(std::time::Duration::ZERO)
+            .block_size(CONSISTENCY_REF_BLOCK_SIZE)
+            .capture_audio(false)
+            .run();
+    let saved_blob = state::snapshot_plugin(&configured.plugin);
+
+    // Fresh instance loaded strictly with `saved_blob` (skipping `configure`'s
+    // `setup` closure so custom state must come from the restored blob).
+    let restored_fresh = make_driver()
+        .block_size(CONSISTENCY_REF_BLOCK_SIZE)
+        .state_blob(saved_blob.clone())
+        .setup(|_, _| {})
+        .run();
+
+    // Live instance whose parameters are perturbed after `configure`'s
+    // overrides, then strictly restored from `saved_blob` and cleanly reset.
+    let blob_for_perturbed = saved_blob;
+    let restored_perturbed = make_driver()
+        .block_size(CONSISTENCY_REF_BLOCK_SIZE)
+        .setup(move |plugin, ctx| {
+            let audio_config =
+                moose_core::config::AudioConfig::new(ctx.sample_rate, ctx.block_size);
+            perturb_all_params(plugin);
+            plugin.reset(&audio_config);
+            state::restore_plugin(plugin, &blob_for_perturbed).unwrap_or_else(|e| {
+                panic!(
+                    "assert_render_consistent: restore stage failed to restore state on \
+                     perturbed instance: {e}"
+                );
+            });
+            plugin.params().snap_smoothers();
+            plugin.reset(&audio_config);
+        })
+        .run();
+
+    assert_outputs_consistent(
+        "restore (fresh blob vs perturbed-and-restored)",
+        &restored_fresh.output,
+        &restored_perturbed.output,
+        max_null_db,
+    );
+    assert_outputs_consistent(
+        "restore (configured vs perturbed-and-restored)",
+        &canary_a.output,
+        &restored_perturbed.output,
+        max_null_db,
+    );
 }
 
 /// Assert the plugin has a working editor with valid dimensions.
@@ -1031,6 +1268,12 @@ impl<P: PluginExport> ScreenshotTest<P> {
     /// - Match within tolerance → pass silently.
     /// - Mismatch → panic with both PNG paths and the `cp` command
     ///   to accept the new render as the baseline.
+    ///
+    /// # Panics
+    ///
+    /// Panics if restoring a supplied `state_file(...)` fails, if the
+    /// reference PNG is missing, or if the rendered image diverges from the
+    /// reference beyond the configured tolerance.
     pub fn run(self) {
         let ref_path = self.ref_path;
         let tolerance = self.tolerance;
@@ -1051,7 +1294,7 @@ impl<P: PluginExport> ScreenshotTest<P> {
         if let Some(bytes) = state_bytes.as_deref()
             && let Err(e) = state::restore_plugin(&mut plugin, bytes)
         {
-            eprintln!("moose-test: state restore failed: {e}");
+            panic!("moose-test: state restore failed: {e}");
         }
         for (id, value) in &param_overrides {
             plugin.params().set_normalized(*id, *value);
@@ -1233,5 +1476,370 @@ fn workspace_target_screenshots_dir(manifest_dir_hint: Option<&std::path::Path>)
             let anchor = topmost_package.unwrap_or(start);
             return moose_build::target_dir(&anchor).join("screenshots");
         }
+    }
+}
+
+#[cfg(test)]
+mod render_consistency_tests {
+    use super::*;
+    use moose_core::buffer::AudioBuffer;
+    use moose_core::bus::BusLayout;
+    use moose_core::config::AudioConfig;
+    use moose_core::events::EventList;
+    use moose_core::info::{Automation, MidiDialect, PluginCategory, PluginInfo};
+    use moose_core::meters::MeterStore;
+    use moose_core::plugin::PluginRuntime;
+    use moose_core::process::{ProcessContext, ProcessStatus};
+    use moose_core::snapshot::SnapshotSlot;
+    use moose_params::{ParamFlags, ParamInfo, ParamRange, ParamUnit, ParamValueKind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    const GAIN_PARAM_ID: u32 = 1;
+
+    struct TestGainParams {
+        gain_bits: AtomicU64,
+        drop_restore: bool,
+    }
+
+    impl TestGainParams {
+        fn new(drop_restore: bool) -> Self {
+            Self {
+                gain_bits: AtomicU64::new(0.5_f64.to_bits()),
+                drop_restore,
+            }
+        }
+
+        fn gain(&self) -> f64 {
+            f64::from_bits(self.gain_bits.load(Ordering::Relaxed))
+        }
+    }
+
+    impl moose_params::__private::Sealed for TestGainParams {}
+
+    impl Params for TestGainParams {
+        fn param_infos(&self) -> Vec<ParamInfo> {
+            vec![ParamInfo {
+                id: GAIN_PARAM_ID,
+                name: "Gain",
+                short_name: "Gain",
+                group: "",
+                range: ParamRange::Linear { min: 0.0, max: 2.0 },
+                default_plain: 0.5,
+                flags: ParamFlags::CHUNKED,
+                unit: ParamUnit::None,
+                kind: ParamValueKind::Float,
+                midi_map: None,
+                midi_channel: None,
+            }]
+        }
+
+        fn count(&self) -> usize {
+            1
+        }
+
+        fn get_normalized(&self, id: u32) -> Option<f64> {
+            (id == GAIN_PARAM_ID).then(|| (self.gain() / 2.0).clamp(0.0, 1.0))
+        }
+
+        fn set_normalized(&self, id: u32, value: f64) {
+            if id == GAIN_PARAM_ID {
+                self.gain_bits
+                    .store((value.clamp(0.0, 1.0) * 2.0).to_bits(), Ordering::Relaxed);
+            }
+        }
+
+        fn get_plain(&self, id: u32) -> Option<f64> {
+            (id == GAIN_PARAM_ID).then(|| self.gain())
+        }
+
+        fn set_plain(&self, id: u32, value: f64) {
+            if id == GAIN_PARAM_ID {
+                self.gain_bits.store(value.to_bits(), Ordering::Relaxed);
+            }
+        }
+
+        fn format_value(&self, id: u32, value: f64) -> Option<String> {
+            (id == GAIN_PARAM_ID).then(|| format!("{value:.2}"))
+        }
+
+        fn parse_value(&self, id: u32, text: &str) -> Option<f64> {
+            (id == GAIN_PARAM_ID)
+                .then(|| text.parse::<f64>().ok())
+                .flatten()
+        }
+
+        fn snap_smoothers(&self) {}
+
+        fn set_sample_rate(&self, _sample_rate: f64) {}
+
+        fn collect_values(&self) -> (Vec<u32>, Vec<f64>) {
+            (vec![GAIN_PARAM_ID], vec![self.gain()])
+        }
+
+        fn restore_values(&self, values: &[(u32, f64)]) {
+            if self.drop_restore {
+                return;
+            }
+            for &(id, value) in values {
+                self.set_plain(id, value);
+            }
+        }
+    }
+
+    fn test_plugin_info(name: &'static str, clap_id: &'static str) -> PluginInfo {
+        PluginInfo {
+            name,
+            vendor: "moose-test",
+            url: "https://example.invalid",
+            version: "0.1.0",
+            category: PluginCategory::Effect,
+            description: None,
+            clap_manual_url: None,
+            clap_support_url: None,
+            clap_features: &[],
+            accepts_midi_in: false,
+            emits_midi: false,
+            midi_input_dialect: MidiDialect::default(),
+            midi_output_dialect: MidiDialect::default(),
+            midi_input_ports: 0,
+            midi_output_ports: 0,
+            bundle_id: clap_id,
+            vst3_id: clap_id,
+            clap_id,
+            fourcc: *b"Mtst",
+            au_type: *b"aufx",
+            au_manufacturer: *b"Mtst",
+            vst3_subcategory: None,
+            preset_user_dir: None,
+            preset_extension: "mtst",
+            vst3_name: None,
+            clap_name: None,
+            au_name: None,
+            au3_name: None,
+            mute_preview_output: false,
+            automation: Automation::BlockSplit { min: 1 },
+            legacy_au_keys: &[],
+            legacy_aax_chunks: &[],
+        }
+    }
+
+    // Mode constants for synthetic test plugins:
+    // 0 = clean deterministic stateful DSP (1-pole filter + saved custom scale)
+    // 1 = nondeterministic (instance-dependent gain drift)
+    // 2 = block-size-dependent (updates envelope once per process block)
+    // 3 = rejects state restore (`load_state` returns `Err`)
+    // 4 = drops restored parameters (`restore_values` is a no-op)
+    // 5 = drops custom `load_state` (`extra` state lost on restore)
+    // 6 = pure 1-sample latency bug on prime block size (proves `raw_db`, not `aligned_db`, gates pass/fail)
+    static NONDET_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    struct SyntheticPlugin<const MODE: u8> {
+        params: Arc<TestGainParams>,
+        meters: Arc<MeterStore>,
+        snapshot: Arc<SnapshotSlot>,
+        z1: [f32; 2],
+        custom_scale: f32,
+        instance_bias: f32,
+        block_env: f32,
+        delay_mem: [f32; 2],
+        block_size: usize,
+    }
+
+    impl<const MODE: u8> PluginRuntime for SyntheticPlugin<MODE> {
+        type Sample = f32;
+
+        fn info() -> PluginInfo {
+            test_plugin_info("synthetic-consistency-test", "dev.moose.synthetic-test")
+        }
+
+        fn bus_layouts() -> Vec<BusLayout> {
+            vec![BusLayout::stereo()]
+        }
+
+        fn reset(&mut self, config: &AudioConfig) {
+            self.z1 = [0.0; 2];
+            self.block_env = 1.0;
+            self.delay_mem = [0.0; 2];
+            self.block_size = config.max_block_size;
+        }
+
+        fn process(
+            &mut self,
+            buffer: &mut AudioBuffer,
+            _events: &EventList,
+            _context: &mut ProcessContext,
+        ) -> ProcessStatus {
+            #[allow(clippy::cast_possible_truncation)]
+            let gain = self.params.gain() as f32 * self.custom_scale;
+            if MODE == 2 {
+                // Bug: decays envelope once per block instead of per sample.
+                self.block_env *= 0.92;
+            }
+            let frames = buffer.num_samples();
+            let channels = buffer.num_output_channels().min(2);
+            for ch in 0..channels {
+                for i in 0..frames {
+                    let x = buffer.input(ch)[i];
+                    let y = 0.25 * x + 0.75 * self.z1[ch];
+                    self.z1[ch] = y;
+                    let factor = if MODE == 2 { self.block_env } else { 1.0 };
+                    let sample = y * gain * factor + self.instance_bias;
+                    if MODE == 6 && self.block_size == CONSISTENCY_PRIME_BLOCK_SIZE {
+                        // Bug: introduces a pure 1-sample delay at block size 61
+                        // (so `aligned_db` is `-inf`, while `raw_db` fails).
+                        let delayed = self.delay_mem[ch];
+                        self.delay_mem[ch] = sample;
+                        buffer.output(ch)[i] = delayed;
+                    } else {
+                        buffer.output(ch)[i] = sample;
+                    }
+                }
+            }
+            ProcessStatus::Normal
+        }
+
+        fn save_state(&self) -> Vec<u8> {
+            self.custom_scale.to_le_bytes().to_vec()
+        }
+
+        fn load_state(&mut self, data: &[u8]) -> Result<(), state::StateLoadError> {
+            if MODE == 3 {
+                return Err(state::StateLoadError::Malformed(
+                    "synthetic restore refusal",
+                ));
+            }
+            if MODE == 5 {
+                // Bug: silently ignores saved extra state.
+                return Ok(());
+            }
+            if data.len() == 4 {
+                let bytes: [u8; 4] = [data[0], data[1], data[2], data[3]];
+                self.custom_scale = f32::from_le_bytes(bytes);
+            }
+            Ok(())
+        }
+    }
+
+    impl<const MODE: u8> PluginExport for SyntheticPlugin<MODE> {
+        type Params = TestGainParams;
+
+        fn create() -> Self {
+            let instance_bias = if MODE == 1 {
+                let id = NONDET_COUNTER.fetch_add(1, Ordering::Relaxed);
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    0.05 * ((id % 4) as f32 + 1.0)
+                }
+            } else {
+                0.0
+            };
+            Self {
+                params: Arc::new(TestGainParams::new(MODE == 4)),
+                meters: MeterStore::new(),
+                snapshot: SnapshotSlot::new(),
+                z1: [0.0; 2],
+                custom_scale: 1.0,
+                instance_bias,
+                block_env: 1.0,
+                delay_mem: [0.0; 2],
+                block_size: 512,
+            }
+        }
+
+        fn meter_store(&self) -> Arc<MeterStore> {
+            Arc::clone(&self.meters)
+        }
+
+        fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+            Arc::clone(&self.snapshot)
+        }
+
+        fn params(&self) -> &TestGainParams {
+            &self.params
+        }
+
+        fn params_arc(&self) -> Arc<TestGainParams> {
+            Arc::clone(&self.params)
+        }
+    }
+
+    #[test]
+    fn clean_deterministic_plugin_passes_consistency() {
+        assert_render_consistent::<SyntheticPlugin<0>>(
+            |d| {
+                d.set_param(GAIN_PARAM_ID, 0.75).setup(|p, _| {
+                    p.custom_scale = 0.8;
+                })
+            },
+            -120.0,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "nondeterministic")]
+    fn nondeterministic_plugin_fails_canary_stage() {
+        assert_render_consistent::<SyntheticPlugin<1>>(|d| d, -90.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "partition")]
+    fn block_size_dependent_plugin_fails_partition_stage() {
+        assert_render_consistent::<SyntheticPlugin<2>>(|d| d, -90.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "state restore failed")]
+    fn rejecting_restore_plugin_fails_restore_stage() {
+        assert_render_consistent::<SyntheticPlugin<3>>(|d| d, -90.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "restore")]
+    fn broken_param_restore_plugin_fails_restore_stage() {
+        assert_render_consistent::<SyntheticPlugin<4>>(|d| d.set_param(GAIN_PARAM_ID, 0.75), -90.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "restore")]
+    fn broken_custom_state_restore_plugin_fails_restore_stage() {
+        assert_render_consistent::<SyntheticPlugin<5>>(
+            |d| {
+                d.setup(|p, _| {
+                    p.custom_scale = 0.35;
+                })
+            },
+            -90.0,
+        );
+    }
+
+    #[test]
+    fn custom_duration_with_mid_render_param_change_snapshots_pre_process_state() {
+        assert_render_consistent::<SyntheticPlugin<0>>(
+            |d| {
+                d.duration(std::time::Duration::from_millis(100))
+                    .set_param(GAIN_PARAM_ID, 0.75)
+                    .script(|s| {
+                        s.wait_ms(50);
+                        s.set_param(GAIN_PARAM_ID, 0.25);
+                    })
+            },
+            -120.0,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "empty audio")]
+    fn zero_duration_configure_cannot_silently_pass() {
+        assert_render_consistent::<SyntheticPlugin<2>>(
+            |d| d.duration(std::time::Duration::ZERO),
+            -90.0,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lag: 1")]
+    fn pure_latency_bug_is_not_masked_by_aligned_db() {
+        assert_render_consistent::<SyntheticPlugin<6>>(|d| d, -90.0);
     }
 }

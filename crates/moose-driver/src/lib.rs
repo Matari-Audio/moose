@@ -851,10 +851,11 @@ impl<P: PluginExport> PluginDriver<P> {
     ///
     /// # Panics
     ///
-    /// Panics if a `state_file(...)` path cannot be read. Plugin
-    /// `init` / `reset` / `process` / `restore_values` panics propagate
-    /// unchanged so the underlying failure surfaces with its original
-    /// stack rather than being wrapped.
+    /// Panics if a `state_file(...)` path cannot be read, if restoring a
+    /// `state_file(...)` / `state_blob(...)` envelope fails, or if preparation
+    /// geometry is invalid or refused. Plugin `init` / `reset` / `process` /
+    /// `restore_values` panics propagate unchanged so the underlying failure
+    /// surfaces with its original stack rather than being wrapped.
     //
     // The driver loop widens `usize`-counted sample offsets and
     // `i64` transport positions to `f64`. Driver test runs are
@@ -909,7 +910,7 @@ impl<P: PluginExport> PluginDriver<P> {
         if let Some(bytes) = state_bytes.as_deref()
             && let Err(e) = restore_plugin(&mut plugin, bytes)
         {
-            eprintln!("moose-driver: state restore failed: {e}");
+            panic!("moose-driver: state restore failed: {e}");
         }
 
         // 2. Param overrides (the `.set_param(...)` shortcuts).
@@ -1761,6 +1762,38 @@ mod routing_tests {
             .sample_rate(f64::NAN)
             .duration(Duration::from_millis(10))
             .run();
+    }
+
+    #[test]
+    #[should_panic(expected = "moose-driver: state restore failed")]
+    fn run_panics_on_corrupt_state_blob() {
+        let _ = PluginDriver::<Probe<0>>::new()
+            .duration(Duration::from_millis(10))
+            .state_blob(b"corrupt-state-envelope".to_vec())
+            .run();
+    }
+
+    #[test]
+    fn run_restores_valid_state_blob() {
+        let mut src = Probe::<0>::create();
+        src.init();
+        src.params()
+            .set_normalized(src.params().param_infos()[0].id, 1.0);
+        let blob = moose_core::state::snapshot_plugin(&src);
+
+        let result = PluginDriver::<Probe<0>>::new()
+            .duration(Duration::from_millis(10))
+            .state_blob(blob)
+            .run();
+        let restored = result
+            .plugin
+            .params()
+            .get_normalized(result.plugin.params().param_infos()[0].id)
+            .expect("bypass param present");
+        assert!(
+            (restored - 1.0).abs() < 1e-6,
+            "expected restored bypass=1.0, got {restored}"
+        );
     }
 
     #[cfg(feature = "wav")]
