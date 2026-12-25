@@ -21,14 +21,20 @@
 //! input source (e.g. a MIDI file driver), which this offline path
 //! doesn't expose.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use moose_core::bus::BusLayout;
 use moose_core::cast::frame_count_f64;
 use moose_core::config::ProcessMode;
 use moose_core::export::PluginExport;
+use moose_core::state::{
+    RestoreError, deserialize_state, hash_plugin_id, migrate_to_current, restore_plugin,
+};
 use moose_driver::{InputSource, PluginDriver};
+use moose_params::Params;
 
 use crate::cli::Options;
 
@@ -44,9 +50,10 @@ const DEFAULT_BLOCK_SIZE: usize = 1024;
 /// # Errors
 ///
 /// Returns `Err(String)` if `--input-file` / `--output-file` are
-/// missing, the plugin category is not `Effect`, or any
-/// `hound::WavReader` / `WavWriter` step fails (open, decode,
-/// channel-count negotiation, write, finalize).
+/// missing, the plugin declares no usable main input bus, reading or
+/// restoring `--state` fails, or any `hound::WavReader` / `WavWriter`
+/// step fails (open, decode, channel-count negotiation, write,
+/// finalize).
 pub fn render<P: PluginExport>(opts: &Options) -> Result<(), String>
 where
     P::Params: 'static,
@@ -59,6 +66,8 @@ where
         .output_file
         .as_deref()
         .ok_or("offline render requires --output-file")?;
+    let state_path = opts.state_path.as_deref();
+    let state_bytes = state_path.map(load_state_bytes::<P>).transpose()?;
 
     let (file_sr, file_channels) = peek_wav_spec(input_path)?;
     let sample_rate = opts
@@ -136,21 +145,38 @@ where
         driver = driver.sidechain(InputSource::Buffer(sc));
     }
 
-    if let Some(path) = opts.state_path.as_deref() {
-        driver = driver.state_file(path);
-    }
-    // `--preset` applies through the driver's setup hook (full
-    // envelope, same as windowed / headless), independent of the
-    // `state_file` path above.
-    if let Some(sel) = opts.preset.clone() {
+    let restore_error: Rc<RefCell<Option<RestoreError>>> = Rc::new(RefCell::new(None));
+    let preset = opts.preset.clone();
+    if state_bytes.is_some() || preset.is_some() {
         let presets_dir = opts.presets_dir.clone();
+        let restore_error_slot = Rc::clone(&restore_error);
         driver = driver.setup(move |plugin, _ctx| {
-            let store = crate::presets::store::<P>(presets_dir.as_deref());
-            crate::presets::apply_selected(&store, plugin, &sel);
+            if let Some(bytes) = state_bytes {
+                if let Err(err) = restore_plugin(plugin, &bytes) {
+                    *restore_error_slot.borrow_mut() = Some(err);
+                    return;
+                }
+                // Match `PluginDriver::run` (which snaps after `state_file`)
+                // and `audio.rs` so the first rendered block sees restored
+                // parameter values rather than smoothers ramping from defaults.
+                plugin.params().snap_smoothers();
+            }
+            // `--preset` layers on top of `--state` (full envelope, same as
+            // windowed / headless).
+            if let Some(sel) = preset {
+                let store = crate::presets::store::<P>(presets_dir.as_deref());
+                crate::presets::apply_selected(&store, plugin, &sel);
+            }
         });
     }
 
     let result = driver.run();
+    if let Some((path, err)) = state_path.zip(restore_error.borrow_mut().take()) {
+        return Err(format!(
+            "failed to restore state '{}': {err}",
+            path.display()
+        ));
+    }
     result
         .write_wav(output_path)
         .map_err(|e| format!("WAV write failed: {e}"))?;
@@ -166,6 +192,32 @@ where
     );
 
     Ok(())
+}
+
+/// Read and pre-validate a `--state` file before allocating audio
+/// buffers or running [`PluginDriver`]. Accepts both `.trucepreset`
+/// containers and bare `.pluginstate` envelopes, matching
+/// [`crate::state::load_into`].
+fn load_state_bytes<P: PluginExport>(path: &Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("failed to read state file '{}': {e}", path.display()))?;
+    let bytes = moose_utils::preset::parse_preset_file(&raw).map_or(raw, |(_, envelope)| envelope);
+    let id = hash_plugin_id(P::info().clap_id);
+    let mut parsed = deserialize_state(&bytes, id).ok_or_else(|| {
+        format!(
+            "failed to restore state '{}': {}",
+            path.display(),
+            RestoreError::Invalid
+        )
+    })?;
+    migrate_to_current::<P>(&mut parsed).map_err(|e| {
+        format!(
+            "failed to restore state '{}': {}",
+            path.display(),
+            RestoreError::LoadState(e)
+        )
+    })?;
+    Ok(bytes)
 }
 
 /// Channels of a layout's main (first) input bus.
@@ -290,5 +342,385 @@ mod tests {
     #[test]
     fn no_layout_is_none() {
         assert_eq!(resolve_render_layout(&[], 2), None);
+    }
+
+    mod state_restore {
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use moose_core::buffer::AudioBuffer;
+        use moose_core::bus::BusLayout;
+        use moose_core::config::AudioConfig;
+        use moose_core::events::EventList;
+        use moose_core::export::PluginExport;
+        use moose_core::info::{Automation, MidiDialect, PluginCategory, PluginInfo};
+        use moose_core::meters::MeterStore;
+        use moose_core::plugin::PluginRuntime;
+        use moose_core::process::{ProcessContext, ProcessStatus};
+        use moose_core::snapshot::SnapshotSlot;
+        use moose_core::state::{StateLoadError, hash_plugin_id, serialize_state, snapshot_plugin};
+        use moose_utils::preset::{PresetMeta, write_preset_file};
+
+        use super::super::render;
+        use crate::cli::Options;
+
+        const GAIN_MAGIC: &[u8; 4] = b"GAIN";
+
+        struct OfflineStateTestPlugin {
+            params: Arc<moose_params::DynamicParams<0>>,
+            meters: Arc<MeterStore>,
+            snapshots: Arc<SnapshotSlot>,
+            gain: f32,
+        }
+
+        impl PluginRuntime for OfflineStateTestPlugin {
+            type Sample = f32;
+
+            fn info() -> PluginInfo {
+                PluginInfo {
+                    name: "offline-state-test",
+                    vendor: "test",
+                    url: "test",
+                    version: "0.0.0",
+                    category: PluginCategory::Effect,
+                    description: None,
+                    clap_manual_url: None,
+                    clap_support_url: None,
+                    clap_features: &[],
+                    accepts_midi_in: false,
+                    emits_midi: false,
+                    midi_input_dialect: MidiDialect::default(),
+                    midi_output_dialect: MidiDialect::default(),
+                    midi_input_ports: 0,
+                    midi_output_ports: 0,
+                    bundle_id: "test.offline.state",
+                    vst3_id: "test.offline.state",
+                    clap_id: "test.offline.state",
+                    fourcc: *b"OfSt",
+                    au_type: *b"aufx",
+                    au_manufacturer: *b"Test",
+                    vst3_subcategory: None,
+                    preset_user_dir: None,
+                    preset_extension: "test",
+                    vst3_name: None,
+                    clap_name: None,
+                    au_name: None,
+                    au3_name: None,
+                    mute_preview_output: false,
+                    automation: Automation::DEFAULT,
+                    legacy_au_keys: &[],
+                    legacy_aax_chunks: &[],
+                }
+            }
+
+            fn bus_layouts() -> Vec<BusLayout> {
+                vec![BusLayout::stereo()]
+            }
+
+            fn reset(&mut self, _: &AudioConfig) {}
+
+            fn process(
+                &mut self,
+                buffer: &mut AudioBuffer<f32>,
+                _events: &EventList,
+                _ctx: &mut ProcessContext,
+            ) -> ProcessStatus {
+                let channels = buffer
+                    .num_input_channels()
+                    .min(buffer.num_output_channels());
+                let frames = buffer.num_samples();
+                for ch in 0..channels {
+                    for i in 0..frames {
+                        let sample = buffer.input(ch)[i];
+                        buffer.output(ch)[i] = sample * self.gain;
+                    }
+                }
+                ProcessStatus::Normal
+            }
+
+            fn save_state(&self) -> Vec<u8> {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(GAIN_MAGIC);
+                out.extend_from_slice(&self.gain.to_le_bytes());
+                out
+            }
+
+            fn load_state(&mut self, data: &[u8]) -> Result<(), StateLoadError> {
+                if data.len() != 8 || &data[..4] != GAIN_MAGIC {
+                    return Err(StateLoadError::Malformed("bad gain blob"));
+                }
+                let bytes: [u8; 4] = data[4..8]
+                    .try_into()
+                    .map_err(|_| StateLoadError::Malformed("bad gain bytes"))?;
+                self.gain = f32::from_le_bytes(bytes);
+                Ok(())
+            }
+        }
+
+        impl PluginExport for OfflineStateTestPlugin {
+            type Params = moose_params::DynamicParams<0>;
+
+            fn create() -> Self {
+                Self {
+                    params: Arc::new(moose_params::DynamicParams::default()),
+                    meters: MeterStore::new(),
+                    snapshots: SnapshotSlot::new(),
+                    gain: 1.0,
+                }
+            }
+
+            fn params(&self) -> &Self::Params {
+                &self.params
+            }
+
+            fn params_arc(&self) -> Arc<Self::Params> {
+                Arc::clone(&self.params)
+            }
+
+            fn meter_store(&self) -> Arc<MeterStore> {
+                Arc::clone(&self.meters)
+            }
+
+            fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+                Arc::clone(&self.snapshots)
+            }
+        }
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "moose-standalone-offline-{label}-{}-{id}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&path).expect("create temp test dir");
+                Self { path }
+            }
+
+            fn join(&self, name: &str) -> PathBuf {
+                self.path.join(name)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn write_stereo_f32_wav(path: &Path, frames: usize, sample: f32) {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(path, spec).expect("create input wav");
+            for _ in 0..frames {
+                writer.write_sample(sample).expect("write L");
+                writer.write_sample(sample).expect("write R");
+            }
+            writer.finalize().expect("finalize input wav");
+        }
+
+        fn read_f32_samples(path: &Path) -> Vec<f32> {
+            let mut reader = hound::WavReader::open(path).expect("open output wav");
+            reader
+                .samples::<f32>()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("decode output wav")
+        }
+
+        fn offline_opts(
+            input_path: PathBuf,
+            output_path: PathBuf,
+            state_path: Option<PathBuf>,
+        ) -> Options {
+            Options {
+                headless: true,
+                no_playback: true,
+                input_file: Some(input_path),
+                output_file: Some(output_path),
+                state_path,
+                ..Options::default()
+            }
+        }
+
+        #[test]
+        fn missing_state_file_returns_error_without_writing_wav() {
+            let dir = TempDir::new("missing");
+            let input_path = dir.join("in.wav");
+            let output_path = dir.join("out.wav");
+            let missing_state = dir.join("does-not-exist.pluginstate");
+            write_stereo_f32_wav(&input_path, 64, 1.0);
+
+            let opts = offline_opts(input_path, output_path.clone(), Some(missing_state.clone()));
+            let err = render::<OfflineStateTestPlugin>(&opts)
+                .expect_err("missing --state must return Err, not panic");
+            assert!(
+                err.contains(&missing_state.display().to_string()),
+                "error should include the missing state path: {err}"
+            );
+            assert!(
+                !output_path.exists(),
+                "no output WAV should be written when --state is missing"
+            );
+        }
+
+        #[test]
+        fn corrupt_state_file_returns_error_without_writing_wav() {
+            let dir = TempDir::new("corrupt");
+            let input_path = dir.join("in.wav");
+            let output_path = dir.join("out.wav");
+            let corrupt_state = dir.join("corrupt.pluginstate");
+            write_stereo_f32_wav(&input_path, 64, 1.0);
+            std::fs::write(&corrupt_state, b"definitely-not-a-moose-envelope")
+                .expect("write corrupt state");
+
+            let opts = offline_opts(input_path, output_path.clone(), Some(corrupt_state.clone()));
+            let err = render::<OfflineStateTestPlugin>(&opts)
+                .expect_err("corrupt --state must return Err, not panic");
+            assert!(
+                err.contains(&corrupt_state.display().to_string()),
+                "error should include the corrupt state path: {err}"
+            );
+            assert!(
+                !output_path.exists(),
+                "no output WAV should be written when --state is corrupt"
+            );
+        }
+
+        #[test]
+        fn rejected_extra_state_returns_error_without_writing_wav() {
+            let dir = TempDir::new("rejected-extra");
+            let input_path = dir.join("in.wav");
+            let output_path = dir.join("out.wav");
+            let bad_extra_state = dir.join("bad-extra.pluginstate");
+            write_stereo_f32_wav(&input_path, 64, 1.0);
+            let blob = serialize_state(
+                hash_plugin_id(OfflineStateTestPlugin::info().clap_id),
+                &[],
+                &[],
+                b"BAD!",
+                &[],
+            );
+            std::fs::write(&bad_extra_state, blob).expect("write bad-extra state");
+
+            let opts = offline_opts(
+                input_path,
+                output_path.clone(),
+                Some(bad_extra_state.clone()),
+            );
+            let err = render::<OfflineStateTestPlugin>(&opts)
+                .expect_err("plugin load_state rejection must return Err, not panic");
+            assert!(
+                err.contains(&bad_extra_state.display().to_string()),
+                "error should include the state path: {err}"
+            );
+            assert!(
+                err.contains("bad gain blob"),
+                "error should surface the plugin's load_state reason: {err}"
+            );
+            assert!(
+                !output_path.exists(),
+                "no output WAV should be written when load_state rejects --state"
+            );
+        }
+
+        #[test]
+        fn valid_state_file_restores_and_renders_wav() {
+            let dir = TempDir::new("valid");
+            let input_path = dir.join("in.wav");
+            let output_path = dir.join("out.wav");
+            let state_path = dir.join("quarter.pluginstate");
+            // 480 frames at 48 kHz is an exact 10 ms duration (no sub-ns rounding).
+            write_stereo_f32_wav(&input_path, 480, 1.0);
+
+            let mut plugin = OfflineStateTestPlugin::create();
+            plugin.gain = 0.25;
+            let blob = snapshot_plugin(&plugin);
+            std::fs::write(&state_path, blob).expect("write valid state");
+
+            let opts = offline_opts(input_path, output_path.clone(), Some(state_path));
+            render::<OfflineStateTestPlugin>(&opts).expect("valid --state must render cleanly");
+
+            let samples = read_f32_samples(&output_path);
+            assert_eq!(samples.len(), 960);
+            for (i, &sample) in samples.iter().enumerate() {
+                assert!(
+                    (sample - 0.25).abs() < 1e-6,
+                    "sample {i}: expected restored gain 0.25, got {sample}"
+                );
+            }
+        }
+
+        #[test]
+        fn valid_preset_container_state_file_restores_and_renders_wav() {
+            let dir = TempDir::new("preset-container");
+            let input_path = dir.join("in.wav");
+            let output_path = dir.join("out.wav");
+            let state_path = dir.join("quarter.trucepreset");
+            write_stereo_f32_wav(&input_path, 480, 1.0);
+
+            let mut plugin = OfflineStateTestPlugin::create();
+            plugin.gain = 0.25;
+            let envelope = snapshot_plugin(&plugin);
+            let meta = PresetMeta {
+                name: "Quarter".to_string(),
+                ..Default::default()
+            };
+            std::fs::write(&state_path, write_preset_file(&meta, &envelope))
+                .expect("write preset container state");
+
+            let opts = offline_opts(input_path, output_path.clone(), Some(state_path));
+            render::<OfflineStateTestPlugin>(&opts)
+                .expect("valid .trucepreset --state must render cleanly");
+
+            let samples = read_f32_samples(&output_path);
+            assert_eq!(samples.len(), 960);
+            for (i, &sample) in samples.iter().enumerate() {
+                assert!(
+                    (sample - 0.25).abs() < 1e-6,
+                    "sample {i}: expected restored gain 0.25, got {sample}"
+                );
+            }
+        }
+
+        #[test]
+        fn state_file_is_preserved_when_preset_flag_is_also_set() {
+            let dir = TempDir::new("state-and-preset");
+            let input_path = dir.join("in.wav");
+            let output_path = dir.join("out.wav");
+            let state_path = dir.join("quarter.pluginstate");
+            write_stereo_f32_wav(&input_path, 480, 1.0);
+
+            let mut plugin = OfflineStateTestPlugin::create();
+            plugin.gain = 0.25;
+            std::fs::write(&state_path, snapshot_plugin(&plugin)).expect("write valid state");
+
+            let mut opts = offline_opts(input_path, output_path.clone(), Some(state_path));
+            // Preset does not match anything in the empty dir, so state must remain intact
+            // (a second `driver.setup(...)` call would have overwritten the state restore closure).
+            opts.preset = Some("nonexistent-preset".to_string());
+            opts.presets_dir = Some(dir.path.clone());
+
+            render::<OfflineStateTestPlugin>(&opts)
+                .expect("valid --state + --preset must render cleanly");
+
+            let samples = read_f32_samples(&output_path);
+            assert_eq!(samples.len(), 960);
+            for (i, &sample) in samples.iter().enumerate() {
+                assert!(
+                    (sample - 0.25).abs() < 1e-6,
+                    "sample {i}: expected restored gain 0.25, got {sample}"
+                );
+            }
+        }
     }
 }
