@@ -22,7 +22,8 @@ behavior, state persistence, and editor lifecycle.
 - **`moose_test::wav`** provides a dependency-free RIFF/WAVE reader and
   writer (PCM 16-bit, PCM 24-bit read, IEEE 32-bit float).
 - **`moose_test::dsp`** provides slice-based RMS, peak, dBFS, null-RMS,
-  SNR, finite, and denormal metrics/assertions.
+  SNR, diagnostic [`NullReport`] / `null_report` (re-exported at crate root),
+  finite, and denormal metrics/assertions.
 
 ## Assertions
 
@@ -42,6 +43,9 @@ type parameter (the driver is set up internally):
 
 - `assert_state_round_trip`, `assert_corrupt_state_no_crash`,
   `assert_empty_state_no_crash`
+- `assert_render_consistent` — three-stage determinism (canary), block-size
+  invariance (`512` vs `61`), and state round-trip invariance check, judged
+  strictly on `NullReport::raw_db` with full lag/gain/aligned diagnostics
 - `assert_has_editor`, `assert_editor_lifecycle`,
   `assert_editor_size_consistent`
 - `assert_param_defaults_match`, `assert_param_normalized_clamped`,
@@ -67,6 +71,11 @@ fn effect_renders_nonzero() {
 #[test]
 fn state_round_trips() {
     moose_test::assert_state_round_trip::<MyEffect>();
+}
+
+#[test]
+fn render_is_consistent() {
+    moose_test::assert_render_consistent::<MyEffect>(|d| d, -90.0);
 }
 ```
 
