@@ -18,7 +18,7 @@
 
 use crossbeam_queue::ArrayQueue;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -28,9 +28,12 @@ use moose_core::cast::sample_count_usize;
 use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing};
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus};
-use moose_core::export::PluginExport;
+use moose_core::export::{PluginExport, read_custom_state_offthread};
+use moose_core::snapshot::{SnapshotGeneration, SnapshotSlot};
 use moose_core::tasks::InstanceContext;
-use moose_core::wrapper::{PanicLatch, run_audio_block_latched};
+use moose_core::wrapper::{
+    AUDIO_HANDSHAKE_WAIT, PanicLatch, run_audio_block_latched, run_extern_callback_latched,
+};
 use moose_params::{ParamInfo, Params};
 
 use crate::cli::Options;
@@ -125,24 +128,385 @@ pub struct MidiEvent {
     pub port: u8,
 }
 
+/// Shared non-RT custom-state queue and snapshot cache between the UI thread
+/// and the dedicated `moose-standalone-state` worker thread.
+///
+/// Editor-initiated `load_state` payloads are enqueued here (newest wins) and
+/// executed on the dedicated non-RT worker thread while holding the plugin
+/// mutex, so `load_state` never runs on the real-time audio callback thread or
+/// trips the `audio.process` watchdog (the audio callback sees `try_lock` fail
+/// and emits clean silence). [`Self::read_state`] serves UI-thread `get_state`
+/// calls without ever blocking on the plugin mutex or returning empty state.
+#[derive(Clone)]
+pub struct StateLoader {
+    inner: Arc<StateLoaderInner>,
+}
+
+impl std::fmt::Debug for StateLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let slot = lock(&self.inner.state);
+        f.debug_struct("StateLoader")
+            .field("seq", &slot.seq)
+            .field("has_pending", &slot.pending.is_some())
+            .field("in_flight", &slot.in_flight.is_some())
+            .field("cached_len", &slot.cached.len())
+            .field("shutdown", &slot.shutdown)
+            .finish()
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<StateLoader>();
+};
+
+/// Poll interval while [`StateLoader::read_state`] waits up to
+/// [`AUDIO_HANDSHAKE_WAIT`] for an idle, briefly-contended plugin lock (for
+/// example a real-time audio block). Matches `moose_core::state::WAIT_POLL_INTERVAL`.
+const LIVE_STATE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(250);
+
+struct StateLoaderInner {
+    state: Mutex<StateSlot>,
+    wake: Condvar,
+    panic_latch: Arc<PanicLatch>,
+}
+
+struct StateSlot {
+    /// Monotonic counter bumped on every enqueue, direct sync, or completed
+    /// load so a racing idle `try_lock` read cannot overwrite the cache with
+    /// stale bytes.
+    seq: u64,
+    /// Newest queued `load_state` payload not yet picked up by the worker
+    /// (capacity 1, newest wins).
+    pending: Option<(u64, Arc<Vec<u8>>)>,
+    /// Payload currently executing inside `plugin.load_state` on the worker.
+    in_flight: Option<(u64, Arc<Vec<u8>>)>,
+    /// Last known valid custom-state snapshot (seeded at launch, refreshed
+    /// after every completed `load_state`, native preset load, and uncontended
+    /// `read_state`).
+    cached: Vec<u8>,
+    /// Present when the plugin accepted non-empty custom bytes in `load_state`
+    /// while its synchronous `read_custom_state_offthread` returned empty (for
+    /// example an async `SnapshotPublisher` plugin whose fresh snapshot hasn't
+    /// landed yet). Bound to the post-load [`SnapshotGeneration`] so any newer
+    /// `mark_state_loaded`, non-empty live read, or native preset sync clears it.
+    fallback_gen: Option<SnapshotGeneration>,
+    /// Set by `shutdown()` so the worker exits without starting queued loads.
+    shutdown: bool,
+}
+
+impl StateLoader {
+    /// Spawn the dedicated non-RT state worker (`moose-standalone-state`) and
+    /// return its `Send + Sync` handle together with the join handle.
+    pub(crate) fn spawn<P: PluginExport>(
+        plugin: Arc<Mutex<P>>,
+        panic_latch: Arc<PanicLatch>,
+        initial_state: Vec<u8>,
+    ) -> Result<(Self, std::thread::JoinHandle<()>), String> {
+        let inner = Arc::new(StateLoaderInner {
+            state: Mutex::new(StateSlot {
+                seq: 0,
+                pending: None,
+                in_flight: None,
+                cached: initial_state,
+                fallback_gen: None,
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+            panic_latch,
+        });
+        let worker_inner = Arc::clone(&inner);
+        let handle = std::thread::Builder::new()
+            .name("moose-standalone-state".into())
+            .spawn(move || run_state_worker(&plugin, &worker_inner))
+            .map_err(|e| format!("could not spawn the state worker: {e}"))?;
+        Ok((Self { inner }, handle))
+    }
+
+    /// Queue a custom-state payload for off-audio `load_state` execution
+    /// (newest wins). Never acquires the plugin mutex or blocks on an
+    /// in-flight load. No-op after shutdown.
+    pub fn enqueue(&self, data: Vec<u8>) {
+        let mut slot = lock(&self.inner.state);
+        if slot.shutdown {
+            return;
+        }
+        slot.seq = slot.seq.wrapping_add(1);
+        let seq = slot.seq;
+        slot.pending = Some((seq, Arc::new(data)));
+        self.inner.wake.notify_one();
+    }
+
+    /// Refresh the cached snapshot after a direct non-worker state mutation
+    /// (such as a native preset load) and update any async-publisher fallback
+    /// generation.
+    pub(crate) fn sync_cached(&self, bytes: Vec<u8>, fallback_gen: Option<SnapshotGeneration>) {
+        let mut slot = lock(&self.inner.state);
+        slot.cached = bytes;
+        slot.fallback_gen = fallback_gen;
+        slot.seq = slot.seq.wrapping_add(1);
+        self.inner.wake.notify_all();
+    }
+
+    /// Read the plugin's custom state without blocking behind a slow
+    /// `load_state`.
+    ///
+    /// - While a queued or in-flight `set_state` load is running, returns that
+    ///   newest pending/in-flight payload immediately until the load commits or
+    ///   is rejected/reverted to the last committed state.
+    /// - When idle, attempts a non-blocking `try_lock` to read live state and
+    ///   refresh the cache. If `plugin` is briefly contended (e.g. an audio
+    ///   block is running), retries up to [`AUDIO_HANDSHAKE_WAIT`] (50 ms) so
+    ///   direct mutations (such as internal edits or preset loads) are observed
+    ///   freshly, returning immediately if a new `set_state` arrives meanwhile.
+    /// - Only if contention persists past [`AUDIO_HANDSHAKE_WAIT`] (or the
+    ///   mutex is poisoned) falls back to any current-generation off-thread
+    ///   [`SnapshotSlot`] payload or the last valid cached snapshot — never
+    ///   stalling the UI behind multi-second locks and never silently returning
+    ///   empty state.
+    #[must_use]
+    pub fn read_state<P: PluginExport>(
+        &self,
+        plugin: &Arc<Mutex<P>>,
+        snapshot_slot: &SnapshotSlot,
+    ) -> Vec<u8> {
+        if self.inner.panic_latch.is_failed() {
+            return lock(&self.inner.state).cached.clone();
+        }
+        let deadline = std::time::Instant::now() + AUDIO_HANDSHAKE_WAIT;
+        let mut spins = 0u8;
+
+        loop {
+            if self.inner.panic_latch.is_failed() {
+                return lock(&self.inner.state).cached.clone();
+            }
+            let seq = {
+                let slot = lock(&self.inner.state);
+                if let Some((_, bytes)) = &slot.pending {
+                    return (**bytes).clone();
+                }
+                if let Some((_, bytes)) = &slot.in_flight {
+                    return (**bytes).clone();
+                }
+                slot.seq
+            };
+
+            match plugin.try_lock() {
+                Ok(guard) => {
+                    if self.inner.panic_latch.is_failed() {
+                        drop(guard);
+                        return lock(&self.inner.state).cached.clone();
+                    }
+                    let live = run_extern_callback_latched::<P, _>(
+                        &self.inner.panic_latch,
+                        "standalone",
+                        "save_state()",
+                        || read_custom_state_offthread(&*guard),
+                    );
+                    let current_gen = snapshot_slot.generation();
+                    drop(guard);
+                    let Some(live) = live else {
+                        return lock(&self.inner.state).cached.clone();
+                    };
+                    let mut slot = lock(&self.inner.state);
+                    if let Some((_, bytes)) = &slot.pending {
+                        return (**bytes).clone();
+                    }
+                    if let Some((_, bytes)) = &slot.in_flight {
+                        return (**bytes).clone();
+                    }
+                    if slot.seq != seq {
+                        return slot.cached.clone();
+                    }
+                    if !live.is_empty() {
+                        slot.cached.clone_from(&live);
+                        slot.fallback_gen = None;
+                        return live;
+                    }
+                    if slot.fallback_gen == Some(current_gen) {
+                        return slot.cached.clone();
+                    }
+                    slot.fallback_gen = None;
+                    slot.cached.clear();
+                    return live;
+                }
+                Err(TryLockError::Poisoned(_)) => break,
+                Err(TryLockError::WouldBlock) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    if spins < 4 {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep((deadline - now).min(LIVE_STATE_POLL_INTERVAL));
+                    }
+                }
+            }
+        }
+
+        let (cached, fallback_gen) = {
+            let slot = lock(&self.inner.state);
+            if let Some((_, bytes)) = &slot.pending {
+                return (**bytes).clone();
+            }
+            if let Some((_, bytes)) = &slot.in_flight {
+                return (**bytes).clone();
+            }
+            (slot.cached.clone(), slot.fallback_gen)
+        };
+        if self.inner.panic_latch.is_failed() {
+            return cached;
+        }
+        let fallback_active = fallback_gen == Some(snapshot_slot.generation());
+        match snapshot_slot.read_offthread() {
+            Some(bytes) if !bytes.is_empty() || !fallback_active => bytes,
+            _ => cached,
+        }
+    }
+
+    /// Signal the state worker to exit without starting any newly queued loads.
+    pub(crate) fn shutdown(&self) {
+        let mut slot = lock(&self.inner.state);
+        slot.shutdown = true;
+        slot.pending = None;
+        self.inner.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let mut slot = lock(&self.inner.state);
+        let deadline = std::time::Instant::now() + timeout;
+        while slot.pending.is_some() || slot.in_flight.is_some() {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, res) = self
+                .inner
+                .wake
+                .wait_timeout(slot, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot = next;
+            if res.timed_out() {
+                return slot.pending.is_none() && slot.in_flight.is_none();
+            }
+        }
+        true
+    }
+}
+
+fn run_state_worker<P: PluginExport>(plugin: &Arc<Mutex<P>>, inner: &StateLoaderInner) {
+    struct ClearInFlight<'a> {
+        inner: &'a StateLoaderInner,
+        armed: bool,
+    }
+    impl Drop for ClearInFlight<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut slot = lock(&self.inner.state);
+                slot.in_flight = None;
+                slot.seq = slot.seq.wrapping_add(1);
+                self.inner.wake.notify_all();
+            }
+        }
+    }
+
+    loop {
+        let (seq, bytes) = {
+            let mut slot = lock(&inner.state);
+            loop {
+                if slot.shutdown {
+                    slot.pending = None;
+                    return;
+                }
+                if let Some(next) = slot.pending.take() {
+                    slot.in_flight = Some((next.0, Arc::clone(&next.1)));
+                    break next;
+                }
+                slot = inner
+                    .wake
+                    .wait(slot)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+
+        let mut unwind_guard = ClearInFlight { inner, armed: true };
+
+        // Execute `load_state` and post-load snapshot read-back on this non-RT
+        // thread while holding `plugin`, skipping loads while `panic_latch` is
+        // failed (matching the audio callback). Wrapping the entire post-lock
+        // plugin sequence (`load_state`, `republish_snapshot`, and
+        // `read_custom_state_offthread`) inside a single
+        // `run_extern_callback_latched` closure keeps `plugin` unpoisoned,
+        // records any plugin panic on `panic_latch`, and keeps this worker
+        // thread alive so recovery after `panic_latch.clear()` works.
+        let update = if inner.panic_latch.is_failed() {
+            None
+        } else {
+            let mut guard = lock(plugin);
+            if inner.panic_latch.is_failed() {
+                None
+            } else {
+                run_extern_callback_latched::<P, _>(
+                    &inner.panic_latch,
+                    "standalone",
+                    "load_state()",
+                    || match guard.load_state(bytes.as_slice()) {
+                        Ok(()) => {
+                            let snap = guard.snapshot_slot();
+                            snap.mark_state_loaded();
+                            guard.republish_snapshot();
+                            let refreshed = read_custom_state_offthread(&*guard);
+                            if !refreshed.is_empty() || bytes.is_empty() {
+                                Some((refreshed, None))
+                            } else {
+                                Some(((*bytes).clone(), Some(snap.generation())))
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("moose-standalone: load_state failed: {e}");
+                            let current = read_custom_state_offthread(&*guard);
+                            (!current.is_empty()).then_some((current, None))
+                        }
+                    },
+                )
+                .flatten()
+            }
+        };
+
+        {
+            let mut slot = lock(&inner.state);
+            if let Some((updated, fallback_gen)) = update {
+                slot.cached = updated;
+                slot.fallback_gen = fallback_gen;
+            }
+            debug_assert!(slot.in_flight.as_ref().is_some_and(|(s, _)| *s == seq));
+            slot.in_flight = None;
+            slot.seq = slot.seq.wrapping_add(1);
+            inner.wake.notify_all();
+        }
+        unwind_guard.armed = false;
+    }
+}
+
 /// Shared audio-thread resources handed back from `start_audio`.
 ///
 /// The output stream is owned by a worker thread, not by this
-/// struct, so `AudioHandles` is fully `Send`. The worker exits
-/// when the controller channel closes (all `OutputController`
-/// clones dropped).
+/// struct, so `AudioHandles` is fully `Send`. Both worker threads exit
+/// when `AudioHandles` drops (or when all `OutputController` clones
+/// drop for the audio worker).
 pub struct AudioHandles<P: PluginExport> {
     /// Event queue the caller pushes MIDI into; drained by the audio
     /// callback each block.
     pub pending: Arc<ArrayQueue<MidiEvent>>,
-    /// Editor-initiated custom-state (`load_state`) blobs. The UI thread
-    /// pushes here instead of locking the plugin, and the audio callback
-    /// drains and applies one at the block top under its per-block lock -
-    /// so a slow `load_state` never stalls the callback's `try_lock` (the
-    /// VST3 `StateLoadQueue` pattern; capacity 1, newest wins). Custom
-    /// state only; params restore atomically through `set_param`.
-    pub pending_state: Arc<ArrayQueue<Vec<u8>>>,
-    /// Plugin instance shared between caller and audio callback.
+    /// Non-RT custom-state loader and snapshot cache (`set_state` /
+    /// `get_state`), backed by the `moose-standalone-state` worker thread.
+    pub state: StateLoader,
+    /// Plugin instance shared between caller, state worker, and audio callback.
     pub plugin: Arc<Mutex<P>>,
     /// Audio config (sample rate, channels) resolved from the device.
     pub sample_rate: f64,
@@ -179,17 +543,26 @@ pub struct AudioHandles<P: PluginExport> {
     /// `EngineCmd::Shutdown` so both cpal streams stop before `SESSION`
     /// releases.
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Handle to the non-RT state worker thread; signaled and joined in `Drop`
+    /// so any in-flight `load_state` finishes before `SESSION` releases.
+    state_worker: Option<std::thread::JoinHandle<()>>,
     /// Unregisters these controllers from [`reopen_audio`] on drop.
     _live: LiveAudio,
 }
 
 impl<P: PluginExport> Drop for AudioHandles<P> {
     fn drop(&mut self) {
-        // Explicit shutdown stops the worker even if leaked UI handles (e.g.
-        // macOS menu targets) still hold clones of `Engine::tx`.
+        // Explicit shutdown stops both workers even if leaked UI handles (e.g.
+        // macOS menu targets) still hold clones of `Engine::tx` or
+        // `StateLoader`. Signal both first so cpal streams stop immediately
+        // even while an in-flight `load_state` is finishing.
+        self.state.shutdown();
         let _ = self.output.engine.send(EngineCmd::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(state_worker) = self.state_worker.take() {
+            let _ = state_worker.join();
         }
     }
 }
@@ -1057,11 +1430,8 @@ fn start_session<P: PluginExport>(
     // input thread pushes, the audio thread drains, neither blocks.
     // On overflow the producer drops the oldest event (see midi.rs).
     let pending: Arc<ArrayQueue<MidiEvent>> = Arc::new(ArrayQueue::new(256));
-    // Capacity 1, newest-wins: only the most recent editor state-load matters
-    // if several arrive before the audio thread drains one.
-    let pending_state: Arc<ArrayQueue<Vec<u8>>> = Arc::new(ArrayQueue::new(1));
     let (max_frames, frame_bound) = launch.config.buffer_size_geometry(&launch.supported);
-    let plugin = Arc::new(Mutex::new({
+    let (plugin, initial_state) = {
         let mut p = P::create_for(InstanceContext::new(standalone_host()));
         p.init();
         p.prepare(
@@ -1085,8 +1455,9 @@ fn start_session<P: PluginExport>(
             crate::presets::apply_on_launch::<P>(opts.presets_dir.as_deref(), &mut p, sel);
         }
         p.params().snap_smoothers();
-        p
-    }));
+        let initial_state = read_custom_state_offthread(&p);
+        (Arc::new(Mutex::new(p)), initial_state)
+    };
     let prepared = Prepared {
         sample_rate: launch.config.sample_rate,
         max_frames,
@@ -1183,11 +1554,11 @@ fn start_session<P: PluginExport>(
     // oldest frame on overflow, so a slow render (or a paused output)
     // sheds the stalest audio instead of growing.
     let ring_frames = (sample_count_usize(sample_rate) / 10).max(1);
+    let panic_latch = Arc::new(PanicLatch::new());
     let res = OutputResources {
         plugin: Arc::clone(&plugin),
-        panic_latch: Arc::new(PanicLatch::new()),
+        panic_latch: Arc::clone(&panic_latch),
         pending: Arc::clone(&pending),
-        pending_state: Arc::clone(&pending_state),
         input_ring: Arc::new(ArrayQueue::new(ring_frames)),
         input_enabled: Arc::new(AtomicBool::new(false)),
         output_enabled: Arc::new(AtomicBool::new(false)),
@@ -1269,6 +1640,15 @@ fn start_session<P: PluginExport>(
             return Err(e);
         }
     };
+    let (state, state_worker) =
+        match StateLoader::spawn(Arc::clone(&plugin), Arc::clone(&panic_latch), initial_state) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = engine.send(EngineCmd::Shutdown);
+                let _ = worker_handle.join();
+                return Err(e);
+            }
+        };
     live.register(engine);
 
     if !output.is_enabled() {
@@ -1294,9 +1674,10 @@ fn start_session<P: PluginExport>(
     Ok((
         AudioHandles {
             worker: Some(worker_handle),
+            state_worker: Some(state_worker),
             _live: live,
             pending,
-            pending_state,
+            state,
             plugin,
             sample_rate,
             channels,
@@ -1329,9 +1710,6 @@ struct OutputResources<P: PluginExport> {
     /// silencing outputs until the next successful `Worker::prepare`.
     panic_latch: Arc<PanicLatch>,
     pending: Arc<ArrayQueue<MidiEvent>>,
-    /// Editor-initiated `load_state` blobs, drained at the block top (see
-    /// [`AudioHandles::pending_state`]).
-    pending_state: Arc<ArrayQueue<Vec<u8>>>,
     input_ring: Arc<InputRing>,
     /// True while a capture stream is live (set by the worker).
     input_enabled: Arc<AtomicBool>,
@@ -1731,7 +2109,6 @@ fn build_output_stream<P: PluginExport>(
     let plugin_a = Arc::clone(&res.plugin);
     let panic_latch_a = Arc::clone(&res.panic_latch);
     let pending_a = Arc::clone(&res.pending);
-    let pending_state_a = Arc::clone(&res.pending_state);
     let ring_a = Arc::clone(&res.input_ring);
     let enabled_a = Arc::clone(&res.input_enabled);
     let out_enabled_a = Arc::clone(&res.output_enabled);
@@ -1791,7 +2168,6 @@ fn build_output_stream<P: PluginExport>(
                     &plugin_a,
                     &panic_latch_a,
                     &pending_a,
-                    &pending_state_a,
                     &ring_a,
                     &enabled_a,
                     &out_enabled_a,
@@ -2238,7 +2614,6 @@ fn audio_callback<P: PluginExport>(
     plugin: &Arc<Mutex<P>>,
     panic_latch: &PanicLatch,
     pending: &Arc<ArrayQueue<MidiEvent>>,
-    pending_state: &Arc<ArrayQueue<Vec<u8>>>,
     input_ring: &Arc<InputRing>,
     input_enabled: &Arc<AtomicBool>,
     output_enabled: &Arc<AtomicBool>,
@@ -2291,28 +2666,6 @@ fn audio_callback<P: PluginExport>(
         }
 
         let succeeded = run_audio_block_latched::<P, _>(panic_latch, "standalone", || {
-            // Apply an editor-initiated state load before this block's work, under
-            // the `&mut plugin` we now hold. The UI thread only pushed the bytes to
-            // the lock-free `pending_state`, so it never blocked us or stalled this
-            // callback's `try_lock`. `load_state` legitimately allocates (a sampler
-            // decoding, say); accepted here at the block top, the same handoff the
-            // VST3 wrapper uses for its queued state.
-            if let Some(bytes) = pending_state.pop() {
-                moose_core::rt::allow_alloc(|| {
-                    if let Err(e) = plugin.load_state(&bytes) {
-                        // Debug-only breadcrumb: this runs on the audio thread (the editor's
-                        // load pops off the handoff queue here), and `eprintln!` locks stderr
-                        // and allocates, so it must never fire in a release build. Matches
-                        // `moose_core::state::apply_state`, which defers the same log.
-                        #[cfg(debug_assertions)]
-                        eprintln!("moose-standalone: load_state failed: {e}");
-                        #[cfg(not(debug_assertions))]
-                        let _ = e;
-                    }
-                    drop(bytes);
-                });
-            }
-
             // Drain queued MIDI only after the lock is held. Bound to
             // `event_list.capacity()` via `try_push` so a concurrent producer
             // burst can never reallocate or livelock the audio callback.
@@ -2999,6 +3352,73 @@ mod host_control_tests {
         assert_eq!(host.name.as_deref(), Some("moose-standalone"));
     }
 
+    struct LoadGate {
+        state: Mutex<(bool, bool)>, // (entered, released)
+        cv: std::sync::Condvar,
+    }
+
+    impl LoadGate {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((false, false)),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn enter_and_wait(&self, timeout: std::time::Duration) {
+            let mut g = self.state.lock().unwrap();
+            g.0 = true;
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + timeout;
+            while !g.1 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+            let mut g = self.state.lock().unwrap();
+            let deadline = std::time::Instant::now() + timeout;
+            while !g.0 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                if rem.is_zero() {
+                    return false;
+                }
+                let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+                if res.timed_out() {
+                    return g.0;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum SaveStateMode {
+        #[default]
+        Live,
+        Empty,
+        Panic,
+    }
+
     struct CallbackTestPlugin {
         params: Arc<moose_params::DynamicParams<0>>,
         meters: Arc<moose_core::meters::MeterStore>,
@@ -3007,6 +3427,12 @@ mod host_control_tests {
         max_seen_frames: usize,
         total_frames: usize,
         panic_on_process: bool,
+        state: Vec<u8>,
+        save_mode: SaveStateMode,
+        reject_next_load: bool,
+        load_gate: Option<Arc<LoadGate>>,
+        load_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        load_history: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     impl moose_core::plugin::PluginRuntime for CallbackTestPlugin {
@@ -3072,6 +3498,29 @@ mod host_control_tests {
             }
             moose_core::process::ProcessStatus::Normal
         }
+        fn save_state(&self) -> Vec<u8> {
+            match self.save_mode {
+                SaveStateMode::Live => self.state.clone(),
+                SaveStateMode::Empty => Vec::new(),
+                SaveStateMode::Panic => panic!("synthetic save_state panic"),
+            }
+        }
+        fn load_state(&mut self, data: &[u8]) -> Result<(), moose_core::state::StateLoadError> {
+            *self.load_thread.lock().unwrap() = Some(std::thread::current().id());
+            self.load_history.lock().unwrap().push(data.to_vec());
+            if let Some(gate) = self.load_gate.take() {
+                gate.enter_and_wait(std::time::Duration::from_secs(5));
+            }
+            assert_ne!(data, b"PANIC", "synthetic load_state panic");
+            if self.reject_next_load {
+                self.reject_next_load = false;
+                return Err(moose_core::state::StateLoadError::Other(
+                    "synthetic reject".into(),
+                ));
+            }
+            self.state = data.to_vec();
+            Ok(())
+        }
     }
 
     impl PluginExport for CallbackTestPlugin {
@@ -3085,6 +3534,12 @@ mod host_control_tests {
                 max_seen_frames: 0,
                 total_frames: 0,
                 panic_on_process: false,
+                state: b"initial-state".to_vec(),
+                save_mode: SaveStateMode::Live,
+                reject_next_load: false,
+                load_gate: None,
+                load_thread: Arc::new(Mutex::new(None)),
+                load_history: Arc::new(Mutex::new(Vec::new())),
             }
         }
         fn params(&self) -> &Self::Params {
@@ -3113,9 +3568,8 @@ mod host_control_tests {
 
     struct CallbackHarness {
         plugin: Arc<Mutex<CallbackTestPlugin>>,
-        panic_latch: PanicLatch,
+        panic_latch: Arc<PanicLatch>,
         pending: Arc<ArrayQueue<MidiEvent>>,
-        pending_state: Arc<ArrayQueue<Vec<u8>>>,
         input_ring: Arc<InputRing>,
         input_enabled: Arc<AtomicBool>,
         output_enabled: Arc<AtomicBool>,
@@ -3142,9 +3596,8 @@ mod host_control_tests {
             scratch.ensure_capacity(2, 2, frame_bound);
             Self {
                 plugin,
-                panic_latch: PanicLatch::new(),
+                panic_latch: Arc::new(PanicLatch::new()),
                 pending: Arc::new(ArrayQueue::new(16)),
-                pending_state: Arc::new(ArrayQueue::new(1)),
                 input_ring: Arc::new(ArrayQueue::new(64)),
                 input_enabled: Arc::new(AtomicBool::new(false)),
                 output_enabled: Arc::new(AtomicBool::new(true)),
@@ -3181,7 +3634,6 @@ mod host_control_tests {
                 &self.plugin,
                 &self.panic_latch,
                 &self.pending,
-                &self.pending_state,
                 &self.input_ring,
                 &self.input_enabled,
                 &self.output_enabled,
@@ -3296,6 +3748,346 @@ mod host_control_tests {
                 .unwrap_err(),
             WORKER_GONE
         );
+    }
+
+    #[test]
+    fn slow_load_state_must_not_stall_audio_callback() {
+        let mut h = CallbackHarness::new(32);
+        let gate = Arc::new(LoadGate::new());
+        let (initial_state, snapshots, load_thread) = {
+            let mut p = h.plugin.lock().unwrap();
+            p.load_gate = Some(Arc::clone(&gate));
+            (
+                read_custom_state_offthread(&*p),
+                p.snapshot_slot(),
+                Arc::clone(&p.load_thread),
+            )
+        };
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&h.plugin),
+            Arc::clone(&h.panic_latch),
+            initial_state,
+        )
+        .expect("spawn state worker");
+
+        let caller_tid = std::thread::current().id();
+        state.enqueue(b"slow-state-v1".to_vec());
+        assert!(
+            gate.wait_entered(std::time::Duration::from_secs(2)),
+            "state worker must enter load_state off the audio thread"
+        );
+
+        // While load_state is blocked on the gate (simulating a >3 s restore
+        // holding the plugin mutex), audio callbacks must return immediately
+        // with clean silence, zero heap allocations, and no panic-latch trip.
+        for _ in 0..4 {
+            let mut out = vec![0.25f32; 16 * 2];
+            let start = std::time::Instant::now();
+            let ((), allocs) = moose_core::rt::audit(|| {
+                let _rt = moose_core::rt::RtSection::enter();
+                h.invoke(&mut out, 2);
+            });
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(100),
+                "audio_callback stalled for {elapsed:?} while load_state held plugin lock"
+            );
+            assert_eq!(allocs, 0, "contended audio_callback must not allocate");
+            assert!(
+                out.iter().all(|&s| s == 0.0),
+                "contended audio_callback must output clean silence"
+            );
+            assert!(!h.panic_latch.is_failed());
+        }
+
+        // UI-thread get_state must also stay non-blocking and return the
+        // in-flight state rather than blocking or returning empty bytes.
+        let read_start = std::time::Instant::now();
+        let mid_state = state.read_state(&h.plugin, &snapshots);
+        let read_elapsed = read_start.elapsed();
+        assert!(
+            read_elapsed < std::time::Duration::from_millis(100),
+            "read_state blocked for {read_elapsed:?} during slow load_state"
+        );
+        assert_eq!(mid_state, b"slow-state-v1");
+
+        // Release load_state and verify clean completion + audio resumption +
+        // exact state round-trip.
+        gate.release();
+        assert!(
+            state.wait_idle(std::time::Duration::from_secs(2)),
+            "state worker must finish once gate is released"
+        );
+        assert_ne!(
+            *load_thread.lock().unwrap(),
+            Some(caller_tid),
+            "load_state must run on the dedicated state worker thread"
+        );
+        assert_eq!(state.read_state(&h.plugin, &snapshots), b"slow-state-v1");
+
+        let mut resumed = vec![0.0f32; 16 * 2];
+        let ((), allocs) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            h.invoke(&mut resumed, 2);
+        });
+        assert_eq!(allocs, 0, "resumed audio_callback must not allocate");
+        assert!(
+            resumed.iter().all(|&s| (s - 0.5).abs() < f32::EPSILON),
+            "audio must resume rendering once load_state completes"
+        );
+        assert_eq!(h.plugin.lock().unwrap().state, b"slow-state-v1");
+
+        state.shutdown();
+        state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn state_loader_coalesces_newest_wins_and_reverts_on_rejected_load() {
+        let plugin = Arc::new(Mutex::new(CallbackTestPlugin::create()));
+        let gate = Arc::new(LoadGate::new());
+        let (initial_state, snapshots, history) = {
+            let mut p = plugin.lock().unwrap();
+            p.load_gate = Some(Arc::clone(&gate));
+            (
+                read_custom_state_offthread(&*p),
+                p.snapshot_slot(),
+                Arc::clone(&p.load_history),
+            )
+        };
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(PanicLatch::new()),
+            initial_state,
+        )
+        .expect("spawn state worker");
+
+        state.enqueue(b"first-slow".to_vec());
+        assert!(gate.wait_entered(std::time::Duration::from_secs(2)));
+
+        // Rapid consecutive loads while `first-slow` is in flight coalesce so
+        // only the newest payload runs next, and `read_state` sees it at once.
+        state.enqueue(b"superseded".to_vec());
+        state.enqueue(b"newest-wins".to_vec());
+        assert_eq!(state.read_state(&plugin, &snapshots), b"newest-wins");
+
+        gate.release();
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(state.read_state(&plugin, &snapshots), b"newest-wins");
+        assert_eq!(
+            *history.lock().unwrap(),
+            vec![b"first-slow".to_vec(), b"newest-wins".to_vec()],
+            "intermediate overwritten state must be coalesced"
+        );
+
+        // A rejected load must leave the plugin and cached state at the last
+        // valid committed state (never empty, never the rejected bytes).
+        plugin.lock().unwrap().reject_next_load = true;
+        state.enqueue(b"corrupt-state".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(state.read_state(&plugin, &snapshots), b"newest-wins");
+
+        // Even under lock contention, `read_state` still returns the valid
+        // committed state without blocking.
+        let held = plugin.lock().unwrap();
+        assert_eq!(state.read_state(&plugin, &snapshots), b"newest-wins");
+        drop(held);
+
+        state.shutdown();
+        state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn state_loader_handles_offthread_snapshot_and_async_publisher_fallback() {
+        let plugin = Arc::new(Mutex::new(CallbackTestPlugin::create()));
+        let (initial_state, snapshots) = {
+            let mut p = plugin.lock().unwrap();
+            p.save_mode = SaveStateMode::Empty;
+            (read_custom_state_offthread(&*p), p.snapshot_slot())
+        };
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(PanicLatch::new()),
+            initial_state,
+        )
+        .expect("spawn state worker");
+
+        // Plugin accepts custom bytes in `load_state` while synchronous
+        // `save_state()` returns empty (async SnapshotPublisher pattern).
+        state.enqueue(b"async-loaded".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+
+        // Uncontended read before the background publisher publishes must keep
+        // returning the accepted bytes rather than clobbering the cache empty.
+        assert_eq!(state.read_state(&plugin, &snapshots), b"async-loaded");
+
+        // Once the background publisher publishes a fresher snapshot for the
+        // current load generation, both contended and uncontended reads see it.
+        snapshots.store_arc(b"async-canonical".to_vec());
+        {
+            let _held = plugin.lock().unwrap();
+            assert_eq!(state.read_state(&plugin, &snapshots), b"async-canonical");
+        }
+        assert_eq!(state.read_state(&plugin, &snapshots), b"async-canonical");
+
+        state.shutdown();
+        state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn state_loader_shutdown_exits_worker_even_with_leaked_clones() {
+        let plugin = Arc::new(Mutex::new(CallbackTestPlugin::create()));
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(PanicLatch::new()),
+            b"init".to_vec(),
+        )
+        .expect("spawn state worker");
+        let leaked_clone = state.clone();
+
+        state.shutdown();
+        state_worker.join().unwrap();
+        // Enqueueing on a leaked clone after shutdown must be a non-blocking no-op.
+        leaked_clone.enqueue(b"ignored-after-shutdown".to_vec());
+        assert_eq!(plugin.lock().unwrap().state, b"initial-state");
+    }
+
+    #[test]
+    fn load_state_panic_latches_without_poisoning_plugin_or_killing_worker() {
+        let mut h = CallbackHarness::new(32);
+        let snaps = h.plugin.lock().unwrap().snapshot_slot();
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&h.plugin),
+            Arc::clone(&h.panic_latch),
+            b"initial-state".to_vec(),
+        )
+        .expect("spawn state worker");
+
+        state.enqueue(b"PANIC".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+
+        assert!(
+            !state_worker.is_finished(),
+            "state worker must survive a panic inside load_state"
+        );
+        assert!(
+            !h.plugin.is_poisoned(),
+            "panic inside load_state must not poison the plugin mutex"
+        );
+        assert!(
+            h.panic_latch.is_failed(),
+            "panic inside load_state must trip the shared PanicLatch"
+        );
+        assert_eq!(state.read_state(&h.plugin, &snaps), b"initial-state");
+
+        // While the latch is tripped, queued loads are skipped and audio stays silent.
+        state.enqueue(b"skipped-while-latched".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(lock(&h.plugin).state, b"initial-state");
+        let mut silent = vec![0.25f32; 16 * 2];
+        h.invoke(&mut silent, 2);
+        assert!(silent.iter().all(|&s| s == 0.0));
+
+        // Clearing the latch restores both state loading and audio rendering.
+        h.panic_latch.clear();
+        state.enqueue(b"good-v2".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(lock(&h.plugin).state, b"good-v2");
+        assert_eq!(state.read_state(&h.plugin, &snaps), b"good-v2");
+
+        let mut out = vec![0.0f32; 16 * 2];
+        h.invoke(&mut out, 2);
+        assert!(
+            out.iter().all(|&s| (s - 0.5).abs() < f32::EPSILON),
+            "audio must render cleanly after latch recovery"
+        );
+
+        state.shutdown();
+        state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn read_state_waits_briefly_for_live_state_on_idle_contention() {
+        let plugin = Arc::new(Mutex::new(CallbackTestPlugin::create()));
+        let snaps = plugin.lock().unwrap().snapshot_slot();
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&plugin),
+            Arc::new(PanicLatch::new()),
+            b"initial-state".to_vec(),
+        )
+        .expect("spawn state worker");
+
+        let held = Arc::clone(&plugin);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let audio_sim = std::thread::spawn(move || {
+            let mut guard = held.lock().unwrap();
+            guard.state = b"live-edited".to_vec();
+            let _ = locked_tx.send(());
+            // Brief contention simulating a real-time audio block (< 50 ms).
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        locked_rx.recv().unwrap();
+
+        let got = state.read_state(&plugin, &snaps);
+        audio_sim.join().unwrap();
+        assert_eq!(
+            got, b"live-edited",
+            "briefly contended idle get_state must wait for fresh live state, not return stale cache"
+        );
+
+        state.shutdown();
+        state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn save_state_panic_after_load_state_latches_without_poisoning_or_killing_worker() {
+        let mut h = CallbackHarness::new(32);
+        let snaps = h.plugin.lock().unwrap().snapshot_slot();
+        let (state, state_worker) = StateLoader::spawn(
+            Arc::clone(&h.plugin),
+            Arc::clone(&h.panic_latch),
+            b"initial-state".to_vec(),
+        )
+        .expect("spawn state worker");
+
+        // load_state returns Ok(()), then post-load read_custom_state_offthread
+        // invokes save_state() which panics.
+        h.plugin.lock().unwrap().save_mode = SaveStateMode::Panic;
+        state.enqueue(b"triggers-save-panic".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+
+        assert!(
+            !state_worker.is_finished(),
+            "state worker must survive a panic inside post-load save_state"
+        );
+        assert!(
+            !h.plugin.is_poisoned(),
+            "panic inside post-load save_state must not poison the plugin mutex"
+        );
+        assert!(
+            h.panic_latch.is_failed(),
+            "panic inside post-load save_state must trip the shared PanicLatch"
+        );
+        // While latched, read_state must return cached without touching the
+        // panicked plugin (which would panic again in save_state).
+        assert_eq!(state.read_state(&h.plugin, &snaps), b"initial-state");
+
+        // Recover: clear the fault and latch, then load a good state and render.
+        h.plugin.lock().unwrap().save_mode = SaveStateMode::Live;
+        h.panic_latch.clear();
+        state.enqueue(b"recovered-v3".to_vec());
+        assert!(state.wait_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(lock(&h.plugin).state, b"recovered-v3");
+        assert_eq!(state.read_state(&h.plugin, &snaps), b"recovered-v3");
+
+        let mut out = vec![0.0f32; 16 * 2];
+        h.invoke(&mut out, 2);
+        assert!(
+            out.iter().all(|&s| (s - 0.5).abs() < f32::EPSILON),
+            "audio must render cleanly after save_state panic recovery"
+        );
+
+        state.shutdown();
+        state_worker.join().unwrap();
     }
 }
 
