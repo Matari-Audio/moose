@@ -78,6 +78,11 @@ pub fn render_pixels<P: PluginExport>() -> (Vec<u8>, u32, u32) {
 /// scale. Used by the `__moose_screenshot` FFI so `cargo moose
 /// screenshot --state` can capture the editor under arbitrary
 /// pre-saved state without needing a test harness.
+///
+/// # Panics
+///
+/// Panics if restoring `state` fails, if `PluginExport::editor_builder()`
+/// returns `None`, or if the editor's `screenshot()` method returns `None`.
 #[must_use]
 pub fn render_with_state<P: PluginExport>(state: Option<&[u8]>) -> (Vec<u8>, u32, u32) {
     render_with_state_at_scale::<P>(state, DEFAULT_SCREENSHOT_SCALE)
@@ -87,6 +92,11 @@ pub fn render_with_state<P: PluginExport>(state: Option<&[u8]>) -> (Vec<u8>, u32
 /// scale. Plumbed through the `__moose_screenshot` FFI so the CLI's
 /// `--scale` flag and `ScreenshotTest::scale` can both reach the
 /// editor's construction-time `EditorScale`.
+///
+/// # Panics
+///
+/// Panics if restoring `state` fails, if `PluginExport::editor_builder()`
+/// returns `None`, or if the editor's `screenshot()` method returns `None`.
 #[must_use]
 pub fn render_with_state_at_scale<P: PluginExport>(
     state: Option<&[u8]>,
@@ -103,7 +113,7 @@ pub fn render_with_state_at_scale<P: PluginExport>(
     if let Some(bytes) = state
         && let Err(e) = restore_plugin(&mut plugin, bytes)
     {
-        eprintln!("moose: screenshot state restore failed: {e}");
+        panic!("moose: screenshot state restore failed: {e}");
     }
     render_pixels_for_at_scale::<P>(&mut plugin, scale)
 }
@@ -229,4 +239,232 @@ pub fn save_png(path: &Path, pixels: &[u8], w: u32, h: u32) {
     writer
         .write_image_data(pixels)
         .unwrap_or_else(|e| panic!("Failed to write PNG data: {e}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::AudioBuffer;
+    use crate::config::AudioConfig;
+    use crate::editor::{Editor, EditorBuilder, PluginContext, RawWindowHandle};
+    use crate::events::EventList;
+    use crate::info::{MidiDialect, PluginCategory, PluginInfo};
+    use crate::meters::MeterStore;
+    use crate::plugin::PluginRuntime;
+    use crate::process::{ProcessContext, ProcessStatus};
+    use crate::snapshot::SnapshotSlot;
+    use crate::state::{StateLoadError, snapshot_plugin};
+    use moose_params::{DynamicParams, Params, SlotDef, SlotRange};
+    use std::sync::atomic::AtomicU32;
+
+    const DEFAULT_GAIN: f64 = 0.25;
+    const RESTORED_GAIN: f64 = 0.75;
+    const RESTORED_CUSTOM_TAG: u32 = 0x5A17_C0DE;
+
+    struct ScreenshotTestEditor {
+        custom_tag: Arc<AtomicU32>,
+    }
+
+    impl Editor for ScreenshotTestEditor {
+        fn size(&self) -> (u32, u32) {
+            (5, 1)
+        }
+
+        fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {}
+
+        fn close(&mut self) {}
+
+        fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
+            let gain_id = params.param_infos()[0].id;
+            let gain = params.get_normalized(gain_id).expect("gain param present");
+            let tag = self.custom_tag.load(Ordering::Acquire);
+            let scale = override_scale().unwrap_or(0.0);
+
+            let mut pixels = Vec::with_capacity(20);
+            pixels.extend_from_slice(&gain.to_le_bytes());
+            pixels.extend_from_slice(&tag.to_le_bytes());
+            pixels.extend_from_slice(&scale.to_le_bytes());
+            Some((pixels, 5, 1))
+        }
+    }
+
+    struct ScreenshotTestPlugin {
+        params: Arc<DynamicParams<1>>,
+        meters: Arc<MeterStore>,
+        snapshot: Arc<SnapshotSlot>,
+        custom_tag: Arc<AtomicU32>,
+    }
+
+    impl PluginRuntime for ScreenshotTestPlugin {
+        type Sample = f32;
+
+        fn info() -> PluginInfo {
+            PluginInfo {
+                name: "ScreenshotTest",
+                vendor: "Test",
+                url: "",
+                version: "0.0.1",
+                category: PluginCategory::Effect,
+                description: None,
+                clap_manual_url: None,
+                clap_support_url: None,
+                clap_features: &[],
+                accepts_midi_in: false,
+                emits_midi: false,
+                midi_input_dialect: MidiDialect::Midi1,
+                midi_output_dialect: MidiDialect::Midi1,
+                midi_input_ports: 0,
+                midi_output_ports: 0,
+                bundle_id: "com.test.screenshot",
+                vst3_id: "com.test.screenshot",
+                clap_id: "com.test.screenshot",
+                fourcc: *b"Shot",
+                au_type: *b"aufx",
+                au_manufacturer: *b"Test",
+                vst3_subcategory: None,
+                preset_user_dir: None,
+                preset_extension: "preset",
+                vst3_name: None,
+                clap_name: None,
+                au_name: None,
+                au3_name: None,
+                mute_preview_output: false,
+                automation: crate::Automation::DEFAULT,
+                legacy_au_keys: &[],
+                legacy_aax_chunks: &[],
+            }
+        }
+
+        fn reset(&mut self, _config: &AudioConfig) {}
+
+        fn process(
+            &mut self,
+            _buffer: &mut AudioBuffer<f32>,
+            _events: &EventList,
+            _context: &mut ProcessContext,
+        ) -> ProcessStatus {
+            ProcessStatus::Normal
+        }
+
+        fn save_state(&self) -> Vec<u8> {
+            self.custom_tag
+                .load(Ordering::Acquire)
+                .to_le_bytes()
+                .to_vec()
+        }
+
+        fn load_state(&mut self, data: &[u8]) -> Result<(), StateLoadError> {
+            let bytes: [u8; 4] = data
+                .try_into()
+                .map_err(|_| StateLoadError::Malformed("expected 4-byte custom tag"))?;
+            self.custom_tag
+                .store(u32::from_le_bytes(bytes), Ordering::Release);
+            Ok(())
+        }
+    }
+
+    impl PluginExport for ScreenshotTestPlugin {
+        type Params = DynamicParams<1>;
+
+        fn create() -> Self {
+            let params = DynamicParams::<1>::new();
+            let slot0 = params.slot(0).expect("slot 0 available");
+            params.edit(|e| {
+                e.bind(
+                    slot0,
+                    SlotDef::new("Gain", SlotRange::Linear { min: 0.0, max: 1.0 })
+                        .with_default(DEFAULT_GAIN),
+                );
+            });
+            Self {
+                params: Arc::new(params),
+                meters: MeterStore::new(),
+                snapshot: SnapshotSlot::new(),
+                custom_tag: Arc::new(AtomicU32::new(0)),
+            }
+        }
+
+        fn params(&self) -> &DynamicParams<1> {
+            &self.params
+        }
+
+        fn params_arc(&self) -> Arc<DynamicParams<1>> {
+            Arc::clone(&self.params)
+        }
+
+        fn meter_store(&self) -> Arc<MeterStore> {
+            Arc::clone(&self.meters)
+        }
+
+        fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+            Arc::clone(&self.snapshot)
+        }
+
+        fn editor_builder(&self) -> EditorBuilder<Self::Params> {
+            let custom_tag = Arc::clone(&self.custom_tag);
+            Box::new(move |_params| {
+                Some(Box::new(ScreenshotTestEditor {
+                    custom_tag: Arc::clone(&custom_tag),
+                }))
+            })
+        }
+    }
+
+    fn decode_observation(pixels: &[u8]) -> (f64, u32, f64) {
+        assert_eq!(pixels.len(), 20, "expected 5 RGBA pixels (20 bytes)");
+        let gain = f64::from_le_bytes(pixels[0..8].try_into().unwrap());
+        let tag = u32::from_le_bytes(pixels[8..12].try_into().unwrap());
+        let scale = f64::from_le_bytes(pixels[12..20].try_into().unwrap());
+        (gain, tag, scale)
+    }
+
+    #[test]
+    fn render_with_state_restores_valid_pluginstate() {
+        let mut src = ScreenshotTestPlugin::create();
+        src.init();
+        let gain_id = src.params().param_infos()[0].id;
+        src.params().set_normalized(gain_id, RESTORED_GAIN);
+        src.custom_tag.store(RESTORED_CUSTOM_TAG, Ordering::Release);
+        let blob = snapshot_plugin(&src);
+
+        let (default_pixels, w, h) = render_with_state::<ScreenshotTestPlugin>(None);
+        assert_eq!((w, h), (5, 1));
+        let (default_gain, default_tag, default_scale) = decode_observation(&default_pixels);
+        assert!((default_gain - DEFAULT_GAIN).abs() < 1e-6);
+        assert_eq!(default_tag, 0);
+        assert!((default_scale - DEFAULT_SCREENSHOT_SCALE).abs() < 1e-6);
+
+        let (restored_pixels, w, h) =
+            render_with_state_at_scale::<ScreenshotTestPlugin>(Some(&blob), 1.5);
+        assert_eq!((w, h), (5, 1));
+        let (restored_gain, restored_tag, restored_scale) = decode_observation(&restored_pixels);
+        assert!(
+            (restored_gain - RESTORED_GAIN).abs() < 1e-6,
+            "expected restored gain {RESTORED_GAIN}, got {restored_gain}"
+        );
+        assert_eq!(restored_tag, RESTORED_CUSTOM_TAG);
+        assert!(
+            (restored_scale - 1.5).abs() < 1e-6,
+            "expected explicit scale 1.5, got {restored_scale}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "moose: screenshot state restore failed")]
+    fn render_with_state_panics_on_corrupt_pluginstate() {
+        let _ = render_with_state::<ScreenshotTestPlugin>(Some(b"not-a-valid-pluginstate"));
+    }
+
+    #[test]
+    #[should_panic(expected = "moose: screenshot state restore failed")]
+    fn render_with_state_at_scale_panics_on_truncated_pluginstate() {
+        let mut src = ScreenshotTestPlugin::create();
+        src.init();
+        let blob = snapshot_plugin(&src);
+        let truncated = &blob[..blob.len().min(12)];
+        let _ = render_with_state_at_scale::<ScreenshotTestPlugin>(
+            Some(truncated),
+            DEFAULT_SCREENSHOT_SCALE,
+        );
+    }
 }
