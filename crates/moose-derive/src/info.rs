@@ -132,6 +132,14 @@ pub(crate) fn plugin_info() -> TokenStream {
         .as_deref()
         .unwrap_or(&pkg_version)
         .to_string();
+    if let Err(err) = moose_utils::version::try_pack_semver(&version) {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("invalid plugin version {version:?}: {err}"),
+        )
+        .to_compile_error()
+        .into();
+    }
 
     // Category-string vocabulary parsed by every consumer that reads
     // `moose.toml`. Note-effect plugins (`midi` / `note_effect`) map to

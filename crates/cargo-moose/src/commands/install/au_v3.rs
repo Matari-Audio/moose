@@ -120,6 +120,10 @@ fn build_au_v3_for_plugin(
 
     crate::vprintln!("Building AU v3 ({})...", p.name);
 
+    let version = crate::resolve_plugin_version(root, p)?;
+    let packed_version = moose_utils::version::try_pack_semver(&version)
+        .map_err(|err| format!("invalid AU v3 version {version:?} for `{}`: {err}", p.name))?;
+
     // Framework + appex: the AU v3 deliverable, built regardless of
     // whether a standalone host exists.
     let lipo_dst = build_rust_framework_dylib(root, p, archs, dt, reuse_au_artifacts)?;
@@ -132,8 +136,18 @@ fn build_au_v3_for_plugin(
         config,
         sign_id,
         factory_presets.as_ref(),
+        &version,
     )?;
-    write_xcode_project_files(&build_dir, &fw_build, p, config, team_id, &fw_name)?;
+    write_xcode_project_files(
+        &build_dir,
+        &fw_build,
+        p,
+        config,
+        team_id,
+        &fw_name,
+        &version,
+        packed_version,
+    )?;
     let xcodebuild_app = run_xcodebuild_for_plugin(&build_dir, archs, p)?;
 
     // The containing app. With a standalone bin it's the plugin's host
@@ -254,6 +268,7 @@ fn build_rust_framework_dylib(
 /// Preserves `fw_build` across runs so xcodebuild's link-time
 /// framework metadata cache survives - we overwrite the pieces that
 /// change (dylib, plist, symlinks) idempotently.
+#[allow(clippy::too_many_arguments)]
 fn assemble_framework_bundle(
     fw_build: &Path,
     fw_name: &str,
@@ -262,6 +277,7 @@ fn assemble_framework_bundle(
     config: &Config,
     sign_id: &str,
     factory_presets: Option<&super::presets::FactoryPresets>,
+    version: &str,
 ) -> Res {
     let fw_dir = fw_build.join(format!("{fw_name}.framework/Versions/A"));
     fs_ctx::create_dir_all(fw_dir.join("Resources"))?;
@@ -323,13 +339,15 @@ fn assemble_framework_bundle(
 <key>CFBundleExecutable</key><string>{fw}</string>
 <key>CFBundleIdentifier</key><string>{vendor_id}.{suf}.framework</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>{ver}</string>
+<key>CFBundleVersion</key><string>{ver}</string>
 </dict></plist>"#,
-            fw = fw_name,
+            fw = crate::preset_codec::xml_escape(fw_name),
             // Vendor-rooted, matching the app/appex ids below; a hardcoded
             // `com.` prefix would mangle any vendor id not starting with it.
-            vendor_id = config.vendor.id,
-            suf = p.bundle_id,
+            vendor_id = crate::preset_codec::xml_escape(&config.vendor.id),
+            suf = crate::preset_codec::xml_escape(&p.bundle_id),
+            ver = crate::preset_codec::xml_escape(version),
         ),
     )?;
 
@@ -361,6 +379,7 @@ fn assemble_framework_bundle(
 /// file means mtimes only bump when the embedded template bytes
 /// actually shifted - xcodebuild then incrementally rebuilds only the
 /// TUs that changed.
+#[allow(clippy::too_many_arguments)]
 fn write_xcode_project_files(
     build_dir: &Path,
     fw_build: &Path,
@@ -368,6 +387,8 @@ fn write_xcode_project_files(
     config: &Config,
     team_id: &str,
     fw_name: &str,
+    version: &str,
+    packed_version: u32,
 ) -> Res {
     fs_ctx::create_dir_all(build_dir.join("AUExt"))?;
     fs_ctx::create_dir_all(build_dir.join("App"))?;
@@ -434,6 +455,8 @@ fn write_xcode_project_files(
         au_mfr: &config.vendor.au_manufacturer,
         au_tag: &p.au_tag,
         au_ver: &ver,
+        short_version: version,
+        packed_version,
         min_os: "13.0",
         supported_platform: "MacOSX",
     });
@@ -466,7 +489,9 @@ fn write_xcode_project_files(
     } else {
         ""
     };
-    let app_plist = templates::au3::APP_INFO_PLIST.replace("APPICON_KEYS", icon_keys);
+    let app_plist = templates::au3::APP_INFO_PLIST
+        .replace("APPICON_KEYS", icon_keys)
+        .replace("APPVER", &crate::preset_codec::xml_escape(version));
     fs_ctx::write_if_changed(build_dir.join("App/Info.plist"), app_plist)?;
     Ok(())
 }

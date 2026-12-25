@@ -66,6 +66,8 @@ pub(crate) use util::tmp_manifests;
 // `read_workspace_version` is consumed by all three packagers
 // (macOS / Windows / Linux tarball), so it stays unconditional.
 pub(crate) use util::read_workspace_version;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) use util::resolve_plugin_version;
 
 // `release_lib_for_target` resolves a per-triple build output path; it
 // powers macOS universal lipo, Windows x64+arm64, and Linux dual-arch

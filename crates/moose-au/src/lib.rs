@@ -409,19 +409,36 @@ fn au_max_aux_output_buses(layouts: &[BusLayout]) -> usize {
         .unwrap_or(0)
 }
 
-/// Pack a `"major.minor.patch"` version string into the AU component
-/// version `u32`: `(major << 16) | (minor << 8) | patch`. Hosts (Logic,
-/// `GarageBand`) key their AU validation cache and component registry on
-/// this value, so a shipped update must change it or the host keeps stale
-/// cached validation and metadata. Falls back to `0x0001_0000` (1.0.0)
-/// when a component isn't a plain number (empty string, pre-release
-/// suffix on that component).
-fn au_version_u32(version: &str) -> u32 {
-    let mut parts = version.split('.').map(|p| p.trim().parse::<u32>().ok());
-    let major = parts.next().flatten().unwrap_or(1);
-    let minor = parts.next().flatten().unwrap_or(0);
-    let patch = parts.next().flatten().unwrap_or(0);
-    ((major & 0xFFFF) << 16) | ((minor & 0xFF) << 8) | (patch & 0xFF)
+/// Parse and pack a `"MAJOR.MINOR.PATCH[-prerelease][+build]"` `SemVer` string
+/// into the AU component version `u32`: `(major << 16) | (minor << 8) | patch`.
+///
+/// Hosts (Logic, `GarageBand`) key their AU validation cache and component
+/// registry on this value, so a shipped update must change it without silently
+/// wrapping `minor > 255` or `patch > 255`.
+///
+/// # Errors
+///
+/// Returns [`moose_core::version::PackedVersionError`] if `version` is not a
+/// valid `MAJOR.MINOR.PATCH` string or exceeds `65535.255.255`.
+pub const fn try_au_version_u32(
+    version: &str,
+) -> Result<u32, moose_core::version::PackedVersionError> {
+    moose_core::version::try_pack_semver(version)
+}
+
+/// Const-evaluable AU component version packer (`(major << 16) | (minor << 8) | patch`).
+///
+/// Strips optional `-prerelease` / `+build` suffixes before parsing numeric
+/// components and fails compilation in a `const` context (or panics at runtime)
+/// if `version` is malformed or overflows `65535.255.255`.
+///
+/// # Panics
+///
+/// Panics when `version` is not a valid `SemVer` string or `major > 65535`,
+/// `minor > 255`, or `patch > 255`.
+#[must_use]
+pub const fn au_version_u32(version: &str) -> u32 {
+    moose_core::version::pack_semver_const(version)
 }
 
 fn register_au_inner<P: PluginExport>(num_inputs: u32, num_outputs: u32) {
@@ -495,7 +512,12 @@ fn register_au_inner<P: PluginExport>(num_inputs: u32, num_outputs: u32) {
         component_manufacturer: info.au_manufacturer,
         name: name.into_raw(),
         vendor: vendor.into_raw(),
-        version: au_version_u32(info.version),
+        version: try_au_version_u32(info.version).unwrap_or_else(|err| {
+            panic!(
+                "invalid AU plugin version {:?} for {}: {err}",
+                info.version, info.name
+            )
+        }),
         num_inputs,
         num_outputs,
         bypass_param_id,
@@ -594,7 +616,7 @@ mod tests {
         SYSEX_INPUT_SLOTS, SysExInput, SysExQueue, UmpDrainCursor, UmpProtocol,
         au_layout_supported, au_max_aux_input_buses, au_max_aux_output_buses,
         au_negotiable_layouts, au_process_capacity, au_ump_packet_at, au_ump_packet_count,
-        au_version_u32, drain_sysex_input, queue_sysex_input,
+        au_version_u32, drain_sysex_input, queue_sysex_input, try_au_version_u32,
     };
     use moose_core::bus::{BusLayout, ChannelConfig};
 
@@ -2351,12 +2373,54 @@ mod tests {
     #[test]
     fn au_version_packs_semver() {
         assert_eq!(au_version_u32("1.0.0"), 0x0001_0000);
+        assert_eq!(au_version_u32("1.4.0"), (1 << 16) | (4 << 8));
         assert_eq!(au_version_u32("1.2.3"), 0x0001_0203);
         assert_eq!(au_version_u32("2.10.5"), 0x0002_0A05);
         assert_eq!(au_version_u32("0.38.0"), 0x0000_2600);
-        // Unparseable components fall back per position (major -> 1).
-        assert_eq!(au_version_u32(""), 0x0001_0000);
-        assert_eq!(au_version_u32("1.2.3-beta"), 0x0001_0200);
+        assert_eq!(au_version_u32("65535.255.255"), 0xFFFF_FFFF);
+        assert_eq!(au_version_u32("1.2.3-beta"), 0x0001_0203);
+        assert_eq!(au_version_u32("1.2.3-beta.1"), 0x0001_0203);
+        assert_eq!(au_version_u32("1.2.3+build.42"), 0x0001_0203);
+    }
+
+    #[test]
+    #[should_panic(expected = "minor")]
+    fn au_version_rejects_minor_overflow() {
+        let _ = au_version_u32("0.256.0");
+    }
+
+    #[test]
+    #[should_panic(expected = "patch")]
+    fn au_version_rejects_patch_overflow() {
+        let _ = au_version_u32("0.7.256");
+    }
+
+    #[test]
+    fn try_au_version_reports_exact_bounds_errors() {
+        use moose_core::version::PackedVersionError;
+
+        const CONST_CHECK: u32 = au_version_u32("1.4.0");
+        assert_eq!(CONST_CHECK, (1 << 16) | (4 << 8));
+
+        assert_eq!(try_au_version_u32("1.4.0"), Ok((1 << 16) | (4 << 8)));
+        assert_eq!(try_au_version_u32("65535.255.255"), Ok(0xFFFF_FFFF));
+        assert_eq!(try_au_version_u32("1.2.3-beta.1"), Ok(0x0001_0203));
+        assert_eq!(
+            try_au_version_u32("0.256.0"),
+            Err(PackedVersionError::MinorOutOfRange { minor: 256 })
+        );
+        assert_eq!(
+            try_au_version_u32("0.7.256"),
+            Err(PackedVersionError::PatchOutOfRange { patch: 256 })
+        );
+        assert_eq!(
+            try_au_version_u32("65536.0.0"),
+            Err(PackedVersionError::MajorOutOfRange { major: 65536 })
+        );
+        assert_eq!(
+            try_au_version_u32(""),
+            Err(PackedVersionError::InvalidFormat)
+        );
     }
 
     #[test]

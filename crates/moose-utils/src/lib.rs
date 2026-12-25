@@ -29,6 +29,9 @@
 //!   display names used as path components (`{name}.aaxplugin`,
 //!   `{name}.vst3`, etc.). Replaces filesystem-reserved characters
 //!   without lowercasing or collapsing words.
+//! - [`version`] - checked 32-bit packed `SemVer` encoding (`major.minor.patch`
+//!   with explicit `65535.255.255` bounds) shared by AU, AAX, `moose-derive`,
+//!   and `cargo-moose`.
 //!
 //! `moose-core` re-exports the modules above so consumers that pull
 //! `moose-core` don't need a second dependency. Crates that want to
@@ -43,6 +46,7 @@ pub mod preset;
 pub mod preset_browser;
 pub mod shell_sidecar;
 pub mod state;
+pub mod version;
 
 /// Slug a plugin's display name into a lowercase, hyphenated,
 /// ASCII-safe identifier suitable for filesystem paths, LV2 bundle

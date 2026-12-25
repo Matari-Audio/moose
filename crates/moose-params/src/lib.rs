@@ -323,7 +323,8 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// reading to keep the ordinary buffered path. `Some(Err)` rejects before
     /// any parameter changes; `Some(Ok)` must consume exactly `len` bytes and
     /// return small validation bytes plus a host-thread commit. The wrapper
-    /// validates framing, EOF and `validate_persist` before invoking the commit.
+    /// validates framing, EOF, and [`Self::validate_persist_detail`] (which
+    /// defaults to [`Self::validate_persist`]) before invoking the commit.
     fn prepare_persist_stream(
         _read: &mut dyn std::io::Read,
         _len: usize,
@@ -657,7 +658,8 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
 
     /// Restore a saved state's parameter values and `#[persist]` blob as
     /// one operation. Every state-load path in `moose-core` calls this
-    /// (after [`Self::validate_persist`] accepted the blob), so a store
+    /// (after [`Self::validate_persist_detail`] — or [`Self::validate_persist`] —
+    /// accepted the blob), so a store
     /// that must reconcile the two representations overrides it
     /// (derive: `#[params(restore_state = "method")]`).
     fn restore_state(&self, values: &[(u32, f64)], persist: &[u8]) {

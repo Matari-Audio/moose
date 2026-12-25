@@ -426,29 +426,12 @@ pub(crate) fn install_clap(
         // Earlier moose versions wrote a flat dylib renamed `.clap`;
         // if that's still on disk at `bundle`, clear it before
         // building the directory.
+        let version = crate::resolve_plugin_version(root, p)?;
         let contents = bundle.join("Contents");
         let macos_dir = contents.join("MacOS");
         let exec_name = p.file_stem();
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>{exec_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>{vendor_id}.{bundle_id}</string>
-    <key>CFBundleName</key>
-    <string>{display_name}</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-</dict>
-</plist>"#,
-            display_name = p.name,
-            bundle_id = p.bundle_id,
-            vendor_id = config.vendor.id,
+        let plist = crate::commands::package::stage::render_bundle_info_plist(
+            p, config, &exec_name, &version,
         );
         let plist_tmp = tmp_manifests()
             .join(format!("{}_clap.plist", p.bundle_id))
@@ -541,29 +524,12 @@ fn install_vst3(
 
     #[cfg(target_os = "macos")]
     {
+        let version = crate::resolve_plugin_version(root, p)?;
         let contents = bundle.join("Contents");
         let macos_dir = contents.join("MacOS");
         let exec_name = p.file_stem();
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>{exec_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>{vendor_id}.{bundle_id}</string>
-    <key>CFBundleName</key>
-    <string>{display_name}</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-</dict>
-</plist>"#,
-            display_name = p.name,
-            bundle_id = p.bundle_id,
-            vendor_id = config.vendor.id,
+        let plist = crate::commands::package::stage::render_bundle_info_plist(
+            p, config, &exec_name, &version,
         );
         let plist_tmp = tmp_manifests()
             .join(format!("{}_vst3.plist", p.bundle_id))
@@ -659,7 +625,10 @@ fn install_au(
     let bundle_str = bundle.to_str().unwrap().to_string();
     let contents = bundle.join("Contents");
     let macos_dir = contents.join("MacOS");
+    let version = crate::resolve_plugin_version(root, p)?;
     let exec_name = p.file_stem();
+    let plist =
+        crate::commands::package::stage::render_au2_info_plist(p, config, &exec_name, &version)?;
 
     if scope.needs_sudo() {
         let _ = run_sudo("rm", &[OsStr::new("-rf"), bundle.as_os_str()]);
@@ -671,58 +640,6 @@ fn install_au(
         fs_ctx::create_dir_all(&macos_dir)?;
         fs_ctx::copy(&dylib, macos_dir.join(&exec_name))?;
     }
-
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>{exec_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>{vendor_id}.{bundle_id}.component</string>
-    <key>CFBundleName</key>
-    <string>{display_name}</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>AudioComponents</key>
-    <array>
-        <dict>
-            <key>type</key>
-            <string>{au_type}</string>
-            <key>subtype</key>
-            <string>{au_subtype}</string>
-            <key>manufacturer</key>
-            <string>{au_mfr}</string>
-            <key>name</key>
-            <string>{vendor}: {display_name}</string>
-            <key>description</key>
-            <string>{display_name}</string>
-            <key>version</key>
-            <integer>65536</integer>
-            <key>factoryFunction</key>
-            <string>MooseAUFactory</string>
-            <key>sandboxSafe</key>
-            <true/>
-            <key>tags</key>
-            <array>
-                <string>{au_tag}</string>
-            </array>
-        </dict>
-    </array>
-</dict>
-</plist>"#,
-        display_name = p.name,
-        bundle_id = p.bundle_id,
-        vendor_id = config.vendor.id,
-        vendor = config.vendor.name,
-        au_type = p.resolved_au_type(),
-        au_subtype = p.resolved_fourcc(),
-        au_mfr = config.vendor.au_manufacturer,
-        au_tag = p.au_tag,
-    );
     let plist_tmp = tmp_manifests()
         .join(format!("{}_au.plist", p.bundle_id))
         .to_string_lossy()

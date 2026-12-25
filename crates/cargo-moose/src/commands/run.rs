@@ -146,7 +146,7 @@ pub(crate) fn cmd_run(args: &[String]) -> Res {
         // when the user enables mic capture for the first time.
         // Other platforms get the bare binary as before.
         #[cfg(target_os = "macos")]
-        stage_macos_app_bundle(&built, &staged, plugin, &bin_stem, &config.vendor)?;
+        stage_macos_app_bundle(&root, &built, &staged, plugin, &bin_stem, &config.vendor)?;
         #[cfg(not(target_os = "macos"))]
         {
             fs_ctx::copy(&built, &staged)?;
@@ -221,12 +221,14 @@ pub(crate) fn cmd_run(args: &[String]) -> Res {
 /// dialog uses our `NSMicrophoneUsageDescription`.
 #[cfg(target_os = "macos")]
 fn stage_macos_app_bundle(
+    root: &std::path::Path,
     built: &std::path::Path,
     staged: &std::path::Path,
     plugin: &crate::config::PluginDef,
     bin_stem: &str,
     vendor: &crate::config::VendorConfig,
 ) -> Res {
+    let version = crate::resolve_plugin_version(root, plugin)?;
     // staged is `<bundles>/<Plugin>.app/`. Ensure a clean re-stage
     // on each run so stale bundle contents don't linger between
     // iterations.
@@ -265,6 +267,7 @@ fn stage_macos_app_bundle(
         &exe_name,
         vendor,
         icon_present,
+        &version,
     )
 }
 
