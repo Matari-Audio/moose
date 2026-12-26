@@ -171,6 +171,11 @@ impl<const LANES: usize> ScopeTap<LANES> {
         self.read(from, end, out)
     }
 
+    /// Copies the frames `from..end` that are there, for a view that does not end at the newest one.
+    pub fn read_range(&self, from: u64, end: u64, out: [&mut Vec<f32>; LANES]) -> ScopeSpan {
+        self.read(from, end.min(self.written.load(Ordering::Acquire)), out)
+    }
+
     fn read(&self, from: u64, end: u64, mut out: [&mut Vec<f32>; LANES]) -> ScopeSpan {
         let size = self.ring.len() as u64;
         let from = from.max(self.floor.load(Ordering::Acquire)).min(end);
@@ -224,5 +229,34 @@ impl ScopeTap<2> {
         right: &mut Vec<f32>,
     ) -> ScopeSpan {
         self.read_last(frames, [left, right])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_is_read_from_what_is_still_there() {
+        let tap = ScopeTap::<1>::new(64);
+        let size = tap.capacity();
+        let frames: Vec<f32> = (0..3 * size)
+            .map(|i| f32::from(u16::try_from(i).unwrap()))
+            .collect();
+        for block in frames.chunks(10) {
+            tap.push([block]);
+        }
+        let (end, mut out) = (tap.written_samples(), Vec::new());
+        let last = frames.len();
+        assert_eq!(end, last as u64);
+        // In the middle of the history: exactly these frames, and not those after them.
+        let span = tap.read_range(end - 40, end - 20, [&mut out]);
+        assert_eq!((span.start_sample, span.end_sample), (end - 40, end - 20));
+        assert_eq!(out, frames[last - 40..last - 20]);
+        // Past both ends of it: what is there.
+        let span = tap.read_range(0, end + 100, [&mut out]);
+        assert_eq!((span.end_sample, span.len()), (end, out.len()));
+        assert_eq!(out, frames[last - out.len()..]);
+        assert_eq!(span.lost, span.start_sample);
     }
 }
