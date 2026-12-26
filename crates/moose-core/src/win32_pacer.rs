@@ -26,9 +26,10 @@
 //!    and destroys the message window without blocking the host UI thread on
 //!    `JoinHandle::join`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Win32 `USER_TIMER_MINIMUM` (`10 ms`) used for fallback timers.
 ///
@@ -47,6 +48,55 @@ const MIN_VBLANK_INTERVAL: Duration = Duration::from_millis(1);
 /// Number of consecutive sub-millisecond `DwmFlush()` returns that trigger the
 /// `SetTimer` fallback to prevent busy-spinning.
 const FAST_RETURN_LIMIT: u32 = 4;
+
+/// Fair per-tick UI-thread slice budget (`8 ms`) on Windows.
+///
+/// If `on_tick` runs longer than this budget on the host UI thread, the pacer
+/// enters an overload cooldown so `WM_PAINT`, `WM_TIMER`, and host input
+/// messages always receive breathing room between heavy frames.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const UI_TICK_BUDGET: Duration = Duration::from_millis(8);
+
+/// Upper bound on overload cooldown (`50 ms`) so even severely overloaded
+/// editors keep rendering while guaranteeing host UI-thread breathing room.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const MAX_OVERLOAD_COOLDOWN: Duration = Duration::from_millis(50);
+
+/// Maximum number of consecutive `WM_APP_VBLANK` ticks yielded due to pending
+/// host keyboard or mouse-button input (`QS_KEY | QS_MOUSEBUTTON`) before
+/// forcing one plugin tick so held/flooded input can never permanently starve
+/// the plugin UI.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const MAX_CONSECUTIVE_INPUT_YIELDS: u32 = 2;
+
+/// Process-wide monotonic origin for microsecond cooldown timestamps shared
+/// between the UI thread and the `DwmFlush` worker thread.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+static PACER_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[must_use]
+fn monotonic_now_us() -> u64 {
+    let epoch = PACER_EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Computes the overload cooldown duration for a completed `on_tick` wall
+/// duration.
+///
+/// Ticks within [`UI_TICK_BUDGET`] (`<= 8 ms`) incur zero cooldown so healthy
+/// editors pace at full native monitor refresh rate. Ticks exceeding the
+/// budget enter a proportional 1:1 duty-cycle cooldown capped at
+/// [`MAX_OVERLOAD_COOLDOWN`].
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[must_use]
+fn compute_overload_cooldown(elapsed: Duration) -> Duration {
+    if elapsed > UI_TICK_BUDGET {
+        elapsed.min(MAX_OVERLOAD_COOLDOWN)
+    } else {
+        Duration::ZERO
+    }
+}
 
 /// Pack a 64-bit monotonic generation token into `(WPARAM, LPARAM)` without
 /// losing high bits on 32-bit Windows.
@@ -70,9 +120,9 @@ const fn unpack_token(wparam: usize, lparam: isize) -> u64 {
     (lo as u64) | ((hi as u64) << 32)
 }
 
-/// Per-window stop + coalescing + fallback-ack + monotonic generation state
-/// shared between the UI message window and the dylib's single shared `VBlank`
-/// worker thread.
+/// Per-window stop + coalescing + overload-cooldown + fallback-ack + monotonic
+/// generation state shared between the UI message window and the dylib's
+/// single shared `VBlank` worker thread.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 struct PacerSignal {
     token: u64,
@@ -81,6 +131,9 @@ struct PacerSignal {
     /// Set to `true` on the UI thread ONLY after `SetTimer(...) != 0` succeeds
     /// (either during `Win32EditorPacer::start` or inside `WM_APP_FALLBACK_TIMER`).
     fallback_armed: AtomicBool,
+    /// Monotonic microsecond deadline (`0` = none) until which `WM_APP_VBLANK`
+    /// delivery is suppressed after an overloaded tick (`> UI_TICK_BUDGET`).
+    cooldown_until_us: AtomicU64,
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -91,7 +144,140 @@ impl PacerSignal {
             stop: AtomicBool::new(false),
             vblank_pending: AtomicBool::new(false),
             fallback_armed: AtomicBool::new(false),
+            cooldown_until_us: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    fn in_cooldown(&self, now_us: u64) -> bool {
+        let until_us = self.cooldown_until_us.load(Ordering::Acquire);
+        until_us != 0 && now_us < until_us
+    }
+
+    fn record_tick_duration(&self, now_us: u64, elapsed: Duration) {
+        let cooldown = compute_overload_cooldown(elapsed);
+        if cooldown.is_zero() {
+            self.cooldown_until_us.store(0, Ordering::Release);
+        } else {
+            let cooldown_us = u64::try_from(cooldown.as_micros()).unwrap_or(u64::MAX);
+            // Keep the deadline non-zero even when `now_us == 0` in synthetic tests.
+            let until_us = now_us.saturating_add(cooldown_us).max(1);
+            self.cooldown_until_us.store(until_us, Ordering::Release);
+        }
+    }
+}
+
+/// Panic-safe RAII guard that keeps `vblank_pending == true` for the entire
+/// duration of `WM_APP_VBLANK` execution and clears it strictly AFTER
+/// `on_tick` returns (or unwinds) and any overload cooldown has been stored.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[must_use = "dropping the guard clears vblank_pending immediately"]
+struct VblankPendingGuard<'a> {
+    signal: &'a PacerSignal,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl Drop for VblankPendingGuard<'_> {
+    fn drop(&mut self) {
+        self.signal.vblank_pending.store(false, Ordering::Release);
+    }
+}
+
+/// Outcome of handling one `WM_APP_VBLANK` delivery on the host UI thread.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VblankTickOutcome {
+    /// Generation token did not match this window's active pacer.
+    TokenMismatch,
+    /// Pacer was already stopped before the tick ran.
+    Stopped,
+    /// Subscriber is still inside an overload cooldown window.
+    CooldownActive,
+    /// Deferred to let a pending host keystroke or mouse click run first.
+    YieldedToHostInput,
+    /// Executed `on_tick`.
+    Executed,
+}
+
+/// UI-thread fairness gate for `WM_APP_VBLANK` messages.
+///
+/// Tracks consecutive host-input yields (bounded by
+/// [`MAX_CONSECUTIVE_INPUT_YIELDS`]) so discrete keystrokes and clicks
+/// (`QS_KEY | QS_MOUSEBUTTON`) preempt plugin repaints with zero delay without
+/// allowing held or flooded input to permanently starve the plugin.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Default)]
+struct VblankTickGate {
+    consecutive_input_yields: Cell<u32>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl VblankTickGate {
+    const fn new() -> Self {
+        Self {
+            consecutive_input_yields: Cell::new(0),
+        }
+    }
+
+    /// Processes a single `WM_APP_VBLANK` delivery on the owning UI thread.
+    ///
+    /// Guarantees:
+    /// 1. `signal.vblank_pending` remains `true` for the entire duration of
+    ///    `on_tick` and is cleared via [`VblankPendingGuard`] only AFTER
+    ///    `on_tick` returns (or unwinds) and any overload cooldown is stored.
+    /// 2. If `has_pending_host_input()` reports a waiting discrete keystroke
+    ///    or mouse click (`QS_KEY | QS_MOUSEBUTTON`, never `QS_MOUSEMOVE`),
+    ///    yields up to [`MAX_CONSECUTIVE_INPUT_YIELDS`] consecutive `VBlank`s
+    ///    so the host processes Play/Pause/Spacebar immediately.
+    /// 3. Measures `on_tick` wall duration via `now_us` and records an
+    ///    overload cooldown on `signal` whenever `on_tick` exceeds
+    ///    [`UI_TICK_BUDGET`].
+    fn handle_vblank_message<I, C, F>(
+        &self,
+        msg_token: u64,
+        signal: &PacerSignal,
+        has_pending_host_input: I,
+        mut now_us: C,
+        on_tick: F,
+    ) -> VblankTickOutcome
+    where
+        I: FnOnce() -> bool,
+        C: FnMut() -> u64,
+        F: FnOnce(),
+    {
+        if msg_token != signal.token {
+            return VblankTickOutcome::TokenMismatch;
+        }
+
+        // Declared first so `vblank_pending` stays `true` throughout `on_tick`
+        // and clears strictly after overload cooldown is published (or on unwind).
+        let _pending_guard = VblankPendingGuard { signal };
+
+        if signal.stop.load(Ordering::Acquire) {
+            return VblankTickOutcome::Stopped;
+        }
+
+        let start_us = now_us();
+        if signal.in_cooldown(start_us) {
+            return VblankTickOutcome::CooldownActive;
+        }
+
+        if has_pending_host_input() {
+            let yields = self.consecutive_input_yields.get();
+            if yields < MAX_CONSECUTIVE_INPUT_YIELDS {
+                self.consecutive_input_yields.set(yields + 1);
+                return VblankTickOutcome::YieldedToHostInput;
+            }
+        }
+        self.consecutive_input_yields.set(0);
+
+        on_tick();
+
+        let end_us = now_us();
+        let elapsed = Duration::from_micros(end_us.saturating_sub(start_us));
+        signal.record_tick_duration(end_us, elapsed);
+
+        VblankTickOutcome::Executed
     }
 }
 
@@ -541,9 +727,17 @@ fn deliver_fallback_until_acked<B, W>(
     }
 }
 
+/// Exponential backoff bounds for fallback timer handover retries.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct FallbackBackoff {
+    initial: Duration,
+    max: Duration,
+}
+
 /// Platform-agnostic shared `VBlank` pacing loop, factored out so all
-/// multi-window fan-out, fallback, coalescing, and reentrancy paths are
-/// deterministically unit-tested on every OS.
+/// multi-window fan-out, fallback, coalescing, cooldown, and reentrancy paths
+/// are deterministically unit-tested on every OS.
 ///
 /// The hub's subscriber lock is NEVER held while calling `flush`,
 /// `post_vblank`, `post_fallback`, or `is_window`.
@@ -560,10 +754,42 @@ fn run_shared_vblank_loop<F, V, B, W>(
     B: FnMut(usize, u64) -> bool,
     W: FnMut(usize) -> bool,
 {
-    run_shared_vblank_loop_with_backoff(
+    run_shared_vblank_loop_with_clock(
         hub,
-        FALLBACK_RETRY_INITIAL,
-        FALLBACK_RETRY_MAX,
+        FallbackBackoff {
+            initial: FALLBACK_RETRY_INITIAL,
+            max: FALLBACK_RETRY_MAX,
+        },
+        monotonic_now_us,
+        flush,
+        post_vblank,
+        post_fallback,
+        is_window,
+    );
+}
+
+#[cfg(test)]
+fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
+    hub: &SharedPacerHub,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    flush: F,
+    post_vblank: V,
+    post_fallback: B,
+    is_window: W,
+) where
+    F: FnMut() -> (i32, Duration),
+    V: FnMut(usize, u64) -> bool,
+    B: FnMut(usize, u64) -> bool,
+    W: FnMut(usize) -> bool,
+{
+    run_shared_vblank_loop_with_clock(
+        hub,
+        FallbackBackoff {
+            initial: initial_backoff,
+            max: max_backoff,
+        },
+        monotonic_now_us,
         flush,
         post_vblank,
         post_fallback,
@@ -572,15 +798,16 @@ fn run_shared_vblank_loop<F, V, B, W>(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
+fn run_shared_vblank_loop_with_clock<C, F, V, B, W>(
     hub: &SharedPacerHub,
-    initial_backoff: Duration,
-    max_backoff: Duration,
+    backoff: FallbackBackoff,
+    mut now_us: C,
     mut flush: F,
     mut post_vblank: V,
     mut post_fallback: B,
     mut is_window: W,
 ) where
+    C: FnMut() -> u64,
     F: FnMut() -> (i32, Duration),
     V: FnMut(usize, u64) -> bool,
     B: FnMut(usize, u64) -> bool,
@@ -596,8 +823,8 @@ fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
             deliver_fallback_until_acked(
                 hub,
                 &mut snapshot,
-                initial_backoff,
-                max_backoff,
+                backoff.initial,
+                backoff.max,
                 &mut post_fallback,
                 &mut is_window,
             );
@@ -609,8 +836,8 @@ fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
                 deliver_fallback_until_acked(
                     hub,
                     &mut snapshot,
-                    initial_backoff,
-                    max_backoff,
+                    backoff.initial,
+                    backoff.max,
                     &mut post_fallback,
                     &mut is_window,
                 );
@@ -623,10 +850,14 @@ fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
         if !hub.snapshot_subscribers(&mut snapshot) {
             break;
         }
+        let tick_now_us = now_us();
         dead_tokens.clear();
         for sub in &snapshot {
             if sub.signal.stop.load(Ordering::Acquire) {
                 dead_tokens.push(sub.token);
+                continue;
+            }
+            if sub.signal.in_cooldown(tick_now_us) {
                 continue;
             }
             if sub
@@ -634,11 +865,17 @@ fn run_shared_vblank_loop_with_backoff<F, V, B, W>(
                 .vblank_pending
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-                && !post_vblank(sub.hwnd_raw, sub.token)
             {
-                sub.signal.vblank_pending.store(false, Ordering::Release);
-                if !is_window(sub.hwnd_raw) {
-                    dead_tokens.push(sub.token);
+                // Re-check cooldown after synchronizing with the UI thread's
+                // post-tick `vblank_pending.store(false, Release)` so a tick
+                // that just entered cooldown never receives an extra post.
+                if sub.signal.in_cooldown(tick_now_us) {
+                    sub.signal.vblank_pending.store(false, Ordering::Release);
+                } else if !post_vblank(sub.hwnd_raw, sub.token) {
+                    sub.signal.vblank_pending.store(false, Ordering::Release);
+                    if !is_window(sub.hwnd_raw) {
+                        dead_tokens.push(sub.token);
+                    }
                 }
             }
         }
@@ -656,8 +893,9 @@ mod imp {
     use std::time::Instant;
 
     use super::{
-        FALLBACK_TIMER_MS, PacerSignal, SharedPacerHub, handle_fallback_timer_message, pack_token,
-        run_shared_vblank_loop, unpack_token,
+        FALLBACK_TIMER_MS, PacerSignal, SharedPacerHub, VblankTickGate,
+        handle_fallback_timer_message, monotonic_now_us, pack_token, run_shared_vblank_loop,
+        unpack_token,
     };
 
     const WM_CLOSE: u32 = 0x0010;
@@ -669,6 +907,9 @@ mod imp {
     const GWLP_USERDATA: i32 = -21;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
     const DROP_CLOSE_TIMEOUT_MS: u32 = 250;
+    const QS_KEY: u32 = 0x0001;
+    const QS_MOUSEBUTTON: u32 = 0x0004;
+    const QS_HOST_PRIORITY_INPUT: u32 = QS_KEY | QS_MOUSEBUTTON;
     const HWND_MESSAGE: *mut c_void = -3isize as *mut c_void;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -744,6 +985,7 @@ mod imp {
             timer_func: Option<unsafe extern "system" fn(*mut c_void, u32, usize, u32)>,
         ) -> usize;
         fn KillTimer(hwnd: *mut c_void, id_event: usize) -> i32;
+        fn GetQueueStatus(flags: u32) -> u32;
     }
 
     static CLASS_NAME: [u16; 23] = [
@@ -827,6 +1069,7 @@ mod imp {
     struct Win32PacerCtx {
         on_tick: Box<dyn Fn()>,
         signal: Arc<PacerSignal>,
+        tick_gate: VblankTickGate,
     }
 
     /// Clones a strong `Rc<Win32PacerCtx>` from `GWLP_USERDATA` on the owning UI thread so
@@ -857,12 +1100,19 @@ mod imp {
                 // SAFETY: Called on the owning UI thread where `GWLP_USERDATA` is managed.
                 if let Some(ctx) = unsafe { retain_pacer_ctx(hwnd) } {
                     let msg_token = unpack_token(wparam, lparam);
-                    if msg_token == ctx.signal.token {
-                        ctx.signal.vblank_pending.store(false, Ordering::Release);
-                        if !ctx.signal.stop.load(Ordering::Acquire) {
-                            (ctx.on_tick)();
-                        }
-                    }
+                    ctx.tick_gate.handle_vblank_message(
+                        msg_token,
+                        &ctx.signal,
+                        || {
+                            // SAFETY: `GetQueueStatus` inspects the calling UI thread's input
+                            // queue without removing messages. Only discrete key/click flags
+                            // (`QS_KEY | QS_MOUSEBUTTON`) yield; `QS_MOUSEMOVE` is excluded so
+                            // continuous knob drags keep repainting smoothly.
+                            unsafe { GetQueueStatus(QS_HOST_PRIORITY_INPUT) != 0 }
+                        },
+                        monotonic_now_us,
+                        || (ctx.on_tick)(),
+                    );
                 }
                 0
             }
@@ -1052,6 +1302,7 @@ mod imp {
             let ctx = std::rc::Rc::into_raw(std::rc::Rc::new(Win32PacerCtx {
                 on_tick: Box::new(on_tick),
                 signal: Arc::clone(&signal),
+                tick_gate: VblankTickGate::new(),
             }));
             // SAFETY: `hwnd` was just created on this thread; `WM_NCDESTROY` reclaims `ctx`.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize) };
@@ -1825,5 +2076,312 @@ mod tests {
         }));
         assert!(third_spawned);
         assert_eq!(hub_both_fail.subscriber_count(), 1);
+    }
+
+    #[test]
+    fn vblank_pending_stays_true_during_on_tick_and_clears_on_return_and_panic() {
+        let signal = PacerSignal::new(7);
+        let gate = VblankTickGate::new();
+
+        // Token mismatch leaves `vblank_pending` untouched and skips `on_tick`.
+        signal.vblank_pending.store(true, Ordering::Release);
+        let mut ran = false;
+        assert_eq!(
+            gate.handle_vblank_message(999, &signal, || false, || 10_000, || ran = true,),
+            VblankTickOutcome::TokenMismatch
+        );
+        assert!(!ran);
+        assert!(signal.vblank_pending.load(Ordering::Acquire));
+
+        // Normal execution: `vblank_pending` MUST remain true throughout `on_tick`,
+        // blocking any concurrent `DwmFlush` CAS, then clear strictly after return.
+        let mut clock_calls = 0u32;
+        let outcome = gate.handle_vblank_message(
+            signal.token,
+            &signal,
+            || false,
+            || {
+                clock_calls += 1;
+                if clock_calls == 1 { 10_000 } else { 12_000 }
+            },
+            || {
+                ran = true;
+                assert!(
+                    signal.vblank_pending.load(Ordering::Acquire),
+                    "vblank_pending must stay true while on_tick is executing"
+                );
+                assert!(
+                    signal
+                        .vblank_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err(),
+                    "DwmFlush thread must not post a second VBlank while on_tick is running"
+                );
+            },
+        );
+        assert_eq!(outcome, VblankTickOutcome::Executed);
+        assert!(ran);
+        assert!(
+            !signal.vblank_pending.load(Ordering::Acquire),
+            "vblank_pending must clear after on_tick returns"
+        );
+
+        // Panic unwind: RAII guard must still clear `vblank_pending`.
+        signal.vblank_pending.store(true, Ordering::Release);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = gate.handle_vblank_message(
+                signal.token,
+                &signal,
+                || false,
+                || 20_000,
+                || {
+                    assert!(signal.vblank_pending.load(Ordering::Acquire));
+                    panic!("simulated Win32 tick panic");
+                },
+            );
+        }));
+        assert!(res.is_err(), "panic must propagate to catch_unwind");
+        assert!(
+            !signal.vblank_pending.load(Ordering::Acquire),
+            "vblank_pending must clear even when on_tick panics"
+        );
+    }
+
+    #[test]
+    fn vblank_tick_gate_yields_to_host_input_with_bounded_starvation_cap() {
+        let signal = PacerSignal::new(11);
+        let gate = VblankTickGate::new();
+        let mut ticks = 0u32;
+
+        // Up to `MAX_CONSECUTIVE_INPUT_YIELDS` consecutive VBlanks yield immediately
+        // when a discrete keystroke or mouse click is pending in the host queue.
+        for yield_idx in 0..MAX_CONSECUTIVE_INPUT_YIELDS {
+            signal.vblank_pending.store(true, Ordering::Release);
+            let outcome = gate.handle_vblank_message(
+                signal.token,
+                &signal,
+                || true,
+                || 10_000 + u64::from(yield_idx) * 8_000,
+                || ticks += 1,
+            );
+            assert_eq!(
+                outcome,
+                VblankTickOutcome::YieldedToHostInput,
+                "yield #{yield_idx} must defer to host click/key"
+            );
+            assert!(
+                !signal.vblank_pending.load(Ordering::Acquire),
+                "yielded tick must clear vblank_pending so next VBlank can post"
+            );
+        }
+        assert_eq!(ticks, 0);
+
+        // Next VBlank hits the consecutive yield cap and runs `on_tick` so held or
+        // flooded input can never permanently starve plugin repaints.
+        signal.vblank_pending.store(true, Ordering::Release);
+        assert_eq!(
+            gate.handle_vblank_message(signal.token, &signal, || true, || 30_000, || ticks += 1,),
+            VblankTickOutcome::Executed
+        );
+        assert_eq!(ticks, 1);
+        assert!(!signal.vblank_pending.load(Ordering::Acquire));
+
+        // After executing, the yield budget resets; a subsequent discrete click yields again.
+        signal.vblank_pending.store(true, Ordering::Release);
+        assert_eq!(
+            gate.handle_vblank_message(signal.token, &signal, || true, || 40_000, || ticks += 1,),
+            VblankTickOutcome::YieldedToHostInput
+        );
+        assert_eq!(ticks, 1);
+
+        // Once host input drains, normal ticks execute and reset any partial yield streak.
+        signal.vblank_pending.store(true, Ordering::Release);
+        assert_eq!(
+            gate.handle_vblank_message(signal.token, &signal, || false, || 50_000, || ticks += 1,),
+            VblankTickOutcome::Executed
+        );
+        assert_eq!(ticks, 2);
+
+        // Full yield allowance is available again after the clean tick.
+        for _ in 0..MAX_CONSECUTIVE_INPUT_YIELDS {
+            signal.vblank_pending.store(true, Ordering::Release);
+            assert_eq!(
+                gate.handle_vblank_message(
+                    signal.token,
+                    &signal,
+                    || true,
+                    || 60_000,
+                    || ticks += 1,
+                ),
+                VblankTickOutcome::YieldedToHostInput
+            );
+        }
+        assert_eq!(ticks, 2);
+    }
+
+    #[test]
+    fn overloaded_tick_enters_bounded_cooldown_and_resumes_after_expiry() {
+        assert_eq!(
+            compute_overload_cooldown(Duration::from_millis(8)),
+            Duration::ZERO,
+            "ticks at or below 8 ms budget must incur zero cooldown"
+        );
+        assert_eq!(
+            compute_overload_cooldown(Duration::from_millis(12)),
+            Duration::from_millis(12)
+        );
+        assert_eq!(
+            compute_overload_cooldown(Duration::from_millis(200)),
+            MAX_OVERLOAD_COOLDOWN,
+            "extreme overruns must cap cooldown at 50 ms"
+        );
+
+        let signal = PacerSignal::new(42);
+        let gate = VblankTickGate::new();
+        let mut ticks = 0u32;
+
+        // Tick takes 12 ms (10_000 us -> 22_000 us) > 8 ms budget -> cooldown until 34_000 us.
+        signal.vblank_pending.store(true, Ordering::Release);
+        let mut step = 0u32;
+        assert_eq!(
+            gate.handle_vblank_message(
+                signal.token,
+                &signal,
+                || false,
+                || {
+                    step += 1;
+                    if step == 1 { 10_000 } else { 22_000 }
+                },
+                || ticks += 1,
+            ),
+            VblankTickOutcome::Executed
+        );
+        assert_eq!(ticks, 1);
+        assert!(signal.in_cooldown(22_000));
+        assert!(signal.in_cooldown(33_999));
+        assert!(!signal.in_cooldown(34_000));
+
+        // Delivery arriving during cooldown is skipped without invoking `on_tick`.
+        signal.vblank_pending.store(true, Ordering::Release);
+        assert_eq!(
+            gate.handle_vblank_message(signal.token, &signal, || false, || 28_000, || ticks += 1,),
+            VblankTickOutcome::CooldownActive
+        );
+        assert_eq!(ticks, 1);
+        assert!(!signal.vblank_pending.load(Ordering::Acquire));
+
+        // Once cooldown expires at 34_000 us, a fast 2 ms tick runs and clears cooldown.
+        signal.vblank_pending.store(true, Ordering::Release);
+        step = 0;
+        assert_eq!(
+            gate.handle_vblank_message(
+                signal.token,
+                &signal,
+                || false,
+                || {
+                    step += 1;
+                    if step == 1 { 34_000 } else { 36_000 }
+                },
+                || ticks += 1,
+            ),
+            VblankTickOutcome::Executed
+        );
+        assert_eq!(ticks, 2);
+        assert!(!signal.in_cooldown(36_000));
+    }
+
+    #[test]
+    fn vblank_loop_skips_posting_during_overload_cooldown_and_resumes_automatically() {
+        let hub = Arc::new(SharedPacerHub::new());
+        let (heavy_sig, active_heavy) = test_subscribe(&hub, 0x100);
+        let (light_sig, active_light) = test_subscribe(&hub, 0x200);
+        assert!(active_heavy && active_light);
+
+        let heavy_gate = VblankTickGate::new();
+        let light_gate = VblankTickGate::new();
+
+        // Synthetic 120 Hz VBlank timestamps (every 8_000 us).
+        // VBlank #1 (t = 10_000): heavy tick runs 15 ms (ends at 25_000 -> cooldown until 40_000),
+        //                         light tick runs 2 ms (no cooldown).
+        // VBlank #2 (t = 26_000): heavy is in cooldown (26_000 < 40_000) -> NOT posted; light posts.
+        // VBlank #3 (t = 34_000): heavy is still in cooldown (34_000 < 40_000) -> NOT posted; light posts.
+        // VBlank #4 (t = 42_000): heavy cooldown expired (42_000 >= 40_000) -> posts & resumes!
+        let vblank_times_us = [10_000u64, 26_000, 34_000, 42_000];
+        let mut vblank_idx = 0usize;
+        let current_now_us = Cell::new(0u64);
+        let mut heavy_posts = 0u32;
+        let mut light_posts = 0u32;
+
+        run_shared_vblank_loop_with_clock(
+            &hub,
+            FallbackBackoff {
+                initial: Duration::ZERO,
+                max: Duration::ZERO,
+            },
+            || current_now_us.get(),
+            || {
+                if vblank_idx < vblank_times_us.len() {
+                    current_now_us.set(vblank_times_us[vblank_idx]);
+                    vblank_idx += 1;
+                } else {
+                    hub.shutdown();
+                }
+                (0, Duration::from_millis(8))
+            },
+            |hwnd, token| {
+                if hwnd == 0x100 {
+                    heavy_posts += 1;
+                    let start = current_now_us.get();
+                    let duration_us = if heavy_posts == 1 { 15_000 } else { 2_000 };
+                    let mut calls = 0u32;
+                    assert_eq!(
+                        heavy_gate.handle_vblank_message(
+                            token,
+                            &heavy_sig,
+                            || false,
+                            || {
+                                calls += 1;
+                                if calls == 1 {
+                                    start
+                                } else {
+                                    start + duration_us
+                                }
+                            },
+                            || {},
+                        ),
+                        VblankTickOutcome::Executed
+                    );
+                } else if hwnd == 0x200 {
+                    light_posts += 1;
+                    let start = current_now_us.get();
+                    let mut calls = 0u32;
+                    assert_eq!(
+                        light_gate.handle_vblank_message(
+                            token,
+                            &light_sig,
+                            || false,
+                            || {
+                                calls += 1;
+                                if calls == 1 { start } else { start + 2_000 }
+                            },
+                            || {},
+                        ),
+                        VblankTickOutcome::Executed
+                    );
+                }
+                true
+            },
+            |_, _| true,
+            |_| true,
+        );
+
+        assert_eq!(
+            heavy_posts, 2,
+            "DwmFlush worker must skip posting to overloaded window during cooldown and resume after"
+        );
+        assert_eq!(
+            light_posts, 4,
+            "healthy sibling window must keep pacing at full refresh rate independently"
+        );
     }
 }

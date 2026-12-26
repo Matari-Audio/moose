@@ -54,11 +54,28 @@ impl PacerTier {
     }
 }
 
+/// RAII guard that keeps `vblank_pending` set for the entire duration of a
+/// main-thread `VSync` tick and clears it on `Drop` (including early return or
+/// panic unwind), preventing background `CVDisplayLink` callbacks from arming
+/// a back-to-back tick before `on_tick` finishes.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[must_use = "dropping the guard clears vblank_pending immediately"]
+struct MainTickGuard<'a> {
+    signal: &'a PacerSignal,
+}
+
+impl Drop for MainTickGuard<'_> {
+    fn drop(&mut self) {
+        self.signal.vblank_pending.store(false, Ordering::Release);
+    }
+}
+
 /// Shared stop + `VSync` coalescing state between background display-link
 /// callbacks (`CVDisplayLink`) and main-thread tick delivery.
 #[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
 struct PacerSignal {
     stop: AtomicBool,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     vblank_pending: AtomicBool,
 }
 
@@ -87,6 +104,7 @@ impl PacerSignal {
     /// to `true` while not stopped (so the caller should wake the main queue).
     /// Consecutive `VSync` callbacks while the main thread is still busy
     /// coalesce into a single pending tick.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     #[must_use]
     fn try_arm_vblank(&self) -> bool {
         if self.is_stopped() {
@@ -97,12 +115,34 @@ impl PacerSignal {
             .is_ok()
     }
 
-    /// Clears the pending `VSync` flag on the main thread and returns `true`
-    /// iff the tick should execute (stop has not been requested).
+    /// Begins a main-thread `VSync` tick while keeping `vblank_pending` set
+    /// until the returned [`MainTickGuard`] drops after `on_tick` finishes (or
+    /// unwinds).
+    ///
+    /// Returns `None` if stop has been requested, clearing `vblank_pending`
+    /// immediately.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     #[must_use]
-    fn begin_main_tick(&self) -> bool {
-        self.vblank_pending.store(false, Ordering::Release);
-        !self.is_stopped()
+    fn begin_main_tick(&self) -> Option<MainTickGuard<'_>> {
+        if self.is_stopped() {
+            self.vblank_pending.store(false, Ordering::Release);
+            return None;
+        }
+        Some(MainTickGuard { signal: self })
+    }
+
+    /// Runs `on_tick` under a [`MainTickGuard`] so `vblank_pending` stays
+    /// `true` throughout `on_tick` and is always cleared on normal return or
+    /// panic unwind.
+    ///
+    /// Returns `true` iff `on_tick` was invoked.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn run_main_tick<F: FnOnce()>(&self, on_tick: F) -> bool {
+        let Some(_guard) = self.begin_main_tick() else {
+            return false;
+        };
+        on_tick();
+        true
     }
 }
 
@@ -661,10 +701,8 @@ mod imp {
     unsafe extern "C" fn gcd_tick_handler(ctx_ptr: *mut c_void) {
         // SAFETY: Dispatched strictly on `_dispatch_main_q` (main thread) while the source
         // holds a strong `Rc<MainThreadCtx>` count (released only in `gcd_cancel_handler`).
-        if let Some(ctx) = unsafe { retain_main_ctx(ctx_ptr.cast::<MainThreadCtx>()) }
-            && ctx.signal.begin_main_tick()
-        {
-            (ctx.on_tick)();
+        if let Some(ctx) = unsafe { retain_main_ctx(ctx_ptr.cast::<MainThreadCtx>()) } {
+            ctx.signal.run_main_tick(|| (ctx.on_tick)());
         }
     }
 
@@ -1033,19 +1071,84 @@ mod tests {
         assert!(!signal.try_arm_vblank(), "busy main thread must coalesce");
         assert!(!signal.try_arm_vblank(), "repeated VBlanks stay coalesced");
 
-        // Main thread drains the pending VBlank and runs the tick.
-        assert!(signal.begin_main_tick());
+        // While the main tick guard is live, `vblank_pending` stays `true` so
+        // concurrent CoreVideo callbacks cannot arm a back-to-back tick.
+        let guard = signal
+            .begin_main_tick()
+            .expect("active pacer must acquire main tick guard");
+        assert!(
+            signal.vblank_pending.load(Ordering::Acquire),
+            "vblank_pending must stay true while on_tick is running"
+        );
+        assert!(
+            !signal.try_arm_vblank(),
+            "background VSync must coalesce while main tick is in flight"
+        );
+        drop(guard);
+        assert!(
+            !signal.vblank_pending.load(Ordering::Acquire),
+            "vblank_pending must clear after MainTickGuard drops"
+        );
 
-        // Subsequent VBlank arms again once drained.
+        // Subsequent VBlank arms again once the guard has dropped.
         assert!(signal.try_arm_vblank());
 
-        // Once stop is requested, pending tick is suppressed and new VBlanks never arm.
+        // Once stop is requested, pending tick is suppressed, pending flag clears,
+        // and new VBlanks never arm.
         signal.request_stop();
         assert!(signal.is_stopped());
-        assert!(!signal.begin_main_tick(), "stopped pacer must not run tick");
+        assert!(
+            signal.begin_main_tick().is_none(),
+            "stopped pacer must not run tick"
+        );
+        assert!(
+            !signal.vblank_pending.load(Ordering::Acquire),
+            "stopped begin_main_tick must clear stale vblank_pending"
+        );
         assert!(
             !signal.try_arm_vblank(),
             "stopped pacer must not arm VBlank"
+        );
+    }
+
+    #[test]
+    fn run_main_tick_holds_vblank_pending_and_clears_even_on_panic() {
+        let signal = PacerSignal::new();
+
+        // Normal execution: `vblank_pending` stays true inside `on_tick` and clears after.
+        assert!(signal.try_arm_vblank());
+        let mut ran = false;
+        assert!(signal.run_main_tick(|| {
+            ran = true;
+            assert!(
+                signal.vblank_pending.load(Ordering::Acquire),
+                "vblank_pending must remain true during on_tick"
+            );
+            assert!(
+                !signal.try_arm_vblank(),
+                "VSync arriving mid-tick must not arm a duplicate tick"
+            );
+        }));
+        assert!(ran);
+        assert!(!signal.vblank_pending.load(Ordering::Acquire));
+
+        // Panic unwind: RAII guard must still clear `vblank_pending`.
+        assert!(signal.try_arm_vblank());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = signal.run_main_tick(|| {
+                assert!(signal.vblank_pending.load(Ordering::Acquire));
+                assert!(!signal.try_arm_vblank());
+                panic!("simulated macOS tick panic");
+            });
+        }));
+        assert!(res.is_err(), "panic must propagate to catch_unwind");
+        assert!(
+            !signal.vblank_pending.load(Ordering::Acquire),
+            "vblank_pending must clear even when on_tick panics"
+        );
+        assert!(
+            signal.try_arm_vblank(),
+            "subsequent VSync must arm cleanly after panic cleanup"
         );
     }
 
