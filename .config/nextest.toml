@@ -17,6 +17,12 @@ test(=wrapper::state_handshake_tests::sleeping_host_does_not_stall_50ms_on_load_
 """
 threads-required = "num-test-threads"
 
+# The first of these to run compiles every dependency of a new plugin. On a busy machine that
+# takes longer than the hang limit, and the retry starts it again from the beginning.
+[[profile.default.overrides]]
+filter = "package(=cargo-moose) & binary(=scaffold_e2e)"
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 [profile.ci]
 fail-fast = false
 failure-output = "immediate-final"
