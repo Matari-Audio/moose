@@ -46,6 +46,7 @@ pub(crate) enum DiagIoJob {
     /// Atomically writes or refreshes a session's active freeze sentinel.
     /// Multiple queued updates for the same `path` coalesce in-place (latest wins).
     WriteSentinel {
+        base_dir: PathBuf,
         path: PathBuf,
         body: Vec<u8>,
         host_process: String,
@@ -57,6 +58,7 @@ pub(crate) enum DiagIoJob {
     /// Writes a non-fatal incident report (`gpu_failure`, `hang`, `error`),
     /// rotates pending files to `MAX_PENDING_REPORTS`, and triggers live dispatch.
     WriteReport {
+        base_dir: PathBuf,
         dir: PathBuf,
         path: PathBuf,
         body: Vec<u8>,
@@ -103,6 +105,7 @@ impl Shared {
     fn execute_default(job: DiagIoJob) {
         match job {
             DiagIoJob::WriteSentinel {
+                base_dir,
                 path,
                 body,
                 host_process,
@@ -111,7 +114,8 @@ impl Shared {
                 // Re-evaluate opt-out on the writer thread so caller threads perform
                 // zero `stat()`/`read()` syscalls while cross-dylib config.json updates
                 // still take effect immediately.
-                if !super::report_allowed_for_host(&host_process, allow_test_harness) {
+                if !super::report_allowed_for_host_in(&base_dir, &host_process, allow_test_harness)
+                {
                     return;
                 }
                 let _ = super::write_unsynced(&path, &body);
@@ -120,18 +124,23 @@ impl Shared {
                 let _ = fs::remove_file(&path);
             }
             DiagIoJob::WriteReport {
+                base_dir,
                 dir,
                 path,
                 body,
                 report,
                 allow_test_harness,
             } => {
-                if !super::report_allowed_for_host(&report.host_process, allow_test_harness) {
+                if !super::report_allowed_for_host_in(
+                    &base_dir,
+                    &report.host_process,
+                    allow_test_harness,
+                ) {
                     return;
                 }
                 if super::write_unsynced(&path, &body).is_ok() {
                     super::prune_pending_reports(&dir);
-                    super::dispatch_live_report(&path, &report, allow_test_harness);
+                    super::dispatch_live_report(&base_dir, &path, &report, allow_test_harness);
                 }
             }
         }

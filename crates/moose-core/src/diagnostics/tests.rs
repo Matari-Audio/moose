@@ -349,6 +349,60 @@ fn breadcrumb_ring_and_pending_report_rotation_stay_bounded() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn begin_in_session_respects_own_base_dir_opt_out_independently() {
+    let _global = read_global_state();
+    let tmp_opted_out = TempDir::new("base-dir-opt-out");
+    let tmp_active = TempDir::new("base-dir-active");
+
+    // Opt out ONLY `tmp_opted_out`: sessions rooted there must suppress persistence,
+    // while sessions rooted in `tmp_active` remain completely unaffected.
+    super::transport::set_auto_upload_enabled_in(&tmp_opted_out.0, false);
+
+    let guard_off = SessionGuard::begin_in(&tmp_opted_out.0, sample_info("com.example.off"));
+    guard_off.milestone(Milestone::EditorOpenEnter, "open");
+    guard_off.record_panic("process", "src/lib.rs:1:1", "should-be-suppressed", "bt");
+    assert!(super::flush_diagnostics());
+    assert!(
+        !guard_off.sentinel_path().exists(),
+        "opted-out base_dir must not write a sentinel"
+    );
+    drop(guard_off);
+    assert!(
+        take_pending_crash_reports_in(&tmp_opted_out.0, "com.example.off").is_empty(),
+        "opted-out base_dir must persist zero panic reports"
+    );
+
+    // An active sibling root must still persist all rotated panic reports deterministically
+    // and honor a mid-session opt-out in its own `base_dir` immediately.
+    let guard_on = SessionGuard::begin_in(&tmp_active.0, sample_info("com.example.on"));
+    for i in 0..2 {
+        guard_on.record_panic("process", "src/lib.rs:2:1", &format!("before-{i}"), "bt");
+    }
+    super::transport::set_auto_upload_enabled_in(&tmp_active.0, false);
+    for i in 0..3 {
+        guard_on.record_panic("process", "src/lib.rs:3:1", &format!("during-{i}"), "bt");
+    }
+    assert_eq!(
+        take_pending_crash_reports_in(&tmp_active.0, "com.example.on").len(),
+        2,
+        "mid-session opt-out in base_dir must suppress subsequent panic writes"
+    );
+    assert_eq!(
+        dispatch_pending_crash_reports_in(&tmp_active.0, "com.example.on"),
+        0,
+        "opted-out base_dir must suppress dispatch_pending_crash_reports_in"
+    );
+    super::transport::set_auto_upload_enabled_in(&tmp_active.0, true);
+    for i in 0..(MAX_PENDING_REPORTS + 5) {
+        guard_on.record_panic("process", "src/lib.rs:4:1", &format!("after-{i}"), "bt");
+    }
+    drop(guard_on);
+    let pending = take_pending_crash_reports_in(&tmp_active.0, "com.example.on");
+    assert_eq!(pending.len(), MAX_PENDING_REPORTS);
+}
+
+#[test]
 fn windows_rva_veh_module_guard_and_zero_alloc_json_roundtrip() {
     // RVA calculation edge cases
     assert_eq!(
@@ -970,7 +1024,7 @@ fn validator_exclusion_gate_blocks_persistence_handlers_and_discards_legacy_file
         fs::write(&sentinel_path, sentinel.to_json()).expect("write legacy sentinel");
 
         super::auto_dispatch_pending_reports_impl(&tmp.0, &plugin_id, host, true, false);
-        super::dispatch_live_report_inner(&legacy_path, &legacy, true, true);
+        super::dispatch_live_report_inner(&tmp.0, &legacy_path, &legacy, true, true);
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
@@ -1048,13 +1102,6 @@ fn panic_latch_captures_non_empty_location_and_backtrace() {
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn auto_upload_opt_out_persists_and_suppresses_reports() {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            super::set_auto_upload_enabled(self.0);
-        }
-    }
-
     let _global = write_global_state();
     let _clear_handler = ClearHandlerGuard;
 
@@ -1078,8 +1125,14 @@ fn auto_upload_opt_out_persists_and_suppresses_reports() {
         true
     ));
 
-    let prev = super::is_auto_upload_enabled();
-    let _restore = Restore(prev);
+    // Keep public default-root accessors pinned without mutating a shared
+    // `MOOSE_DIAGNOSTICS_DIR/config.json` across parallel nextest processes.
+    let _: fn(bool) = super::set_auto_upload_enabled;
+    assert_eq!(
+        super::is_auto_upload_enabled(),
+        super::auto_upload_enabled()
+    );
+
     let hits = Arc::new(AtomicU64::new(0));
     let hits_cb = Arc::clone(&hits);
     install_report_handler(move |pending| {
@@ -1087,9 +1140,8 @@ fn auto_upload_opt_out_persists_and_suppresses_reports() {
         let _ = pending.mark_submitted();
     });
 
-    super::set_auto_upload_enabled(false);
-    assert!(!super::is_auto_upload_enabled());
-    assert!(!super::auto_upload_enabled());
+    super::transport::set_auto_upload_enabled_in(&tmp.0, false);
+    assert!(!super::transport::is_auto_upload_enabled_in(&tmp.0));
 
     let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.optout"));
     guard.milestone(Milestone::EditorOpenEnter, "open");
@@ -1102,6 +1154,10 @@ fn auto_upload_opt_out_persists_and_suppresses_reports() {
         []
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        dispatch_pending_crash_reports_in(&tmp.0, "com.example.optout"),
+        0
+    );
     assert_eq!(
         super::dispatch_pending_crash_reports("com.example.optout"),
         0
@@ -1892,6 +1948,7 @@ fn async_writer_zero_sync_io_coalesces_100_flaps_and_shuts_down_cleanly() {
     // Prime one job so the background thread is actively blocked inside executor.
     assert_eq!(
         writer.submit(DiagIoJob::WriteSentinel {
+            base_dir: PathBuf::from("nonexistent"),
             path: sentinel_path.clone(),
             body: b"initial".to_vec(),
             host_process: "reaper".to_owned(),
@@ -1906,6 +1963,7 @@ fn async_writer_zero_sync_io_coalesces_100_flaps_and_shuts_down_cleanly() {
     let mut coalesced = 0u64;
     for i in 0..100u32 {
         let outcome = writer.submit(DiagIoJob::WriteSentinel {
+            base_dir: PathBuf::from("nonexistent"),
             path: sentinel_path.clone(),
             body: format!("flap-{i}").into_bytes(),
             host_process: "reaper".to_owned(),
@@ -1973,6 +2031,7 @@ fn async_writer_bounds_queue_and_drops_excess_reports_without_blocking() {
             .handle()
             .snapshot();
     let make_report_job = |i: usize| DiagIoJob::WriteReport {
+        base_dir: PathBuf::from("nonexistent"),
         dir: PathBuf::from("nonexistent"),
         path: PathBuf::from(format!("nonexistent/error-{i}.json")),
         body: b"{}".to_vec(),
@@ -2131,6 +2190,7 @@ fn remove_sentinel_is_never_dropped_when_queue_is_full_of_reports() {
         .handle()
         .snapshot();
     let make_report_job = |i: usize| DiagIoJob::WriteReport {
+        base_dir: tmp.0.clone(),
         dir: tmp.0.clone(),
         path: tmp.0.join(format!("error-{i}.json")),
         body: b"{}".to_vec(),
@@ -2216,6 +2276,7 @@ fn flush_wakes_promptly_under_continuous_submits_and_never_returns_early_on_evic
         .handle()
         .snapshot();
     let make_report = |i: usize| DiagIoJob::WriteReport {
+        base_dir: tmp.0.clone(),
         dir: tmp.0.clone(),
         path: tmp.0.join(format!("error-{i}.json")),
         body: b"{}".to_vec(),

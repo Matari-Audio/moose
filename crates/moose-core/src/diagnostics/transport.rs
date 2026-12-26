@@ -247,7 +247,6 @@ pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
     parse_auto_upload_flag(&bytes).unwrap_or(true)
 }
 
-#[cfg(test)]
 pub(crate) fn is_auto_upload_enabled_in(base_dir: &Path) -> bool {
     AUTO_UPLOAD_CACHE.is_enabled_in(base_dir)
 }
@@ -302,7 +301,7 @@ pub fn set_auto_upload_enabled(enabled: bool) {
 /// same host process take effect immediately without restarting the DAW.
 #[must_use]
 pub fn is_auto_upload_enabled() -> bool {
-    AUTO_UPLOAD_CACHE.is_enabled_in(&super::default_diagnostics_root())
+    is_auto_upload_enabled_in(&super::default_diagnostics_root())
 }
 
 /// Backwards-compatible alias for [`is_auto_upload_enabled`].
