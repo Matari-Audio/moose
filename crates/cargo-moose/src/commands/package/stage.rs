@@ -283,7 +283,7 @@ fn stage_clap_macos(
     // Presets are part of the bundle's sealed Resources - emit before
     // codesign so the signature covers them.
     if let Some(fp) = presets::load_factory_presets(root, p, config)? {
-        presets::emit_trucepreset_tree(
+        presets::emit_native_preset_tree(
             &fp,
             &bundle.join("Contents/Resources/Presets"),
             false,
@@ -323,7 +323,7 @@ fn stage_clap_shared_lib(
     }
     fs::copy(&dylib, bundle)?;
     if let Some(fp) = presets::load_factory_presets(root, p, config)? {
-        presets::emit_trucepreset_tree(
+        presets::emit_native_preset_tree(
             &fp,
             &staging.join(format!("{}.presets", p.file_stem())),
             false,
@@ -473,7 +473,7 @@ pub(crate) fn stage_au2(
     // The shim's kAudioUnitProperty_FactoryPresets handler enumerates
     // these from the sealed bundle - emit before codesign.
     if let Some(fp) = presets::load_factory_presets(root, p, config)? {
-        presets::emit_trucepreset_tree(
+        presets::emit_native_preset_tree(
             &fp,
             &bundle.join("Contents/Resources/Presets"),
             false,

@@ -288,7 +288,7 @@ fn assemble_framework_bundle(
     // its own framework's Resources). Written before the framework
     // sign below so the seal covers them.
     if let Some(fp) = factory_presets {
-        super::presets::emit_trucepreset_tree(
+        super::presets::emit_native_preset_tree(
             fp,
             &fw_dir.join("Resources/Presets"),
             false,

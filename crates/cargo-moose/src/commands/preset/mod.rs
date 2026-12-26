@@ -77,7 +77,7 @@ USAGE:
   cargo moose preset export  <out.zip> [-p <crate>]
   cargo moose preset pull    [--category <c>] [--new] [--watch] [-p <crate>]
 
-FORMATS (by extension): .preset (authored TOML), .trucepreset (or the
+FORMATS (by extension): .preset (authored TOML), .moosepreset (or the
   plugin's [presets] extension), .vstpreset, .aupreset
 
 `pull` scans the OS preset locations hosts save into (Library/Audio/
@@ -562,6 +562,10 @@ fn import_pack(ctx: &PluginCtx<'_>, file: &Path) -> Res {
     let Some(user_root) = store.user_root() else {
         return Err("user preset directory could not be resolved".into());
     };
+    import_pack_into(ctx, file, user_root)
+}
+
+fn import_pack_into(ctx: &PluginCtx<'_>, file: &Path, user_root: &Path) -> Res {
     let pack_name = file
         .file_stem()
         .map(|s| safe_filename(&s.to_string_lossy()))
@@ -593,6 +597,7 @@ fn import_pack(ctx: &PluginCtx<'_>, file: &Path) -> Res {
         let rel: PathBuf = match rel
             .strip_prefix(ctx.native_ext())
             .or_else(|_| rel.strip_prefix(moose_utils::preset::PRESET_FILE_EXT))
+            .or_else(|_| rel.strip_prefix(moose_utils::preset::LEGACY_PRESET_FILE_EXT))
         {
             Ok(stripped) => stripped.to_path_buf(),
             Err(_) => rel.clone(),
@@ -824,15 +829,23 @@ fn host_preset_files(ctx: &PluginCtx<'_>) -> Vec<PathBuf> {
         }
     }
 
-    // The moose user root: presets saved through the CRUD API /
-    // future in-editor menus.
-    if let Some(user_root) = ctx.store().user_root() {
-        collect_files(user_root, 3, ext, &mut files);
-    }
+    // The moose user root and any legacy user roots: presets saved
+    // through the CRUD API / future in-editor menus.
+    let store = ctx.store();
+    collect_store_user_files(&store, ext, &mut files);
 
     files.sort();
     files.dedup();
     files
+}
+
+fn collect_store_user_files(store: &PresetStore, native_ext: &str, files: &mut Vec<PathBuf>) {
+    if let Some(user_root) = store.user_root() {
+        collect_files(user_root, 3, native_ext, files);
+    }
+    for legacy_root in store.legacy_user_roots() {
+        collect_files(legacy_root, 3, native_ext, files);
+    }
 }
 
 fn collect_files(dir: &Path, depth: usize, native_ext: &str, out: &mut Vec<PathBuf>) {
@@ -856,12 +869,17 @@ fn collect_files(dir: &Path, depth: usize, native_ext: &str, out: &mut Vec<PathB
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::path::Path;
 
-    use moose_utils::preset::PresetMeta;
+    use moose_core::presets::PresetStore;
+    use moose_utils::preset::{PresetMeta, write_preset_file};
     use moose_utils::state::{deserialize_state, hash_plugin_id, serialize_state};
 
-    use super::{PluginCtx, blob_to_parts, encode_native, same_library_slot};
+    use super::{
+        PluginCtx, blob_to_parts, collect_store_user_files, encode_native, import_pack_into,
+        same_library_slot,
+    };
     use crate::preset_codec::{PresetFormat, decode};
 
     fn meta(name: &str, category: &str) -> PresetMeta {
@@ -914,8 +932,9 @@ fourcc = "Tst1"
         };
         let source = serialize_state(ctx.plugin_id_hash, &[7], &[0.5], b"extra", b"patch");
         let (params, extra, persist) =
-            blob_to_parts(&ctx, &source, Path::new("source.trucepreset")).unwrap();
+            blob_to_parts(&ctx, &source, Path::new("source.moosepreset")).unwrap();
         for (path, format) in [
+            ("dest.moosepreset", PresetFormat::MoosePreset),
             ("dest.trucepreset", PresetFormat::MoosePreset),
             ("dest.vstpreset", PresetFormat::Vst3),
         ] {
@@ -934,5 +953,97 @@ fourcc = "Tst1"
             assert_eq!(restored.extra.as_deref(), Some(&b"extra"[..]));
             assert_eq!(restored.persist, b"patch", "{path}");
         }
+    }
+
+    #[test]
+    fn host_preset_files_collects_from_primary_and_legacy_user_roots() {
+        let base =
+            std::env::temp_dir().join(format!("cargo_moose_host_presets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary");
+        let legacy = base.join("legacy");
+        std::fs::create_dir_all(primary.join("lead")).unwrap();
+        std::fs::create_dir_all(legacy.join("pad")).unwrap();
+
+        let primary_file = primary.join("lead/new.moosepreset");
+        let legacy_file = legacy.join("pad/old.trucepreset");
+        let ignored_file = legacy.join("pad/readme.txt");
+        std::fs::write(&primary_file, b"p").unwrap();
+        std::fs::write(&legacy_file, b"l").unwrap();
+        std::fs::write(&ignored_file, b"x").unwrap();
+
+        let store = PresetStore::new("Test", "Synth", hash_plugin_id("com.test.synth"), None)
+            .with_user_root(&primary)
+            .with_legacy_user_root(&legacy);
+        let mut files = Vec::new();
+        collect_store_user_files(&store, moose_utils::preset::PRESET_FILE_EXT, &mut files);
+        files.sort();
+        files.dedup();
+        assert_eq!(files, vec![legacy_file, primary_file]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_pack_strips_moosepreset_and_trucepreset_prefixes() {
+        let config: crate::Config = toml::from_str(
+            r#"
+[vendor]
+name = "Test"
+id = "com.test"
+au_manufacturer = "Test"
+
+[[plugin]]
+name = "Synth"
+bundle_id = "synth"
+crate = "test_synth"
+category = "instrument"
+fourcc = "Tst1"
+"#,
+        )
+        .unwrap();
+        let hash = hash_plugin_id("com.test.synth");
+        let ctx = PluginCtx {
+            p: &config.plugin[0],
+            config: &config,
+            root: Path::new("").to_path_buf(),
+            plugin_id_hash: hash,
+        };
+
+        let base =
+            std::env::temp_dir().join(format!("cargo_moose_import_pack_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user_root = base.join("user");
+        std::fs::create_dir_all(&user_root).unwrap();
+
+        let zip_path = base.join("retro-pack.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            let blob = serialize_state(hash, &[], &[], b"", &[]);
+            let new_bytes = write_preset_file(&meta("Bright", "Lead"), &blob);
+            let old_bytes = write_preset_file(&meta("Warm", "Pad"), &blob);
+
+            zip.start_file("moosepreset/Lead/Bright.moosepreset", opts)
+                .unwrap();
+            zip.write_all(&new_bytes).unwrap();
+            zip.start_file("trucepreset/Pad/Warm.trucepreset", opts)
+                .unwrap();
+            zip.write_all(&old_bytes).unwrap();
+            zip.start_file("notes.txt", opts).unwrap();
+            zip.write_all(b"ignored").unwrap();
+            zip.finish().unwrap();
+        }
+
+        import_pack_into(&ctx, &zip_path, &user_root).unwrap();
+        let pack_dir = user_root.join("packs/retro-pack");
+        assert!(pack_dir.join("Lead/Bright.moosepreset").is_file());
+        assert!(pack_dir.join("Pad/Warm.trucepreset").is_file());
+        assert!(!pack_dir.join("moosepreset").exists());
+        assert!(!pack_dir.join("trucepreset").exists());
+        assert!(!pack_dir.join("notes.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

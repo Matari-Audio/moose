@@ -4,7 +4,7 @@ use crate::callbacks::load_custom_state;
 
 use moose_core::cast::len_u32;
 use moose_core::export::PluginExport;
-use moose_core::presets::{PresetScope, enumerate_scope};
+use moose_core::presets::{LEGACY_PRESET_FILE_EXT, PresetScope, enumerate_scope_extensions};
 use moose_core::state;
 use moose_core::wrapper::run_extern_callback_with;
 use std::ffi::CString;
@@ -37,14 +37,28 @@ pub(crate) fn factory_presets<P: PluginExport>() -> &'static [FactoryPresetEntry
             return Vec::new();
         };
         let info = P::info();
-        let mut refs = enumerate_scope(
+        let mut extensions = Vec::with_capacity(2);
+        if !info.preset_extension.is_empty() {
+            extensions.push(info.preset_extension);
+        }
+        if !info
+            .preset_extension
+            .eq_ignore_ascii_case(LEGACY_PRESET_FILE_EXT)
+        {
+            extensions.push(LEGACY_PRESET_FILE_EXT);
+        }
+        let mut seen_uuids = std::collections::HashSet::new();
+        let mut refs: Vec<_> = enumerate_scope_extensions(
             &root,
             PresetScope::Factory,
             info.vendor,
             info.name,
             state::shared_plugin_state_hash(&info),
-            info.preset_extension,
-        );
+            &extensions,
+        )
+        .into_iter()
+        .filter(|preset| preset.uuid.is_empty() || seen_uuids.insert(preset.uuid.clone()))
+        .collect();
         // The library's `default = true` preset leads the list: hosts
         // treat factory preset 0 as the de-facto initial sound. The
         // stable sort keeps the walk's alphabetical order behind it.

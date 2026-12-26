@@ -314,7 +314,7 @@ pub(crate) fn make_state_extension<P: PluginExport>() -> clap_plugin_state {
 // Extension: preset-load
 // ---------------------------------------------------------------------------
 
-/// Largest `.trucepreset` container `preset_load` will read from disk for
+/// Largest `.moosepreset` container `preset_load` will read from disk for
 /// a plugin with the default 32 MiB host-state ceiling (state envelope plus
 /// 64 KiB headroom for the `TRPS` header and `key=value` metadata block).
 pub(crate) const MAX_PRESET_FILE_BYTES: usize = 32 * 1024 * 1024 + 64 * 1024;
@@ -332,10 +332,10 @@ pub(crate) fn read_preset_file_bounded(path: &Path, max_bytes: usize) -> Option<
     (bytes.len() <= max_bytes).then_some(bytes)
 }
 
-/// `CLAP_EXT_PRESET_LOAD.from_location`: read a `.trucepreset` file
-/// the discovery provider surfaced and apply its embedded state
-/// envelope - the same host-thread-apply + audio-thread-handoff path
-/// `state_load` takes, so preset recall and session restore are one
+/// `CLAP_EXT_PRESET_LOAD.from_location`: read a `.moosepreset` (or legacy
+/// `.trucepreset`) file the discovery provider surfaced and apply its
+/// embedded state envelope - the same host-thread-apply + audio-thread-handoff
+/// path `state_load` takes, so preset recall and session restore are one
 /// code path from here down.
 pub(crate) unsafe extern "C" fn preset_load_from_location<P: PluginExport>(
     plugin: *const clap_plugin,

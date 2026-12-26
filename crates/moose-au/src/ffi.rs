@@ -201,7 +201,7 @@ pub struct AuCallbacks {
     pub gui_set_size: unsafe extern "C" fn(ctx: *mut c_void, w: u32, h: u32),
 
     /// Number of factory presets bundled into the component
-    /// (`Contents/Resources/Presets/*.trucepreset`). `0` makes the
+    /// (`Contents/Resources/Presets/*.moosepreset`). `0` makes the
     /// shim report `kAudioUnitProperty_FactoryPresets` as invalid.
     /// Fields from here on are append-only - see `au_shim_types.h`.
     pub factory_preset_count: unsafe extern "C" fn(ctx: *mut c_void) -> u32,

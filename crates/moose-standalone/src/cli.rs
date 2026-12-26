@@ -149,7 +149,7 @@ OPTIONS:
                             or a channel `1`-`16`.
   --bpm <n>                 Transport BPM (default 120)
   --state <path>            Load plugin state or a preset from a file
-                            on launch (.trucepreset or a saved state blob)
+                            on launch (.moosepreset or a saved state blob)
   --preset <uri|name>       Load a library preset on launch
   --list-presets            List the plugin's presets and exit
   -v, --verbose             Print status chatter (device picks, toggles,

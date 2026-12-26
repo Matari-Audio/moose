@@ -10,12 +10,13 @@ use moose_core::export::PluginExport;
 use crate::vlog;
 
 /// Apply state bytes to `plugin`, accepting either a bare state
-/// envelope (the legacy `.pluginstate` save) or a `.trucepreset`
-/// container (metadata + the same envelope). A preset is a strict
-/// superset of a bare blob, so the reader sniffs the container
-/// magic and unwraps it; everything else is treated as a raw
-/// envelope. This is the deprecation reader change: `.pluginstate`
-/// is no longer written, but stays loadable forever.
+/// envelope (the legacy `.pluginstate` save) or a `.moosepreset`
+/// (or legacy `.trucepreset`) container (metadata + the same
+/// envelope). A preset is a strict superset of a bare blob, so the
+/// reader sniffs the container magic and unwraps it; everything else
+/// is treated as a raw envelope. This is the deprecation reader
+/// change: `.pluginstate` is no longer written, but stays loadable
+/// forever.
 fn restore_any<P: PluginExport>(
     plugin: &mut P,
     bytes: &[u8],
@@ -27,8 +28,9 @@ fn restore_any<P: PluginExport>(
     }
 }
 
-/// Read `path` and apply it to `plugin`. Accepts `.trucepreset`
-/// containers and bare `.pluginstate` envelopes alike. Logs a
+/// Read `path` and apply it to `plugin`. Accepts `.moosepreset`
+/// (and legacy `.trucepreset`) containers and bare `.pluginstate`
+/// envelopes alike. Logs a
 /// single line on success, a single line on each failure mode
 /// (read error vs envelope mismatch). Never panics - state load is
 /// a convenience, not a hard prereq for processing.

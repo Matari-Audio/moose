@@ -1,10 +1,11 @@
 //! CLAP preset discovery: the `clap_preset_discovery_factory_t`
 //! provider hosts use to index this plugin's presets.
 //!
-//! The provider declares two locations - the factory presets shipped
-//! inside the installed plugin (written by `cargo moose install`) and
-//! the per-OS moose user root - and parses `.trucepreset` containers
-//! on demand when the host crawls them. Loading goes through the
+//! The provider declares the factory presets shipped inside the
+//! installed plugin (written by `cargo moose install`), the per-OS
+//! moose user root, and any existing legacy user roots, and parses
+//! `.moosepreset` (plus legacy `.trucepreset`) containers on demand
+//! when the host crawls them. Loading goes through the
 //! `CLAP_EXT_PRESET_LOAD` extension in `lib.rs`, which feeds the
 //! embedded state envelope down the same handoff path session restore
 //! uses.
@@ -29,7 +30,10 @@ use clap_sys::factory::preset_discovery::{
 use clap_sys::universal_plugin_id::clap_universal_plugin_id;
 
 use moose_core::export::PluginExport;
-use moose_core::presets::{PresetRef, PresetScope, read_preset_ref, user_preset_root};
+use moose_core::presets::{
+    LEGACY_PRESET_FILE_EXT, PresetRef, PresetScope, enumerate_scope_extensions,
+    legacy_user_preset_roots, read_preset_ref, user_preset_root,
+};
 use moose_core::state::shared_plugin_state_hash;
 use moose_core::wrapper::run_extern_callback_with;
 
@@ -225,20 +229,11 @@ unsafe extern "C" fn provider_init<P: PluginExport>(
             return false;
         };
 
-        if let Some(declare_filetype) = indexer.declare_filetype {
-            let name = c"moose preset";
-            let description = c"moose plugin preset";
-            let extension = CString::new(P::info().preset_extension).unwrap_or_default();
-            let filetype = clap_preset_discovery_filetype {
-                name: name.as_ptr(),
-                description: description.as_ptr(),
-                file_extension: extension.as_ptr(),
-            };
-            // SAFETY: `handle.indexer` is the live host indexer, and `filetype` and its strings are
-            // locals that outlive the call.
-            if !unsafe { declare_filetype(handle.indexer, &raw const filetype) } {
-                return false;
-            }
+        let info = P::info();
+        if let Some(declare_filetype) = indexer.declare_filetype
+            && !declare_filetypes(handle.indexer, declare_filetype, info.preset_extension)
+        {
+            return false;
         }
 
         let Some(declare_location) = indexer.declare_location else {
@@ -267,20 +262,123 @@ unsafe extern "C" fn provider_init<P: PluginExport>(
                 CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT,
             );
         }
-        let info = P::info();
-        if let Some(root) = user_preset_root(info.vendor, info.name, info.preset_user_dir)
-            && root.is_dir()
-        {
-            declare_dir(
-                handle.indexer,
-                declare_location,
-                &root,
-                c"User",
-                CLAP_PRESET_DISCOVERY_IS_USER_CONTENT,
-            );
-        }
+        let primary_user_root = user_preset_root(info.vendor, info.name, info.preset_user_dir);
+        let legacy_roots = legacy_user_preset_roots(info.vendor, info.name, info.preset_user_dir);
+        declare_user_locations(
+            handle.indexer,
+            declare_location,
+            primary_user_root.as_deref(),
+            &legacy_roots,
+        );
         true
     })
+}
+
+fn declare_filetypes(
+    indexer: *const clap_preset_discovery_indexer,
+    declare_filetype: unsafe extern "C" fn(
+        *const clap_preset_discovery_indexer,
+        *const clap_preset_discovery_filetype,
+    ) -> bool,
+    primary_extension: &str,
+) -> bool {
+    let name = c"moose preset";
+    let description = c"moose plugin preset";
+    let extension = CString::new(primary_extension).unwrap_or_default();
+    let filetype = clap_preset_discovery_filetype {
+        name: name.as_ptr(),
+        description: description.as_ptr(),
+        file_extension: extension.as_ptr(),
+    };
+    // SAFETY: `indexer` is the live host indexer, and `filetype` and its strings are
+    // locals that outlive the call.
+    if !unsafe { declare_filetype(indexer, &raw const filetype) } {
+        return false;
+    }
+    if !primary_extension.is_empty()
+        && !primary_extension.eq_ignore_ascii_case(LEGACY_PRESET_FILE_EXT)
+    {
+        let legacy_name = c"moose preset (legacy)";
+        let legacy_description = c"legacy trucepreset plugin preset";
+        let legacy_extension = CString::new(LEGACY_PRESET_FILE_EXT).unwrap_or_default();
+        let legacy_filetype = clap_preset_discovery_filetype {
+            name: legacy_name.as_ptr(),
+            description: legacy_description.as_ptr(),
+            file_extension: legacy_extension.as_ptr(),
+        };
+        // SAFETY: `indexer` is the live host indexer, and `legacy_filetype` and its
+        // strings are locals that outlive the call.
+        if !unsafe { declare_filetype(indexer, &raw const legacy_filetype) } {
+            return false;
+        }
+    }
+    true
+}
+
+fn declare_user_locations(
+    indexer: *const clap_preset_discovery_indexer,
+    declare_location: unsafe extern "C" fn(
+        *const clap_preset_discovery_indexer,
+        *const clap_preset_discovery_location,
+    ) -> bool,
+    primary_root: Option<&Path>,
+    legacy_roots: &[PathBuf],
+) {
+    let mut seen_canonical: Vec<PathBuf> = Vec::new();
+    let mut record_if_new = |dir: &Path| -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if seen_canonical.contains(&canonical) {
+            return false;
+        }
+        seen_canonical.push(canonical);
+        true
+    };
+
+    if let Some(root) = primary_root
+        && record_if_new(root)
+    {
+        declare_dir(
+            indexer,
+            declare_location,
+            root,
+            c"User",
+            CLAP_PRESET_DISCOVERY_IS_USER_CONTENT,
+        );
+    }
+
+    let mut legacy_index = 0usize;
+    for legacy_root in legacy_roots {
+        if !record_if_new(legacy_root) {
+            continue;
+        }
+        legacy_index += 1;
+        let label = if legacy_index == 1 {
+            CString::new("User (legacy)").expect("static ASCII label has no NUL")
+        } else {
+            CString::new(format!("User (legacy {legacy_index})")).expect("ASCII label has no NUL")
+        };
+        declare_dir(
+            indexer,
+            declare_location,
+            legacy_root,
+            &label,
+            CLAP_PRESET_DISCOVERY_IS_USER_CONTENT,
+        );
+    }
+}
+
+fn discovery_extensions(primary_extension: &str) -> Vec<&str> {
+    let mut extensions = Vec::with_capacity(2);
+    if !primary_extension.is_empty() {
+        extensions.push(primary_extension);
+    }
+    if !primary_extension.eq_ignore_ascii_case(LEGACY_PRESET_FILE_EXT) {
+        extensions.push(LEGACY_PRESET_FILE_EXT);
+    }
+    extensions
 }
 
 fn declare_dir(
@@ -363,14 +461,14 @@ unsafe extern "C" fn provider_get_metadata<P: PluginExport>(
                 PresetScope::User
             };
             let hash = shared_plugin_state_hash(&info);
-            for preset in moose_core::presets::enumerate_scope(
-                path,
-                scope,
-                info.vendor,
-                info.name,
-                hash,
-                info.preset_extension,
-            ) {
+            let extensions = discovery_extensions(info.preset_extension);
+            let mut seen_uuids = std::collections::HashSet::new();
+            for preset in
+                enumerate_scope_extensions(path, scope, info.vendor, info.name, hash, &extensions)
+            {
+                if !preset.uuid.is_empty() && !seen_uuids.insert(preset.uuid.clone()) {
+                    continue;
+                }
                 if !report_preset::<P>(receiver, metadata_receiver, &preset) {
                     return false;
                 }
@@ -442,4 +540,302 @@ fn report_preset<P: PluginExport>(
         unsafe { set_description(receiver_ptr, comment.as_ptr()) };
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use crate::host_value_fixture::{TestParams, TestPlugin};
+    use moose_core::EventList;
+    use moose_core::buffer::AudioBuffer;
+    use moose_core::config::AudioConfig;
+    use moose_core::info::PluginInfo;
+    use moose_core::meters::MeterStore;
+    use moose_core::plugin::PluginRuntime;
+    use moose_core::presets::{PRESET_FILE_EXT, PresetMeta, write_preset_file};
+    use moose_core::process::{ProcessContext, ProcessStatus};
+    use moose_core::snapshot::SnapshotSlot;
+    use moose_core::state::serialize_state;
+
+    struct DiscoveryTestPlugin(TestPlugin);
+
+    impl PluginExport for DiscoveryTestPlugin {
+        type Params = TestParams;
+        fn create() -> Self {
+            Self(TestPlugin::create())
+        }
+        fn params(&self) -> &TestParams {
+            self.0.params()
+        }
+        fn params_arc(&self) -> Arc<TestParams> {
+            self.0.params_arc()
+        }
+        fn meter_store(&self) -> Arc<MeterStore> {
+            self.0.meter_store()
+        }
+        fn snapshot_slot(&self) -> Arc<SnapshotSlot> {
+            self.0.snapshot_slot()
+        }
+    }
+
+    impl PluginRuntime for DiscoveryTestPlugin {
+        type Sample = f32;
+        fn info() -> PluginInfo {
+            let mut info = TestPlugin::info();
+            info.preset_extension = PRESET_FILE_EXT;
+            info
+        }
+        fn reset(&mut self, config: &AudioConfig) {
+            self.0.reset(config);
+        }
+        fn process(
+            &mut self,
+            buffer: &mut AudioBuffer<'_, f32>,
+            events: &EventList,
+            ctx: &mut ProcessContext<'_>,
+        ) -> ProcessStatus {
+            self.0.process(buffer, events, ctx)
+        }
+    }
+
+    struct RecordedIndexer {
+        filetypes: RefCell<Vec<String>>,
+        locations: RefCell<Vec<(String, PathBuf)>>,
+    }
+
+    unsafe extern "C" fn record_filetype(
+        indexer: *const clap_preset_discovery_indexer,
+        ft: *const clap_preset_discovery_filetype,
+    ) -> bool {
+        // SAFETY: Test passes a valid `clap_preset_discovery_indexer` whose `indexer_data`
+        // points to our local `RecordedIndexer`, and `ft` is valid for the duration of the call.
+        let rec = unsafe { &*(*indexer).indexer_data.cast::<RecordedIndexer>() };
+        // SAFETY: `file_extension` is a valid NUL-terminated C string from `declare_filetypes`.
+        let ext = unsafe { CStr::from_ptr((*ft).file_extension) }
+            .to_string_lossy()
+            .into_owned();
+        rec.filetypes.borrow_mut().push(ext);
+        true
+    }
+
+    unsafe extern "C" fn record_location(
+        indexer: *const clap_preset_discovery_indexer,
+        loc: *const clap_preset_discovery_location,
+    ) -> bool {
+        // SAFETY: Test passes a valid `clap_preset_discovery_indexer` whose `indexer_data`
+        // points to our local `RecordedIndexer`, and `loc` is valid for the duration of the call.
+        let rec = unsafe { &*(*indexer).indexer_data.cast::<RecordedIndexer>() };
+        // SAFETY: `name` and `location` are valid NUL-terminated C strings from `declare_dir`.
+        let name = unsafe { CStr::from_ptr((*loc).name) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: see above.
+        let path = unsafe { CStr::from_ptr((*loc).location) }
+            .to_string_lossy()
+            .into_owned();
+        rec.locations.borrow_mut().push((name, PathBuf::from(path)));
+        true
+    }
+
+    fn make_indexer(rec: &RecordedIndexer) -> clap_preset_discovery_indexer {
+        clap_preset_discovery_indexer {
+            clap_version: CLAP_VERSION,
+            name: c"test".as_ptr(),
+            vendor: c"test".as_ptr(),
+            url: c"".as_ptr(),
+            version: c"0".as_ptr(),
+            indexer_data: ptr::from_ref(rec).cast_mut().cast::<c_void>(),
+            declare_filetype: Some(record_filetype),
+            declare_location: Some(record_location),
+            declare_soundpack: None,
+            get_extension: None,
+        }
+    }
+
+    #[test]
+    fn declare_filetype_deduplicates_legacy_case_variants_and_empty_wildcard() {
+        let cases: &[(&str, &[&str])] = &[
+            (PRESET_FILE_EXT, &[PRESET_FILE_EXT, LEGACY_PRESET_FILE_EXT]),
+            (LEGACY_PRESET_FILE_EXT, &[LEGACY_PRESET_FILE_EXT]),
+            ("TRUCEPRESET", &["TRUCEPRESET"]),
+            ("custom", &["custom", LEGACY_PRESET_FILE_EXT]),
+            ("", &[""]),
+        ];
+        for &(primary, expected) in cases {
+            let rec = RecordedIndexer {
+                filetypes: RefCell::new(Vec::new()),
+                locations: RefCell::new(Vec::new()),
+            };
+            let indexer = make_indexer(&rec);
+            assert!(declare_filetypes(
+                &raw const indexer,
+                record_filetype,
+                primary
+            ));
+            assert_eq!(
+                *rec.filetypes.borrow(),
+                expected
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>(),
+                "primary={primary:?}"
+            );
+        }
+
+        // Also verify `discovery_extensions` omits empty primary extension.
+        assert_eq!(discovery_extensions(""), vec![LEGACY_PRESET_FILE_EXT]);
+        assert_eq!(discovery_extensions("TRUCEPRESET"), vec!["TRUCEPRESET"]);
+        assert_eq!(
+            discovery_extensions(PRESET_FILE_EXT),
+            vec![PRESET_FILE_EXT, LEGACY_PRESET_FILE_EXT]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O")]
+    fn declare_user_locations_deduplicates_canonical_paths_and_disambiguates_labels() {
+        let base =
+            std::env::temp_dir().join(format!("moose_clap_loc_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary");
+        let legacy1 = base.join("legacy1");
+        let legacy2 = base.join("legacy2");
+        let missing = base.join("does_not_exist");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&legacy1).unwrap();
+        std::fs::create_dir_all(&legacy2).unwrap();
+
+        #[cfg(unix)]
+        let mut legacy_list = {
+            let symlink_to_primary = base.join("symlink_primary");
+            let symlink_to_legacy1 = base.join("symlink_legacy1");
+            std::os::unix::fs::symlink(&primary, &symlink_to_primary).unwrap();
+            std::os::unix::fs::symlink(&legacy1, &symlink_to_legacy1).unwrap();
+            vec![
+                symlink_to_primary,
+                missing,
+                legacy1.clone(),
+                symlink_to_legacy1,
+                legacy2.clone(),
+            ]
+        };
+        #[cfg(not(unix))]
+        let mut legacy_list = vec![primary.clone(), missing, legacy1.clone(), legacy2.clone()];
+        // Redundant non-canonical path pointing at legacy1.
+        legacy_list.push(legacy1.join("."));
+
+        let rec = RecordedIndexer {
+            filetypes: RefCell::new(Vec::new()),
+            locations: RefCell::new(Vec::new()),
+        };
+        let indexer = make_indexer(&rec);
+        declare_user_locations(
+            &raw const indexer,
+            record_location,
+            Some(&primary),
+            &legacy_list,
+        );
+
+        let locs = rec.locations.borrow();
+        assert_eq!(
+            locs.len(),
+            3,
+            "expected primary + 2 distinct legacy roots: {locs:?}"
+        );
+        assert_eq!(locs[0].0, "User");
+        assert_eq!(locs[1].0, "User (legacy)");
+        assert_eq!(locs[2].0, "User (legacy 2)");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O")]
+    fn provider_get_metadata_directory_crawl_deduplicates_primary_over_legacy_by_uuid() {
+        unsafe extern "C" fn on_begin_preset(
+            receiver: *const clap_preset_discovery_metadata_receiver,
+            name: *const c_char,
+            load_key: *const c_char,
+        ) -> bool {
+            // SAFETY: `receiver_data` points to `captured`, and `name`/`load_key` are C strings.
+            let log = unsafe {
+                &*(*receiver)
+                    .receiver_data
+                    .cast::<RefCell<Vec<(String, String)>>>()
+            };
+            // SAFETY: see above.
+            let name = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            // SAFETY: see above.
+            let key = unsafe { CStr::from_ptr(load_key) }
+                .to_string_lossy()
+                .into_owned();
+            log.borrow_mut().push((name, key));
+            true
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("moose_clap_crawl_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let info = DiscoveryTestPlugin::info();
+        let hash = shared_plugin_state_hash(&info);
+        let blob = serialize_state(hash, &[], &[], b"", &[]);
+
+        // Same UUID in both `.moosepreset` and `.trucepreset` (choose filenames so
+        // `.trucepreset` sorts earlier alphabetically; primary ext must still win).
+        let write = |filename: &str, uuid: &str, name: &str| {
+            let meta = PresetMeta {
+                uuid: uuid.into(),
+                name: name.into(),
+                ..PresetMeta::default()
+            };
+            std::fs::write(dir.join(filename), write_preset_file(&meta, &blob)).unwrap();
+        };
+        write("aaa.trucepreset", "u-dup", "Legacy Copy");
+        write("zzz.moosepreset", "u-dup", "Primary Copy");
+        write("only-legacy.trucepreset", "u-only-leg", "Legacy Only");
+
+        let captured: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+        let receiver = clap_preset_discovery_metadata_receiver {
+            receiver_data: ptr::from_ref(&captured).cast_mut().cast::<c_void>(),
+            on_error: None,
+            begin_preset: Some(on_begin_preset),
+            add_plugin_id: None,
+            set_soundpack_id: None,
+            set_flags: None,
+            add_creator: None,
+            set_description: None,
+            set_timestamps: None,
+            add_feature: None,
+            add_extra_info: None,
+        };
+
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        // SAFETY: `receiver` and `dir_c` are valid locals for the duration of the call;
+        // `provider` is unused by `provider_get_metadata`.
+        let ok = unsafe {
+            provider_get_metadata::<DiscoveryTestPlugin>(
+                ptr::null(),
+                CLAP_PRESET_DISCOVERY_LOCATION_FILE,
+                dir_c.as_ptr(),
+                &raw const receiver,
+            )
+        };
+        assert!(ok);
+        assert_eq!(
+            *captured.borrow(),
+            vec![
+                ("Primary Copy".to_string(), "u-dup".to_string()),
+                ("Legacy Only".to_string(), "u-only-leg".to_string()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

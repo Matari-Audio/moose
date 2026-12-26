@@ -5,7 +5,7 @@
 //! envelope once, and re-envelopes it into every format's native
 //! preset file during install:
 //!
-//! - CLAP: `.trucepreset` containers in the bundle (macOS) or a
+//! - CLAP: `.moosepreset` containers in the bundle (macOS) or a
 //!   `<plugin>.presets/` sibling directory (Windows / Linux, where
 //!   the `.clap` is a single file). The CLAP wrapper's discovery
 //!   provider declares this directory to the host.
@@ -50,7 +50,7 @@ pub(crate) struct EmittablePreset {
 impl EmittablePreset {
     /// Path of this preset relative to a format's preset root:
     /// `<category>/<stem>.<ext>`, flat when the preset has no
-    /// category. The source-file stem keeps `.trucepreset` paths
+    /// category. The source-file stem keeps native preset paths
     /// stable for CLAP hosts that persist location URIs.
     fn rel_path(&self, ext: &str) -> PathBuf {
         self.rel(&self.stem, ext)
@@ -230,13 +230,13 @@ fn write_tree(
     Ok(())
 }
 
-/// Emit a tree of native preset containers (`.trucepreset`, or the
+/// Emit a tree of native preset containers (`.moosepreset`, or the
 /// plugin's `[presets] extension`) under `dest_root`: the CLAP factory
 /// location (the wrapper's discovery provider declares it to the host),
 /// the AU component's `Contents/Resources/Presets/` (the shim's
 /// factory-presets property enumerates it) and the standalone's
 /// factory directory.
-pub(crate) fn emit_trucepreset_tree(
+pub(crate) fn emit_native_preset_tree(
     fp: &FactoryPresets,
     dest_root: &Path,
     needs_sudo: bool,
@@ -279,7 +279,7 @@ pub(crate) fn emit_standalone_factory(
         return Ok(());
     };
     let dest = standalone_factory_root(exec_path);
-    emit_trucepreset_tree(&fp, &dest, false, &format!("{}-standalone", p.bundle_id))
+    emit_native_preset_tree(&fp, &dest, false, &format!("{}-standalone", p.bundle_id))
 }
 
 /// The factory-preset directory for a staged standalone executable,
