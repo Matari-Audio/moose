@@ -56,6 +56,12 @@ pub mod assertions;
 pub mod block;
 pub use block::{BlockOutput, BlockRunner, assert_reset_realtime};
 
+pub mod bypass;
+pub use bypass::{
+    BypassContractConfig, assert_bypass_contract, assert_bypass_contract_with,
+    assert_bypass_contract_with_config,
+};
+
 pub mod dsp;
 pub use dsp::{NullReport, null_report};
 pub mod temp;

@@ -1148,6 +1148,7 @@ dependencies = [
  "moose-build",
  "moose-core",
  "moose-driver",
+ "moose-dsp",
  "moose-params",
  "moose-plugin",
  "toml",

@@ -15,5 +15,8 @@ moose-driver = { workspace = true }
 moose-build = { workspace = true }
 toml = { workspace = true }
 
+[dev-dependencies]
+moose-dsp = { workspace = true }
+
 [lints]
 workspace = true

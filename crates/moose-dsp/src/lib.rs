@@ -35,6 +35,9 @@
 //! - [`window`]: Hann, Blackman-Harris and Kaiser windows.
 //! - `fft` (feature `fft`): real and complex FFTs whose plans are made once per size.
 //! - `overlap` (feature `fft`): real-time overlap-add.
+//! - [`output`]: click-free FX output stage (`OutputStage`, `OutputTargets`)
+//!   with bypass crossfade, delta audition, polarity flip, trim gain, and
+//!   post-bypass mono summing.
 //! - [`note`] and [`rng`]: names of notes, and random numbers.
 //! - [`simd`]: `moose-simd`'s runtime-dispatched block ops and
 //!   transcendentals, for block-rate code next to these primitives.
@@ -57,6 +60,7 @@ pub mod fft;
 pub mod follower;
 pub mod heap_array;
 pub mod note;
+pub mod output;
 #[cfg(feature = "fft")]
 pub mod overlap;
 pub mod poisson;
@@ -69,6 +73,7 @@ pub mod window;
 pub use float::Float;
 pub use heap_array::HeapArray;
 pub use moose_simd as simd;
+pub use output::{OutputStage, OutputTargets};
 
 /// Zeroes `x` when it has decayed below `floor`, so rung-out state never
 /// feeds subnormals to what follows (the audio thread runs without FTZ).
