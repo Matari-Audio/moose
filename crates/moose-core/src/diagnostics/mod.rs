@@ -547,6 +547,7 @@ enum SentinelOp {
 }
 
 struct SessionInner {
+    base_dir: PathBuf,
     dir: PathBuf,
     sentinel_path: PathBuf,
     veh_crash_path: PathBuf,
@@ -753,11 +754,17 @@ impl SessionInner {
     }
 
     fn capture_allowed(&self) -> bool {
-        self.enabled && report_allowed_for_host(&self.host_process, self.allow_test_harness)
+        self.enabled
+            && report_allowed_for_host_in(
+                &self.base_dir,
+                &self.host_process,
+                self.allow_test_harness,
+            )
     }
 
     fn enqueue_sentinel_write(&self, body: String) {
         let _ = writer::submit(writer::DiagIoJob::WriteSentinel {
+            base_dir: self.base_dir.clone(),
             path: self.sentinel_path.clone(),
             body: body.into_bytes(),
             host_process: self.host_process.clone(),
@@ -773,6 +780,7 @@ impl SessionInner {
 
     fn enqueue_report_write(&self, dst: PathBuf, report: DiagnosticsReport, body: String) {
         let _ = writer::submit(writer::DiagIoJob::WriteReport {
+            base_dir: self.base_dir.clone(),
             dir: self.dir.clone(),
             path: dst,
             body: body.into_bytes(),
@@ -1343,22 +1351,17 @@ impl SessionGuard {
     /// test harness, `MOOSE_DIAGNOSTICS_DISABLE`, user opt-out, or Miri).
     #[must_use]
     pub fn begin(info: SessionInfo) -> Self {
+        let root = default_diagnostics_root();
         let host_process = platform::host_process_name();
-        let enabled = report_allowed_for_host(&host_process, false);
-        Self::begin_with_mode(
-            &default_diagnostics_root(),
-            info,
-            host_process,
-            enabled,
-            false,
-        )
+        let enabled = report_allowed_for_host_in(&root, &host_process, false);
+        Self::begin_with_mode(&root, info, host_process, enabled, false)
     }
 
     /// Starts a diagnostics session rooted at `base_dir` (for deterministic tests or custom paths).
     #[must_use]
     pub fn begin_in(base_dir: &Path, info: SessionInfo) -> Self {
         let host_process = platform::host_process_name();
-        let enabled = report_allowed_for_host(&host_process, true);
+        let enabled = report_allowed_for_host_in(base_dir, &host_process, true);
         Self::begin_with_mode(base_dir, info, host_process, enabled, true)
     }
 
@@ -1368,7 +1371,7 @@ impl SessionGuard {
         info: SessionInfo,
         host_process: &str,
     ) -> Self {
-        let enabled = report_allowed_for_host(host_process, true);
+        let enabled = report_allowed_for_host_in(base_dir, host_process, true);
         Self::begin_with_mode(base_dir, info, host_process.to_owned(), enabled, true)
     }
 
@@ -1442,6 +1445,7 @@ impl SessionGuard {
         // and headless unloads otherwise flood `freeze_or_crash (plugin_create)` reports.
         // The sentinel arms on `EditorOpenEnter` or `AudioProcessEnter`.
         let inner = Arc::new(SessionInner {
+            base_dir: base_dir.to_path_buf(),
             dir,
             sentinel_path,
             veh_crash_path,
@@ -1816,7 +1820,7 @@ pub fn dispatch_pending_crash_reports(plugin_id: &str) -> usize {
 /// Same as [`dispatch_pending_crash_reports`], operating inside `base_dir`.
 #[must_use]
 pub fn dispatch_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> usize {
-    if !report_allowed_for_host(&platform::host_process_name(), true) {
+    if !report_allowed_for_host_in(base_dir, &platform::host_process_name(), true) {
         return 0;
     }
     let handler = REPORT_HANDLER
@@ -1932,13 +1936,25 @@ pub(crate) fn report_allowed_eval(
         && auto_upload_on
 }
 
-pub(crate) fn report_allowed_for_host(host_process: &str, allow_test_harness: bool) -> bool {
+pub(crate) fn report_allowed_for_host_in(
+    base_dir: &Path,
+    host_process: &str,
+    allow_test_harness: bool,
+) -> bool {
     let under_test = !allow_test_harness && platform::running_under_test_harness();
     report_allowed_eval(
         host_process,
         diagnostics_disabled(),
         under_test,
-        transport::is_auto_upload_enabled(),
+        transport::is_auto_upload_enabled_in(base_dir),
+    )
+}
+
+pub(crate) fn report_allowed_for_host(host_process: &str, allow_test_harness: bool) -> bool {
+    report_allowed_for_host_in(
+        &default_diagnostics_root(),
+        host_process,
+        allow_test_harness,
     )
 }
 
@@ -1972,7 +1988,7 @@ fn auto_dispatch_pending_reports_impl(
     allow_test_harness: bool,
     dedupe_once: bool,
 ) {
-    if !report_allowed_for_host(host_process, allow_test_harness) {
+    if !report_allowed_for_host_in(base_dir, host_process, allow_test_harness) {
         return;
     }
 
@@ -2027,11 +2043,17 @@ fn auto_dispatch_pending_reports_impl(
         });
 }
 
-fn dispatch_live_report(path: &Path, report: &DiagnosticsReport, allow_test_harness: bool) {
-    dispatch_live_report_inner(path, report, allow_test_harness, false);
+fn dispatch_live_report(
+    base_dir: &Path,
+    path: &Path,
+    report: &DiagnosticsReport,
+    allow_test_harness: bool,
+) {
+    dispatch_live_report_inner(base_dir, path, report, allow_test_harness, false);
 }
 
 fn dispatch_live_report_inner(
+    base_dir: &Path,
     path: &Path,
     report: &DiagnosticsReport,
     allow_test_harness: bool,
@@ -2039,7 +2061,7 @@ fn dispatch_live_report_inner(
 ) {
     // Enforce the centralized gate BEFORE reading REPORT_HANDLER so dev-tool hosts,
     // test harnesses, and opted-out users never fire custom handlers or uploads.
-    if !report_allowed_for_host(&report.host_process, allow_test_harness) {
+    if !report_allowed_for_host_in(base_dir, &report.host_process, allow_test_harness) {
         return;
     }
     if cfg!(miri) || (cfg!(test) && !allow_handler_in_test) {

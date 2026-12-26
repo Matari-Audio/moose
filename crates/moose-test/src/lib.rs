@@ -393,11 +393,14 @@ pub fn assert_render_consistent<P: PluginExport>(
 
     // Stage 3: Restore (state round-trip invariance).
     // Capture the exact post-configure, pre-process state blob. Apply
-    // `Duration::ZERO` *after* `configure` so a custom `.duration(...)` inside
-    // `configure` cannot cause audio/script events to run before snapshotting.
+    // `Duration::ZERO` and `clear_script()` *after* `configure` so a custom
+    // `.duration(...)` or `.script(...)` inside `configure` cannot execute
+    // audio/script events or emit spurious past-end script warnings before
+    // snapshotting.
     let configured =
         configure(PluginDriver::<P>::new().input(InputSource::Buffer(excitation.clone())))
             .duration(std::time::Duration::ZERO)
+            .clear_script()
             .block_size(CONSISTENCY_REF_BLOCK_SIZE)
             .capture_audio(false)
             .run();

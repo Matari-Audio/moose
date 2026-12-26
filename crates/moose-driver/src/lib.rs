@@ -395,6 +395,13 @@ impl Script {
         self.cursor_samples = self.cursor_samples.saturating_add(n);
     }
 
+    /// Remove all scheduled events and `SysEx` messages and reset the cursor to sample 0.
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.sysex.clear();
+        self.cursor_samples = 0;
+    }
+
     fn push(&mut self, body: EventBody) {
         self.events.push((self.cursor_samples, body));
     }
@@ -746,6 +753,16 @@ impl<P: PluginExport> PluginDriver<P> {
         }
         self.script.sample_rate = new_sr;
         f(&mut self.script);
+        self
+    }
+
+    /// Discard any previously scheduled script events and reset the script cursor.
+    ///
+    /// Useful when reusing a shared configuration closure for a zero-frame setup or
+    /// state-snapshot run where scripted mid-render events are not meant to execute.
+    #[must_use]
+    pub fn clear_script(mut self) -> Self {
+        self.script.clear();
         self
     }
 
@@ -1388,6 +1405,16 @@ impl<P: PluginExport> PluginDriver<P> {
 /// putting "100ms" at 91.875ms instead.
 type ScriptEvents = (Vec<(usize, EventBody)>, Vec<(usize, Vec<u8>)>);
 
+fn count_dropped_script_events(script: &Script, total_frames: usize) -> usize {
+    script
+        .events
+        .iter()
+        .map(|(off, _)| *off)
+        .chain(script.sysex.iter().map(|(off, _)| *off))
+        .filter(|off| *off >= total_frames)
+        .count()
+}
+
 // usize → f64 widening on sample offsets - driver test runs are
 // bounded well below 2^52 frames.
 #[allow(clippy::cast_precision_loss)]
@@ -1415,13 +1442,7 @@ fn prepare_script_events(
     script.events.sort_by_key(|(off, _)| *off);
     script.sysex.sort_by_key(|(off, _)| *off);
 
-    let dropped = script
-        .events
-        .iter()
-        .map(|(off, _)| *off)
-        .chain(script.sysex.iter().map(|(off, _)| *off))
-        .filter(|off| *off >= total_frames)
-        .count();
+    let dropped = count_dropped_script_events(script, total_frames);
     if dropped > 0 {
         eprintln!(
             "[moose-driver] warning: {dropped} script event(s) scheduled past \
@@ -1692,6 +1713,30 @@ mod routing_tests {
             .script(|_| {});
         assert_eq!(driver.script.sysex.len(), 1);
         assert_eq!(driver.script.sysex[0].0, 4800);
+    }
+
+    #[test]
+    fn clear_script_drops_scheduled_events_while_uncleared_zero_frame_script_still_warns() {
+        let uncleared = PluginDriver::<Probe<0>>::new()
+            .duration(Duration::ZERO)
+            .script(|s| {
+                s.note_on(60, 0.8);
+                s.wait_ms(10);
+                s.sysex(&[0x7E, 0x01]);
+            });
+        assert_eq!(
+            count_dropped_script_events(&uncleared.script, 0),
+            2,
+            "uncleared script on a 0-frame run must still report dropped events"
+        );
+
+        let cleared = uncleared.clear_script();
+        assert_eq!(cleared.script.cursor_samples, 0);
+        assert_eq!(
+            count_dropped_script_events(&cleared.script, 0),
+            0,
+            "clear_script must remove all events and sysex so 0-frame setup runs emit no warning"
+        );
     }
 
     /// Plugin whose `prepare` deliberately skips `config.validate()` so the
