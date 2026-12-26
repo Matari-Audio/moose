@@ -1,12 +1,8 @@
-# moose
+<img src="docs/images/moose-hero.svg" alt="Matari Audio. moose. Write the plugin once. Ship every format." width="100%">
 
-A Rust audio plugin framework. Build **CLAP**, **VST3**, **AU (v2 & v3 on macOS)**, **AAX (macOS & Windows)**, and **standalone** plugins from one Rust codebase.
+Write an audio plugin once in Rust and export it as **CLAP**, **VST3**, **AU (v2 & v3 on macOS)**, **AAX (macOS & Windows)**, and a **standalone** app.
 
-## Highlights
-
-- **One codebase, native format parity** — CLAP 1.2.10+ (polyphonic modulation, ambisonics, host thread pool, nested Wayland, drafts), Steinberg VST3 3.7+/3.8+ (pure-Rust COM, `IParameterFinder`, `IKeyswitchController`, `IUnitInfo`/`IProgramListData`, `IPluginCompatibility`, `IWaylandFrame`), first-class macOS Audio Unit v2 & v3 (`AUParameterTree`, sample-accurate ramps, `auval` validated), static-linked Pro Tools AAX (`AAX_CMonolithicParameters`, macOS & Windows), and Standalone.
-- **Real-time safe & event-driven** — wait-free audio-thread entry across every format (never blocks even on misbehaving overlapping hosts), zero audio-thread heap allocations or locks (enforced via `--features rt-paranoid`), off-audio-thread state decoding with lock-free RT swaps (`DecodedState`) and zero sleeping-host stalls, lock-free host handoffs verified with `loom`, and event-driven OS wakes with zero UI-thread polling (`eventfd`/`IRunLoop` on Linux, libdispatch `DATA_OR` on macOS, `HWND_MESSAGE` on Windows).
-- **Fast local loop & out-of-the-box CI** — `cargo moose new` initializes a single plugin or multi-plugin workspace in milliseconds with fast-compile dev profiles, hot-reload `--shell` builds, headless PNG screenshots, and a cross-platform GitHub Actions CI workflow ready on day one.
+Audio processing stays wait-free and allocation-free across every format, editors wake only on events, and `cargo moose` handles scaffolding, bundling, validation, and packaging.
 
 ## Quick Start
 
@@ -121,6 +117,12 @@ moose::plugin! { plugin: Gain, params: GainParams }
 ```
 
 > Switch the import to `moose::prelude64::*` to write `f64` DSP instead — step smoothers with `smoother.next_into_f64(&param, ..)` / `next_f64`, change `GainProcessor::gains` to `Vec<Sample>` (a `Vec<f64>` with this prelude), implement `Plugin<f64>`, and let the format wrapper widen/narrow at the block boundary.
+
+## Highlights
+
+- **One codebase, native format parity** — CLAP 1.2.10+ (polyphonic modulation, ambisonics, host thread pool, nested Wayland, drafts), Steinberg VST3 3.7+/3.8+ (pure-Rust COM, `IParameterFinder`, `IKeyswitchController`, `IUnitInfo`/`IProgramListData`, `IPluginCompatibility`, `IWaylandFrame`), first-class macOS Audio Unit v2 & v3 (`AUParameterTree`, sample-accurate ramps, `auval` validated), static-linked Pro Tools AAX (`AAX_CMonolithicParameters`, macOS & Windows), and Standalone.
+- **Real-time safe & event-driven** — wait-free audio-thread entry across every format (never blocks even on misbehaving overlapping hosts), zero audio-thread heap allocations or locks (enforced via `--features rt-paranoid`), off-audio-thread state decoding with lock-free RT swaps (`DecodedState`) and zero sleeping-host stalls, lock-free host handoffs verified with `loom`, and event-driven OS wakes with zero UI-thread polling (`eventfd`/`IRunLoop` on Linux, libdispatch `DATA_OR` on macOS, `HWND_MESSAGE` on Windows).
+- **Fast local loop & out-of-the-box CI** — `cargo moose new` initializes a single plugin or multi-plugin workspace in milliseconds with fast-compile dev profiles, hot-reload `--shell` builds, headless PNG screenshots, and a cross-platform GitHub Actions CI workflow ready on day one.
 
 ## Formats & GUI Backends
 
