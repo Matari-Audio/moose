@@ -206,6 +206,129 @@ impl<T: Float, R: Fn(SvfOut<T>) -> T, const LANES: usize> moose_simd::Vectorize
     }
 }
 
+/// Evaluates the explicit `3x3` orthonormal `O(3)` port-balanced TPT-SVF
+/// scattering matrix `U(g, alpha)` mapping `[x, z1, z2]^T -> [y_allpass, z1^+, z2^+]^T`,
+/// where `g = tan(pi * hz / rate)` and `alpha = sqrt(g / Q)`.
+///
+/// Satisfies `U^T * U == I_3` and `U(0, 0) == I_3` for every `(g, alpha)`.
+#[inline]
+#[must_use]
+pub fn o3_scattering_matrix<T: Float>(g: T, alpha: T) -> [[T; 3]; 3] {
+    let g2 = g * g;
+    let a2 = alpha * alpha;
+    let inv_d = T::ONE / (T::ONE + g2 + a2);
+    let two_a = T::TWO * alpha;
+    let two_g = T::TWO * g;
+    let cross_ag = two_a * g;
+    [
+        [
+            (T::ONE + g2 - a2) * inv_d,
+            (-two_a) * inv_d,
+            cross_ag * inv_d,
+        ],
+        [two_a * inv_d, (T::ONE - g2 - a2) * inv_d, (-two_g) * inv_d],
+        [cross_ag * inv_d, two_g * inv_d, (T::ONE - g2 + a2) * inv_d],
+    ]
+}
+
+/// Orthonormal `O(3)` port-balanced 2nd-order TPT-SVF stage.
+///
+/// Unlike unnormalized SVF integrators, the port-balanced wave states
+/// `(z1, z2)` evolve under an exact `3x3` orthogonal operator `U(g, alpha)`,
+/// conserving discrete-time energy
+/// `y_allpass[n]^2 + z1[n+1]^2 + z2[n+1]^2 == x[n]^2 + z1[n]^2 + z2[n]^2`
+/// to machine precision even under arbitrary audio-rate `(g[n], Q[n])`
+/// modulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct O3Svf<T> {
+    pub z1: T,
+    pub z2: T,
+}
+
+impl<T: Float> O3Svf<T> {
+    /// Creates a new stage at rest.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Instantaneous orthonormal wave-state energy `z1^2 + z2^2`.
+    #[inline]
+    #[must_use]
+    pub fn state_energy(&self) -> T {
+        self.z1 * self.z1 + self.z2 * self.z2
+    }
+
+    /// Division-safe orthonormal `O(3)` allpass scattering step
+    /// `[x, z1, z2]^T -> [y_allpass, z1^+, z2^+]^T`.
+    ///
+    /// At `(g, alpha) == (0, 0)`, acts as an exact identity wire (`y == x`).
+    #[inline(always)]
+    pub fn tick_allpass(&mut self, x: T, g: T, alpha: T) -> T {
+        let g2 = g * g;
+        let a2 = alpha * alpha;
+        let inv_d = T::ONE / (T::ONE + g2 + a2);
+
+        let s1 = self.z1;
+        let s2 = self.z2;
+        let two_a = T::TWO * alpha;
+        let two_g = T::TWO * g;
+        let cross_ag = two_a * g;
+
+        let y = ((T::ONE + g2 - a2) * x - two_a * s1 + cross_ag * s2) * inv_d;
+        self.z1 = (two_a * x + (T::ONE - g2 - a2) * s1 - two_g * s2) * inv_d;
+        self.z2 = (cross_ag * x + two_g * s1 + (T::ONE - g2 + a2) * s2) * inv_d;
+        y
+    }
+
+    /// Port-balanced scattering step for pre-warped corner `g` and quality
+    /// factor `q`, returning `(band_norm, allpass)` where
+    /// `band_norm = 0.5 * (x - allpass)` has unity gain at the corner.
+    ///
+    /// Non-positive or non-finite `g` clamps to `0` (exact identity wire).
+    #[inline]
+    pub fn tick_port_balanced(&mut self, x: T, g: T, q: T) -> (T, T) {
+        let g = if g.is_finite() {
+            g.max(T::ZERO)
+        } else {
+            T::ZERO
+        };
+        let q = if q.is_finite() {
+            q.max(T::from_f64(1.0e-12))
+        } else {
+            T::ONE
+        };
+        let k = T::ONE / q;
+        let alpha = (g * k).sqrt();
+        let y_ap = self.tick_allpass(x, g, alpha);
+        let y_bp_norm = T::from_f64(0.5) * (x - y_ap);
+        (y_bp_norm, y_ap)
+    }
+
+    /// Lossless `SO(2) ⊂ O(3)` free-resonator rotation (`k = 0`, `x = 0`)
+    /// preserving `z1^2 + z2^2` exactly.
+    #[inline]
+    pub fn tick_free_rotation(&mut self, g: T) {
+        let g2 = g * g;
+        let inv_d = T::ONE / (T::ONE + g2);
+        let s1 = self.z1;
+        let s2 = self.z2;
+        self.z1 = ((T::ONE - g2) * s1 - T::TWO * g * s2) * inv_d;
+        self.z2 = (T::TWO * g * s1 + (T::ONE - g2) * s2) * inv_d;
+    }
+
+    /// Zeroes states that have decayed below `floor`.
+    pub fn flush(&mut self, floor: T) {
+        crate::flush(&mut self.z1, floor);
+        crate::flush(&mut self.z2, floor);
+    }
+
+    /// Resets both wave states to zero.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +415,123 @@ mod tests {
         }
         assert!((peak - 1.0).abs() < 1e-3, "{peak}");
         assert!(c.g > 0.0 && c.g < (PI / 2.0).tan());
+    }
+
+    #[test]
+    fn o3_scattering_matrix_is_strictly_orthonormal() {
+        for &(g, alpha) in &[
+            (0.0_f64, 0.0),
+            (0.01, 0.05),
+            (0.45, 0.7),
+            (1.8, 0.25),
+            (12.0, 4.5),
+        ] {
+            let u = o3_scattering_matrix(g, alpha);
+            for r in 0..3 {
+                for c in 0..3 {
+                    let dot: f64 = (0..3).map(|k| u[k][r] * u[k][c]).sum();
+                    let want = if r == c { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - want).abs() < 1e-14,
+                        "U^T U[{r},{c}] = {dot} (want {want}) at g={g}, alpha={alpha}"
+                    );
+                }
+            }
+            let det = u[0][0] * (u[1][1] * u[2][2] - u[1][2] * u[2][1])
+                - u[0][1] * (u[1][0] * u[2][2] - u[1][2] * u[2][0])
+                + u[0][2] * (u[1][0] * u[2][1] - u[1][1] * u[2][0]);
+            assert!((det - 1.0).abs() < 1e-14, "det(U) = {det}");
+        }
+        let mut s = O3Svf::<f64>::new();
+        assert!((s.tick_allpass(0.75, 0.0, 0.0) - 0.75).abs() < 1e-15);
+    }
+
+    #[test]
+    fn o3_svf_conserves_energy_under_audio_rate_random_modulation() {
+        let len = 8_192;
+        let input = noise(len, 42);
+        let mod_g = noise(len, 99);
+        let mod_q = noise(len, 137);
+        let mut stage = O3Svf::<f64>::new();
+        let mut e_in = 0.0_f64;
+        let mut e_out = 0.0_f64;
+        for i in 0..len {
+            let sample = f64::from(input[i]);
+            let hz = 40.0 * (16_000.0_f64 / 40.0).powf(f64::midpoint(f64::from(mod_g[i]), 1.0));
+            let corner_g = (PI * hz / 48_000.0).tan();
+            let quality = 0.25 * (40.0_f64 / 0.25).powf(f64::midpoint(f64::from(mod_q[i]), 1.0));
+            let (_, y_ap) = stage.tick_port_balanced(sample, corner_g, quality);
+            e_in += sample * sample;
+            e_out += y_ap * y_ap;
+        }
+        let total_out = e_out + stage.state_energy();
+        let rel_err = (total_out - e_in).abs() / e_in.max(1e-30);
+        assert!(
+            rel_err < 1e-13,
+            "O(3) energy conservation violated: rel_err={rel_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn o3_svf_band_norm_matches_tpt_svf_impulse_response() {
+        for &(hz, q) in &[(180.0_f64, 0.707), (1_500.0, 3.2), (9_500.0, 8.0)] {
+            let rate = 48_000.0_f64;
+            let k = 1.0 / q;
+            let c = SvfCoeffs::new(hz, k, rate);
+            let mut ref_svf = Svf::<f64>::default();
+            let mut o3 = O3Svf::<f64>::new();
+            for i in 0..512 {
+                let x = if i == 0 { 1.0 } else { 0.0 };
+                let want = ref_svf.tick(x, &c).band_norm();
+                let (got, _) = o3.tick_port_balanced(x, c.g, q);
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "hz={hz} q={q} sample={i}: got={got} want={want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn o3_svf_free_rotation_preserves_state_energy() {
+        let mut stage = O3Svf::<f64> { z1: 0.6, z2: -0.8 };
+        let e0 = stage.state_energy();
+        let g = (PI * 1_234.0 / 48_000.0).tan();
+        for _ in 0..10_000 {
+            stage.tick_free_rotation(g);
+        }
+        assert!(
+            (stage.state_energy() - e0).abs() < 1e-12,
+            "free rotation drifted: {} vs {e0}",
+            stage.state_energy()
+        );
+    }
+
+    #[test]
+    fn o3_svf_f32_and_degenerate_inputs_stay_finite_and_safe() {
+        let mut stage = O3Svf::<f32>::new();
+        // Negative and NaN `g` act as an identity wire without poisoning state.
+        for &(g, q) in &[
+            (-1.0_f32, 1.0),
+            (f32::NAN, 1.0),
+            (0.0, 0.0),
+            (0.0, -5.0),
+            (0.0, f32::NAN),
+        ] {
+            let (bp, ap) = stage.tick_port_balanced(0.5, g, q);
+            assert!(
+                bp.is_finite() && ap.is_finite(),
+                "g={g} q={q}: ({bp}, {ap})"
+            );
+            assert!((ap - 0.5).abs() < 1e-6 && bp.abs() < 1e-6);
+            assert!(stage.z1.is_finite() && stage.z2.is_finite());
+        }
+        // Positive `g` with `q <= 0` or `q = NaN` stays finite and energy-conserving in f32.
+        let mut stage_f32 = O3Svf::<f32>::new();
+        let g = (core::f32::consts::PI * 2_000.0 / 48_000.0).tan();
+        let (bp, ap) = stage_f32.tick_port_balanced(0.75, g, 0.0);
+        assert!(bp.is_finite() && ap.is_finite());
+        let (bp2, ap2) = stage_f32.tick_port_balanced(0.75, g, f32::NAN);
+        assert!(bp2.is_finite() && ap2.is_finite());
     }
 }

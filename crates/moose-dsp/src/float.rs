@@ -34,6 +34,8 @@ pub trait Float:
     #[must_use]
     fn abs(self) -> Self;
     #[must_use]
+    fn sqrt(self) -> Self;
+    #[must_use]
     fn exp(self) -> Self;
     #[must_use]
     fn exp2(self) -> Self;
@@ -72,6 +74,10 @@ macro_rules! float {
             #[inline]
             fn abs(self) -> Self {
                 $t::abs(self)
+            }
+            #[inline]
+            fn sqrt(self) -> Self {
+                $t::sqrt(self)
             }
             #[inline]
             fn exp(self) -> Self {

@@ -27,7 +27,11 @@
 //! - [`biquad`]: transposed direct form II sections, cookbook designs,
 //!   4th-order Linkwitz-Riley crossovers (`Lr4`, `Lr4Pair`), zero-phase
 //!   Butterworth filtering, and BS.1770 K-weighting.
-//! - [`svf`]: the trapezoidal (TPT) state-variable filter.
+//! - [`svf`]: the trapezoidal (TPT) state-variable filter and orthonormal
+//!   `O(3)` port-balanced scattering stage (`O3Svf`).
+//! - [`poisson`]: `O(M)` weighted tridiagonal screened-Poisson M-matrix
+//!   smoother (`ScreenedPoisson`) and (under `fft`) `2x`-padded doubly-positive
+//!   Fejér spectral gain projector (`FejerProjector`).
 //! - [`window`]: Hann, Blackman-Harris and Kaiser windows.
 //! - `fft` (feature `fft`): real and complex FFTs whose plans are made once per size.
 //! - `overlap` (feature `fft`): real-time overlap-add.
@@ -55,6 +59,7 @@ pub mod heap_array;
 pub mod note;
 #[cfg(feature = "fft")]
 pub mod overlap;
+pub mod poisson;
 pub mod rng;
 pub mod smooth;
 pub mod svf;
