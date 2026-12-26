@@ -8,9 +8,9 @@
 //! `cargo moose run`); user and pack scopes always resolve from
 //! `P::info()` alone.
 //!
-//! Lean by construction: this reads only `.trucepreset` containers
-//! through `moose-core`, never authored TOML, so the shipped binary
-//! gains no `toml` / `moose-build` weight.
+//! Lean by construction: this reads only `.moosepreset` (and legacy
+//! `.trucepreset`) containers through `moose-core`, never authored TOML,
+//! so the shipped binary gains no `toml` / `moose-build` weight.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -161,8 +161,9 @@ pub fn load_into_with_state<P: PluginExport>(
 }
 
 /// Snapshot the live plugin (params + custom state) and write it to
-/// the user scope as a `.trucepreset`. `meta.name` is the only
-/// required field; a same-name save keeps the preset's uuid.
+/// the user scope as a `.moosepreset` (or the plugin's configured
+/// extension). `meta.name` is the only required field; a same-name
+/// save keeps the preset's uuid.
 /// Returns the saved preset's uri (its stable selection handle).
 pub fn save_user<P: PluginExport>(
     store: &PresetStore,
@@ -350,7 +351,7 @@ impl PresetController {
     }
 
     /// The full "Save Preset" menu-item title: overwriting the loaded
-    /// user preset shows its file (`Save Preset (Glass.trucepreset)`);
+    /// user preset shows its file (`Save Preset (Glass.moosepreset)`);
     /// otherwise Save has nothing to overwrite (it's disabled - see
     /// [`save_enabled`]) so the title is the plain `Save Preset`. The
     /// menus refresh this each time the Presets menu opens.
@@ -495,7 +496,7 @@ fn snapshot<P: PluginExport>(plugin: &Arc<Mutex<P>>) -> Option<Vec<u8>> {
     Some(serialize_preset::<P>(guard.params(), &extra))
 }
 
-/// Write `blob` as a `.trucepreset` named after `path`'s stem.
+/// Write `blob` as a native preset container named after `path`'s stem.
 /// Returns the preset name written, for resolving its library uri.
 fn write_preset_at(path: &std::path::Path, blob: &[u8]) -> Option<String> {
     let name = path.file_stem().map_or_else(
@@ -593,7 +594,7 @@ mod tests {
                 .iter()
                 .map(|l| PresetMenuEntry {
                     label: l.clone(),
-                    uri: format!("truce-preset://v/p/{l}"),
+                    uri: format!("moose-preset://v/p/{l}"),
                     name: l.clone(),
                     category: None,
                     editable: false,
@@ -621,10 +622,10 @@ mod tests {
         let c = controller(&["a", "b", "c"], Rc::clone(&log));
         c.load_by_label("b");
         c.load_by_label("nope");
-        assert_eq!(*log.borrow(), vec!["truce-preset://v/p/b"]);
+        assert_eq!(*log.borrow(), vec!["moose-preset://v/p/b"]);
         // Stepping from "b" advances to "c".
         c.step(1);
-        assert_eq!(log.borrow().last().unwrap(), "truce-preset://v/p/c");
+        assert_eq!(log.borrow().last().unwrap(), "moose-preset://v/p/c");
     }
 
     #[test]
@@ -638,10 +639,10 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             vec![
-                "truce-preset://v/p/a",
-                "truce-preset://v/p/b",
-                "truce-preset://v/p/a",
-                "truce-preset://v/p/c",
+                "moose-preset://v/p/a",
+                "moose-preset://v/p/b",
+                "moose-preset://v/p/a",
+                "moose-preset://v/p/c",
             ]
         );
     }

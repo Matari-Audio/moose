@@ -461,7 +461,7 @@ pub(crate) fn install_clap(
         // must land before codesign or the signature won't cover
         // them.
         if let Some(fp) = factory_presets {
-            presets::emit_trucepreset_tree(
+            presets::emit_native_preset_tree(
                 fp,
                 &contents.join("Resources/Presets"),
                 scope.needs_sudo(),
@@ -492,7 +492,7 @@ pub(crate) fn install_clap(
         // `<stem>.presets/` sibling directory; the wrapper's
         // discovery provider derives the same path from its own
         // dylib location at scan time.
-        presets::emit_trucepreset_tree(
+        presets::emit_native_preset_tree(
             fp,
             &clap_dir.join(format!("{}.presets", p.file_stem())),
             scope.needs_sudo(),
@@ -656,7 +656,7 @@ fn install_au(
     // these at runtime. Part of the sealed bundle - must precede
     // codesign.
     if let Some(fp) = factory_presets {
-        presets::emit_trucepreset_tree(
+        presets::emit_native_preset_tree(
             fp,
             &contents.join("Resources/Presets"),
             scope.needs_sudo(),

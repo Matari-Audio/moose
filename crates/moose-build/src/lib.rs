@@ -537,7 +537,7 @@ pub struct PresetsConfig {
     #[serde(default)]
     pub user_dir: Option<String>,
     /// File extension (no dot) of this plugin's preset containers.
-    /// Defaults to `trucepreset`. Pick once, before first release:
+    /// Defaults to `moosepreset`. Pick once, before first release:
     /// changing it later hides previously saved presets.
     #[serde(default)]
     pub extension: Option<String>,
@@ -555,7 +555,7 @@ impl PresetsConfig {
 }
 
 /// The plugin's preset file extension from its optional
-/// `[plugin.presets]` table (default `trucepreset`).
+/// `[plugin.presets]` table (default `moosepreset`).
 #[must_use]
 pub fn preset_extension(plugin: &PluginDef) -> &str {
     plugin.presets.as_ref().map_or(

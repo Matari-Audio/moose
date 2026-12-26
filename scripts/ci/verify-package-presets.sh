@@ -43,17 +43,17 @@ case "$OS" in
     for bom in "$exp"/x/*.pkg/Bom; do
       files+=$'\n'"$(lsbom -s "$bom" 2>/dev/null || true)"
     done
-    grep -q '\.trucepreset$' <<<"$files" || fail "no .trucepreset in CLAP payload"
+    grep -q '\.moosepreset$' <<<"$files" || fail "no .moosepreset in CLAP payload"
     n=$(grep -c '\.vstpreset$' <<<"$files" || true)
     [ "$n" -eq "$EXPECT_VST3" ] || fail "expected $EXPECT_VST3 .vstpreset, found $n"
     ls "$exp"/x/*VST3-Presets.pkg >/dev/null 2>&1 || fail "no VST3-Presets component in .pkg"
     # Standalone factory presets ride inside the `.app` bundle at
     # `Contents/Resources/Presets/` (the path the installed app resolves).
-    grep -qE '\.app/Contents/Resources/Presets/.*\.trucepreset' <<<"$files" \
+    grep -qE '\.app/Contents/Resources/Presets/.*\.moosepreset' <<<"$files" \
       || fail "no standalone .app presets in .pkg"
     # AU v2 factory presets are sealed into the `.component` bundle,
     # where the shim's factory-presets property enumerates them.
-    grep -qE '\.component/Contents/Resources/Presets/.*\.trucepreset' <<<"$files" \
+    grep -qE '\.component/Contents/Resources/Presets/.*\.moosepreset' <<<"$files" \
       || fail "no AU v2 .component presets in .pkg"
     pass "macOS .pkg carries CLAP + AU + $n VST3 + standalone presets (component present)"
     ;;
@@ -62,9 +62,9 @@ case "$OS" in
     tar=$(ls "$DIST"/moose-example-synth-*-linux-*.tar.gz 2>/dev/null | head -1) \
       || fail "no tarball in $DIST"
     list=$(tar tzf "$tar")
-    grep -q "clap/$PLUGIN.presets/.*\.trucepreset" <<<"$list" || fail "no CLAP presets in tarball"
+    grep -q "clap/$PLUGIN.presets/.*\.moosepreset" <<<"$list" || fail "no CLAP presets in tarball"
     grep -q "vst3-presets/$VENDOR/$PLUGIN/.*\.vstpreset" <<<"$list" || fail "no VST3 presets in tarball"
-    grep -q "standalone/$STANDALONE_BIN.presets/.*\.trucepreset" <<<"$list" \
+    grep -q "standalone/$STANDALONE_BIN.presets/.*\.moosepreset" <<<"$list" \
       || fail "no standalone presets in tarball"
     pass "Linux tarball carries CLAP + VST3 + standalone presets"
 
@@ -85,8 +85,8 @@ case "$OS" in
     test -d "$fake/.clap/$PLUGIN.presets" || fail "CLAP preset sibling not installed"
     sa_presets="$fake/.local/bin/$STANDALONE_BIN.presets"
     test -d "$sa_presets" || fail "standalone preset sibling not installed next to binary"
-    [ "$(find "$sa_presets" -name '*.trucepreset' | wc -l)" -gt 0 ] \
-      || fail "standalone preset sibling has no .trucepreset files"
+    [ "$(find "$sa_presets" -name '*.moosepreset' | wc -l)" -gt 0 ] \
+      || fail "standalone preset sibling has no .moosepreset files"
     pass "Linux install merged $got VST3 presets; standalone + CLAP presets landed; user's preset survived"
     ;;
 
@@ -112,8 +112,8 @@ case "$OS" in
     app="$(cygpath -u "$LOCALAPPDATA")/Programs/$VENDOR/$PLUGIN"
     sa_presets="$app/$STANDALONE_BIN.presets"
     test -d "$sa_presets" || fail "standalone preset sibling not installed next to .exe ($sa_presets)"
-    [ "$(find "$sa_presets" -name '*.trucepreset' | wc -l)" -gt 0 ] \
-      || fail "standalone preset sibling has no .trucepreset files"
+    [ "$(find "$sa_presets" -name '*.moosepreset' | wc -l)" -gt 0 ] \
+      || fail "standalone preset sibling has no .moosepreset files"
     pass "Windows install merged $got VST3 presets; standalone presets landed next to .exe; user's preset survived"
     ;;
 

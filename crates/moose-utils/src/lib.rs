@@ -18,9 +18,9 @@
 //! - [`state`] - the canonical plugin-state wire format, shared by
 //!   the runtime (`moose-core` re-exports it) and `cargo-moose`'s
 //!   install-time preset emitters.
-//! - [`preset`] - the `.trucepreset` container (metadata + state
-//!   envelope), written at install time and read by format wrappers
-//!   during host preset scans.
+//! - [`preset`] - the `.moosepreset` container (formerly `.trucepreset`;
+//!   metadata + state envelope), written at install time and read by format
+//!   wrappers during host preset scans.
 //! - [`preset_browser`] - natural name order and the hover rule for
 //!   cascading folders. The library is `moose_core::presets`.
 //! - [`slugify`] - ASCII-safe filesystem / IRI slug used by the LV2

@@ -1417,7 +1417,7 @@ fn preset_load_enforces_bounded_file_read_and_rejects_oversized_files() {
             std::env::temp_dir().join(format!("moose_clap_preset_bound_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let valid_path = dir.join("valid.trucepreset");
+        let valid_path = dir.join("valid.moosepreset");
         let blob = state::serialize_state(data.plugin_id_hash, &[0], &[-9.0], b"ok", &[]);
         let meta = b"name=Valid\n";
         let mut preset_bytes = Vec::new();
@@ -1443,7 +1443,7 @@ fn preset_load_enforces_bounded_file_read_and_rejects_oversized_files() {
         assert_eq!(data.params_arc.get_plain(0), Some(-9.0));
 
         // Oversized valid TRPS preset file (> MAX_PRESET_FILE_BYTES) is rejected by the size cap.
-        let oversized_path = dir.join("oversized.trucepreset");
+        let oversized_path = dir.join("oversized.moosepreset");
         {
             use std::io::Write as _;
             let mut file = std::fs::File::create(&oversized_path).unwrap();

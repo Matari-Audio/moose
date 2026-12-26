@@ -489,7 +489,7 @@ fn stage_plugin_payload(
             match b.format {
                 "clap" => {
                     let dir = format!("{}.presets", plugin.file_stem());
-                    presets::emit_trucepreset_tree(
+                    presets::emit_native_preset_tree(
                         &fp,
                         &staging.join("clap").join(&dir),
                         false,

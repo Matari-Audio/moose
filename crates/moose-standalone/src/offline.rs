@@ -195,9 +195,9 @@ where
 }
 
 /// Read and pre-validate a `--state` file before allocating audio
-/// buffers or running [`PluginDriver`]. Accepts both `.trucepreset`
-/// containers and bare `.pluginstate` envelopes, matching
-/// [`crate::state::load_into`].
+/// buffers or running [`PluginDriver`]. Accepts `.moosepreset` (and
+/// legacy `.trucepreset`) containers and bare `.pluginstate` envelopes,
+/// matching [`crate::state::load_into`].
 fn load_state_bytes<P: PluginExport>(path: &Path) -> Result<Vec<u8>, String> {
     let raw = std::fs::read(path)
         .map_err(|e| format!("failed to read state file '{}': {e}", path.display()))?;
@@ -664,8 +664,6 @@ mod tests {
         fn valid_preset_container_state_file_restores_and_renders_wav() {
             let dir = TempDir::new("preset-container");
             let input_path = dir.join("in.wav");
-            let output_path = dir.join("out.wav");
-            let state_path = dir.join("quarter.trucepreset");
             write_stereo_f32_wav(&input_path, 480, 1.0);
 
             let mut plugin = OfflineStateTestPlugin::create();
@@ -675,20 +673,24 @@ mod tests {
                 name: "Quarter".to_string(),
                 ..Default::default()
             };
-            std::fs::write(&state_path, write_preset_file(&meta, &envelope))
-                .expect("write preset container state");
+            for ext in ["moosepreset", "trucepreset"] {
+                let output_path = dir.join(&format!("out-{ext}.wav"));
+                let state_path = dir.join(&format!("quarter.{ext}"));
+                std::fs::write(&state_path, write_preset_file(&meta, &envelope))
+                    .expect("write preset container state");
 
-            let opts = offline_opts(input_path, output_path.clone(), Some(state_path));
-            render::<OfflineStateTestPlugin>(&opts)
-                .expect("valid .trucepreset --state must render cleanly");
+                let opts = offline_opts(input_path.clone(), output_path.clone(), Some(state_path));
+                render::<OfflineStateTestPlugin>(&opts)
+                    .expect("valid preset container --state must render cleanly");
 
-            let samples = read_f32_samples(&output_path);
-            assert_eq!(samples.len(), 960);
-            for (i, &sample) in samples.iter().enumerate() {
-                assert!(
-                    (sample - 0.25).abs() < 1e-6,
-                    "sample {i}: expected restored gain 0.25, got {sample}"
-                );
+                let samples = read_f32_samples(&output_path);
+                assert_eq!(samples.len(), 960);
+                for (i, &sample) in samples.iter().enumerate() {
+                    assert!(
+                        (sample - 0.25).abs() < 1e-6,
+                        "ext={ext} sample {i}: expected restored gain 0.25, got {sample}"
+                    );
+                }
             }
         }
 

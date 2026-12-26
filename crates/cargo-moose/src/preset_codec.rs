@@ -20,8 +20,8 @@ use base64::Engine as _;
 /// extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresetFormat {
-    /// moose's native container: `.trucepreset`, or the plugin's
-    /// `[presets] extension`.
+    /// moose's native container: `.moosepreset` (or legacy `.trucepreset`),
+    /// or the plugin's `[presets] extension`.
     MoosePreset,
     /// `.vstpreset` - Steinberg container, `Comp` chunk = envelope.
     Vst3,
@@ -33,11 +33,14 @@ pub(crate) enum PresetFormat {
 
 impl PresetFormat {
     /// `native_ext` is the plugin's configured container extension
-    /// (`moose_build::preset_extension`); the default `trucepreset` is
-    /// always recognised too.
+    /// (`moose_build::preset_extension`); both the default `moosepreset`
+    /// and legacy `trucepreset` are always recognised too.
     pub(crate) fn from_path(path: &Path, native_ext: &str) -> Option<Self> {
         match path.extension()?.to_str()? {
-            e if e == native_ext || e == moose_utils::preset::PRESET_FILE_EXT => {
+            e if e == native_ext
+                || e == moose_utils::preset::PRESET_FILE_EXT
+                || e == moose_utils::preset::LEGACY_PRESET_FILE_EXT =>
+            {
                 Some(Self::MoosePreset)
             }
             "vstpreset" => Some(Self::Vst3),
@@ -54,7 +57,7 @@ pub(crate) struct DecodedPreset {
     /// Display name. Containers that don't embed one leave it empty;
     /// callers fall back to the file stem.
     pub(crate) name: String,
-    /// Full metadata when the container carries it (`.trucepreset`).
+    /// Full metadata when the container carries it (`.moosepreset`).
     pub(crate) meta: Option<moose_utils::preset::PresetMeta>,
     /// The canonical state envelope.
     pub(crate) blob: Vec<u8>,
@@ -344,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn trucepreset_round_trips_with_meta() {
+    fn moosepreset_round_trips_with_meta() {
         let blob = sample_blob();
         let meta = moose_utils::preset::PresetMeta {
             uuid: "u-tp".into(),
@@ -362,6 +365,7 @@ mod tests {
     fn format_detection() {
         let f = |p: &str| PresetFormat::from_path(Path::new(p), "synthpreset");
         assert_eq!(f("a.vstpreset"), Some(PresetFormat::Vst3));
+        assert_eq!(f("a.moosepreset"), Some(PresetFormat::MoosePreset));
         assert_eq!(f("a.trucepreset"), Some(PresetFormat::MoosePreset));
         // A configured `[presets] extension` is the native container too.
         assert_eq!(f("a.synthpreset"), Some(PresetFormat::MoosePreset));

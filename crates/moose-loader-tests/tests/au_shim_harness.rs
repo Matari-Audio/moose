@@ -379,7 +379,7 @@ impl<const BLOCK_SPLIT: bool> moose_core::plugin::PluginRuntime for ExportHarnes
             au_manufacturer: *b"Moos",
             vst3_subcategory: None,
             preset_user_dir: None,
-            preset_extension: "trucepreset",
+            preset_extension: moose_core::presets::PRESET_FILE_EXT,
             vst3_name: None,
             clap_name: None,
             au_name: None,

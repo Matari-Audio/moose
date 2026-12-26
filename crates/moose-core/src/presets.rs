@@ -5,8 +5,9 @@
 //! delete. A [`PresetCodec`] teaches it a plugin's file format.
 //!
 //! The rest serves hosts and `cargo moose preset`, which know a plugin only
-//! by its identity. Those files are `.trucepreset` containers
-//! ([`moose_utils::preset`]): metadata, then the canonical state envelope.
+//! by its identity. Those files are `.moosepreset` containers (with
+//! `.trucepreset` accepted as a legacy read fallback; see
+//! [`moose_utils::preset`]): metadata, then the canonical state envelope.
 //! [`PresetStore`] manages them without an editor.
 //!
 //! Factory presets live inside the installed plugin bundle (the
@@ -25,7 +26,8 @@ use moose_utils::state::{
 
 pub use crate::preset_library::{Clash, Marks, Preset, PresetCodec, PresetLibrary};
 pub use moose_utils::preset::{
-    PRESET_FILE_EXT, PresetMeta, mint_uuid, parse_preset_file, write_preset_file,
+    LEGACY_PRESET_FILE_EXT, PRESET_FILE_EXT, PresetMeta, mint_uuid, parse_preset_file,
+    write_preset_file,
 };
 
 /// Where a preset lives. `Factory` presets sit inside the plugin
@@ -49,7 +51,7 @@ pub struct PresetRef {
     /// rename, move, and recategorise; empty for files authored
     /// without one.
     pub uuid: String,
-    /// `truce-preset://<vendor>/<plugin>/<uuid>` - see [`preset_uri`].
+    /// `moose-preset://<vendor>/<plugin>/<uuid>` - see [`preset_uri`].
     pub uri: String,
     /// Human-readable name (from metadata, not the filename).
     pub name: String,
@@ -67,9 +69,12 @@ pub struct PresetRef {
     pub path: PathBuf,
 }
 
-/// Top-level folder name for user presets. Inherited from truce, see
-/// [`user_preset_root`].
-const USER_PRESET_DIR: &str = "truce";
+/// Top-level folder name for user presets; see [`user_preset_root`].
+const USER_PRESET_DIR: &str = "moose";
+
+/// Legacy top-level folder name for user presets read as a fallback; see
+/// [`legacy_user_preset_roots`].
+const LEGACY_USER_PRESET_DIR: &str = "truce";
 
 /// The per-OS user-scope preset root for a plugin. One directory
 /// serves every plugin format; third-party packs drop into a
@@ -103,13 +108,67 @@ pub fn user_preset_root(
     plugin_name: &str,
     user_dir: Option<&str>,
 ) -> Option<PathBuf> {
+    user_preset_root_with_namespace(USER_PRESET_DIR, vendor, plugin_name, user_dir)
+}
+
+/// Legacy per-OS user-scope preset roots to scan as read fallbacks.
+///
+/// Covers presets saved before migrating from the `truce/` folder to
+/// `moose/` or before adopting an explicit `[plugin.presets] user_dir`
+/// override:
+///
+/// 1. The `truce/` equivalent of [`user_preset_root`] (on Linux this covers
+///    `$XDG_DATA_HOME/truce/<user_dir>` when `user_dir` is set, and on all
+///    OSes covers the default `truce/<vendor>/<plugin>[/presets]` when
+///    `user_dir` is `None`).
+/// 2. When `user_dir` is a valid override, also includes the legacy
+///    no-override default `truce/<vendor>/<plugin>[/presets]` path.
+///
+/// Returned paths are deduplicated and never include the primary
+/// [`user_preset_root`] itself.
+#[must_use]
+pub fn legacy_user_preset_roots(
+    vendor: &str,
+    plugin_name: &str,
+    user_dir: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let primary = user_preset_root(vendor, plugin_name, user_dir);
+    let mut push_unique = |candidate: Option<PathBuf>| {
+        if let Some(path) = candidate
+            && primary.as_ref() != Some(&path)
+            && !roots.contains(&path)
+        {
+            roots.push(path);
+        }
+    };
+    push_unique(user_preset_root_with_namespace(
+        LEGACY_USER_PRESET_DIR,
+        vendor,
+        plugin_name,
+        user_dir,
+    ));
+    if user_dir.and_then(sanitize_preset_user_dir).is_some() {
+        push_unique(user_preset_root_with_namespace(
+            LEGACY_USER_PRESET_DIR,
+            vendor,
+            plugin_name,
+            None,
+        ));
+    }
+    roots
+}
+
+fn user_preset_root_with_namespace(
+    namespace: &str,
+    vendor: &str,
+    plugin_name: &str,
+    user_dir: Option<&str>,
+) -> Option<PathBuf> {
     let override_subpath = user_dir.and_then(sanitize_preset_user_dir);
     let has_override = override_subpath.is_some();
-    // The default folder keeps truce's `truce/` name on purpose: it is
-    // user data, and renaming it would hide every preset saved by a
-    // plugin built on truce before it moved to moose.
     let subpath = override_subpath.unwrap_or_else(|| {
-        PathBuf::from(USER_PRESET_DIR)
+        PathBuf::from(namespace)
             .join(safe_filename(vendor))
             .join(safe_filename(plugin_name))
     });
@@ -140,7 +199,7 @@ pub fn user_preset_root(
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
         let mut root = data_home;
         if has_override {
-            root.push(USER_PRESET_DIR);
+            root.push(namespace);
         }
         root.push(subpath);
         if !has_override {
@@ -184,7 +243,7 @@ pub fn sanitize_preset_user_dir(raw: &str) -> Option<PathBuf> {
 }
 
 /// Build the stable preset URI:
-/// `truce-preset://<vendor>/<plugin>/<uuid>`.
+/// `moose-preset://<vendor>/<plugin>/<uuid>`.
 ///
 /// Built from the metadata UUID (not the file path) so rename /
 /// move / recategorise never breaks a host-side reference. Vendor
@@ -193,18 +252,21 @@ pub fn sanitize_preset_user_dir(raw: &str) -> Option<PathBuf> {
 #[must_use]
 pub fn preset_uri(vendor: &str, plugin_name: &str, uuid: &str) -> String {
     format!(
-        "truce-preset://{}/{}/{uuid}",
+        "moose-preset://{}/{}/{uuid}",
         safe_filename(vendor),
         safe_filename(plugin_name)
     )
 }
 
 /// Parse a [`preset_uri`]-shaped string into
-/// `(vendor, plugin, uuid)`. Returns `None` for anything that isn't
-/// a three-segment `truce-preset://` URI.
+/// `(vendor, plugin, uuid)`. Accepts both `moose-preset://` and the
+/// legacy `truce-preset://` scheme; returns `None` for anything else
+/// or fewer than three non-empty segments.
 #[must_use]
 pub fn parse_preset_uri(uri: &str) -> Option<(&str, &str, &str)> {
-    let rest = uri.strip_prefix("truce-preset://")?;
+    let rest = uri
+        .strip_prefix("moose-preset://")
+        .or_else(|| uri.strip_prefix("truce-preset://"))?;
     let mut segments = rest.splitn(3, '/');
     let vendor = segments.next().filter(|s| !s.is_empty())?;
     let plugin = segments.next().filter(|s| !s.is_empty())?;
@@ -324,6 +386,18 @@ fn ensure_within_root(root: &Path, target: &Path) -> Result<(), PresetError> {
     }
 }
 
+/// Return `true` when both `root` and `target` exist and canonicalize
+/// such that `target` resolves inside `root` (blocking symlink escapes).
+fn is_within_existing_root(root: &Path, target: &Path) -> bool {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_target) = fs::canonicalize(target) else {
+        return false;
+    };
+    canon_target.starts_with(&canon_root)
+}
+
 /// Recursively walk one scope root for preset files (`*.<extension>`,
 /// normally [`PRESET_FILE_EXT`]) and parse each file's metadata block.
 ///
@@ -341,16 +415,45 @@ pub fn enumerate_scope(
     plugin_id_hash: u64,
     extension: &str,
 ) -> Vec<PresetRef> {
+    enumerate_scope_extensions(
+        root,
+        scope,
+        vendor,
+        plugin_name,
+        plugin_id_hash,
+        &[extension],
+    )
+}
+
+/// Recursively walk one scope root once for preset files matching any
+/// extension in `extensions` and parse each file's metadata block.
+///
+/// Results are grouped in `extensions` priority order (and
+/// filename-sorted within each extension) so callers deduplicating by
+/// UUID deterministically prefer earlier extensions (e.g., primary over
+/// legacy) regardless of filenames.
+#[must_use]
+pub fn enumerate_scope_extensions(
+    root: &Path,
+    scope: PresetScope,
+    vendor: &str,
+    plugin_name: &str,
+    plugin_id_hash: u64,
+    extensions: &[&str],
+) -> Vec<PresetRef> {
+    if extensions.is_empty() {
+        return Vec::new();
+    }
     let ctx = WalkScope {
         scope,
         vendor,
         plugin_name,
         plugin_id_hash,
-        extension,
+        extensions,
     };
-    let mut out = Vec::new();
-    walk(root, root, &ctx, &mut out, 0);
-    out
+    let mut buckets: Vec<Vec<PresetRef>> = vec![Vec::new(); extensions.len()];
+    walk(root, root, &ctx, &mut buckets, 0);
+    buckets.into_iter().flatten().collect()
 }
 
 /// The per-walk constants every visited file is classified against.
@@ -359,7 +462,7 @@ struct WalkScope<'a> {
     vendor: &'a str,
     plugin_name: &'a str,
     plugin_id_hash: u64,
-    extension: &'a str,
+    extensions: &'a [&'a str],
 }
 
 /// Directory-recursion ceiling for the preset walk. Preset libraries
@@ -368,7 +471,13 @@ struct WalkScope<'a> {
 /// hanging the host's scan.
 const MAX_WALK_DEPTH: usize = 6;
 
-fn walk(root: &Path, dir: &Path, ctx: &WalkScope<'_>, out: &mut Vec<PresetRef>, depth: usize) {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    ctx: &WalkScope<'_>,
+    buckets: &mut [Vec<PresetRef>],
+    depth: usize,
+) {
     if depth > MAX_WALK_DEPTH {
         return;
     }
@@ -381,8 +490,12 @@ fn walk(root: &Path, dir: &Path, ctx: &WalkScope<'_>, out: &mut Vec<PresetRef>, 
     for entry in entries {
         let path = entry.path();
         if path.is_dir() {
-            walk(root, &path, ctx, out, depth + 1);
-        } else if path.extension().and_then(|e| e.to_str()) == Some(ctx.extension)
+            walk(root, &path, ctx, buckets, depth + 1);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && let Some(ext_idx) = ctx
+                .extensions
+                .iter()
+                .position(|candidate| *candidate == ext)
             && let Some(preset) = read_preset_ref(
                 Some(root),
                 &path,
@@ -392,7 +505,7 @@ fn walk(root: &Path, dir: &Path, ctx: &WalkScope<'_>, out: &mut Vec<PresetRef>, 
                 ctx.plugin_id_hash,
             )
         {
-            out.push(preset);
+            buckets[ext_idx].push(preset);
         }
     }
 }
@@ -533,16 +646,20 @@ pub struct PresetStore {
     plugin_id_hash: u64,
     factory_root: Option<PathBuf>,
     user_root: Option<PathBuf>,
+    legacy_user_roots: Vec<PathBuf>,
     extension: String,
+    legacy_extensions: Vec<String>,
 }
 
 impl PresetStore {
     /// A store for the given plugin identity. The user root resolves
     /// from the per-OS environment, honouring the optional
     /// `[plugin.presets]` `user_dir` override (see
-    /// [`user_preset_root`] for where the path lands per OS); the
-    /// factory root (inside the installed bundle) is format-specific,
-    /// so callers that have one add it via
+    /// [`user_preset_root`] for where the path lands per OS); legacy
+    /// user roots ([`legacy_user_preset_roots`]) and the legacy
+    /// [`LEGACY_PRESET_FILE_EXT`] extension are configured as read
+    /// fallbacks. The factory root (inside the installed bundle) is
+    /// format-specific, so callers that have one add it via
     /// [`Self::with_factory_root`].
     #[must_use]
     pub fn new(
@@ -557,15 +674,44 @@ impl PresetStore {
             plugin_id_hash,
             factory_root: None,
             user_root: user_preset_root(vendor, plugin_name, user_dir),
+            legacy_user_roots: legacy_user_preset_roots(vendor, plugin_name, user_dir),
             extension: PRESET_FILE_EXT.to_string(),
+            legacy_extensions: vec![LEGACY_PRESET_FILE_EXT.to_string()],
         }
     }
 
     /// Use `extension` (no dot; `PluginInfo::preset_extension`) instead
-    /// of [`PRESET_FILE_EXT`] for enumeration and saves.
+    /// of [`PRESET_FILE_EXT`] for saves and as the primary enumeration
+    /// extension.
     #[must_use]
     pub fn with_extension(mut self, extension: &str) -> Self {
         self.extension = extension.to_string();
+        self
+    }
+
+    /// Replace the legacy read-fallback file extensions (defaults to
+    /// `[LEGACY_PRESET_FILE_EXT]`).
+    #[must_use]
+    pub fn with_legacy_extensions(
+        mut self,
+        exts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.legacy_extensions = exts
+            .into_iter()
+            .map(Into::into)
+            .filter(|e| !e.is_empty())
+            .collect();
+        self
+    }
+
+    /// Add a legacy user-scope preset root to scan as a read fallback
+    /// after the primary `user_root`.
+    #[must_use]
+    pub fn with_legacy_user_root(mut self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        if self.user_root.as_ref() != Some(&root) && !self.legacy_user_roots.contains(&root) {
+            self.legacy_user_roots.push(root);
+        }
         self
     }
 
@@ -576,16 +722,24 @@ impl PresetStore {
     }
 
     /// Override the user root (tests, tools operating on a staged
-    /// library).
+    /// library). Clears any default `legacy_user_roots` so callers using
+    /// an isolated root never accidentally read real user presets; add
+    /// explicit legacy roots afterwards via [`Self::with_legacy_user_root`].
     #[must_use]
     pub fn with_user_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.user_root = Some(root.into());
+        self.legacy_user_roots.clear();
         self
     }
 
     #[must_use]
     pub fn user_root(&self) -> Option<&Path> {
         self.user_root.as_deref()
+    }
+
+    #[must_use]
+    pub fn legacy_user_roots(&self) -> &[PathBuf] {
+        &self.legacy_user_roots
     }
 
     #[must_use]
@@ -613,9 +767,52 @@ impl PresetStore {
         &self.extension
     }
 
+    /// Primary extension followed by any distinct non-empty legacy
+    /// extensions, in precedence order.
+    fn all_extensions(&self) -> Vec<&str> {
+        let mut exts = Vec::with_capacity(1 + self.legacy_extensions.len());
+        exts.push(self.extension.as_str());
+        for ext in &self.legacy_extensions {
+            if !ext.is_empty() && !exts.contains(&ext.as_str()) {
+                exts.push(ext.as_str());
+            }
+        }
+        exts
+    }
+
+    fn scan_user_root(
+        &self,
+        root: &Path,
+        exts: &[&str],
+        stamp_missing_uuids: bool,
+        user_out: &mut Vec<PresetRef>,
+        packs_out: &mut Vec<PresetRef>,
+    ) {
+        for mut preset in enumerate_scope_extensions(
+            root,
+            PresetScope::User,
+            &self.vendor,
+            &self.plugin_name,
+            self.plugin_id_hash,
+            exts,
+        ) {
+            if stamp_missing_uuids && preset.uuid.is_empty() {
+                self.stamp_uuid(&mut preset);
+            }
+            if is_under_packs_dir(root, &preset.path) {
+                preset.scope = PresetScope::Pack;
+                packs_out.push(preset);
+            } else {
+                user_out.push(preset);
+            }
+        }
+    }
+
     /// Every preset across factory, user, and pack scopes, deduped
-    /// by uuid (User wins over Pack wins over Factory), ordered
-    /// factory-first then by category / name within each scope.
+    /// by uuid (primary User > legacy User > primary Pack > legacy
+    /// Pack > Factory, with primary extension beating legacy
+    /// extensions within the same scope), ordered factory-first then
+    /// by category / name within each scope.
     ///
     /// User / pack files that arrived without a uuid (hand-assembled
     /// packs, pre-tool files) get one minted and written back on
@@ -624,45 +821,50 @@ impl PresetStore {
     /// hiding the preset.
     #[must_use]
     pub fn enumerate(&self) -> Vec<PresetRef> {
-        let mut user: Vec<PresetRef> = Vec::new();
-        let mut packs: Vec<PresetRef> = Vec::new();
+        let exts = self.all_extensions();
+        let mut primary_user: Vec<PresetRef> = Vec::new();
+        let mut primary_packs: Vec<PresetRef> = Vec::new();
         if let Some(root) = &self.user_root {
-            let packs_root = root.join("packs");
-            for mut preset in enumerate_scope(
-                root,
-                PresetScope::User,
-                &self.vendor,
-                &self.plugin_name,
-                self.plugin_id_hash,
-                &self.extension,
-            ) {
-                if preset.uuid.is_empty() {
-                    self.stamp_uuid(&mut preset);
-                }
-                if preset.path.starts_with(&packs_root) {
-                    preset.scope = PresetScope::Pack;
-                    packs.push(preset);
-                } else {
-                    user.push(preset);
-                }
+            self.scan_user_root(root, &exts, true, &mut primary_user, &mut primary_packs);
+        }
+        let mut legacy_user: Vec<PresetRef> = Vec::new();
+        let mut legacy_packs: Vec<PresetRef> = Vec::new();
+        for legacy_root in &self.legacy_user_roots {
+            if legacy_root.is_dir() {
+                self.scan_user_root(
+                    legacy_root,
+                    &exts,
+                    true,
+                    &mut legacy_user,
+                    &mut legacy_packs,
+                );
             }
         }
         let factory = self.factory_root.as_ref().map_or_else(Vec::new, |root| {
-            enumerate_scope(
+            enumerate_scope_extensions(
                 root,
                 PresetScope::Factory,
                 &self.vendor,
                 &self.plugin_name,
                 self.plugin_id_hash,
-                &self.extension,
+                &exts,
             )
         });
 
-        // Precedence order for the dedup pass; presentation order is
+        // Precedence order for the dedup pass:
+        // primary User > legacy User > primary Pack > legacy Pack > Factory.
+        // Within each bucket, `enumerate_scope_extensions` already ordered
+        // primary extension before legacy extensions. Presentation order is
         // re-sorted below.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out: Vec<PresetRef> = Vec::new();
-        for preset in user.into_iter().chain(packs).chain(factory) {
+        for preset in primary_user
+            .into_iter()
+            .chain(legacy_user)
+            .chain(primary_packs)
+            .chain(legacy_packs)
+            .chain(factory)
+        {
             if !preset.uuid.is_empty() && !seen.insert(preset.uuid.clone()) {
                 continue;
             }
@@ -694,11 +896,11 @@ impl PresetStore {
         }
     }
 
-    /// Resolve a preset by `truce-preset://` URI, bare uuid, or
-    /// display name. A URI for a different vendor / plugin returns
-    /// `None`. Name matching is a fallback after uuid (names are
-    /// unique per category by library validation; on a cross-category
-    /// name clash the first in enumeration order wins).
+    /// Resolve a preset by `moose-preset://` (or legacy `truce-preset://`)
+    /// URI, bare uuid, or display name. A URI for a different vendor /
+    /// plugin returns `None`. Name matching is a fallback after uuid
+    /// (names are unique per category by library validation; on a
+    /// cross-category name clash the first in enumeration order wins).
     #[must_use]
     pub fn find(&self, sel: &str) -> Option<PresetRef> {
         let uuid = if let Some((vendor, plugin, uuid)) = parse_preset_uri(sel) {
@@ -740,7 +942,7 @@ impl PresetStore {
     /// Otherwise a new file is created with a minted uuid (or
     /// `meta.uuid` when the caller pre-assigned one). `meta.name` is
     /// the display name; the file lands at
-    /// `<user root>/<category>/<name>.trucepreset`.
+    /// `<user root>/<category>/<name>.<extension>`.
     ///
     /// # Errors
     ///
@@ -764,6 +966,12 @@ impl PresetStore {
     /// otherwise. Plugin-aware callers go through
     /// `moose_core::state::save_user_preset`, which fills these in from the
     /// plugin's schema and parameter catalog.
+    ///
+    /// Always writes into the primary `user_root` with the primary
+    /// `extension`. If an existing user preset with the same UUID lived
+    /// at a different path (for example a legacy `.trucepreset` or a
+    /// file in a legacy user root), the old copy is removed after the
+    /// new file is safely written.
     ///
     /// # Errors
     ///
@@ -805,21 +1013,36 @@ impl PresetStore {
                 p.uuid == meta.uuid
             }
         });
+        let dir = if category_subpath.as_os_str().is_empty() {
+            user_root.clone()
+        } else {
+            user_root.join(&category_subpath)
+        };
+        ensure_within_root(user_root, &dir)?;
+
         let path = if let Some(existing) = &existing {
             meta.uuid.clone_from(&existing.uuid);
-            existing.path.clone()
+            if meta.uuid.is_empty() {
+                meta.uuid = mint_uuid();
+            }
+            if self.is_canonical_primary_path(&existing.path) {
+                existing.path.clone()
+            } else {
+                disambiguate_preset_path(&dir, &file_stem, &self.extension, &meta.uuid)
+            }
         } else {
             if meta.uuid.is_empty() {
                 meta.uuid = mint_uuid();
             }
-            let dir = if category_subpath.as_os_str().is_empty() {
-                user_root.clone()
-            } else {
-                user_root.join(&category_subpath)
-            };
-            ensure_within_root(user_root, &dir)?;
             disambiguate_preset_path(&dir, &file_stem, &self.extension, &meta.uuid)
         };
+
+        let mut stale_paths = self.user_paths_for_uuid(&meta.uuid);
+        if let Some(existing) = &existing
+            && !stale_paths.contains(&existing.path)
+        {
+            stale_paths.push(existing.path.clone());
+        }
 
         // Presets carry params + custom state only; `#[persist]` (window
         // size, file paths) belongs to the session, not the sound.
@@ -832,6 +1055,7 @@ impl PresetStore {
             ensure_within_root(user_root, parent)?;
         }
         crate::file::write(&path, write_preset_file(&meta, &blob))?;
+        self.remove_stale_user_files(&path, &stale_paths)?;
         read_preset_ref(
             self.user_root.as_deref(),
             &path,
@@ -844,23 +1068,63 @@ impl PresetStore {
     }
 
     /// Rename a user preset's display name. The uuid (and therefore
-    /// the URI and any host-side reference) is unchanged; the file
-    /// keeps its on-disk name.
+    /// the URI and any host-side reference) is unchanged; when the
+    /// file is already in the primary `user_root` with the primary
+    /// extension it keeps its on-disk name, and legacy files are
+    /// migrated cleanly into the primary `user_root` with the primary
+    /// extension.
     ///
     /// # Errors
     ///
     /// [`PresetError::NotFound`], [`PresetError::ReadOnlyScope`] for
     /// factory / pack presets, [`PresetError::InvalidState`] for a
-    /// file that no longer parses, [`PresetError::Io`].
+    /// file that no longer parses, [`PresetError::NoUserDirectory`] if
+    /// migrating a legacy file without a primary user root,
+    /// [`PresetError::Io`].
     pub fn rename(&self, uri_or_uuid: &str, new_name: &str) -> Result<(), PresetError> {
         let preset = self.user_preset(uri_or_uuid)?;
-        rewrite_meta(&preset.path, |meta| new_name.clone_into(&mut meta.name))
+        let stale_paths = self.user_paths_for_uuid_and_primary(&preset);
+        if self.is_canonical_primary_path(&preset.path) {
+            rewrite_meta(&preset.path, |meta| new_name.clone_into(&mut meta.name))?;
+            self.remove_stale_user_files(&preset.path, &stale_paths)?;
+            return Ok(());
+        }
+
+        let user_root = self
+            .user_root
+            .as_ref()
+            .ok_or(PresetError::NoUserDirectory)?;
+        let bytes = std::fs::read(&preset.path)?;
+        let (mut meta, blob) = parse_preset_file(&bytes).ok_or(PresetError::InvalidState)?;
+        new_name.clone_into(&mut meta.name);
+
+        let category_subpath = preset
+            .category
+            .as_deref()
+            .and_then(|c| validate_relative_path(c).ok())
+            .filter(|rel| reject_reserved_packs_category(rel).is_ok())
+            .unwrap_or_default();
+        let dir = if category_subpath.as_os_str().is_empty() {
+            user_root.clone()
+        } else {
+            user_root.join(&category_subpath)
+        };
+        ensure_within_root(user_root, &dir)?;
+
+        let stem = preset_file_stem(&preset.path, new_name)?;
+        let dest = disambiguate_preset_path(&dir, &stem, &self.extension, &meta.uuid);
+        std::fs::create_dir_all(&dir)?;
+        ensure_within_root(user_root, &dir)?;
+        crate::file::write(&dest, write_preset_file(&meta, &blob))?;
+        self.remove_stale_user_files(&dest, &stale_paths)?;
+        Ok(())
     }
 
     /// Move a user preset to a different category. Rewrites the
-    /// explicit `category` metadata *and* moves the file into the
-    /// matching directory so the on-disk layout stays readable. The
-    /// uuid is unchanged.
+    /// explicit `category` metadata *and* places the file into the
+    /// matching directory under the primary `user_root` using the
+    /// primary `extension` so the on-disk layout stays readable and
+    /// legacy presets migrate cleanly. The uuid is unchanged.
     ///
     /// # Errors
     ///
@@ -874,6 +1138,7 @@ impl PresetStore {
         let safe_cat = validate_relative_path(new_category)?;
         reject_reserved_packs_category(&safe_cat)?;
         let preset = self.user_preset(uri_or_uuid)?;
+        let stale_paths = self.user_paths_for_uuid_and_primary(&preset);
 
         let dir = if safe_cat.as_os_str().is_empty() {
             user_root.clone()
@@ -882,33 +1147,49 @@ impl PresetStore {
         };
         ensure_within_root(user_root, &dir)?;
 
-        rewrite_meta(&preset.path, |meta| {
-            new_category.clone_into(&mut meta.category);
-        })?;
+        let bytes = std::fs::read(&preset.path)?;
+        let (mut meta, blob) = parse_preset_file(&bytes).ok_or(PresetError::InvalidState)?;
+        new_category.clone_into(&mut meta.category);
 
-        let file_name = preset
-            .path
-            .file_name()
-            .ok_or(PresetError::InvalidState)?
-            .to_os_string();
-        let dest = dir.join(file_name);
-        if dest != preset.path {
-            std::fs::create_dir_all(&dir)?;
-            ensure_within_root(user_root, &dir)?;
-            std::fs::rename(&preset.path, &dest)?;
-        }
+        let stem = preset_file_stem(&preset.path, &meta.name)?;
+        let direct = dir.join(format!("{stem}.{}", self.extension));
+        let dest = if self.is_canonical_primary_path(&preset.path)
+            && paths_refer_to_same_file(&direct, &preset.path)
+        {
+            preset.path.clone()
+        } else {
+            disambiguate_preset_path(&dir, &stem, &self.extension, &meta.uuid)
+        };
+
+        std::fs::create_dir_all(&dir)?;
+        ensure_within_root(user_root, &dir)?;
+        crate::file::write(&dest, write_preset_file(&meta, &blob))?;
+        self.remove_stale_user_files(&dest, &stale_paths)?;
         Ok(())
     }
 
-    /// Delete a user preset.
+    /// Delete a user preset across the primary `user_root` and any
+    /// `legacy_user_roots` (removing all user-scope copies sharing its
+    /// UUID so a legacy copy can never resurrect).
     ///
     /// # Errors
     ///
     /// [`PresetError::NotFound`], [`PresetError::ReadOnlyScope`] for
-    /// factory / pack presets, [`PresetError::Io`].
+    /// factory / pack presets, [`PresetError::InvalidPath`],
+    /// [`PresetError::Io`].
     pub fn delete(&self, uri_or_uuid: &str) -> Result<(), PresetError> {
         let preset = self.user_preset(uri_or_uuid)?;
-        std::fs::remove_file(&preset.path)?;
+        let paths = self.user_paths_for_uuid_and_primary(&preset);
+        for path in &paths {
+            self.ensure_within_any_user_root(path)?;
+        }
+        for path in paths {
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 
@@ -919,6 +1200,121 @@ impl PresetStore {
         }
         Ok(preset)
     }
+
+    fn is_canonical_primary_path(&self, path: &Path) -> bool {
+        self.user_root
+            .as_deref()
+            .is_some_and(|root| is_within_existing_root(root, path))
+            && path.extension().and_then(|e| e.to_str()) == Some(self.extension.as_str())
+    }
+
+    fn ensure_within_any_user_root(&self, target: &Path) -> Result<(), PresetError> {
+        let allowed = self
+            .user_root
+            .iter()
+            .chain(self.legacy_user_roots.iter())
+            .any(|root| is_within_existing_root(root, target));
+        if allowed {
+            Ok(())
+        } else {
+            Err(PresetError::InvalidPath)
+        }
+    }
+
+    /// Every user-scope file path (excluding `packs/`) across the primary
+    /// and legacy user roots carrying `uuid`.
+    fn user_paths_for_uuid(&self, uuid: &str) -> Vec<PathBuf> {
+        if uuid.is_empty() {
+            return Vec::new();
+        }
+        let exts = self.all_extensions();
+        let mut users = Vec::new();
+        let mut packs = Vec::new();
+        if let Some(root) = &self.user_root {
+            self.scan_user_root(root, &exts, false, &mut users, &mut packs);
+        }
+        for legacy_root in &self.legacy_user_roots {
+            if legacy_root.is_dir() {
+                self.scan_user_root(legacy_root, &exts, false, &mut users, &mut packs);
+            }
+        }
+        let mut paths = Vec::new();
+        for preset in users {
+            if preset.uuid == uuid && !paths.contains(&preset.path) {
+                paths.push(preset.path);
+            }
+        }
+        paths
+    }
+
+    fn user_paths_for_uuid_and_primary(&self, preset: &PresetRef) -> Vec<PathBuf> {
+        let mut paths = self.user_paths_for_uuid(&preset.uuid);
+        if !paths.contains(&preset.path) {
+            paths.push(preset.path.clone());
+        }
+        paths
+    }
+
+    fn remove_stale_user_files(
+        &self,
+        keep: &Path,
+        candidates: &[PathBuf],
+    ) -> Result<(), PresetError> {
+        for old_path in candidates {
+            if paths_refer_to_same_file(keep, old_path) {
+                continue;
+            }
+            self.ensure_within_any_user_root(old_path)?;
+            let in_primary = self
+                .user_root
+                .as_deref()
+                .is_some_and(|root| is_within_existing_root(root, old_path));
+            if let Err(e) = std::fs::remove_file(old_path)
+                && e.kind() != std::io::ErrorKind::NotFound
+                && (in_primary || e.kind() != std::io::ErrorKind::PermissionDenied)
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_under_packs_dir(root: &Path, path: &Path) -> bool {
+    path.parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+        .and_then(|rel| rel.components().next())
+        .and_then(|first| first.as_os_str().to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("packs"))
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn preset_file_stem(path: &Path, fallback_name: &str) -> Result<String, PresetError> {
+    let from_path = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(safe_filename)
+        .filter(|s| !s.is_empty() && !is_windows_reserved_name(s));
+    if let Some(stem) = from_path {
+        return Ok(stem);
+    }
+    let from_name = safe_filename(fallback_name);
+    if from_name.is_empty() {
+        return Err(PresetError::InvalidName);
+    }
+    if is_windows_reserved_name(&from_name) {
+        return Err(PresetError::InvalidPath);
+    }
+    Ok(from_name)
 }
 
 fn disambiguate_preset_path(dir: &Path, stem: &str, ext: &str, uuid: &str) -> PathBuf {
@@ -1008,19 +1404,19 @@ mod tests {
         let tmp = temp_dir("enum");
         write_sample(
             &tmp,
-            "pad/a.trucepreset",
+            "pad/a.moosepreset",
             &meta("u1", "A", "Lead"),
             TEST_HASH,
         );
-        write_sample(&tmp, "pad/b.trucepreset", &meta("u2", "B", ""), TEST_HASH);
-        write_sample(&tmp, "c.trucepreset", &meta("u3", "C", ""), TEST_HASH);
+        write_sample(&tmp, "pad/b.moosepreset", &meta("u2", "B", ""), TEST_HASH);
+        write_sample(&tmp, "c.moosepreset", &meta("u3", "C", ""), TEST_HASH);
         // Non-preset files are ignored.
         std::fs::write(tmp.join("pad/readme.txt"), "x").unwrap();
         // A foreign plugin's preset (wrong payload hash) is invisible:
         // listing it would only set up a load failure.
         write_sample(
             &tmp,
-            "pad/foreign.trucepreset",
+            "pad/foreign.moosepreset",
             &meta("u4", "F", ""),
             TEST_HASH ^ 1,
         );
@@ -1038,7 +1434,7 @@ mod tests {
         assert_eq!(by_uuid("u1").category.as_deref(), Some("Lead"));
         assert_eq!(by_uuid("u2").category.as_deref(), Some("pad"));
         assert_eq!(by_uuid("u3").category, None);
-        assert_eq!(by_uuid("u1").uri, "truce-preset://Acme/Synth/u1");
+        assert_eq!(by_uuid("u1").uri, "moose-preset://Acme/Synth/u1");
         assert_eq!(by_uuid("u1").scope, PresetScope::Factory);
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1064,7 +1460,7 @@ mod tests {
         let tmp = temp_dir("load");
         let hash = moose_utils::state::hash_plugin_id("com.acme.synth");
         let blob = serialize_state(hash, &[0, 1], &[0.25, 8200.0], b"xs", &[]);
-        let path = tmp.join("loadable.trucepreset");
+        let path = tmp.join("loadable.moosepreset");
         std::fs::write(&path, write_preset_file(&meta("u9", "Loadable", ""), &blob)).unwrap();
 
         let state = load_preset_file(&path, hash).unwrap();
@@ -1110,8 +1506,8 @@ mod tests {
         let unusable = user_preset_root("Acme", "My Synth", Some("../nope")).unwrap();
 
         assert!(
-            default.ends_with("truce/Acme/My Synth")
-                || default.ends_with("truce/Acme/My Synth/presets")
+            default.ends_with("moose/Acme/My Synth")
+                || default.ends_with("moose/Acme/My Synth/presets")
         );
         assert!(overridden.to_string_lossy().contains("AcmeAudio"));
         assert!(overridden.ends_with("AcmeAudio/Synth"));
@@ -1120,10 +1516,79 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "resolves the real home dir; absent in Miri's isolated env"
+    )]
+    fn legacy_user_roots_cover_truce_defaults_and_overrides_without_duplicating_primary() {
+        let primary_default = user_preset_root("Acme", "My Synth", None).unwrap();
+        let legacy_default = legacy_user_preset_roots("Acme", "My Synth", None);
+        assert_eq!(legacy_default.len(), 1);
+        assert!(!legacy_default.contains(&primary_default));
+        assert!(
+            legacy_default[0].ends_with("truce/Acme/My Synth")
+                || legacy_default[0].ends_with("truce/Acme/My Synth/presets")
+        );
+
+        let primary_override = user_preset_root("Acme", "My Synth", Some("Vendor/Plugin")).unwrap();
+        let legacy_override = legacy_user_preset_roots("Acme", "My Synth", Some("Vendor/Plugin"));
+        assert!(!legacy_override.contains(&primary_override));
+        // Always includes the legacy no-override `truce/<vendor>/<plugin>[/presets]` default.
+        assert!(legacy_override.iter().any(|p| {
+            p.ends_with("truce/Acme/My Synth") || p.ends_with("truce/Acme/My Synth/presets")
+        }));
+        // On Linux, also includes `$XDG_DATA_HOME/truce/<user_dir>`.
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(legacy_override.len(), 2);
+            assert!(
+                legacy_override
+                    .iter()
+                    .any(|p| p.ends_with("truce/Vendor/Plugin"))
+            );
+        }
+        // Unusable override matches the `None` fallback set without duplicates.
+        assert_eq!(
+            legacy_user_preset_roots("Acme", "My Synth", Some("../escape")),
+            legacy_default
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "resolves the real home dir; absent in Miri's isolated env"
+    )]
+    fn with_user_root_clears_default_legacy_user_roots_for_test_isolation() {
+        let default_store = PresetStore::new("Acme", "My Synth", TEST_HASH, None);
+        assert_ne!(default_store.legacy_user_roots(), &[] as &[PathBuf]);
+
+        let tmp = temp_dir("hermetic-user");
+        let isolated = default_store.with_user_root(&tmp);
+        assert_eq!(isolated.legacy_user_roots(), &[] as &[PathBuf]);
+
+        let legacy = temp_dir("hermetic-legacy");
+        let with_explicit_legacy = isolated.with_legacy_user_root(&legacy);
+        assert_eq!(
+            with_explicit_legacy.legacy_user_roots(),
+            std::slice::from_ref(&legacy)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
     fn uri_round_trips() {
         let uri = preset_uri("Acme Co", "My Synth", "u-1");
+        assert_eq!(uri, "moose-preset://Acme Co/My Synth/u-1");
         assert_eq!(parse_preset_uri(&uri), Some(("Acme Co", "My Synth", "u-1")));
+        assert_eq!(
+            parse_preset_uri("truce-preset://Acme Co/My Synth/u-1"),
+            Some(("Acme Co", "My Synth", "u-1"))
+        );
         assert_eq!(parse_preset_uri("nope://x/y/z"), None);
+        assert_eq!(parse_preset_uri("moose-preset://only/two"), None);
         assert_eq!(parse_preset_uri("truce-preset://only/two"), None);
     }
 
@@ -1143,26 +1608,26 @@ mod tests {
         let (store, user, factory) = store("dedup");
         write_sample(
             &factory,
-            "lead/a.trucepreset",
+            "lead/a.moosepreset",
             &meta("u1", "A", ""),
             TEST_HASH,
         );
         write_sample(
             &factory,
-            "lead/b.trucepreset",
+            "lead/b.moosepreset",
             &meta("u2", "B", ""),
             TEST_HASH,
         );
         // User override of u1 + a pack drop-in.
         write_sample(
             &user,
-            "my/a2.trucepreset",
+            "my/a2.moosepreset",
             &meta("u1", "A edited", ""),
             TEST_HASH,
         );
         write_sample(
             &user,
-            "packs/edm/lead/p.trucepreset",
+            "packs/edm/lead/p.moosepreset",
             &meta("u4", "P", ""),
             TEST_HASH,
         );
@@ -1185,7 +1650,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
     fn stamps_missing_uuid_on_user_files() {
         let (store, user, factory) = store("stamp");
-        write_sample(&user, "x.trucepreset", &meta("", "Handmade", ""), TEST_HASH);
+        write_sample(&user, "x.moosepreset", &meta("", "Handmade", ""), TEST_HASH);
 
         let refs = store.enumerate();
         let stamped = &refs[0];
@@ -1208,10 +1673,18 @@ mod tests {
             .unwrap();
         assert_eq!(saved.scope, PresetScope::User);
         assert!(saved.path.starts_with(user.join("lead")));
+        assert_eq!(
+            saved.path.extension().and_then(|e| e.to_str()),
+            Some(PRESET_FILE_EXT)
+        );
+        assert!(saved.uri.starts_with("moose-preset://Acme/Synth/"));
         assert_eq!(saved.uuid.len(), 36);
 
         let state = store.load(&saved.uri).unwrap();
         assert_eq!(state.params, vec![(0, 0.5), (1, 440.0)]);
+        // Legacy `truce-preset://` URI resolves the same preset.
+        let legacy_uri = format!("truce-preset://Acme/Synth/{}", saved.uuid);
+        assert_eq!(store.find(&legacy_uri).unwrap().uuid, saved.uuid);
 
         // find resolves by uri, uuid, and display name.
         assert_eq!(store.find(&saved.uri).unwrap().uuid, saved.uuid);
@@ -1249,9 +1722,397 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
+    fn discovers_legacy_extensions_and_legacy_user_roots_including_packs() {
+        let user = temp_dir("legacy-disc-user");
+        let legacy = temp_dir("legacy-disc-legacy");
+        let factory = temp_dir("legacy-disc-factory");
+        let store = PresetStore::new("Acme", "Synth", TEST_HASH, None)
+            .with_user_root(&user)
+            .with_legacy_user_root(&legacy)
+            .with_factory_root(&factory);
+
+        write_sample(
+            &user,
+            "lead/in-primary.trucepreset",
+            &meta("u-prim-leg-ext", "Primary Legacy Ext", "lead"),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "pad/old.trucepreset",
+            &meta("u-leg-truce", "Legacy Truce", "pad"),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "bass/new-ext-in-legacy.moosepreset",
+            &meta("u-leg-moose", "Legacy Moose", "bass"),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "packs/retro/keys/pack-p.trucepreset",
+            &meta("u-leg-pack", "Legacy Pack", ""),
+            TEST_HASH,
+        );
+        write_sample(
+            &factory,
+            "init/old-factory.trucepreset",
+            &meta("u-fac-leg", "Factory Legacy", ""),
+            TEST_HASH,
+        );
+
+        let refs = store.enumerate();
+        assert_eq!(refs.len(), 5);
+        let by_uuid = |u: &str| refs.iter().find(|r| r.uuid == u).unwrap();
+        assert_eq!(by_uuid("u-prim-leg-ext").scope, PresetScope::User);
+        assert_eq!(by_uuid("u-leg-truce").scope, PresetScope::User);
+        assert_eq!(by_uuid("u-leg-moose").scope, PresetScope::User);
+        assert_eq!(by_uuid("u-leg-pack").scope, PresetScope::Pack);
+        assert_eq!(by_uuid("u-fac-leg").scope, PresetScope::Factory);
+
+        // Every discovered preset is loadable by URI or UUID.
+        for r in &refs {
+            assert!(store.load(&r.uri).is_ok(), "failed loading {}", r.uuid);
+        }
+
+        let _ = std::fs::remove_dir_all(&user);
+        let _ = std::fs::remove_dir_all(&legacy);
+        let _ = std::fs::remove_dir_all(&factory);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
+    fn precedence_primary_root_and_primary_ext_beat_legacy() {
+        let user = temp_dir("prec-user");
+        let legacy = temp_dir("prec-legacy");
+        let factory = temp_dir("prec-factory");
+        // Use a custom primary extension (`zpreset`) that sorts AFTER `trucepreset`
+        // alphabetically, proving primary extension wins deterministically regardless
+        // of filename or extension sort order.
+        let store = PresetStore::new("Acme", "Synth", TEST_HASH, None)
+            .with_extension("zpreset")
+            .with_user_root(&user)
+            .with_legacy_user_root(&legacy)
+            .with_factory_root(&factory);
+
+        // Same UUID in primary user root vs legacy user root: primary User wins.
+        write_sample(
+            &legacy,
+            "a.zpreset",
+            &meta("u-root", "From Legacy Root", "lead"),
+            TEST_HASH,
+        );
+        write_sample(
+            &user,
+            "z.trucepreset",
+            &meta("u-root", "From Primary Root", "lead"),
+            TEST_HASH,
+        );
+
+        // Same UUID in same dir with primary ext (`zpreset`) vs legacy ext (`trucepreset`):
+        // even though `a.trucepreset` sorts before `z.zpreset`, primary ext MUST win.
+        write_sample(
+            &user,
+            "a.trucepreset",
+            &meta("u-ext", "Legacy Ext", "pad"),
+            TEST_HASH,
+        );
+        write_sample(
+            &user,
+            "z.zpreset",
+            &meta("u-ext", "Primary Ext", "pad"),
+            TEST_HASH,
+        );
+
+        // Legacy User beats Primary Pack; Primary Pack beats Legacy Pack; Legacy Pack beats Factory.
+        write_sample(
+            &user,
+            "packs/p1/x.zpreset",
+            &meta("u-lu-vs-pp", "Primary Pack", ""),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "x.trucepreset",
+            &meta("u-lu-vs-pp", "Legacy User", ""),
+            TEST_HASH,
+        );
+
+        write_sample(
+            &legacy,
+            "packs/p1/y.zpreset",
+            &meta("u-pp-vs-lp", "Legacy Pack", ""),
+            TEST_HASH,
+        );
+        write_sample(
+            &user,
+            "packs/p1/y.trucepreset",
+            &meta("u-pp-vs-lp", "Primary Pack Wins", ""),
+            TEST_HASH,
+        );
+
+        write_sample(
+            &factory,
+            "f.zpreset",
+            &meta("u-lp-vs-fac", "Factory", ""),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "packs/p2/f.trucepreset",
+            &meta("u-lp-vs-fac", "Legacy Pack Wins", ""),
+            TEST_HASH,
+        );
+
+        let refs = store.enumerate();
+        let by_uuid = |u: &str| refs.iter().find(|r| r.uuid == u).unwrap();
+        assert_eq!(by_uuid("u-root").name, "From Primary Root");
+        assert_eq!(by_uuid("u-ext").name, "Primary Ext");
+        assert_eq!(by_uuid("u-lu-vs-pp").name, "Legacy User");
+        assert_eq!(by_uuid("u-lu-vs-pp").scope, PresetScope::User);
+        assert_eq!(by_uuid("u-pp-vs-lp").name, "Primary Pack Wins");
+        assert_eq!(by_uuid("u-pp-vs-lp").scope, PresetScope::Pack);
+        assert_eq!(by_uuid("u-lp-vs-fac").name, "Legacy Pack Wins");
+        assert_eq!(by_uuid("u-lp-vs-fac").scope, PresetScope::Pack);
+
+        let _ = std::fs::remove_dir_all(&user);
+        let _ = std::fs::remove_dir_all(&legacy);
+        let _ = std::fs::remove_dir_all(&factory);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
+    fn legacy_save_rename_recategorise_migrate_cleanly_and_delete_prevents_resurrection() {
+        let user = temp_dir("mig-user");
+        let legacy = temp_dir("mig-legacy");
+        let store = PresetStore::new("Acme", "Synth", TEST_HASH, None)
+            .with_user_root(&user)
+            .with_legacy_user_root(&legacy);
+
+        // 1. Overwrite (`save`) of a preset in `legacy_user_root` writes `.moosepreset`
+        //    in primary `user_root` and removes the legacy `.trucepreset`.
+        let legacy_save_path = legacy.join("lead/SaveMe.trucepreset");
+        write_sample(
+            &legacy,
+            "lead/SaveMe.trucepreset",
+            &meta("u-save", "SaveMe", "lead"),
+            TEST_HASH,
+        );
+        let saved = store
+            .save(meta("", "SaveMe", "lead"), &[(0, 0.9)], b"v2")
+            .expect("overwriting legacy preset must succeed");
+        assert_eq!(saved.uuid, "u-save");
+        assert!(saved.path.starts_with(user.join("lead")));
+        assert_eq!(
+            saved.path.extension().and_then(|e| e.to_str()),
+            Some(PRESET_FILE_EXT)
+        );
+        assert!(!legacy_save_path.exists(), "legacy file must be removed");
+
+        // 2. `rename` of a preset in `legacy_user_root` migrates to primary `user_root`
+        //    with `.moosepreset` and deletes the old legacy file.
+        let legacy_rename_path = legacy.join("pad/OldPad.trucepreset");
+        write_sample(
+            &legacy,
+            "pad/OldPad.trucepreset",
+            &meta("u-ren", "OldPad", "pad"),
+            TEST_HASH,
+        );
+        store
+            .rename("u-ren", "NewPad")
+            .expect("renaming legacy preset must migrate cleanly");
+        let renamed = store.find("u-ren").unwrap();
+        assert_eq!(renamed.name, "NewPad");
+        assert!(renamed.path.starts_with(user.join("pad")));
+        assert_eq!(
+            renamed.path.extension().and_then(|e| e.to_str()),
+            Some(PRESET_FILE_EXT)
+        );
+        assert!(
+            !legacy_rename_path.exists(),
+            "old legacy file must be removed after rename"
+        );
+
+        // 3. `recategorise` of a preset in `legacy_user_root` moves to primary `user_root`
+        //    with `.moosepreset` and deletes the old legacy file.
+        let legacy_recat_path = legacy.join("keys/OldKey.trucepreset");
+        write_sample(
+            &legacy,
+            "keys/OldKey.trucepreset",
+            &meta("u-recat", "OldKey", "keys"),
+            TEST_HASH,
+        );
+        store
+            .recategorise("u-recat", "synth")
+            .expect("recategorising legacy preset must migrate cleanly");
+        let recat = store.find("u-recat").unwrap();
+        assert_eq!(recat.category.as_deref(), Some("synth"));
+        assert!(recat.path.starts_with(user.join("synth")));
+        assert_eq!(
+            recat.path.extension().and_then(|e| e.to_str()),
+            Some(PRESET_FILE_EXT)
+        );
+        assert!(
+            !legacy_recat_path.exists(),
+            "old legacy file must be removed after recategorise"
+        );
+
+        // 4. `delete` of a preset with duplicate files across primary + legacy roots/exts
+        //    removes ALL user copies so it can never resurrect on re-enumerate.
+        let dup_prim_moose = user.join("dup/Ghost.moosepreset");
+        let dup_prim_truce = user.join("dup/Ghost.trucepreset");
+        let dup_leg_truce = legacy.join("dup/Ghost.trucepreset");
+        write_sample(
+            &user,
+            "dup/Ghost.moosepreset",
+            &meta("u-ghost", "Ghost", "dup"),
+            TEST_HASH,
+        );
+        write_sample(
+            &user,
+            "dup/Ghost.trucepreset",
+            &meta("u-ghost", "Ghost", "dup"),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "dup/Ghost.trucepreset",
+            &meta("u-ghost", "Ghost", "dup"),
+            TEST_HASH,
+        );
+        store
+            .delete("u-ghost")
+            .expect("deleting preset with legacy duplicates must succeed");
+        assert!(!dup_prim_moose.exists());
+        assert!(!dup_prim_truce.exists());
+        assert!(!dup_leg_truce.exists());
+        assert!(
+            store.find("u-ghost").is_none(),
+            "deleted preset must never resurrect"
+        );
+
+        // 5. `delete` of a preset existing ONLY in `legacy_user_root` succeeds cleanly.
+        let only_legacy = legacy.join("solo/OnlyLegacy.trucepreset");
+        write_sample(
+            &legacy,
+            "solo/OnlyLegacy.trucepreset",
+            &meta("u-solo", "OnlyLegacy", "solo"),
+            TEST_HASH,
+        );
+        store
+            .delete("u-solo")
+            .expect("deleting legacy-only user preset must succeed");
+        assert!(!only_legacy.exists());
+        assert!(store.find("u-solo").is_none());
+
+        let _ = std::fs::remove_dir_all(&user);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
+    fn packs_directory_classification_is_ascii_case_insensitive() {
+        let user = temp_dir("packs-case-user");
+        let legacy = temp_dir("packs-case-legacy");
+        let store = PresetStore::new("Acme", "Synth", TEST_HASH, None)
+            .with_user_root(&user)
+            .with_legacy_user_root(&legacy);
+
+        write_sample(
+            &user,
+            "Packs/synthwave/lead/a.moosepreset",
+            &meta("u-packs-title", "Title Packs", ""),
+            TEST_HASH,
+        );
+        write_sample(
+            &legacy,
+            "PACKS/retro/b.trucepreset",
+            &meta("u-packs-upper", "Upper Packs", ""),
+            TEST_HASH,
+        );
+        write_sample(
+            &user,
+            "lead/Packs/nested.moosepreset",
+            &meta("u-nested", "Nested Under Lead", ""),
+            TEST_HASH,
+        );
+
+        let refs = store.enumerate();
+        let by_uuid = |u: &str| refs.iter().find(|r| r.uuid == u).unwrap();
+        assert_eq!(by_uuid("u-packs-title").scope, PresetScope::Pack);
+        assert_eq!(by_uuid("u-packs-upper").scope, PresetScope::Pack);
+        assert_eq!(by_uuid("u-nested").scope, PresetScope::User);
+        // Case-insensitive Pack entries are read-only like lowercase `packs/`.
+        assert!(matches!(
+            store.delete("u-packs-title"),
+            Err(PresetError::ReadOnlyScope)
+        ));
+        assert!(matches!(
+            store.delete("u-packs-upper"),
+            Err(PresetError::ReadOnlyScope)
+        ));
+
+        let _ = std::fs::remove_dir_all(&user);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
+    fn overwriting_uuidless_preset_in_readonly_legacy_dir_mints_uuid() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let user = temp_dir("ro-legacy-user");
+        let legacy = temp_dir("ro-legacy-src");
+        let legacy_cat = legacy.join("lead");
+        write_sample(
+            &legacy,
+            "lead/NoUuid.trucepreset",
+            &meta("", "NoUuid", "lead"),
+            TEST_HASH,
+        );
+        std::fs::set_permissions(&legacy_cat, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let store = PresetStore::new("Acme", "Synth", TEST_HASH, None)
+            .with_user_root(&user)
+            .with_legacy_user_root(&legacy);
+
+        // Verify the directory is genuinely non-writable (skipped if running as root).
+        let is_readonly = std::fs::File::create(legacy_cat.join(".probe")).is_err();
+        if is_readonly {
+            let before = store.enumerate();
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].uuid, "");
+        }
+
+        let saved = store
+            .save(meta("", "NoUuid", "lead"), &[(0, 0.75)], b"migrated")
+            .expect("overwriting UUID-less preset from read-only legacy dir must succeed");
+        assert_eq!(saved.uuid.len(), 36, "must mint a v4 UUID instead of empty");
+        assert_eq!(
+            saved.uri,
+            format!("moose-preset://Acme/Synth/{}", saved.uuid)
+        );
+        assert!(saved.path.starts_with(user.join("lead")));
+        assert_eq!(
+            saved.path.extension().and_then(|e| e.to_str()),
+            Some(PRESET_FILE_EXT)
+        );
+        let (parsed_meta, _) =
+            parse_preset_file(&std::fs::read(&saved.path).unwrap()).expect("valid preset file");
+        assert_eq!(parsed_meta.uuid, saved.uuid);
+
+        let _ = std::fs::set_permissions(&legacy_cat, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&user);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O; Miri isolation rejects it")]
     fn factory_presets_are_read_only() {
         let (store, user, factory) = store("readonly");
-        write_sample(&factory, "a.trucepreset", &meta("u1", "A", ""), TEST_HASH);
+        write_sample(&factory, "a.moosepreset", &meta("u1", "A", ""), TEST_HASH);
 
         assert!(matches!(
             store.rename("u1", "B"),

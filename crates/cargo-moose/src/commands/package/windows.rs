@@ -797,7 +797,7 @@ fn stage_windows_presets(
         let dir = staging
             .join("clap-presets")
             .join(format!("{}.presets", p.file_stem()));
-        presets::emit_trucepreset_tree(&fp, &dir, false, &format!("{}-clap", p.bundle_id))?;
+        presets::emit_native_preset_tree(&fp, &dir, false, &format!("{}-clap", p.bundle_id))?;
         out.clap = true;
     }
     if formats.contains(&PkgFormat::Vst3) {

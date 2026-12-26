@@ -172,7 +172,7 @@ mod presets {
             au_manufacturer: *b"Moos",
             vst3_subcategory: None,
             preset_user_dir: None,
-            preset_extension: "trucepreset",
+            preset_extension: moose_core::presets::PRESET_FILE_EXT,
             vst3_name: None,
             clap_name: None,
             au_name: None,
@@ -305,7 +305,7 @@ mod presets {
             name: name.into(),
             ..PresetMeta::default()
         };
-        let path = dir.join(format!("{name}.trucepreset"));
+        let path = dir.join(format!("{name}.{}", moose_core::presets::PRESET_FILE_EXT));
         std::fs::write(&path, write_preset_file(&meta, blob)).unwrap();
         path
     }
@@ -441,6 +441,36 @@ mod presets {
         let state = load_preset::<Legacy>(&store, &fresh, &saved.uri).expect("loads");
         apply_params(&fresh, &state);
         assert!((fresh.gain.raw_target() - 0.6).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real file I/O")]
+    fn legacy_trucepreset_file_still_loads_in_default_store() {
+        let (store, dir) = temp_store::<Versioned>("legacy-trucepreset");
+        let hash = hash_plugin_id(Versioned::info().clap_id);
+        let params = SynthParams::new();
+        let cutoff = params.osc1.cutoff.id();
+        let meta = PresetMeta {
+            uuid: "00000000-0000-4000-8000-000000000099".into(),
+            name: "LegacyExt".into(),
+            ..PresetMeta::default()
+        };
+        let blob = serialize_state(hash, &[gain_id(), cutoff], &[0.25, 1200.0], b"old", &[]);
+        let path = dir.join("LegacyExt.trucepreset");
+        std::fs::write(&path, write_preset_file(&meta, &blob)).unwrap();
+
+        let info = Versioned::info();
+        let legacy_uri = format!(
+            "truce-preset://{}/{}/00000000-0000-4000-8000-000000000099",
+            info.vendor, info.name
+        );
+        let state = load_preset::<Versioned>(&store, &params, &legacy_uri)
+            .expect("legacy .trucepreset and truce-preset:// URI must load");
+        assert_eq!(state.schema_version, 2);
+        apply_params(&params, &state);
+        assert!((params.gain.raw_target() - 0.5).abs() < 1e-9);
+        assert!((params.osc1.cutoff.raw_target() - 1200.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -384,7 +384,7 @@ typedef struct {
      * are in logical points. */
     void (*gui_set_size)(void *ctx, uint32_t w, uint32_t h);
     /* Factory presets, backing kAudioUnitProperty_FactoryPresets.
-     * Sourced from the .trucepreset files `cargo moose install`
+     * Sourced from the .moosepreset files `cargo moose install`
      * bundles into the component's Contents/Resources/Presets/.
      * `count == 0` means none shipped; the shim then reports the
      * property as invalid (matching AUs without factory presets).

@@ -1427,7 +1427,7 @@ class MooseAUAudioUnit: AUAudioUnit {
 
     // MARK: Factory presets
 
-    /// Backed by the `.trucepreset` files `cargo moose install`
+    /// Backed by the `.moosepreset` files `cargo moose install`
     /// bundles into the framework's `Resources/Presets/` - the same
     /// library the AU v2 component serves through
     /// `kAudioUnitProperty_FactoryPresets`.

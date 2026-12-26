@@ -1,4 +1,5 @@
-//! The `.trucepreset` container - moose's native on-disk preset file.
+//! The `.moosepreset` container - moose's native on-disk preset file
+//! (formerly `.trucepreset`, still read as a legacy extension).
 //!
 //! One file per preset: a small metadata block followed by the
 //! canonical state envelope ([`crate::state`]). `cargo-moose` writes
@@ -24,8 +25,12 @@
 //! newlines from values; `tags` joins entries with `,` (commas inside
 //! a tag are stripped at write).
 
-/// File extension for moose-native preset files, without the dot.
-pub const PRESET_FILE_EXT: &str = "trucepreset";
+/// Default file extension for moose-native preset files, without the dot.
+pub const PRESET_FILE_EXT: &str = "moosepreset";
+
+/// Legacy file extension used before `.moosepreset`, still read as a
+/// fallback during preset discovery and import.
+pub const LEGACY_PRESET_FILE_EXT: &str = "trucepreset";
 
 const PRESET_MAGIC: &[u8; 4] = b"TRPS";
 const PRESET_FORMAT_VERSION: u32 = 1;
