@@ -22,7 +22,7 @@ const MAX_DISCRETE_SCAN: i64 = 4_096;
 ///   separators (`"1,234.5 Hz"`, `"1,234,567"`)
 /// - Frequency k-suffixes (`"2.5k"`, `"2.5 kHz"` -> `2500.0`)
 /// - Time auto-conversion (`"500us"`, `"250ms"`, `"0.25s"` across `Milliseconds` and `Seconds`)
-/// - Percentages respecting `0..1` / `-1..1` vs `0..100` plain ranges
+/// - Percentages respecting fractional (`0..1`, `-1..1`, `0..2`, ...) vs percentage-point (`0..100`) ranges
 /// - Pan notation (`"L 50%"`, `"50 left"`, `"25L"`, `"50R"`, `"C"`) across `[-1, 1]`, `[0, 1]`,
 ///   and `[-100, 100]` ranges
 /// - Scientific pitch names (`"A4"`, `"C#3"`, `"Bb2"`) -> Hz (for `Hz` params) or MIDI note
@@ -205,6 +205,15 @@ pub(crate) fn is_unit_normalized_range(info: &ParamInfo) -> bool {
     let min = info.range.min();
     let max = info.range.max();
     min.is_finite() && max.is_finite() && min >= -1.0 - 1e-9 && max <= 1.0 + 1e-9
+}
+
+pub(crate) fn is_fractional_percent_range(info: &ParamInfo) -> bool {
+    if info.kind == ParamValueKind::Int {
+        return false;
+    }
+    let min = info.range.min();
+    let max = info.range.max();
+    min.is_finite() && max.is_finite() && min >= -10.0 - 1e-9 && max <= 10.0 + 1e-9
 }
 
 /// Normalizes Unicode minus (`−`) and resolves decimal vs thousands separators:
@@ -402,7 +411,7 @@ fn apply_unit_affixes(info: &ParamInfo, prefix: &str, value: f64, suffix: &str) 
             match suffix {
                 "" => value,
                 "%" | "pct" => {
-                    if is_unit_normalized_range(info) {
+                    if is_fractional_percent_range(info) {
                         value / 100.0
                     } else {
                         value
@@ -750,6 +759,47 @@ mod tests {
         );
         assert_eq!(parse_param_value(&pct_100, "50%"), Some(50.0));
         assert_eq!(parse_param_value(&pct_100, "75,5%"), Some(75.5));
+
+        let boost_0_2 = info(
+            ParamValueKind::Float,
+            ParamRange::Linear { min: 0.0, max: 2.0 },
+            ParamUnit::Percent,
+        );
+        assert_eq!(parse_param_value(&boost_0_2, "0%"), Some(0.0));
+        assert_eq!(parse_param_value(&boost_0_2, "51%"), Some(0.51));
+        assert_eq!(parse_param_value(&boost_0_2, "100%"), Some(1.0));
+        assert_eq!(parse_param_value(&boost_0_2, "200%"), Some(2.0));
+
+        let boost_bipolar = info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: -2.0,
+                max: 2.0,
+            },
+            ParamUnit::Percent,
+        );
+        assert_eq!(parse_param_value(&boost_bipolar, "-200%"), Some(-2.0));
+        assert_eq!(parse_param_value(&boost_bipolar, "-50%"), Some(-0.5));
+        assert_eq!(parse_param_value(&boost_bipolar, "150%"), Some(1.5));
+        assert_eq!(parse_param_value(&boost_bipolar, "200%"), Some(2.0));
+
+        let int_0_2 = info(
+            ParamValueKind::Int,
+            ParamRange::Discrete { min: 0, max: 2 },
+            ParamUnit::Percent,
+        );
+        assert_eq!(parse_param_value(&int_0_2, "0%"), Some(0.0));
+        assert_eq!(parse_param_value(&int_0_2, "1%"), Some(1.0));
+        assert_eq!(parse_param_value(&int_0_2, "2%"), Some(2.0));
+
+        let int_0_100 = info(
+            ParamValueKind::Int,
+            ParamRange::Discrete { min: 0, max: 100 },
+            ParamUnit::Percent,
+        );
+        assert_eq!(parse_param_value(&int_0_100, "0%"), Some(0.0));
+        assert_eq!(parse_param_value(&int_0_100, "50%"), Some(50.0));
+        assert_eq!(parse_param_value(&int_0_100, "100%"), Some(100.0));
     }
 
     #[test]
@@ -847,8 +897,59 @@ mod tests {
         assert_roundtrip(&pct_bipolar, 2.272_727, Some("2%"));
         assert_roundtrip(&pct_bipolar, 100.0, Some("100%"));
 
-        // Dense sweep across all four ranges to verify no sample point breaks round-tripping.
-        for p in [&unit_0_1, &unit_bipolar, &pct_0_100, &pct_bipolar] {
+        let boost_0_2 = info(
+            ParamValueKind::Float,
+            ParamRange::Linear { min: 0.0, max: 2.0 },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&boost_0_2, 0.0, Some("0%"));
+        assert_roundtrip(&boost_0_2, 0.505_050_505_050_505_1, Some("51%"));
+        assert_eq!(parse(&boost_0_2, "51%"), Some(0.51));
+        assert_roundtrip(&boost_0_2, 1.0, Some("100%"));
+        assert_roundtrip(&boost_0_2, 2.0, Some("200%"));
+
+        let boost_bipolar = info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: -2.0,
+                max: 2.0,
+            },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&boost_bipolar, -2.0, Some("-200%"));
+        assert_roundtrip(&boost_bipolar, -0.5, Some("-50%"));
+        assert_roundtrip(&boost_bipolar, -0.004, Some("0%"));
+        assert_roundtrip(&boost_bipolar, 0.0, Some("0%"));
+        assert_roundtrip(&boost_bipolar, 1.0, Some("100%"));
+        assert_roundtrip(&boost_bipolar, 2.0, Some("200%"));
+
+        let int_0_2 = info(
+            ParamValueKind::Int,
+            ParamRange::Discrete { min: 0, max: 2 },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&int_0_2, 0.0, Some("0%"));
+        assert_roundtrip(&int_0_2, 1.0, Some("1%"));
+        assert_roundtrip(&int_0_2, 2.0, Some("2%"));
+
+        let int_0_100 = info(
+            ParamValueKind::Int,
+            ParamRange::Discrete { min: 0, max: 100 },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&int_0_100, 0.0, Some("0%"));
+        assert_roundtrip(&int_0_100, 50.0, Some("50%"));
+        assert_roundtrip(&int_0_100, 100.0, Some("100%"));
+
+        // Dense sweep across all continuous ranges to verify no sample point breaks round-tripping.
+        for p in [
+            &unit_0_1,
+            &unit_bipolar,
+            &boost_0_2,
+            &boost_bipolar,
+            &pct_0_100,
+            &pct_bipolar,
+        ] {
             let min = p.range.min();
             let max = p.range.max();
             for step in 0..=44 {
