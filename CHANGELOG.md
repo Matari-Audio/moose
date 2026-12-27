@@ -4,6 +4,12 @@ Notable changes per release.
 
 ## Unreleased
 
+## 7.2.2 (2026-12-27)
+
+- feat: Support cross-host macOS unsigned CLAP, VST3, and AU v2 bundle builds in cargo-moose using standard target CC/AR/LIPO environment variables.
+- fix: Adopt silent VST3 resizeView confirmations, guard VST3 query re-entry and double-attach, latch CLAP below-min resize push-back, bind macOS 12-13 CVDisplayLink per display with module pinning, and disable implicit CoreAnimation actions during AUv2 view resizes
+- fix: Coalesce rapid VST3/CLAP resize requests to prevent live-resize jitter and fix false audio-startup crash reports on inactive plugins.
+
 ## 7.2.1 (2026-12-27)
 
 - fix: Format fractional percentage boost ranges (such as 0..2 for 0%..200%) as percentages while keeping percentage-point and integer ranges unscaled.
