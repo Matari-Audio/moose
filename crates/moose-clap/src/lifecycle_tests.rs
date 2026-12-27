@@ -1959,3 +1959,183 @@ fn clap_stereo_fallback_config_renders_audible_main_output() {
         (*plugin).destroy.unwrap()(plugin);
     }
 }
+
+#[test]
+fn clap_inactive_and_stopped_lifecycle_leaves_no_stale_audio_process_sentinel() {
+    use moose_core::diagnostics::{
+        DiagnosticsReport, Milestone, ReportKind, SessionGuard, SessionInfo, flush_diagnostics,
+        take_pending_crash_reports_in,
+    };
+    use moose_core::info::{HostFormat, HostIdentity};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let tmp = std::env::temp_dir().join(format!(
+        "moose-clap-audio-sentinel-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::create_dir_all(&tmp);
+
+    let plugin_id = "com.example.clap.sentinel";
+    let mut info = Probe::info();
+    info.bundle_id = plugin_id;
+
+    with_probe(|plugin| {
+        // SAFETY: `plugin` is our live instance owned by `with_probe`.
+        let sentinel = unsafe {
+            let data = &mut *(*plugin)
+                .plugin_data
+                .cast::<crate::data::ClapPluginData<Probe>>();
+            data.diagnostics = SessionGuard::begin_in(
+                &tmp,
+                SessionInfo::from_plugin_info(&info, &HostIdentity::new(HostFormat::Clap)),
+            );
+            data.panic_latch.bind_session(&data.diagnostics.handle());
+            data.diagnostics.sentinel_path().to_path_buf()
+        };
+
+        // SAFETY: serial CLAP lifecycle callbacks on our live `plugin`.
+        unsafe {
+            let callbacks = &*plugin;
+
+            // (a) Bare `activate -> deactivate` without `start_processing` must NOT arm
+            // or leave behind an `AudioProcessEnter` sentinel.
+            assert!(callbacks.activate.unwrap()(plugin, 48_000.0, 1, 512));
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "bare CLAP activate without start_processing must not arm AudioProcessEnter sentinel"
+            );
+            callbacks.deactivate.unwrap()(plugin);
+            assert!(flush_diagnostics());
+            assert!(!sentinel.exists());
+
+            // (b) `activate -> start_processing -> stop_processing` without `process()`
+            // arms on start_processing and disarms cleanly on stop_processing.
+            assert!(callbacks.activate.unwrap()(plugin, 48_000.0, 1, 512));
+            assert!(callbacks.start_processing.unwrap()(plugin));
+            assert!(flush_diagnostics());
+            assert!(
+                sentinel.exists(),
+                "start_processing must arm AudioProcessEnter sentinel"
+            );
+            callbacks.stop_processing.unwrap()(plugin);
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "stop_processing without process() must disarm AudioProcessEnter sentinel"
+            );
+
+            // (c) `start_processing -> deactivate` without `stop_processing` also disarms cleanly.
+            assert!(callbacks.start_processing.unwrap()(plugin));
+            assert!(flush_diagnostics());
+            assert!(sentinel.exists());
+            callbacks.deactivate.unwrap()(plugin);
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "deactivate must disarm any pending AudioProcessEnter sentinel"
+            );
+
+            // (d) Genuine un-disarmed crash during active processing still fires
+            // `freeze_or_crash (audio_process_enter)` on next launch.
+            assert!(callbacks.activate.unwrap()(plugin, 48_000.0, 1, 512));
+            assert!(callbacks.start_processing.unwrap()(plugin));
+            assert!(flush_diagnostics());
+            assert!(sentinel.exists());
+
+            let raw = fs::read(&sentinel).expect("read armed sentinel");
+            let mut orphaned = DiagnosticsReport::from_json(&raw).expect("parse armed sentinel");
+            orphaned.process_start_id ^= 0xDEAD_BEEF;
+            fs::write(&sentinel, orphaned.to_json()).expect("write orphaned sentinel");
+
+            let pending = take_pending_crash_reports_in(&tmp, plugin_id);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+            assert_eq!(
+                pending[0].report.last_milestone,
+                Milestone::AudioProcessEnter.as_str()
+            );
+
+            callbacks.stop_processing.unwrap()(plugin);
+            callbacks.deactivate.unwrap()(plugin);
+        }
+    });
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn clap_start_and_stop_processing_are_rt_allocation_free() {
+    use moose_core::diagnostics::{SessionGuard, SessionInfo, flush_diagnostics};
+    use moose_core::info::{HostFormat, HostIdentity};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let tmp = std::env::temp_dir().join(format!(
+        "moose-clap-rt-start-stop-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::create_dir_all(&tmp);
+
+    let mut info = Probe::info();
+    info.bundle_id = "com.example.clap.rt.startstop";
+
+    with_probe(|plugin| {
+        // SAFETY: `plugin` is our live instance owned by `with_probe`.
+        let sentinel = unsafe {
+            let data = &mut *(*plugin)
+                .plugin_data
+                .cast::<crate::data::ClapPluginData<Probe>>();
+            data.diagnostics = SessionGuard::begin_in(
+                &tmp,
+                SessionInfo::from_plugin_info(&info, &HostIdentity::new(HostFormat::Clap)),
+            );
+            data.panic_latch.bind_session(&data.diagnostics.handle());
+            data.diagnostics.sentinel_path().to_path_buf()
+        };
+
+        // SAFETY: serial CLAP lifecycle callbacks on our live `plugin`.
+        unsafe {
+            let callbacks = &*plugin;
+            assert!(callbacks.activate.unwrap()(plugin, 48_000.0, 1, 512));
+
+            let (started, start_allocs) = moose_core::rt::audit(|| {
+                let _rt = RtSection::enter();
+                callbacks.start_processing.unwrap()(plugin)
+            });
+            assert!(started);
+            assert_eq!(
+                start_allocs, 0,
+                "clap start_processing must perform zero heap allocations on the audio thread"
+            );
+            assert!(flush_diagnostics());
+            assert!(
+                sentinel.exists(),
+                "start_processing lock-free arm request must materialize sentinel on drain"
+            );
+
+            let ((), stop_allocs) = moose_core::rt::audit(|| {
+                let _rt = RtSection::enter();
+                callbacks.stop_processing.unwrap()(plugin);
+            });
+            assert_eq!(
+                stop_allocs, 0,
+                "clap stop_processing must perform zero heap allocations on the audio thread"
+            );
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "stop_processing lock-free disarm request must clear sentinel on drain"
+            );
+
+            callbacks.deactivate.unwrap()(plugin);
+        }
+    });
+
+    let _ = fs::remove_dir_all(&tmp);
+}

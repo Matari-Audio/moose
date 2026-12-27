@@ -423,7 +423,9 @@ fn register(probe: &Arc<ProbeInner>) {
     ensure_thread();
 }
 
-fn ensure_thread() {
+static WATCHDOG_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+pub(crate) fn ensure_thread() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     // Unit tests (and miri) drive `scan` by hand; a live thread would race them for the
     // one report, and miri flags a thread still running at exit.
@@ -436,24 +438,47 @@ fn ensure_thread() {
     // The thread outlives every instance; pin our module so a host `dlclose` /
     // `FreeLibrary` cannot unmap the code it runs.
     crate::tasks::pin_module_for_shared_workers();
-    let spawned = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("moose-diag-watchdog".into())
-        .spawn(run);
-    if spawned.is_err() {
-        STARTED.store(false, Ordering::Release);
+        .spawn(run)
+    {
+        Ok(handle) => {
+            let thread = handle.thread().clone();
+            let _ = WATCHDOG_THREAD.set(thread.clone());
+            // Wake once after publishing the handle so any arm/disarm requested
+            // during thread startup is drained without waiting a full tick.
+            thread.unpark();
+        }
+        Err(_) => {
+            STARTED.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Lock-free, zero-allocation wakeup for the background watchdog thread.
+/// Safe to call from real-time audio threads.
+#[inline]
+pub(crate) fn wake_now() {
+    if let Some(thread) = WATCHDOG_THREAD.get() {
+        thread.unpark();
     }
 }
 
 fn run() {
-    let mut last = Instant::now();
+    let mut last_scan = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(TICK_MS));
+        let remaining = Duration::from_millis(TICK_MS).saturating_sub(last_scan.elapsed());
+        if !remaining.is_zero() {
+            std::thread::park_timeout(remaining);
+        }
+        super::drain_audio_lifecycle_transitions();
         let now = Instant::now();
-        let gap_ms = u64::try_from(now.duration_since(last).as_millis()).unwrap_or(u64::MAX);
-        last = now;
-        let suspended = gap_ms >= SUSPEND_GAP_MS;
-        drain_audio_process_ok();
-        dispatch_fired(scan_entries(gap_ms.min(TICK_MS * 2), suspended));
+        let gap_ms = u64::try_from(now.duration_since(last_scan).as_millis()).unwrap_or(u64::MAX);
+        if gap_ms >= TICK_MS {
+            last_scan = now;
+            let suspended = gap_ms >= SUSPEND_GAP_MS;
+            dispatch_fired(scan_entries(gap_ms.min(TICK_MS * 2), suspended));
+        }
     }
 }
 

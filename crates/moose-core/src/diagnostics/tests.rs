@@ -2551,3 +2551,126 @@ fn offline_audio_block_skips_rt_overruns_and_still_disarms_first_block_sentinel(
     );
     drop(guard_crash);
 }
+
+#[test]
+fn disarm_audio_process_clears_idle_sentinel_and_preserves_rearm_and_editor_open() {
+    let tmp = TempDir::new("disarm-audio-process");
+
+    // (a) Armed -> disarmed clears sentinel on disk and returns to Idle so a subsequent
+    //     start_processing/set_processing(true) can re-arm and still catch genuine crashes.
+    let id = "com.example.disarm.rearm";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let sentinel = guard.sentinel_path().to_path_buf();
+    guard.milestone(Milestone::AudioProcessEnter, "vst3");
+    assert!(super::flush_diagnostics());
+    assert!(sentinel.exists());
+
+    guard.disarm_audio_process();
+    assert!(super::flush_diagnostics());
+    assert!(
+        !sentinel.exists(),
+        "disarm_audio_process must remove active sentinel when no editor open is in flight"
+    );
+    assert_eq!(
+        guard.handle().snapshot().last_milestone,
+        Milestone::PluginCreate.as_str()
+    );
+
+    // Re-arming after disarm still catches a real un-disarmed crash inside active process().
+    guard.milestone(Milestone::AudioProcessEnter, "vst3");
+    assert!(super::flush_diagnostics());
+    assert!(
+        sentinel.exists(),
+        "re-arming after disarm must arm sentinel"
+    );
+    let raw = fs::read(&sentinel).expect("read re-armed sentinel");
+    let mut orphaned = DiagnosticsReport::from_json(&raw).expect("parse re-armed sentinel");
+    orphaned.process_start_id ^= 0xDEAD_BEEF;
+    fs::write(&sentinel, orphaned.to_json()).expect("write orphaned sentinel");
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+    assert_eq!(
+        pending[0].report.last_milestone,
+        Milestone::AudioProcessEnter.as_str()
+    );
+    drop(guard);
+
+    // (b) Concurrent editor open: disarm_audio_process must NOT remove an active editor
+    //     sentinel or clobber editor_open_enter.
+    let ed_id = "com.example.disarm.editor";
+    let guard_ed = SessionGuard::begin_in(&tmp.0, sample_info(ed_id));
+    let sentinel_ed = guard_ed.sentinel_path().to_path_buf();
+    guard_ed.milestone(Milestone::EditorOpenEnter, "clap");
+    guard_ed.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(super::flush_diagnostics());
+    assert!(sentinel_ed.exists());
+    guard_ed.disarm_audio_process();
+    assert!(super::flush_diagnostics());
+    assert!(
+        sentinel_ed.exists(),
+        "disarm_audio_process must keep sentinel armed while editor open is in flight"
+    );
+    assert_eq!(
+        guard_ed.handle().snapshot().last_milestone,
+        Milestone::EditorOpenEnter.as_str()
+    );
+    guard_ed.milestone(Milestone::FirstFramePresentOk, "first-frame");
+    assert!(super::flush_diagnostics());
+    assert!(!sentinel_ed.exists());
+    drop(guard_ed);
+
+    // (c) Once AudioProcessOk has completed (Done), disarm_audio_process is a no-op and
+    //     a subsequent AudioProcessEnter must NOT re-arm.
+    let done_id = "com.example.disarm.done";
+    let guard_done = SessionGuard::begin_in(&tmp.0, sample_info(done_id));
+    let sentinel_done = guard_done.sentinel_path().to_path_buf();
+    guard_done.milestone(Milestone::AudioProcessEnter, "clap");
+    guard_done.milestone(Milestone::AudioProcessOk, "first-block");
+    assert!(super::flush_diagnostics());
+    assert!(!sentinel_done.exists());
+    guard_done.disarm_audio_process();
+    guard_done.milestone(Milestone::AudioProcessEnter, "clap");
+    assert!(super::flush_diagnostics());
+    assert!(
+        !sentinel_done.exists(),
+        "AudioProcessOk -> disarm -> AudioProcessEnter must not re-arm once Done"
+    );
+    drop(guard_done);
+
+    // (d) Lock-free audio-thread `request_arm_audio_process` / `request_disarm_audio_process`:
+    //     zero allocations inside `RtSection`, cancels cleanly before drain, and reconciles
+    //     via `flush_diagnostics()`.
+    let rt_id = "com.example.disarm.rt";
+    let guard_rt = SessionGuard::begin_in(&tmp.0, sample_info(rt_id));
+    let sentinel_rt = guard_rt.sentinel_path().to_path_buf();
+    let ((), cancel_allocs) = crate::rt::audit(|| {
+        let _rt = crate::rt::RtSection::enter();
+        guard_rt.request_arm_audio_process();
+        guard_rt.request_disarm_audio_process();
+    });
+    assert_eq!(cancel_allocs, 0);
+    assert!(super::flush_diagnostics());
+    assert!(
+        !sentinel_rt.exists(),
+        "arm + disarm before drain must leave no sentinel on disk"
+    );
+
+    let ((), arm_allocs) = crate::rt::audit(|| {
+        let _rt = crate::rt::RtSection::enter();
+        guard_rt.request_arm_audio_process();
+    });
+    assert_eq!(arm_allocs, 0);
+    assert!(super::flush_diagnostics());
+    assert!(sentinel_rt.exists());
+
+    // Cold main-thread `disarm_audio_process()` clears both pending desired bit and sentinel.
+    guard_rt.request_arm_audio_process();
+    guard_rt.disarm_audio_process();
+    assert!(super::flush_diagnostics());
+    assert!(
+        !sentinel_rt.exists(),
+        "main-thread disarm_audio_process must clear any pending arm request"
+    );
+    drop(guard_rt);
+}

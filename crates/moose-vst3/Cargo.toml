@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "VST3 format wrapper for moose, on the official VST3 SDK bindings"
 
+[features]
+rt-paranoid = ["moose-core/rt-paranoid"]
+
 [dependencies]
 moose-core = { workspace = true }
 moose-params = { workspace = true }
