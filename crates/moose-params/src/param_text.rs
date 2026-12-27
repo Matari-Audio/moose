@@ -201,7 +201,7 @@ fn custom_unit_is(unit: ParamUnit, aliases: &[&str]) -> bool {
     )
 }
 
-fn is_unit_normalized_range(info: &ParamInfo) -> bool {
+pub(crate) fn is_unit_normalized_range(info: &ParamInfo) -> bool {
     let min = info.range.min();
     let max = info.range.max();
     min.is_finite() && max.is_finite() && min >= -1.0 - 1e-9 && max <= 1.0 + 1e-9
@@ -750,6 +750,112 @@ mod tests {
         );
         assert_eq!(parse_param_value(&pct_100, "50%"), Some(50.0));
         assert_eq!(parse_param_value(&pct_100, "75,5%"), Some(75.5));
+    }
+
+    #[test]
+    fn percent_format_parse_format_roundtrip_across_ranges() {
+        let assert_roundtrip = |p: &ParamInfo, value: f64, expected_text: Option<&str>| {
+            let text1 = format_param_value(p, value);
+            if let Some(want) = expected_text {
+                assert_eq!(text1, want, "format({value}) for range {:?}", p.range);
+            }
+            let parsed_lenient = parse(p, &text1).unwrap_or_else(|| {
+                panic!("lenient parse failed for {text1:?} (range {:?})", p.range)
+            });
+            let text2 = format_param_value(p, parsed_lenient);
+            assert_eq!(
+                text2, text1,
+                "lenient roundtrip mismatch for {value} -> {text1:?} -> {parsed_lenient} -> {text2:?} (range {:?})",
+                p.range
+            );
+
+            let parsed_strict =
+                parse_formatted_value(p, &text1, |v| format_param_value(p, v), false)
+                    .unwrap_or_else(|| {
+                        panic!("strict parse failed for {text1:?} (range {:?})", p.range)
+                    });
+            assert_eq!(
+                format_param_value(p, parsed_strict),
+                text1,
+                "strict roundtrip mismatch for {value} (range {:?})",
+                p.range
+            );
+
+            let parsed_direct = parse_param_value(p, &text1).unwrap_or_else(|| {
+                panic!("direct parse failed for {text1:?} (range {:?})", p.range)
+            });
+            assert_eq!(
+                format_param_value(p, parsed_direct),
+                text1,
+                "direct roundtrip mismatch for {value} (range {:?})",
+                p.range
+            );
+        };
+
+        let unit_0_1 = info(
+            ParamValueKind::Float,
+            ParamRange::Linear { min: 0.0, max: 1.0 },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&unit_0_1, 0.0, Some("0%"));
+        assert_roundtrip(&unit_0_1, 0.022_727_27, Some("2%"));
+        assert_roundtrip(&unit_0_1, 0.5, Some("50%"));
+        assert_roundtrip(&unit_0_1, 1.0, Some("100%"));
+
+        let unit_bipolar = info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: -1.0,
+                max: 1.0,
+            },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&unit_bipolar, -1.0, Some("-100%"));
+        assert_roundtrip(&unit_bipolar, -0.5, Some("-50%"));
+        assert_roundtrip(&unit_bipolar, -0.004, Some("0%"));
+        assert_roundtrip(&unit_bipolar, 0.0, Some("0%"));
+        assert_roundtrip(&unit_bipolar, 0.5, Some("50%"));
+        assert_roundtrip(&unit_bipolar, 1.0, Some("100%"));
+
+        let pct_0_100 = info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: 0.0,
+                max: 100.0,
+            },
+            ParamUnit::Percent,
+        );
+        // Regression for 0..100 percent ranges (e.g. clap-validator param-conversions).
+        assert_roundtrip(&pct_0_100, 0.0, Some("0%"));
+        assert_roundtrip(&pct_0_100, 2.272_727, Some("2%"));
+        assert_roundtrip(&pct_0_100, 50.0, Some("50%"));
+        assert_roundtrip(&pct_0_100, 100.0, Some("100%"));
+
+        let pct_bipolar = info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: -100.0,
+                max: 100.0,
+            },
+            ParamUnit::Percent,
+        );
+        assert_roundtrip(&pct_bipolar, -100.0, Some("-100%"));
+        assert_roundtrip(&pct_bipolar, -2.272_727, Some("-2%"));
+        assert_roundtrip(&pct_bipolar, -0.5, Some("0%"));
+        assert_roundtrip(&pct_bipolar, -0.1, Some("0%"));
+        assert_roundtrip(&pct_bipolar, 0.0, Some("0%"));
+        assert_roundtrip(&pct_bipolar, 2.272_727, Some("2%"));
+        assert_roundtrip(&pct_bipolar, 100.0, Some("100%"));
+
+        // Dense sweep across all four ranges to verify no sample point breaks round-tripping.
+        for p in [&unit_0_1, &unit_bipolar, &pct_0_100, &pct_bipolar] {
+            let min = p.range.min();
+            let max = p.range.max();
+            for step in 0..=44 {
+                let v = min + (max - min) * (f64::from(step) / 44.0);
+                assert_roundtrip(p, v, None);
+            }
+        }
     }
 
     #[test]

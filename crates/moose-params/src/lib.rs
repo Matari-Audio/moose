@@ -163,7 +163,21 @@ pub fn format_param_value(info: &ParamInfo, value: f64) -> String {
                 format!("{:.0} ms", value * 1000.0)
             }
         }
-        ParamUnit::Percent => format!("{:.0}%", value * 100.0),
+        ParamUnit::Percent => {
+            let pct = if param_text::is_unit_normalized_range(info) {
+                value * 100.0
+            } else {
+                value
+            };
+            // Avoid rendering "-0%" for small negative values that round to zero
+            // under `{:.0}` (round-half-to-even sends `[-0.5, -0.0]` to `-0`).
+            let pct = if (-0.5..=0.0).contains(&pct) {
+                0.0
+            } else {
+                pct
+            };
+            format!("{pct:.0}%")
+        }
         ParamUnit::Semitones => {
             if is_int {
                 format!("{int_value} st")
@@ -883,6 +897,95 @@ mod tests {
             format_param_value(&int_info(ParamUnit::Milliseconds), 50.0),
             "50 ms"
         );
+    }
+
+    fn percent_info(kind: ParamValueKind, range: ParamRange) -> ParamInfo {
+        ParamInfo {
+            id: 0,
+            name: "Mix",
+            short_name: "Mix",
+            group: "",
+            range,
+            default_plain: 0.0,
+            flags: ParamFlags::AUTOMATABLE,
+            unit: ParamUnit::Percent,
+            kind,
+            midi_map: None,
+            midi_channel: None,
+        }
+    }
+
+    #[test]
+    fn percent_formats_unit_normalized_and_percent_ranges() {
+        let unit_0_1 = percent_info(
+            ParamValueKind::Float,
+            ParamRange::Linear { min: 0.0, max: 1.0 },
+        );
+        assert_eq!(format_param_value(&unit_0_1, 0.0), "0%");
+        assert_eq!(format_param_value(&unit_0_1, 0.022_727_27), "2%");
+        assert_eq!(format_param_value(&unit_0_1, 0.5), "50%");
+        assert_eq!(format_param_value(&unit_0_1, 1.0), "100%");
+
+        let unit_bipolar = percent_info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: -1.0,
+                max: 1.0,
+            },
+        );
+        assert_eq!(format_param_value(&unit_bipolar, -1.0), "-100%");
+        assert_eq!(format_param_value(&unit_bipolar, -0.5), "-50%");
+        assert_eq!(format_param_value(&unit_bipolar, -0.001), "0%");
+        assert_eq!(format_param_value(&unit_bipolar, -0.005), "0%");
+        assert_eq!(format_param_value(&unit_bipolar, 0.0), "0%");
+        assert_eq!(format_param_value(&unit_bipolar, 0.5), "50%");
+        assert_eq!(format_param_value(&unit_bipolar, 1.0), "100%");
+
+        let pct_0_100 = percent_info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: 0.0,
+                max: 100.0,
+            },
+        );
+        assert_eq!(format_param_value(&pct_0_100, 0.0), "0%");
+        assert_eq!(format_param_value(&pct_0_100, 2.272_727), "2%");
+        assert_eq!(format_param_value(&pct_0_100, 50.0), "50%");
+        assert_eq!(format_param_value(&pct_0_100, 100.0), "100%");
+
+        let pct_bipolar = percent_info(
+            ParamValueKind::Float,
+            ParamRange::Linear {
+                min: -100.0,
+                max: 100.0,
+            },
+        );
+        assert_eq!(format_param_value(&pct_bipolar, -100.0), "-100%");
+        assert_eq!(format_param_value(&pct_bipolar, -50.0), "-50%");
+        assert_eq!(format_param_value(&pct_bipolar, -0.5), "0%");
+        assert_eq!(format_param_value(&pct_bipolar, -0.1), "0%");
+        assert_eq!(format_param_value(&pct_bipolar, 0.0), "0%");
+        assert_eq!(format_param_value(&pct_bipolar, 2.272_727), "2%");
+        assert_eq!(format_param_value(&pct_bipolar, 100.0), "100%");
+
+        let int_pct = percent_info(
+            ParamValueKind::Int,
+            ParamRange::Discrete { min: 0, max: 100 },
+        );
+        assert_eq!(format_param_value(&int_pct, 0.0), "0%");
+        assert_eq!(format_param_value(&int_pct, 50.0), "50%");
+        assert_eq!(format_param_value(&int_pct, 100.0), "100%");
+
+        let stepped_pct = percent_info(
+            ParamValueKind::Float,
+            ParamRange::Stepped {
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+            },
+        );
+        assert_eq!(format_param_value(&stepped_pct, 25.0), "25%");
+        assert_eq!(format_param_value(&stepped_pct, 100.0), "100%");
     }
 
     #[test]
