@@ -183,13 +183,16 @@ fn deliver_gesture<P: PluginExport>(inst: &AuInstance<P>, gesture: EditorGesture
 /// when the editor is missing or refuses the size.
 fn try_resize<P: PluginExport>(inst: &AuInstance<P>, w: u32, h: u32) -> Option<bool> {
     let mut gui = inst.gui.try_enter()?;
-    let resized_to = gui.editor.as_mut().and_then(|e| {
-        let (cw, ch) = if e.can_resize() {
-            fit_logical_size(w, h, e.as_ref())
-        } else {
-            (w, h)
-        };
-        e.set_size(cw, ch).then(|| e.size())
+    let diag = inst.diagnostics.handle();
+    let resized_to = moose_core::diagnostics::with_active_session(&diag, || {
+        gui.editor.as_mut().and_then(|e| {
+            let (cw, ch) = if e.can_resize() {
+                fit_logical_size(w, h, e.as_ref())
+            } else {
+                (w, h)
+            };
+            e.set_size(cw, ch).then(|| e.size())
+        })
     });
     // Released first so a synchronous host re-entry into `cb_gui_get_size` / `cb_gui_set_size`
     // succeeds without contention.
@@ -519,42 +522,48 @@ pub(crate) unsafe fn drain_host_queue<P: PluginExport>(
 pub(crate) unsafe extern "C" fn cb_gui_has_editor<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
 ) -> i32 {
-    // SAFETY: `ctx` is null-checked and otherwise the shim's live instance; the editor slot goes
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is non-null and is the shim's live instance; the editor slot goes
     // through the `gui` cell.
-    run_extern_callback_with::<P, i32>("au", "gui_has_editor", 0, || unsafe {
-        if ctx.is_null() {
-            return 0;
-        }
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let mut gui = inst.gui.enter();
-        if gui.editor.is_none() {
-            gui.editor = (inst.editor_builder)(inst.params_arc.clone());
-        }
-        let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
-        inst.can_resize
-            .store(can, std::sync::atomic::Ordering::Release);
-        i32::from(gui.editor.is_some())
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+    let diag = inst.diagnostics.handle();
+    moose_core::diagnostics::with_active_session(&diag, || {
+        run_extern_callback_with::<P, i32>("au", "gui_has_editor", 0, || {
+            let mut gui = inst.gui.enter();
+            if gui.editor.is_none() {
+                gui.editor = (inst.editor_builder)(inst.params_arc.clone());
+            }
+            let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+            inst.can_resize
+                .store(can, std::sync::atomic::Ordering::Release);
+            i32::from(gui.editor.is_some())
+        })
     })
 }
 
 pub(crate) unsafe extern "C" fn cb_gui_can_resize<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
 ) -> i32 {
-    // SAFETY: `ctx` is null-checked and otherwise the shim's live instance.
-    run_extern_callback_with::<P, i32>("au", "gui_can_resize", 0, || unsafe {
-        if ctx.is_null() {
-            return 0;
-        }
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let can = if let Some(gui) = inst.gui.try_enter() {
-            let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
-            inst.can_resize
-                .store(can, std::sync::atomic::Ordering::Release);
-            can
-        } else {
-            inst.can_resize.load(std::sync::atomic::Ordering::Acquire)
-        };
-        i32::from(can)
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is non-null and is the shim's live instance.
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+    let diag = inst.diagnostics.handle();
+    moose_core::diagnostics::with_active_session(&diag, || {
+        run_extern_callback_with::<P, i32>("au", "gui_can_resize", 0, || {
+            let can = if let Some(gui) = inst.gui.try_enter() {
+                let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+                inst.can_resize
+                    .store(can, std::sync::atomic::Ordering::Release);
+                can
+            } else {
+                inst.can_resize.load(std::sync::atomic::Ordering::Acquire)
+            };
+            i32::from(can)
+        })
     })
 }
 
@@ -563,22 +572,25 @@ pub(crate) unsafe extern "C" fn cb_gui_set_size<P: PluginExport>(
     w: u32,
     h: u32,
 ) {
-    // SAFETY: `ctx` is null-checked and otherwise the shim's live instance.
-    run_extern_callback_with::<P, ()>("au", "gui_set_size", (), || unsafe {
-        if ctx.is_null() || w == 0 || h == 0 {
-            return;
-        }
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut gui) = inst.gui.try_enter() else {
-            return;
-        };
-        if let Some(editor) = gui.editor.as_mut()
-            && editor.can_resize()
-        {
-            inst.pending_resize.clear();
-            let (cw, ch) = fit_logical_size(w, h, editor.as_ref());
-            editor.set_size(cw, ch);
-        }
+    if ctx.is_null() || w == 0 || h == 0 {
+        return;
+    }
+    // SAFETY: `ctx` is non-null and is the shim's live instance.
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+    let diag = inst.diagnostics.handle();
+    moose_core::diagnostics::with_active_session(&diag, || {
+        run_extern_callback_with::<P, ()>("au", "gui_set_size", (), || {
+            let Some(mut gui) = inst.gui.try_enter() else {
+                return;
+            };
+            if let Some(editor) = gui.editor.as_mut()
+                && editor.can_resize()
+            {
+                inst.pending_resize.clear();
+                let (cw, ch) = fit_logical_size(w, h, editor.as_ref());
+                editor.set_size(cw, ch);
+            }
+        });
     });
 }
 
@@ -587,44 +599,43 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
     w: *mut u32,
     h: *mut u32,
 ) {
-    // SAFETY: `ctx`, `w` and `h` are null-checked; otherwise `ctx` is the shim's live instance and
-    // `w`/`h` are the caller's writable out-pointers.
-    run_extern_callback_with::<P, ()>("au", "gui_get_size", (), || unsafe {
-        if ctx.is_null() || w.is_null() || h.is_null() {
-            return;
-        }
-        let inst = &*ctx.cast::<AuInstance<P>>();
-        let Some(mut gui) = inst.gui.try_enter() else {
-            if let Some((pw, ph)) = inst.pending_resize.peek() {
-                *w = pw;
-                *h = ph;
-            }
-            return;
-        };
-        if gui.editor.is_none() {
-            gui.editor = (inst.editor_builder)(inst.params_arc.clone());
-        }
-        // Peek (never swap/consume!) `pending_resize` so `drain_host_queue` /
-        // `apply_pending_resize` still notifies `host_sink.request_resize` or
-        // `gui.fit_view` instead of swallowing the host resize notification.
-        if let Some((rw, rh)) = inst.pending_resize.peek()
-            && let Some(ref editor) = gui.editor
-        {
-            let (ew, eh) = if editor.can_resize() {
-                fit_logical_size(rw, rh, editor.as_ref())
-            } else {
-                (rw, rh)
+    if ctx.is_null() || w.is_null() || h.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` was null-checked above and is the shim's live instance.
+    let inst = unsafe { &*ctx.cast::<AuInstance<P>>() };
+    let diag = inst.diagnostics.handle();
+    let size = moose_core::diagnostics::with_active_session(&diag, || {
+        run_extern_callback_with::<P, Option<(u32, u32)>>("au", "gui_get_size", None, || {
+            let Some(mut gui) = inst.gui.try_enter() else {
+                return inst.pending_resize.peek();
             };
-            *w = ew;
-            *h = eh;
-            return;
-        }
-        if let Some(ref editor) = gui.editor {
-            let (ew, eh) = editor.size();
-            *w = ew;
-            *h = eh;
-        }
+            if gui.editor.is_none() {
+                gui.editor = (inst.editor_builder)(inst.params_arc.clone());
+            }
+            // Peek (never swap/consume!) `pending_resize` so `drain_host_queue` /
+            // `apply_pending_resize` still notifies `host_sink.request_resize` or
+            // `gui.fit_view` instead of swallowing the host resize notification.
+            if let Some((rw, rh)) = inst.pending_resize.peek()
+                && let Some(ref editor) = gui.editor
+            {
+                let (ew, eh) = if editor.can_resize() {
+                    fit_logical_size(rw, rh, editor.as_ref())
+                } else {
+                    (rw, rh)
+                };
+                return Some((ew, eh));
+            }
+            gui.editor.as_ref().map(|editor| editor.size())
+        })
     });
+    if let Some((ew, eh)) = size {
+        // SAFETY: `w` and `h` were null-checked on entry and are caller-owned writable out-pointers.
+        unsafe {
+            *w = ew;
+            *h = eh;
+        }
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
@@ -687,10 +698,16 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 // SAFETY: `ctx` is the live `AuInstance<P>` gated by `inst.host_queue`, and
                 // `parent` is the live host container view on the main thread; the timer is
                 // dropped in `cb_gui_close` and `finalize_destroy` before `host_queue.close()`.
-                gui.editor_timer =
-                    EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, parent);
+                gui.editor_timer = EditorTimer::start::<P>(
+                    Arc::clone(&inst.host_queue),
+                    ctx,
+                    parent,
+                    diag.clone(),
+                );
                 drop(gui);
-                apply_pending_resize(inst);
+                moose_core::diagnostics::with_active_session(&diag, || {
+                    apply_pending_resize(inst);
+                });
                 1
             } else {
                 gui.set_view_open(false);
@@ -720,10 +737,12 @@ pub(crate) unsafe extern "C" fn cb_gui_set_visible<P: PluginExport>(
             if !show {
                 gui.editor_timer = None;
             }
-            let handled = gui
-                .editor
-                .as_mut()
-                .is_some_and(|editor| editor.set_visible(show));
+            let diag = inst.diagnostics.handle();
+            let handled = moose_core::diagnostics::with_active_session(&diag, || {
+                gui.editor
+                    .as_mut()
+                    .is_some_and(|editor| editor.set_visible(show))
+            });
             if show
                 && gui.editor_timer.is_none()
                 && gui.editor.as_ref().is_some_and(|e| e.is_open())
@@ -733,7 +752,7 @@ pub(crate) unsafe extern "C" fn cb_gui_set_visible<P: PluginExport>(
                 // SAFETY: `ctx` is live and gated by `inst.host_queue`; `view_ptr`
                 // is retained by `gui.view` on the main thread.
                 gui.editor_timer =
-                    EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, view_ptr);
+                    EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, view_ptr, diag);
             }
             i32::from(handled)
         })
@@ -866,20 +885,23 @@ pub(crate) unsafe fn gui_tick_editor<P: PluginExport>(ctx: *mut c_void) {
     // SAFETY: `latched` null-checks `ctx` and isolates any panic in author code.
     unsafe {
         latched::<P, ()>(ctx, "AU gui_tick_editor", (), |inst| {
-            {
-                let Some(mut gui) = inst.gui.try_enter() else {
-                    return;
-                };
-                if gui.editor_timer.is_none() {
-                    return;
-                }
-                if let Some(editor) = gui.editor.as_mut()
-                    && editor.is_open()
+            let diag = inst.diagnostics.handle();
+            moose_core::diagnostics::with_active_session(&diag, || {
                 {
-                    editor.on_timer();
+                    let Some(mut gui) = inst.gui.try_enter() else {
+                        return;
+                    };
+                    if gui.editor_timer.is_none() {
+                        return;
+                    }
+                    if let Some(editor) = gui.editor.as_mut()
+                        && editor.is_open()
+                    {
+                        editor.on_timer();
+                    }
                 }
-            }
-            apply_pending_resize(inst);
+                apply_pending_resize(inst);
+            });
         });
     }
 }
@@ -908,6 +930,7 @@ mod apple_timer {
             queue: Arc<HostQueue>,
             ctx: *mut c_void,
             parent: *mut c_void,
+            session: moose_core::diagnostics::SessionHandle,
         ) -> Option<Self> {
             if ctx.is_null() {
                 return None;
@@ -923,7 +946,8 @@ mod apple_timer {
                 let _ = unsafe { with_host_open::<P, ()>(&queue, ctx, run_tick) };
             };
             // SAFETY: Called on the main thread with a live container view (or `None`).
-            let pacer = unsafe { MacOsEditorPacer::start(ns_view, on_tick) }?;
+            let pacer =
+                unsafe { MacOsEditorPacer::start_with_session(ns_view, Some(session), on_tick) }?;
             Some(Self(pacer))
         }
     }
@@ -950,6 +974,7 @@ impl EditorTimer {
         _queue: Arc<HostQueue>,
         ctx: *mut c_void,
         _parent: *mut c_void,
+        _session: moose_core::diagnostics::SessionHandle,
     ) -> Option<Self> {
         (!ctx.is_null()).then_some(Self { _active: true })
     }
@@ -1707,6 +1732,105 @@ mod tests {
             );
             cb_destroy::<TestPlugin>(ctx);
             assert_eq!(closes.load(Ordering::SeqCst), 2);
+        }
+        let _ = take_view_log();
+    }
+
+    #[test]
+    fn multi_instance_gui_callbacks_attribute_diagnostics_to_originating_session() {
+        use moose_core::diagnostics::Milestone;
+
+        struct DiagnosticsTestEditor {
+            open: bool,
+            panic_on_set_size: bool,
+            observed_set_size_instance: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl moose_core::editor::Editor for DiagnosticsTestEditor {
+            fn size(&self) -> (u32, u32) {
+                (400, 300)
+            }
+            fn open(
+                &mut self,
+                _parent: moose_core::editor::RawWindowHandle,
+                _context: moose_core::editor::PluginContext,
+            ) {
+                self.open = true;
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn can_resize(&self) -> bool {
+                true
+            }
+            fn set_size(&mut self, _width: u32, _height: u32) -> bool {
+                let active_id = moose_core::diagnostics::current_session()
+                    .map_or(0, |s| s.snapshot().instance_id);
+                self.observed_set_size_instance
+                    .store(active_id, Ordering::SeqCst);
+                moose_core::diagnostics::record_pacer_mode("au-set-size-a");
+                assert!(!self.panic_on_set_size, "instance-a set_size boom");
+                true
+            }
+            fn on_timer(&mut self) {
+                moose_core::diagnostics::record_milestone(
+                    Milestone::FirstFramePresentOk,
+                    "au-tick-a",
+                );
+            }
+        }
+
+        let _ = take_view_log();
+        let observed_set_size_instance = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // SAFETY: Both instances are created and destroyed within this single-threaded test.
+        unsafe {
+            let ctx_a = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            let ctx_b = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx_a.is_null() && !ctx_b.is_null());
+            let inst_a = &*ctx_a.cast::<AuInstance<TestPlugin>>();
+            let inst_b = &*ctx_b.cast::<AuInstance<TestPlugin>>();
+
+            inst_a.gui.enter().editor = Some(Box::new(DiagnosticsTestEditor {
+                open: false,
+                panic_on_set_size: true,
+                observed_set_size_instance: Arc::clone(&observed_set_size_instance),
+            }));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx_a, 0x9100 as *mut _), 1);
+
+            // Instance B was created after A, so `PROCESS_ACTIVE_SESSION` points to B.
+            // Firing A's timer tick and `cb_gui_set_size` (which panics across the C
+            // boundary) must still bind and attribute to A's diagnostics session, never B's.
+            gui_tick_editor::<TestPlugin>(ctx_a);
+            cb_gui_set_size::<TestPlugin>(ctx_a, 500, 350);
+
+            let snap_a = inst_a.diagnostics.handle().snapshot();
+            let snap_b = inst_b.diagnostics.handle().snapshot();
+            assert_ne!(snap_a.instance_id, snap_b.instance_id);
+            assert_eq!(
+                observed_set_size_instance.load(Ordering::SeqCst),
+                snap_a.instance_id,
+                "cb_gui_set_size must bind instance A's session before invoking editor/catch_unwind"
+            );
+            assert_eq!(snap_a.pacer_mode, "au-set-size-a");
+            assert!(
+                snap_b.pacer_mode.is_empty(),
+                "instance B must not receive instance A's GUI diagnostics"
+            );
+            assert_eq!(
+                snap_a.last_milestone,
+                Milestone::FirstFramePresentOk.as_str()
+            );
+            assert_ne!(
+                snap_b.last_milestone,
+                Milestone::FirstFramePresentOk.as_str(),
+                "instance B must not receive instance A's timer milestone"
+            );
+
+            cb_gui_close::<TestPlugin>(ctx_a);
+            cb_destroy::<TestPlugin>(ctx_b);
+            cb_destroy::<TestPlugin>(ctx_a);
         }
         let _ = take_view_log();
     }

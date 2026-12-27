@@ -1496,6 +1496,7 @@ pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_set_size", 0, || {
         inst.scale.bump_set_size_seq();
+        inst.scale.clear_in_flight_request();
         let Some(mut gui) = inst.gui.try_enter() else {
             inst.scale.stash_pending_resize(width, height);
             return 1;
@@ -1531,6 +1532,151 @@ pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
     })
 }
 
+/// Largest logical dimension whose physical extent at `scale` fits within `phys`.
+fn floor_phys_to_logical(phys: u32, scale: f64) -> u32 {
+    if phys == 0 {
+        return 0;
+    }
+    if !scale.is_finite() || scale <= 0.0 || (scale - 1.0).abs() < f64::EPSILON {
+        return phys;
+    }
+    let scale = scale.clamp(
+        moose_core::editor::MIN_EDITOR_SCALE,
+        moose_core::editor::MAX_EDITOR_SCALE,
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let floored = (f64::from(phys) / scale).floor() as u32;
+    floored.max(1)
+}
+
+/// Apply a host DPI scale change on non-macOS views without committing
+/// unaccepted physical dimensions before `SetViewSize` succeeds.
+///
+/// Returns `true` when the scale change is settled and accepted by the host
+/// container (or no container resize was needed), and `false` when `SetViewSize`
+/// was rejected or the GUI cell was re-entrantly busy.
+pub(crate) fn apply_host_scale_change<P: PluginExport>(inst: &AaxInstance<P>, scale: f64) -> bool {
+    if inst.is_macos_view() {
+        return false;
+    }
+    let scale = scale.clamp(
+        moose_core::editor::MIN_EDITOR_SCALE,
+        moose_core::editor::MAX_EDITOR_SCALE,
+    );
+    let prev_host_scale = inst.scale.host();
+    let prev_applied_scale = inst.scale.applied_host_scale();
+    let Some(mut gui) = inst.gui.try_enter() else {
+        inst.scale.set_host(scale);
+        return false;
+    };
+    let gui_open = gui.open;
+    let Some(editor) = gui.editor.as_mut() else {
+        inst.scale.set_host(scale);
+        return true;
+    };
+    let open = gui_open && editor.is_open();
+    let (lw, lh) = editor.size();
+    let prev_phys = inst
+        .scale
+        .last_phys_size()
+        .unwrap_or_else(|| inst.logical_to_view(lw, lh));
+    let (target_width, target_height) = moose_core::editor::logical_to_phys(lw, lh, scale);
+
+    if !open {
+        inst.scale.set_host(scale);
+        editor.set_scale_factor(scale);
+        inst.scale.set_applied_host_scale(scale);
+        inst.scale.store_last_phys_size(target_width, target_height);
+        return true;
+    }
+
+    if prev_host_scale == Some(scale) && prev_applied_scale == Some(scale) {
+        return true;
+    }
+
+    if target_width == 0 || target_height == 0 || (target_width, target_height) == prev_phys {
+        inst.scale.set_host(scale);
+        editor.set_scale_factor(scale);
+        inst.scale.set_applied_host_scale(scale);
+        inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
+        return true;
+    }
+
+    // Publish the candidate host scale so any synchronous `cb_editor_set_size`
+    // invoked inside `SetViewSize` converts the host's accepted physical extent
+    // at the new DPI, while preserving `last_phys_size` (`prev_phys`) until the
+    // host acknowledges the resize.
+    inst.scale.set_host(scale);
+    let seq_before = inst.scale.set_size_seq();
+    drop(gui);
+
+    let host_ok = {
+        let _in_flight = inst
+            .scale
+            .begin_in_flight_request(target_width, target_height);
+        // SAFETY: UI thread on live instance; `gui` is released above.
+        unsafe { inst.host_sink.request_resize(target_width, target_height) }
+    };
+
+    // If the host synchronously replied via `cb_editor_set_size` (including
+    // clamping to a smaller container extent), that callback already applied
+    // `scale`, reconciled logical geometry, and stored the accepted extent.
+    if inst.scale.set_size_seq() != seq_before {
+        return true;
+    }
+
+    if host_ok {
+        if let Some(mut gui) = inst.gui.try_enter()
+            && let Some(editor) = gui.editor.as_mut()
+        {
+            editor.set_scale_factor(scale);
+            inst.scale.set_applied_host_scale(scale);
+        }
+        inst.scale.store_last_phys_size(target_width, target_height);
+        return true;
+    }
+
+    // Host rejected `SetViewSize(target_width, target_height)`: keep the accepted
+    // physical container extent (`prev_phys`). When resizable, reconcile logical
+    // geometry to fit `prev_phys` at the new DPI instead of leaving the child
+    // oversized; when non-resizable, revert host scale to avoid committing an
+    // unaccepted size.
+    if let Some(mut gui) = inst.gui.try_enter()
+        && let Some(editor) = gui.editor.as_mut()
+    {
+        if editor.can_resize() && prev_phys.0 > 0 && prev_phys.1 > 0 {
+            editor.set_scale_factor(scale);
+            inst.scale.set_applied_host_scale(scale);
+            let max_width = floor_phys_to_logical(prev_phys.0, scale);
+            let max_height = floor_phys_to_logical(prev_phys.1, scale);
+            let (fit_width, fit_height) = fit_logical_size(max_width, max_height, editor.as_ref());
+            let _ = editor.set_size(fit_width, fit_height);
+        } else {
+            match prev_applied_scale {
+                Some(prev) => inst.scale.set_host(prev),
+                None => inst.scale.clear_host(),
+            }
+        }
+    } else {
+        match prev_applied_scale {
+            Some(prev) => inst.scale.set_host(prev),
+            None => inst.scale.clear_host(),
+        }
+    }
+    inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
+    false
+}
+
+/// Drain any deferred host DPI scale change stashed while `inst.gui` was busy.
+pub(crate) fn apply_pending_host_scale<P: PluginExport>(inst: &AaxInstance<P>) {
+    if !inst.is_macos_view()
+        && let Some(scale) = inst.scale.host()
+        && inst.scale.applied_host_scale() != Some(scale)
+    {
+        let _ = apply_host_scale_change(inst, scale);
+    }
+}
+
 /// Host content scale notification (e.g. `AAX_eNotificationEvent_ViewScalingUpdated`).
 /// Refused on macOS `NSView` where `AppKit` manages Retina backing in logical points.
 pub(crate) unsafe extern "C" fn cb_editor_set_scale<P: PluginExport>(
@@ -1543,34 +1689,7 @@ pub(crate) unsafe extern "C" fn cb_editor_set_scale<P: PluginExport>(
     // SAFETY: `ctx` is non-null and is the shim's live instance.
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     run_latched_callback::<P, i32>(inst, "editor_set_scale", 0, || {
-        if inst.is_macos_view() {
-            return 0;
-        }
-        let scale = scale.clamp(
-            moose_core::editor::MIN_EDITOR_SCALE,
-            moose_core::editor::MAX_EDITOR_SCALE,
-        );
-        let changed = inst.scale.host() != Some(scale);
-        inst.scale.set_host(scale);
-        let Some(mut gui) = inst.gui.try_enter() else {
-            return 1;
-        };
-        let gui_open = gui.open;
-        let Some(editor) = gui.editor.as_mut() else {
-            return 1;
-        };
-        editor.set_scale_factor(scale);
-        inst.scale.set_applied_host_scale(scale);
-        let (lw, lh) = editor.size();
-        let (pw, ph) = inst.logical_to_view(lw, lh);
-        inst.scale.store_last_phys_size(pw, ph);
-        let open = gui_open && editor.is_open();
-        drop(gui);
-        if changed && open && pw > 0 && ph > 0 {
-            // SAFETY: UI thread on live instance; `gui` is released above.
-            let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
-        }
-        1
+        i32::from(apply_host_scale_change(inst, scale))
     })
 }
 

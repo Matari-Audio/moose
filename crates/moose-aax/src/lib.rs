@@ -1613,6 +1613,287 @@ mod tests {
         }
     }
 
+    struct ScaleTestEditor {
+        size: (u32, u32),
+        resizable: bool,
+        open: bool,
+        scales: Arc<Mutex<Vec<f64>>>,
+        set_size_calls: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+    impl moose_core::editor::Editor for ScaleTestEditor {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn can_resize(&self) -> bool {
+            self.resizable
+        }
+        fn min_size(&self) -> (u32, u32) {
+            (200, 100)
+        }
+        fn max_size(&self) -> (u32, u32) {
+            (1600, 1200)
+        }
+        fn set_scale_factor(&mut self, scale: f64) {
+            self.scales.lock().unwrap().push(scale);
+        }
+        fn set_size(&mut self, w: u32, h: u32) -> bool {
+            self.set_size_calls.lock().unwrap().push((w, h));
+            self.size = (w, h);
+            true
+        }
+        fn open(
+            &mut self,
+            _parent: moose_core::editor::RawWindowHandle,
+            _context: moose_core::editor::PluginContext,
+        ) {
+            self.open = true;
+        }
+        fn close(&mut self) {
+            self.open = false;
+        }
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    struct DpiSinkState {
+        accept: std::sync::atomic::AtomicBool,
+        sync_clamp_to: Mutex<Option<(u32, u32)>>,
+        requests: Mutex<Vec<(u32, u32)>>,
+        observed_last_phys_during_request: Mutex<Option<(u32, u32)>>,
+        ctx: Mutex<*mut c_void>,
+    }
+
+    unsafe extern "C" fn on_scale_request_resize(ud: *mut c_void, w: u32, h: u32) -> i32 {
+        // SAFETY: `ud` points to `DpiSinkState` outliving the test instance.
+        let state = unsafe { &*ud.cast::<DpiSinkState>() };
+        state.requests.lock().unwrap().push((w, h));
+        let ctx = *state.ctx.lock().unwrap();
+        if !ctx.is_null() {
+            // SAFETY: `ctx` is live during synchronous `SetViewSize`.
+            let inst = unsafe { &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>() };
+            *state.observed_last_phys_during_request.lock().unwrap() = inst.scale.last_phys_size();
+            if let Some((cw, ch)) = *state.sync_clamp_to.lock().unwrap() {
+                let cbs = callbacks::<TestPlugin>();
+                // SAFETY: `ctx` is live; simulates host clamping synchronously in `SetViewSize`.
+                unsafe { (cbs.editor_set_size)(ctx, cw, ch) };
+                return 1;
+            }
+        }
+        i32::from(state.accept.load(Ordering::Acquire))
+    }
+
+    #[test]
+    fn aax_dpi_change_rejected_set_view_size_preserves_container_and_reconciles_geometry() {
+        use crate::ffi::MOOSE_AAX_VIEW_HWND;
+        use std::sync::atomic::AtomicBool;
+
+        let sink_state = Box::new(DpiSinkState {
+            accept: AtomicBool::new(false),
+            sync_clamp_to: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
+            observed_last_phys_during_request: Mutex::new(None),
+            ctx: Mutex::new(std::ptr::null_mut()),
+        });
+        let sink = MooseAaxHostSink {
+            size: u32::try_from(std::mem::size_of::<MooseAaxHostSink>()).unwrap(),
+            user_data: std::ptr::from_ref(sink_state.as_ref()).cast_mut().cast(),
+            request_resize: Some(on_scale_request_resize),
+            ..MooseAaxHostSink::default()
+        };
+        let cbs = callbacks::<TestPlugin>();
+        let scales = Arc::new(Mutex::new(Vec::new()));
+        let set_size_calls = Arc::new(Mutex::new(Vec::new()));
+        // SAFETY: `sink` and `sink_state` outlive `ctx`, destroyed once at end.
+        unsafe {
+            let ctx = (cbs.create_with_sink)(&raw const sink);
+            assert!(!ctx.is_null());
+            *sink_state.ctx.lock().unwrap() = ctx;
+            let inst = &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>();
+
+            // 1. Resizable editor at 1.0x (400x300); DPI moves to 1.5x and host rejects SetViewSize(600, 450).
+            inst.gui.enter().editor = Some(Box::new(ScaleTestEditor {
+                size: (400, 300),
+                resizable: true,
+                open: false,
+                scales: Arc::clone(&scales),
+                set_size_calls: Arc::clone(&set_size_calls),
+            }));
+            assert_eq!(
+                (cbs.editor_open)(ctx, 0x1234 as *mut c_void, MOOSE_AAX_VIEW_HWND),
+                1
+            );
+            assert_eq!(inst.scale.last_phys_size(), Some((400, 300)));
+
+            assert_eq!((cbs.editor_set_scale)(ctx, 1.5), 0);
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(600, 450)]
+            );
+            assert_eq!(
+                *sink_state.observed_last_phys_during_request.lock().unwrap(),
+                Some((400, 300)),
+                "last_phys_size must stay at accepted (400, 300) until SetViewSize succeeds"
+            );
+            assert_eq!(
+                inst.scale.last_phys_size(),
+                Some((400, 300)),
+                "rejected SetViewSize must not cache unaccepted (600, 450)"
+            );
+            assert_eq!(
+                std::mem::take(&mut *set_size_calls.lock().unwrap()),
+                vec![(266, 200)],
+                "resizable editor must reconcile logical size to fit (400, 300) at 1.5x"
+            );
+            let (mut gw, mut gh) = (0u32, 0u32);
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh), 1);
+            assert!(
+                gw <= 400 && gh <= 300,
+                "reported physical size ({gw}x{gh}) must fit within accepted container (400x300)"
+            );
+
+            // 2. Host synchronously clamps to a smaller extent (500x400) inside SetViewSize on 2.0x DPI.
+            *sink_state.sync_clamp_to.lock().unwrap() = Some((500, 400));
+            assert_eq!((cbs.editor_set_scale)(ctx, 2.0), 1);
+            assert_eq!(inst.scale.last_phys_size(), Some((500, 400)));
+            assert_eq!(
+                std::mem::take(&mut *set_size_calls.lock().unwrap()),
+                vec![(250, 200)]
+            );
+            *sink_state.sync_clamp_to.lock().unwrap() = None;
+
+            // 3. Non-resizable editor: rejected SetViewSize must not commit scale or unaccepted size.
+            (cbs.editor_close)(ctx);
+            inst.scale.clear_host();
+            inst.scale.clear_applied_host_scale();
+            scales.lock().unwrap().clear();
+            set_size_calls.lock().unwrap().clear();
+            sink_state.requests.lock().unwrap().clear();
+            inst.gui.enter().editor = Some(Box::new(ScaleTestEditor {
+                size: (400, 300),
+                resizable: false,
+                open: false,
+                scales: Arc::clone(&scales),
+                set_size_calls: Arc::clone(&set_size_calls),
+            }));
+            assert_eq!(
+                (cbs.editor_open)(ctx, 0x2345 as *mut c_void, MOOSE_AAX_VIEW_HWND),
+                1
+            );
+            assert_eq!((cbs.editor_set_scale)(ctx, 1.5), 0);
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(600, 450)]
+            );
+            assert!(
+                scales.lock().unwrap().is_empty(),
+                "non-resizable editor must not commit scale when SetViewSize is rejected"
+            );
+            assert_eq!(inst.scale.last_phys_size(), Some((400, 300)));
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh), 1);
+            assert_eq!((gw, gh), (400, 300));
+
+            *sink_state.ctx.lock().unwrap() = std::ptr::null_mut();
+            (cbs.destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn aax_dpi_fixed_size_deferred_and_repeated_rejection_and_clear_in_flight() {
+        use crate::ffi::MOOSE_AAX_VIEW_HWND;
+        use std::sync::atomic::AtomicBool;
+
+        let sink_state = Box::new(DpiSinkState {
+            accept: AtomicBool::new(false),
+            sync_clamp_to: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
+            observed_last_phys_during_request: Mutex::new(None),
+            ctx: Mutex::new(std::ptr::null_mut()),
+        });
+        let sink = MooseAaxHostSink {
+            size: u32::try_from(std::mem::size_of::<MooseAaxHostSink>()).unwrap(),
+            user_data: std::ptr::from_ref(sink_state.as_ref()).cast_mut().cast(),
+            request_resize: Some(on_scale_request_resize),
+            ..MooseAaxHostSink::default()
+        };
+        let cbs = callbacks::<TestPlugin>();
+        let scales = Arc::new(Mutex::new(Vec::new()));
+        let set_size_calls = Arc::new(Mutex::new(Vec::new()));
+        // SAFETY: `sink` and `sink_state` outlive `ctx`, destroyed once at end.
+        unsafe {
+            let ctx = (cbs.create_with_sink)(&raw const sink);
+            assert!(!ctx.is_null());
+            *sink_state.ctx.lock().unwrap() = ctx;
+            let inst = &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>();
+
+            // 1. Deferred rejection on a fixed-size editor (GUI cell contended during
+            //    `cb_editor_set_scale`, then drained via `drain_host_queue`): must revert
+            //    `scale.host()` to `prev_applied_scale` (`None`), so a subsequent
+            //    `cb_editor_get_size` never commits the rejected 1.5x scale.
+            inst.gui.enter().editor = Some(Box::new(ScaleTestEditor {
+                size: (400, 300),
+                resizable: false,
+                open: false,
+                scales: Arc::clone(&scales),
+                set_size_calls: Arc::clone(&set_size_calls),
+            }));
+            assert_eq!(
+                (cbs.editor_open)(ctx, 0x3456 as *mut c_void, MOOSE_AAX_VIEW_HWND),
+                1
+            );
+            {
+                let _busy = inst.gui.enter();
+                assert_eq!((cbs.editor_set_scale)(ctx, 1.5), 0);
+            }
+            assert_eq!(inst.scale.host(), Some(1.5));
+            (cbs.drain_host_queue)(ctx);
+            assert_eq!(
+                std::mem::take(&mut *sink_state.requests.lock().unwrap()),
+                vec![(600, 450)]
+            );
+            assert_eq!(
+                inst.scale.host(),
+                None,
+                "deferred fixed-size rejection must revert host scale to prev_applied_scale"
+            );
+            assert!(scales.lock().unwrap().is_empty());
+            let (mut gw, mut gh) = (0u32, 0u32);
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh), 1);
+            assert_eq!((gw, gh), (400, 300));
+            assert!(scales.lock().unwrap().is_empty());
+
+            // 2. Repeated rejection on a fixed-size editor leaves state untouched.
+            assert_eq!((cbs.editor_set_scale)(ctx, 1.5), 0);
+            assert_eq!(inst.scale.host(), None);
+            assert_eq!(inst.scale.last_phys_size(), Some((400, 300)));
+            assert!(scales.lock().unwrap().is_empty());
+
+            // 3. Synchronous `cb_editor_set_size` clears `in_flight_request_phys` so
+            //    an immediate `cb_editor_get_size` inside `SetViewSize` sees the clamped
+            //    size rather than the stale larger in-flight request.
+            (cbs.editor_close)(ctx);
+            inst.gui.enter().editor = Some(Box::new(ScaleTestEditor {
+                size: (400, 300),
+                resizable: true,
+                open: false,
+                scales: Arc::clone(&scales),
+                set_size_calls: Arc::clone(&set_size_calls),
+            }));
+            assert_eq!(
+                (cbs.editor_open)(ctx, 0x4567 as *mut c_void, MOOSE_AAX_VIEW_HWND),
+                1
+            );
+            let _in_flight = inst.scale.begin_in_flight_request(800, 600);
+            assert_eq!((cbs.editor_set_size)(ctx, 500, 400), 1);
+            assert_eq!(inst.scale.in_flight_request_phys(), None);
+            assert_eq!((cbs.editor_get_size)(ctx, &raw mut gw, &raw mut gh), 1);
+            assert_eq!((gw, gh), (500, 400));
+
+            *sink_state.ctx.lock().unwrap() = std::ptr::null_mut();
+            (cbs.destroy)(ctx);
+        }
+    }
+
     #[test]
     fn aax_reset_does_not_arm_audio_process_sentinel_until_first_process_block() {
         use moose_core::diagnostics::{Milestone, flush_diagnostics};

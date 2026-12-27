@@ -391,6 +391,39 @@ where
     }
 }
 
+/// Diagnostics session captured when a pacer starts so asynchronous main-thread
+/// ticks and Tier 1 liveness fallback switches attribute to the originating
+/// plugin instance instead of falling back to `PROCESS_ACTIVE_SESSION`.
+#[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
+#[derive(Clone, Default)]
+struct BoundPacerSession {
+    session: Option<crate::diagnostics::SessionHandle>,
+}
+
+#[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
+impl BoundPacerSession {
+    fn new(session: Option<crate::diagnostics::SessionHandle>) -> Self {
+        Self { session }
+    }
+
+    fn record_tier(&self, tier: PacerTier) {
+        let label = tier.diagnostics_label();
+        if let Some(session) = &self.session {
+            session.record_pacer_mode(label);
+        } else {
+            crate::diagnostics::record_pacer_mode(label);
+        }
+    }
+
+    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(session) = &self.session {
+            crate::diagnostics::with_active_session(session, f)
+        } else {
+            f()
+        }
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 mod imp {
     #[cfg(target_os = "macos")]
@@ -404,12 +437,12 @@ mod imp {
     #[cfg(target_os = "macos")]
     use std::sync::OnceLock;
 
+    use super::{BoundPacerSession, FALLBACK_TIMER_MS, PacerSignal, PacerTier, select_tier};
     #[cfg(target_os = "macos")]
     use super::{
         CA_LIVENESS_TIMEOUT_MS, CV_DISPLAY_RECHECK_TICKS, CvDisplayTarget, ViewDisplayAttachment,
         resolve_ca_liveness,
     };
-    use super::{FALLBACK_TIMER_MS, PacerSignal, PacerTier, select_tier};
 
     #[repr(C)]
     struct DispatchOpaque([u8; 0]);
@@ -804,8 +837,15 @@ mod imp {
     struct MainThreadCtx {
         on_tick: Box<dyn Fn()>,
         signal: Arc<PacerSignal>,
+        diagnostics: BoundPacerSession,
         #[cfg(target_os = "macos")]
         cv_view_sync: RefCell<Option<CvViewDisplaySync>>,
+    }
+
+    impl MainThreadCtx {
+        fn invoke_tick(&self) {
+            self.diagnostics.run(|| (self.on_tick)());
+        }
     }
 
     /// Clones a stack-local strong `Rc<MainThreadCtx>` on the main thread.
@@ -949,7 +989,7 @@ mod imp {
                 && !ctx.signal.is_stopped()
             {
                 ctx.signal.record_ca_tick();
-                (ctx.on_tick)();
+                ctx.invoke_tick();
             }
         }
 
@@ -1170,7 +1210,7 @@ mod imp {
                 {
                     sync.maybe_rebind_on_main_thread();
                 }
-                (ctx.on_tick)();
+                ctx.invoke_tick();
             });
         }
     }
@@ -1293,7 +1333,7 @@ mod imp {
         if let Some(ctx) = unsafe { retain_main_ctx(info.cast::<MainThreadCtx>()) }
             && !ctx.signal.is_stopped()
         {
-            (ctx.on_tick)();
+            ctx.invoke_tick();
         }
     }
 
@@ -1506,7 +1546,7 @@ mod imp {
                 unsafe { teardown_inner_on_main_thread(new_inner) };
             } else {
                 *controller.active.borrow_mut() = Some(new_inner);
-                crate::diagnostics::record_pacer_mode(new_tier.diagnostics_label());
+                controller.ctx.diagnostics.record_tier(new_tier);
             }
         }
     }
@@ -1602,7 +1642,8 @@ mod imp {
     impl MacOsEditorPacer {
         /// Starts pacing `on_tick` on the host main thread using the best
         /// available Apple `VSync` tier (`CADisplayLink` -> `CVDisplayLink` ->
-        /// `10 ms` `CFRunLoopTimer`).
+        /// `10 ms` `CFRunLoopTimer`), capturing the caller's active diagnostics
+        /// session (if any) so ticks and tier fallbacks attribute to it.
         ///
         /// # Safety
         /// Must be called on the host main thread. When `ns_view` is
@@ -1613,11 +1654,35 @@ mod imp {
         where
             F: Fn() + 'static,
         {
+            // SAFETY: Forwards the caller's main-thread and `ns_view` invariants.
+            unsafe {
+                Self::start_with_session(ns_view, crate::diagnostics::current_session(), on_tick)
+            }
+        }
+
+        /// Starts pacing `on_tick` on the host main thread with an explicitly
+        /// bound diagnostics [`SessionHandle`](crate::diagnostics::SessionHandle).
+        ///
+        /// # Safety
+        /// Must be called on the host main thread. When `ns_view` is
+        /// `Some(ptr)` and non-null, `ptr` must point to a live Objective-C
+        /// `NSView` for the duration of this call.
+        #[must_use]
+        pub unsafe fn start_with_session<F>(
+            ns_view: Option<*mut c_void>,
+            session: Option<crate::diagnostics::SessionHandle>,
+            on_tick: F,
+        ) -> Option<Self>
+        where
+            F: Fn() + 'static,
+        {
             let view = ns_view.filter(|p| !p.is_null());
             let signal = Arc::new(PacerSignal::new());
+            let diagnostics = BoundPacerSession::new(session);
             let ctx = Rc::new(MainThreadCtx {
                 on_tick: Box::new(on_tick),
                 signal: Arc::clone(&signal),
+                diagnostics,
                 #[cfg(target_os = "macos")]
                 cv_view_sync: RefCell::new(None),
             });
@@ -1658,7 +1723,7 @@ mod imp {
             )?;
 
             signal.set_active_tier(tier);
-            crate::diagnostics::record_pacer_mode(tier.diagnostics_label());
+            ctx.diagnostics.record_tier(tier);
 
             let controller = Rc::new(MainThreadController {
                 ctx,
@@ -2077,5 +2142,93 @@ mod tests {
         assert!(res.is_none());
         assert!(!stopped_torn_down);
         assert!(!stopped_fallback);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+    fn bound_pacer_session_attributes_tier_switch_and_callback_to_originating_instance() {
+        use crate::diagnostics::{Milestone, SessionGuard, SessionInfo};
+        use crate::info::HostFormat;
+
+        let base =
+            std::env::temp_dir().join(format!("moose-pacer-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp diagnostics dir");
+
+        let make_info = |name: &str| SessionInfo {
+            plugin_id: format!("com.moose.test.{name}"),
+            plugin_name: name.to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: String::new(),
+            format: HostFormat::Au,
+            host_name: "TestHost".to_owned(),
+        };
+
+        let session_a = SessionGuard::begin_in(&base, make_info("inst-a"));
+        let bound_a = BoundPacerSession::new(Some(session_a.handle()));
+
+        // Creating session B replaces `PROCESS_ACTIVE_SESSION` so A is no longer the fallback.
+        let session_b = SessionGuard::begin_in(&base, make_info("inst-b"));
+        assert_ne!(
+            crate::diagnostics::current_session().map(|s| s.snapshot().plugin_id),
+            Some("com.moose.test.inst-a".to_owned())
+        );
+
+        bound_a.record_tier(PacerTier::CvDisplayLink);
+        bound_a.run(|| {
+            crate::diagnostics::record_milestone(Milestone::FirstFramePresentOk, "pacer-a");
+            let _: () =
+                crate::wrapper::run_extern_callback_with::<(), ()>("au", "pacer_tick", (), || {
+                    panic!("pacer-a caught boom")
+                });
+        });
+
+        let snap_a = session_a.handle().snapshot();
+        let snap_b = session_b.handle().snapshot();
+        assert_eq!(snap_a.pacer_mode, "CVDisplayLink");
+        assert_eq!(
+            snap_a.last_milestone,
+            Milestone::FirstFramePresentOk.as_str()
+        );
+        assert!(
+            snap_a.breadcrumbs.iter().any(|b| b.detail == "pacer-a"),
+            "session A must record its own tick milestone breadcrumb"
+        );
+        assert_ne!(
+            snap_b.pacer_mode, "CVDisplayLink",
+            "session B must not receive A's pacer tier switch"
+        );
+        assert!(
+            !snap_b.breadcrumbs.iter().any(|b| b.detail == "pacer-a"),
+            "session B must not receive A's tick milestone breadcrumb"
+        );
+
+        drop(session_b);
+        drop(session_a);
+
+        let reports_a =
+            crate::diagnostics::take_pending_crash_reports_in(&base, "com.moose.test.inst-a");
+        let reports_b =
+            crate::diagnostics::take_pending_crash_reports_in(&base, "com.moose.test.inst-b");
+        assert!(
+            reports_a.iter().any(|r| {
+                r.report
+                    .panic
+                    .as_ref()
+                    .is_some_and(|p| p.message.contains("pacer-a caught boom"))
+            }),
+            "session A must receive its own caught panic report"
+        );
+        assert!(
+            !reports_b.iter().any(|r| {
+                r.report
+                    .panic
+                    .as_ref()
+                    .is_some_and(|p| p.message.contains("pacer-a caught boom"))
+            }),
+            "session B must not receive session A's caught panic report"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
