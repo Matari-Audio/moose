@@ -30,6 +30,16 @@ pub(super) struct View {
     editor_timer: Mutex<Option<super::wake::EditorTimer>>,
     /// Whether this view is currently attached (`attached` succeeded and `removed` has not run).
     attached: AtomicBool,
+    /// Guards against concurrent or re-entrant native `attached()` calls while `gui_open` runs.
+    attaching: AtomicBool,
+}
+
+struct ResetAttaching<'a>(&'a AtomicBool);
+
+impl Drop for ResetAttaching<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -163,6 +173,7 @@ impl View {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             editor_timer: Mutex::new(None),
             attached: AtomicBool::new(false),
+            attaching: AtomicBool::new(false),
         });
         let Some(ptr) = wrapper.to_com_ptr::<IPlugView>() else {
             return std::ptr::null_mut();
@@ -274,7 +285,7 @@ impl View {
         if !matches!(*state, WaylandState::Attaching) {
             drop(state);
             drop(hooks);
-            if self.host.detach_view(self.id()) {
+            if self.host.detach_view(self.id()) || !self.host.has_attached_view() {
                 backend.gui_close();
             }
             drop(connection);
@@ -453,6 +464,20 @@ impl IPlugViewTrait for View {
             let Some(platform) = platform(kind) else {
                 return kResultFalse;
             };
+            if self.attached.load(Ordering::Acquire) {
+                return kResultFalse;
+            }
+            if self
+                .attaching
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return kResultFalse;
+            }
+            let _attaching = ResetAttaching(&self.attaching);
+            if self.attached.load(Ordering::Acquire) {
+                return kResultFalse;
+            }
             match platform {
                 Platform::Native => {
                     if parent.is_null() {
@@ -473,6 +498,17 @@ impl IPlugViewTrait for View {
             // host keeps alive until `removed`, i.e. for the editor session `gui_open` requires.
             if !unsafe { self.host.backend().gui_open(parent) } {
                 self.host.detach_view(self.id());
+                return kResultFalse;
+            }
+            // If `removed()` ran re-entrantly during `gui_open(parent)`, its
+            // `gui_close()` could not enter `PluginCell` while `gui_open` still
+            // held it. Close the editor now (unless another view has since
+            // attached to `self.host`) before returning `kResultFalse` so the
+            // editor is not leaked open on a dead parent.
+            if !self.host.is_attached_view(self.id()) {
+                if !self.host.has_attached_view() {
+                    self.host.backend().gui_close();
+                }
                 return kResultFalse;
             }
             self.attached.store(true, Ordering::Release);
@@ -1177,6 +1213,567 @@ mod key_tests {
         assert_eq!(
             *constrained.lock().unwrap(),
             vec![(u32::MAX, u32::MAX), (10, 5)]
+        );
+    }
+
+    #[test]
+    fn native_attached_rejects_double_attach_until_removed() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct AttachCountBackend {
+            opens: Arc<AtomicUsize>,
+            closes: Arc<AtomicUsize>,
+        }
+
+        impl Vst3Backend for AttachCountBackend {
+            fn gui_has_editor(&self) -> bool {
+                true
+            }
+
+            unsafe fn gui_open(&self, _parent: *mut c_void) -> bool {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+
+            fn gui_close(&self) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct AttachCountFactory {
+            opens: Arc<AtomicUsize>,
+            closes: Arc<AtomicUsize>,
+        }
+
+        impl Vst3FactoryBackend for AttachCountFactory {
+            fn create(
+                &self,
+                _host: &moose_core::info::HostIdentity,
+            ) -> Option<Box<dyn Vst3Backend>> {
+                Some(Box::new(AttachCountBackend {
+                    opens: Arc::clone(&self.opens),
+                    closes: Arc::clone(&self.closes),
+                }))
+            }
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let reg: &'static Registration = Box::leak(Box::new(Registration {
+            desc: PluginDescriptor::default(),
+            factory: Box::new(AttachCountFactory {
+                opens: Arc::clone(&opens),
+                closes: Arc::clone(&closes),
+            }),
+            params: Vec::new(),
+        }));
+        let host = Host::new(reg, None, None).expect("host");
+        let raw_view = View::create(&host);
+        assert!(!raw_view.is_null());
+        // SAFETY: `View::create` returns a live `ComPtr<IPlugView>` with refcount 1.
+        let view = unsafe { ComPtr::from_raw(raw_view).expect("com ptr") };
+
+        let mut fake_parent: u8 = 0;
+        let plat = platform_type().expect("platform");
+        // SAFETY: `fake_parent` is non-null and `plat` is a static NUL-terminated FIDString.
+        unsafe {
+            assert_eq!(
+                view.attached((&raw mut fake_parent).cast(), plat.as_ptr()),
+                kResultOk
+            );
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+            // Second attach without `removed()` must be rejected without calling `gui_open`.
+            assert_eq!(
+                view.attached((&raw mut fake_parent).cast(), plat.as_ptr()),
+                kResultFalse,
+                "double native attached() without removed() must fail"
+            );
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                1,
+                "double native attached() must not double-open the editor"
+            );
+
+            // Detaching and re-attaching must still work cleanly.
+            assert_eq!(view.removed(), kResultOk);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                view.attached((&raw mut fake_parent).cast(), plat.as_ptr()),
+                kResultOk
+            );
+            assert_eq!(opens.load(Ordering::SeqCst), 2);
+            assert_eq!(view.removed(), kResultOk);
+            assert_eq!(closes.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod resize_contract_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use moose_core::editor::{Editor, PluginContext, RawWindowHandle};
+    use vst3::Steinberg::{IPlugFrameTrait, IPlugViewTrait};
+
+    use super::*;
+    use crate::backend::{PluginDescriptor, Vst3Backend, Vst3FactoryBackend};
+    use crate::com::Registration;
+    use crate::gui::editor_context;
+    use crate::host_value_fixture::TestPlugin;
+    use crate::instance::Vst3Instance;
+
+    #[derive(Clone, Copy)]
+    enum FrameMode {
+        SilentOk,
+        SilentOkWithGetSize,
+        SyncEcho(u32, u32),
+        SyncEchoThenGetSize(u32, u32),
+        RejectWithGetSize,
+    }
+
+    struct MockResizeFrame {
+        mode: Mutex<FrameMode>,
+        resize_calls: AtomicUsize,
+        reentrant_get_size: Mutex<Option<(u32, u32)>>,
+    }
+
+    impl Class for MockResizeFrame {
+        type Interfaces = (IPlugFrame,);
+    }
+
+    impl IPlugFrameTrait for MockResizeFrame {
+        unsafe fn resizeView(&self, view: *mut IPlugView, new_size: *mut ViewRect) -> tresult {
+            self.resize_calls.fetch_add(1, Ordering::SeqCst);
+            let mode = *self.mode.lock().unwrap();
+            // SAFETY: `view` is our live `View` and `new_size` is a live `ViewRect`.
+            let Some(view_ref) = (unsafe { vst3::ComRef::<IPlugView>::from_raw(view) }) else {
+                return kResultFalse;
+            };
+            let _ = new_size;
+            let read_size = || {
+                let mut got = ViewRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                // SAFETY: `view_ref` is live and `got` is a local writable rect.
+                assert_eq!(unsafe { view_ref.getSize(&raw mut got) }, kResultOk);
+                ((got.right - got.left) as u32, (got.bottom - got.top) as u32)
+            };
+            match mode {
+                FrameMode::SilentOk => kResultOk,
+                FrameMode::SilentOkWithGetSize => {
+                    *self.reentrant_get_size.lock().unwrap() = Some(read_size());
+                    kResultOk
+                }
+                FrameMode::SyncEcho(ew, eh) => {
+                    let mut echo = view_rect_from_size(ew, eh);
+                    // SAFETY: `view_ref` is live and `echo` is a local rect.
+                    assert_eq!(unsafe { view_ref.onSize(&raw mut echo) }, kResultOk);
+                    kResultOk
+                }
+                FrameMode::SyncEchoThenGetSize(ew, eh) => {
+                    let mut echo = view_rect_from_size(ew, eh);
+                    // SAFETY: `view_ref` is live and `echo` is a local rect.
+                    assert_eq!(unsafe { view_ref.onSize(&raw mut echo) }, kResultOk);
+                    *self.reentrant_get_size.lock().unwrap() = Some(read_size());
+                    kResultOk
+                }
+                FrameMode::RejectWithGetSize => {
+                    *self.reentrant_get_size.lock().unwrap() = Some(read_size());
+                    kResultFalse
+                }
+            }
+        }
+    }
+
+    struct ProbeEditor {
+        size: (u32, u32),
+        open: bool,
+        set_size_log: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+
+    impl Editor for ProbeEditor {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+
+        fn can_resize(&self) -> bool {
+            true
+        }
+
+        fn min_size(&self) -> (u32, u32) {
+            (200, 150)
+        }
+
+        fn max_size(&self) -> (u32, u32) {
+            (2000, 1500)
+        }
+
+        fn set_size(&mut self, width: u32, height: u32) -> bool {
+            self.size = (width, height);
+            self.set_size_log.lock().unwrap().push((width, height));
+            true
+        }
+
+        fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+            self.open = true;
+        }
+
+        fn close(&mut self) {
+            self.open = false;
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    struct SharedBackend(Arc<Vst3Instance<TestPlugin>>);
+
+    impl Vst3Backend for SharedBackend {
+        fn bind_host(
+            &self,
+            host: std::sync::Weak<crate::com::Host>,
+            wakes: std::sync::Weak<crate::com::HostWakes>,
+        ) {
+            Vst3Backend::bind_host(self.0.as_ref(), host, wakes);
+        }
+
+        fn gui_has_editor(&self) -> bool {
+            self.0.gui_has_editor_impl()
+        }
+
+        fn gui_get_size(&self) -> (u32, u32) {
+            self.0.gui_get_size_impl()
+        }
+
+        unsafe fn gui_open(&self, parent: *mut c_void) -> bool {
+            self.0.gui_open_impl(parent)
+        }
+
+        fn gui_close(&self) {
+            self.0.gui_close_impl();
+        }
+
+        fn gui_set_content_scale(&self, scale: f64) {
+            self.0.gui_set_content_scale_impl(scale);
+        }
+
+        fn gui_can_resize(&self) -> bool {
+            self.0.gui_can_resize_impl()
+        }
+
+        fn gui_check_size_constraint(&self, w: u32, h: u32) -> (u32, u32) {
+            self.0.gui_check_size_constraint_impl(w, h)
+        }
+
+        fn gui_set_size(&self, w: u32, h: u32) {
+            self.0.gui_set_size_impl(w, h);
+        }
+
+        fn gui_viewport(&self) -> Option<&moose_core::editor::EditorViewportCoordinator> {
+            Some(&self.0.scale)
+        }
+
+        fn gui_adopt_resize_if_unacked(&self, w: u32, h: u32, seq_before: u64) {
+            self.0.gui_adopt_resize_if_unacked_impl(w, h, seq_before);
+        }
+
+        fn drain_host_queue(&self) {
+            self.0.drain_host_queue_impl();
+        }
+
+        fn close_host_queue(&self) {
+            Vst3Backend::close_host_queue(self.0.as_ref());
+        }
+    }
+
+    struct SharedFactory(Arc<Vst3Instance<TestPlugin>>);
+
+    impl Vst3FactoryBackend for SharedFactory {
+        fn create(&self, _host: &moose_core::info::HostIdentity) -> Option<Box<dyn Vst3Backend>> {
+            Some(Box::new(SharedBackend(Arc::clone(&self.0))))
+        }
+    }
+
+    struct ResizeHarness {
+        inst: Arc<Vst3Instance<TestPlugin>>,
+        set_size_log: Arc<Mutex<Vec<(u32, u32)>>>,
+        view: ComPtr<IPlugView>,
+        frame: ComWrapper<MockResizeFrame>,
+        _host: Arc<Host>,
+    }
+
+    impl ResizeHarness {
+        fn new() -> Self {
+            let set_size_log = Arc::new(Mutex::new(Vec::new()));
+            let inst = Arc::new(
+                Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host())
+                    .expect("create"),
+            );
+            inst.gui.enter().editor = Some(Box::new(ProbeEditor {
+                size: (640, 480),
+                open: true,
+                set_size_log: Arc::clone(&set_size_log),
+            }));
+            inst.store_phys_size(640, 480);
+
+            let reg: &'static Registration = Box::leak(Box::new(Registration {
+                desc: PluginDescriptor::default(),
+                factory: Box::new(SharedFactory(Arc::clone(&inst))),
+                params: Vec::new(),
+            }));
+            let host = Host::new(reg, None, None).expect("host");
+            let raw_view = View::create(&host);
+            assert!(!raw_view.is_null());
+            // SAFETY: `View::create` returns a live `ComPtr<IPlugView>` with refcount 1.
+            let view = unsafe { ComPtr::from_raw(raw_view).expect("com ptr") };
+
+            let frame = ComWrapper::new(MockResizeFrame {
+                mode: Mutex::new(FrameMode::SilentOk),
+                resize_calls: AtomicUsize::new(0),
+                reentrant_get_size: Mutex::new(None),
+            });
+            let frame_ptr = frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr();
+            // SAFETY: `frame_ptr` is a live `IPlugFrame` retained by `view`.
+            assert_eq!(unsafe { view.setFrame(frame_ptr) }, kResultOk);
+            Self {
+                inst,
+                set_size_log,
+                view,
+                frame,
+                _host: host,
+            }
+        }
+    }
+
+    impl Drop for ResizeHarness {
+        fn drop(&mut self) {
+            // SAFETY: `self.view` is live; passing null clears the retained frame cleanly.
+            let res = unsafe { self.view.setFrame(std::ptr::null_mut()) };
+            assert_eq!(res, kResultOk);
+        }
+    }
+
+    #[test]
+    fn resize_view_silent_ok_sync_echo_reentry_and_rejection_contracts() {
+        let h = ResizeHarness::new();
+        let ctx = editor_context(&h.inst);
+
+        // (a) Silent `kResultOk` adopts (960, 720) and updates editor + last_phys_size.
+        assert!(ctx.request_resize(960, 720));
+        assert_eq!(
+            h.inst.gui.enter().editor.as_ref().unwrap().size(),
+            (960, 720)
+        );
+        assert_eq!(h.inst.scale.last_phys_size(), Some((960, 720)));
+        assert_eq!(*h.set_size_log.lock().unwrap(), vec![(960, 720)]);
+
+        // (a2) Silent `kResultOk` while `gui` is contended stashes and drains via wake.
+        {
+            let _held = h.inst.gui.enter();
+            assert!(ctx.request_resize(1040, 780));
+            assert_eq!(h.inst.scale.peek_pending_resize(), Some((1040, 780)));
+        }
+        h.inst.drain_host_queue_impl();
+        assert_eq!(
+            h.inst.gui.enter().editor.as_ref().unwrap().size(),
+            (1040, 780)
+        );
+        assert_eq!(h.inst.scale.last_phys_size(), Some((1040, 780)));
+
+        // (b) Synchronous `onSize` echo inside `resizeView` does not double-apply
+        //     or overwrite a host-clamped size.
+        h.set_size_log.lock().unwrap().clear();
+        *h.frame.mode.lock().unwrap() = FrameMode::SyncEcho(880, 660);
+        assert!(ctx.request_resize(1200, 900));
+        assert_eq!(
+            *h.set_size_log.lock().unwrap(),
+            vec![(880, 660)],
+            "synchronous onSize echo must apply once and never be overwritten by requested size"
+        );
+        assert_eq!(
+            h.inst.gui.enter().editor.as_ref().unwrap().size(),
+            (880, 660)
+        );
+        assert_eq!(h.inst.scale.last_phys_size(), Some((880, 660)));
+
+        // (b2) Synchronous same-size `onSize` echo also applies exactly once.
+        h.set_size_log.lock().unwrap().clear();
+        *h.frame.mode.lock().unwrap() = FrameMode::SyncEcho(1000, 750);
+        assert!(ctx.request_resize(1000, 750));
+        assert_eq!(*h.set_size_log.lock().unwrap(), vec![(1000, 750)]);
+
+        // (c) Synchronous `getSize` re-entry during `resizeView` returns requested size
+        //     rather than stale `last_phys_size` (both free and contended `gui` cell).
+        *h.frame.mode.lock().unwrap() = FrameMode::SilentOkWithGetSize;
+        *h.frame.reentrant_get_size.lock().unwrap() = None;
+        assert!(ctx.request_resize(1120, 840));
+        assert_eq!(
+            *h.frame.reentrant_get_size.lock().unwrap(),
+            Some((1120, 840)),
+            "re-entrant getSize during free resizeView must report in-flight requested size"
+        );
+        *h.frame.reentrant_get_size.lock().unwrap() = None;
+        {
+            let _held = h.inst.gui.enter();
+            assert!(ctx.request_resize(1160, 870));
+            assert_eq!(
+                *h.frame.reentrant_get_size.lock().unwrap(),
+                Some((1160, 870)),
+                "re-entrant getSize during contended resizeView must report in-flight requested size"
+            );
+        }
+        h.inst.drain_host_queue_impl();
+        assert_eq!(h.inst.scale.last_phys_size(), Some((1160, 870)));
+
+        // (c2) If host echoes `onSize` BEFORE calling `getSize` inside `resizeView`,
+        //      `getSize` reports the host-committed size rather than stale in-flight request.
+        *h.frame.mode.lock().unwrap() = FrameMode::SyncEchoThenGetSize(700, 525);
+        *h.frame.reentrant_get_size.lock().unwrap() = None;
+        assert!(ctx.request_resize(1300, 975));
+        assert_eq!(
+            *h.frame.reentrant_get_size.lock().unwrap(),
+            Some((700, 525))
+        );
+        assert_eq!(h.inst.scale.last_phys_size(), Some((700, 525)));
+
+        // (d) Host `kResultFalse` rejection sees in-flight size during the call, then
+        //     restores cleanly without adopting.
+        h.set_size_log.lock().unwrap().clear();
+        *h.frame.mode.lock().unwrap() = FrameMode::RejectWithGetSize;
+        *h.frame.reentrant_get_size.lock().unwrap() = None;
+        assert!(!ctx.request_resize(1400, 1050));
+        assert_eq!(
+            *h.frame.reentrant_get_size.lock().unwrap(),
+            Some((1400, 1050))
+        );
+        assert!(
+            h.set_size_log.lock().unwrap().is_empty(),
+            "rejected resizeView must not call editor.set_size"
+        );
+        assert_eq!(
+            h.inst.gui.enter().editor.as_ref().unwrap().size(),
+            (700, 525)
+        );
+        assert_eq!(h.inst.scale.last_phys_size(), Some((700, 525)));
+        assert_eq!(h.inst.scale.in_flight_request_phys(), None);
+    }
+
+    #[test]
+    fn query_callbacks_never_reenter_resize_view() {
+        let h = ResizeHarness::new();
+        h.frame.resize_calls.store(0, Ordering::SeqCst);
+        {
+            let _held = h.inst.gui.enter();
+            h.inst.gui_set_content_scale_impl(2.0);
+        }
+        let mut rect = view_rect_from_size(800, 600);
+        // SAFETY: `h.view` is live and `rect` is a local writable `ViewRect`.
+        unsafe {
+            assert_eq!(h.view.getSize(&raw mut rect), kResultOk);
+            assert_eq!(h.view.checkSizeConstraint(&raw mut rect), kResultOk);
+        }
+        assert_eq!(
+            h.frame.resize_calls.load(Ordering::SeqCst),
+            0,
+            "getSize and checkSizeConstraint must never re-enter IPlugFrame::resizeView"
+        );
+        // Querying `getSize`/`checkSizeConstraint` must not consume the pending
+        // host scale: draining the host queue afterward still delivers the
+        // deferred resize on non-macOS platforms.
+        h.inst.drain_host_queue_impl();
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            h.frame.resize_calls.load(Ordering::SeqCst),
+            1,
+            "deferred host-scale resize must still fire when host queue drains"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(h.frame.resize_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reentrant_removed_during_gui_open_closes_editor_without_leaking() {
+        struct ReentrantRemoveEditor {
+            view: Arc<Mutex<Option<usize>>>,
+            open: Arc<AtomicBool>,
+            close_calls: Arc<AtomicUsize>,
+        }
+
+        impl Editor for ReentrantRemoveEditor {
+            fn size(&self) -> (u32, u32) {
+                (640, 480)
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open.store(true, Ordering::SeqCst);
+                if let Some(raw) = *self.view.lock().unwrap() {
+                    // Simulate a host calling `IPlugView::removed()` re-entrantly
+                    // while `gui_open_with` holds the real `PluginCell<Vst3Gui>`.
+                    // SAFETY: `raw` points to the live `IPlugView` owned by the test.
+                    let view =
+                        unsafe { vst3::ComRef::<IPlugView>::from_raw(raw as *mut IPlugView) }
+                            .expect("live view");
+                    // SAFETY: `view` is live for the duration of `open`.
+                    assert_eq!(unsafe { view.removed() }, kResultOk);
+                }
+            }
+
+            fn close(&mut self) {
+                self.open.store(false, Ordering::SeqCst);
+                self.close_calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn is_open(&self) -> bool {
+                self.open.load(Ordering::SeqCst)
+            }
+        }
+
+        let view_slot = Arc::new(Mutex::new(None));
+        let open = Arc::new(AtomicBool::new(false));
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let inst = Arc::new(
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create"),
+        );
+        inst.gui.enter().editor = Some(Box::new(ReentrantRemoveEditor {
+            view: Arc::clone(&view_slot),
+            open: Arc::clone(&open),
+            close_calls: Arc::clone(&close_calls),
+        }));
+
+        let reg: &'static Registration = Box::leak(Box::new(Registration {
+            desc: PluginDescriptor::default(),
+            factory: Box::new(SharedFactory(Arc::clone(&inst))),
+            params: Vec::new(),
+        }));
+        let host = Host::new(reg, None, None).expect("host");
+        let raw_view = View::create(&host);
+        assert!(!raw_view.is_null());
+        // SAFETY: `View::create` returns a live `ComPtr<IPlugView>` with refcount 1.
+        let view = unsafe { ComPtr::from_raw(raw_view).expect("com ptr") };
+        *view_slot.lock().unwrap() = Some(view.as_ptr() as usize);
+
+        let mut fake_parent: u8 = 0;
+        let plat = platform_type().expect("platform");
+        // SAFETY: `fake_parent` is non-null and `plat` is a static NUL-terminated FIDString.
+        let res = unsafe { view.attached((&raw mut fake_parent).cast(), plat.as_ptr()) };
+        assert_eq!(
+            res, kResultFalse,
+            "attached() must fail when removed() ran re-entrantly during gui_open"
+        );
+        assert!(
+            !open.load(Ordering::SeqCst),
+            "editor must be closed (not leaked open) after re-entrant removed() during gui_open"
+        );
+        assert_eq!(
+            close_calls.load(Ordering::SeqCst),
+            1,
+            "editor.close() must run exactly once after PluginCell is released"
         );
     }
 }

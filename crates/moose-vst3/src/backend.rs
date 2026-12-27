@@ -387,6 +387,18 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
 
     fn gui_set_size(&self, _w: u32, _h: u32) {}
 
+    /// Shared viewport & DPI coordinator used to isolate in-flight
+    /// `IPlugFrame::resizeView` dimensions from re-entrant `getSize` queries
+    /// and detect synchronous `onSize` echoes.
+    fn gui_viewport(&self) -> Option<&moose_core::editor::EditorViewportCoordinator> {
+        None
+    }
+
+    /// Adopt a host-accepted `(w, h)` physical resize when `IPlugFrame::resizeView`
+    /// returned `kResultOk` without synchronously echoing `IPlugView::onSize`
+    /// (`set_size_seq` still equals `seq_before`).
+    fn gui_adopt_resize_if_unacked(&self, _w: u32, _h: u32, _seq_before: u64) {}
+
     fn gui_param_at(&self, _x: i32, _y: i32) -> Option<u32> {
         None
     }

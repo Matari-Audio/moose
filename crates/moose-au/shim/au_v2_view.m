@@ -20,6 +20,7 @@
 
 @import AppKit;
 @import AudioToolbox;
+@import QuartzCore;
 #import <AudioUnit/AUCocoaUIView.h>
 
 #include <dlfcn.h>
@@ -97,11 +98,18 @@ static void moose_au_v2_view_init(void) {
 
 - (void)setFrameSizeFromPlugin:(NSSize)size {
     _inSetFrameSize = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     [super setFrameSize:size];
+    [CATransaction commit];
     _inSetFrameSize = NO;
 }
 
 - (void)setFrameSize:(NSSize)newSize {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    NSSize target = newSize;
+    BOOL locked = NO;
     if (!_inSetFrameSize && [self isAttached]) {
         if (self.callbacks->gui_can_resize != NULL &&
             self.callbacks->gui_can_resize(self.rustCtx) != 0) {
@@ -112,27 +120,29 @@ static void moose_au_v2_view_init(void) {
                                 ? (uint32_t)llround(newSize.height)
                                 : 0;
             _inSetFrameSize = YES;
+            locked = YES;
             if (reqW > 0 && reqH > 0 && self.callbacks->gui_set_size != NULL) {
                 self.callbacks->gui_set_size(self.rustCtx, reqW, reqH);
             }
             uint32_t fitW = 0, fitH = 0;
             self.callbacks->gui_get_size(self.rustCtx, &fitW, &fitH);
-            NSSize fitted = (fitW > 0 && fitH > 0)
-                                ? NSMakeSize((CGFloat)fitW, (CGFloat)fitH)
-                                : newSize;
-            [super setFrameSize:fitted];
-            _inSetFrameSize = NO;
-            return;
-        }
-        // Non-resizable editors stay pinned to their natural size.
-        uint32_t natW = 0, natH = 0;
-        self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
-        if (natW > 0 && natH > 0) {
-            [super setFrameSize:NSMakeSize((CGFloat)natW, (CGFloat)natH)];
-            return;
+            if (fitW > 0 && fitH > 0) {
+                target = NSMakeSize((CGFloat)fitW, (CGFloat)fitH);
+            }
+        } else {
+            // Non-resizable editors stay pinned to their natural size.
+            uint32_t natW = 0, natH = 0;
+            self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
+            if (natW > 0 && natH > 0) {
+                target = NSMakeSize((CGFloat)natW, (CGFloat)natH);
+            }
         }
     }
-    [super setFrameSize:newSize];
+    [super setFrameSize:target];
+    if (locked) {
+        _inSetFrameSize = NO;
+    }
+    [CATransaction commit];
 }
 
 /// Hide-vs-close separation: removing the container from its window
@@ -252,11 +262,14 @@ void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
         [(MOOSE_AU_FIXED_CONTAINER_NAME *)v setFrameSizeFromPlugin:size];
         return;
     }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     [v setFrameSize:size];
     NSResponder *owner = v.superview.nextResponder;
     if ([owner isKindOfClass:[NSViewController class]]) {
         ((NSViewController *)owner).preferredContentSize = size;
     }
+    [CATransaction commit];
 }
 
 @interface MOOSE_AU_VIEW_FACTORY_NAME : NSObject <AUCocoaUIBase>

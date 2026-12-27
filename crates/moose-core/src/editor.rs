@@ -2134,62 +2134,6 @@ pub fn clamp_logical_size(w: u32, h: u32, editor: &dyn Editor) -> (u32, u32) {
     (w.clamp(min_w.max(1), max_w), h.clamp(min_h.max(1), max_h))
 }
 
-/// Enforces size constraints on host resizes that bypassed the format's
-/// negotiation hooks. Some hosts resize the plugin's embedded window
-/// directly at the windowing-system level (Bitwig on Linux/X11 resizes
-/// the embed window itself), so no `checkSizeConstraint`-style preflight
-/// ever runs - the editor's own `Resized` handler is the last place that
-/// can enforce `min_size` / `max_size` / `aspect_ratio`.
-///
-/// [`Self::fit`] returns the size the editor should render at, plus an
-/// optional corrective size to push back to the host
-/// (`PluginContext::request_resize`). Each offending host size triggers at
-/// most one correction, and the corrective size itself satisfies the
-/// constraints, so a host that refuses (or echoes) the request can't be
-/// spun into a resize feedback loop.
-#[derive(Default)]
-pub struct ResizeCorrector {
-    /// Whether we've already pushed a corrective resize back to the host
-    /// for the current out-of-bounds excursion. Latches on the first
-    /// push-back and clears only when the host hands us an in-bounds size
-    /// again. A host that bypasses negotiation and then ignores the
-    /// push-back would otherwise be re-asked every frame and spun into a
-    /// runaway resize loop: Bitwig on Linux returns success to
-    /// `request_resize` but instead *grows* the embed window a few px per
-    /// call, and jitters the size on the un-clamped axis so the fitted
-    /// target changes every frame. Latching on "have we asked since the
-    /// last in-bounds size" - rather than on the requested size - sends
-    /// exactly one request per excursion even when that target wobbles.
-    pushed_back: bool,
-}
-
-impl ResizeCorrector {
-    /// Fit a host-driven logical size against the constraints. Returns
-    /// the fitted size to render at and, when the host size was out of
-    /// bounds and we haven't already pushed back this excursion, the size
-    /// to request back.
-    pub fn fit(
-        &mut self,
-        w: u32,
-        h: u32,
-        min: (u32, u32),
-        max: (u32, u32),
-        aspect: Option<(u32, u32)>,
-    ) -> ((u32, u32), Option<(u32, u32)>) {
-        let fitted = fit_size(w, h, min, max, aspect);
-        if fitted == (w, h) {
-            // In-bounds: the host is cooperating (or the drag returned
-            // within bounds); re-arm the next excursion's one-shot push.
-            self.pushed_back = false;
-            return (fitted, None);
-        }
-        // Out of bounds: push back exactly once per excursion.
-        let request = (!self.pushed_back).then_some(fitted);
-        self.pushed_back = true;
-        (fitted, request)
-    }
-}
-
 /// A usable `(num, denom)` ratio as `u64`, or `None` when no aspect is set
 /// or either term is zero. `u64` so the on-ratio multiplications below can't
 /// overflow before the clamp lands (a hypothetical `(u32::MAX, 1)` aspect).
@@ -2590,6 +2534,12 @@ impl EditorViewportCoordinator {
         }
     }
 
+    /// Clear any in-flight physical resize request (e.g. once the host has
+    /// synchronously answered via `set_size` / `onSize`).
+    pub fn clear_in_flight_request(&self) {
+        self.in_flight_request_phys.store(0, Ordering::Release);
+    }
+
     /// Stash a deferred physical/view-rect resize while the GUI cell is busy.
     pub fn stash_pending_resize(&self, w: u32, h: u32) {
         self.pending_resize.stash(w, h);
@@ -2950,66 +2900,6 @@ mod editor_scale_tests {
         // 1.0x window DPI must not trigger.
         let vp_unit = EditorViewportCoordinator::default();
         assert_eq!(vp_unit.note_window_first_dpi(&ScaleEditor(Some(1.0))), None);
-    }
-}
-
-#[cfg(test)]
-mod corrector_tests {
-    use super::ResizeCorrector;
-
-    const MIN: (u32, u32) = (300, 200);
-    const MAX: (u32, u32) = (900, 600);
-
-    #[test]
-    fn in_bounds_size_passes_through_without_correction() {
-        let mut c = ResizeCorrector::default();
-        assert_eq!(c.fit(400, 300, MIN, MAX, None), ((400, 300), None));
-    }
-
-    #[test]
-    fn out_of_bounds_pushes_once_per_excursion() {
-        let mut c = ResizeCorrector::default();
-        // First out-of-bounds sight: fit + one push-back.
-        let (fitted, req) = c.fit(1200, 800, MIN, MAX, None);
-        assert_eq!(fitted, (900, 600));
-        assert_eq!(req, Some((900, 600)));
-        // Host refused / echoed the same size: no repeat request.
-        assert_eq!(c.fit(1200, 800, MIN, MAX, None), ((900, 600), None));
-        // Host ignores it and keeps feeding out-of-bounds sizes - crucially,
-        // even ones whose *fitted target wobbles* (a different clamp on the
-        // un-pinned axis each frame). We stay quiet, so a host that grows in
-        // response to each request (Bitwig) can't be spun into a runaway.
-        assert_eq!(c.fit(1300, 590, MIN, MAX, None), ((900, 590), None));
-        assert_eq!(c.fit(1300, 595, MIN, MAX, None), ((900, 595), None));
-        // ...even a swing to the opposite bound stays quiet mid-excursion.
-        assert_eq!(c.fit(100, 100, MIN, MAX, None), ((300, 200), None));
-        // Host finally hands us an in-bounds size: excursion over, re-arm.
-        assert_eq!(c.fit(800, 500, MIN, MAX, None), ((800, 500), None));
-        // Next excursion gets a fresh single push-back.
-        let (_, req) = c.fit(1200, 800, MIN, MAX, None);
-        assert_eq!(req, Some((900, 600)));
-    }
-
-    #[test]
-    fn honoured_correction_resets_the_guard() {
-        let mut c = ResizeCorrector::default();
-        let _ = c.fit(1200, 800, MIN, MAX, None);
-        // Host applied the corrective size: in bounds, guard resets...
-        assert_eq!(c.fit(900, 600, MIN, MAX, None), ((900, 600), None));
-        // ...so the same offending size requests again next time.
-        let (_, req) = c.fit(1200, 800, MIN, MAX, None);
-        assert_eq!(req, Some((900, 600)));
-    }
-
-    #[test]
-    fn aspect_violation_corrects_onto_ratio() {
-        let mut c = ResizeCorrector::default();
-        let ((w, h), req) = c.fit(800, 600, MIN, MAX, Some((4, 3)));
-        assert_eq!((w, h), (800, 600), "already on-ratio passes through");
-        assert_eq!(req, None);
-        let ((w, h), req) = c.fit(800, 400, MIN, MAX, Some((4, 3)));
-        assert_eq!((w, h), (533, 400), "height-limited fit onto 4:3");
-        assert_eq!(req, Some((533, 400)));
     }
 }
 

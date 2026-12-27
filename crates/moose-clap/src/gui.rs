@@ -529,6 +529,7 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
         data.scale
             .set_can_resize(gui.editor.as_ref().is_some_and(|e| e.can_resize()));
         gui.mode = mode;
+        gui.below_min_pushed_back = false;
         data.floating_mode.store(is_floating, Ordering::Release);
         // Floating and nested windows take their scale from the window system.
         if is_floating || nested {
@@ -577,6 +578,7 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             let _ = data.host_queue.take(HostSignal::FLOATING_CLOSED);
             gui.visible = false;
             gui.gui_created = false;
+            gui.below_min_pushed_back = false;
             gui.editor_timer.set_parent_view(0);
             // SAFETY: `data.host` is live for the instance's lifetime on the main thread.
             unsafe {
@@ -1471,7 +1473,12 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
         };
         // A direct `gui_set_size` supersedes any stale deferred resize.
         data.scale.clear_pending_resize();
-        let Some(editor) = gui.editor.as_mut() else {
+        let crate::data::ClapGui {
+            editor,
+            below_min_pushed_back,
+            ..
+        } = &mut *gui;
+        let Some(editor) = editor.as_mut() else {
             return false;
         };
         if let Some(scale) = data.scale.host()
@@ -1486,21 +1493,31 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
             // Host passes physical points (logical points on macOS); moose works
             // in logical. Divide by `view_rect_scale()` before handing to the
             // editor so `set_size` receives the same units `size()` returns.
-            // Fit the largest on-ratio box *inside* the request: a pure function
-            // of the request (no `current` dependence), so it can't oscillate
-            // when a host re-asserts a pinned axis every frame.
+            // Fit the largest on-ratio box inside `[min_size, max_size]`.
+            // When the host requests a size below `min_size()` on either axis,
+            // latch push-back to a single `request_resize` until the host
+            // returns at or above `min_size()` on both axes so a host that
+            // rejects or echoes below-min sizes cannot spin into a ping-pong
+            // loop, while keeping above-min off-ratio drags and rounding
+            // convergence responsive.
             let req = scale_physical_to_logical(width, height, view_scale);
             let (lw, lh) = fit_logical_size(req.0, req.1, editor.as_ref());
+            let (min_w, min_h) = editor.min_size();
+            let below_min = req.0 < min_w.max(1) || req.1 < min_h.max(1);
+            let should_push_back = if below_min {
+                let first = !*below_min_pushed_back;
+                *below_min_pushed_back = true;
+                first
+            } else {
+                *below_min_pushed_back = false;
+                true
+            };
             let accepted = editor.set_size(lw, lh);
-            // The fit is `<=` the request, so this only ever asks the host to
-            // shrink its window onto the on-ratio size (which hosts honour) -
-            // never to grow past a pinned axis. Idempotent, so the host's
-            // echoed `set_size` agrees and the exchange settles.
             let adopted = editor.size();
             let (pw, ph) = data.scale.logical_to_phys(adopted.0, adopted.1);
             data.scale.store_last_phys_size(pw, ph);
             drop(gui);
-            if accepted && adopted != req {
+            if accepted && should_push_back && adopted != req {
                 // SAFETY: `data` belongs to a live instance for its lifetime.
                 let _ =
                     unsafe { request_host_resize_for_data(data, view_scale, adopted.0, adopted.1) };
@@ -2955,6 +2972,348 @@ mod silent_resize_and_anchor_tests {
                 0,
                 "early return on missing editor must clear stale parent_view"
             );
+
+            gui_destroy::<TestPlugin>(plugin);
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    fn clap_gui_set_size_below_min_size_latches_corrective_resize_without_loop() {
+        use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui};
+        use clap_sys::version::CLAP_VERSION;
+        use std::sync::atomic::AtomicUsize;
+
+        struct MinBoundedEditor {
+            size: (u32, u32),
+            open: bool,
+        }
+
+        impl Editor for MinBoundedEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+
+            fn can_resize(&self) -> bool {
+                true
+            }
+
+            fn min_size(&self) -> (u32, u32) {
+                (400, 300)
+            }
+
+            fn max_size(&self) -> (u32, u32) {
+                (1600, 1200)
+            }
+
+            fn set_size(&mut self, width: u32, height: u32) -> bool {
+                self.size = (width, height);
+                true
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _ctx: moose_core::editor::PluginContext) {
+                self.open = true;
+            }
+
+            fn is_open(&self) -> bool {
+                self.open
+            }
+
+            fn close(&mut self) {
+                self.open = false;
+            }
+        }
+
+        struct HostState {
+            plugin: Mutex<*const clap_plugin>,
+            requests: Mutex<Vec<(u32, u32)>>,
+            call_count: AtomicUsize,
+            echo_below_min: AtomicBool,
+            host_gui: clap_host_gui,
+        }
+
+        unsafe extern "C" fn host_request_resize(
+            host: *const clap_host,
+            width: u32,
+            height: u32,
+        ) -> bool {
+            // SAFETY: `host_data` points to `HostState` live for the test.
+            let state = unsafe { &*(*host).host_data.cast::<HostState>() };
+            let n = state.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            state.requests.lock().unwrap().push((width, height));
+            // Guard against unbounded recursion if the latch is missing.
+            if n >= 8 {
+                return false;
+            }
+            if state.echo_below_min.load(Ordering::Acquire) {
+                let plugin = *state.plugin.lock().unwrap();
+                // Host refuses to grow and echoes back the below-min size synchronously.
+                // SAFETY: `plugin` is live for the test.
+                let _ = unsafe { gui_set_size::<TestPlugin>(plugin, 200, 150) };
+            }
+            true
+        }
+
+        unsafe extern "C" fn host_get_extension(
+            host: *const clap_host,
+            ext_id: *const c_char,
+        ) -> *const c_void {
+            // SAFETY: `ext_id` is a valid NUL-terminated C string.
+            let id = unsafe { CStr::from_ptr(ext_id) };
+            if id == CLAP_EXT_GUI {
+                // SAFETY: `host_data` points to `HostState`.
+                let state = unsafe { &*(*host).host_data.cast::<HostState>() };
+                return (&raw const state.host_gui).cast();
+            }
+            ptr::null()
+        }
+
+        let state = HostState {
+            plugin: Mutex::new(ptr::null()),
+            requests: Mutex::new(Vec::new()),
+            call_count: AtomicUsize::new(0),
+            echo_below_min: AtomicBool::new(true),
+            host_gui: clap_host_gui {
+                resize_hints_changed: None,
+                request_resize: Some(host_request_resize),
+                request_show: None,
+                request_hide: None,
+                closed: None,
+            },
+        };
+
+        // SAFETY: `host`, `state`, and `descriptor` outlive `plugin`.
+        unsafe {
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const state).cast_mut().cast();
+            host.get_extension = Some(host_get_extension);
+
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            *state.plugin.lock().unwrap() = plugin;
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            {
+                let mut gui = data.gui.enter();
+                gui.editor = Some(Box::new(MinBoundedEditor {
+                    size: (600, 450),
+                    open: true,
+                }));
+                gui.gui_created = true;
+                gui.mode = GuiMode::Embedded;
+            }
+            data.scale.set_can_resize(true);
+
+            // 1. Synchronous below-min echo inside `request_resize` must trigger
+            //    at most one corrective push-back, never an infinite ping-pong loop.
+            assert!(gui_set_size::<TestPlugin>(plugin, 200, 150));
+            assert_eq!(
+                *state.requests.lock().unwrap(),
+                vec![(400, 300)],
+                "below-min synchronous echo must latch after one corrective request_resize"
+            );
+            assert_eq!(data.gui.enter().editor.as_ref().unwrap().size(), (400, 300));
+
+            // 2. Repeated below-min sizes during the same excursion remain latched.
+            state.echo_below_min.store(false, Ordering::Release);
+            assert!(gui_set_size::<TestPlugin>(plugin, 204, 153));
+            assert!(gui_set_size::<TestPlugin>(plugin, 180, 130));
+            assert_eq!(
+                state.call_count.load(Ordering::SeqCst),
+                1,
+                "repeated below-min sizes in the same excursion must not re-fire request_resize"
+            );
+            assert_eq!(data.gui.enter().editor.as_ref().unwrap().size(), (400, 300));
+
+            // 3. An in-bounds size clears the latch cleanly without pushing back.
+            assert!(gui_set_size::<TestPlugin>(plugin, 500, 400));
+            assert_eq!(state.call_count.load(Ordering::SeqCst), 1);
+            assert_eq!(data.gui.enter().editor.as_ref().unwrap().size(), (500, 400));
+
+            // 4. A fresh below-min excursion sends exactly one corrective push-back again.
+            assert!(gui_set_size::<TestPlugin>(plugin, 250, 200));
+            assert!(gui_set_size::<TestPlugin>(plugin, 250, 200));
+            assert_eq!(
+                *state.requests.lock().unwrap(),
+                vec![(400, 300), (400, 300)]
+            );
+
+            gui_destroy::<TestPlugin>(plugin);
+            clap_plugin_destroy::<TestPlugin>(plugin);
+        }
+    }
+
+    #[test]
+    fn clap_gui_set_size_preserves_aspect_ratio_drag_and_rounding_convergence() {
+        use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui};
+        use clap_sys::version::CLAP_VERSION;
+
+        struct AspectEditor {
+            size: (u32, u32),
+            min: (u32, u32),
+            max: (u32, u32),
+            aspect: (u32, u32),
+            open: bool,
+        }
+
+        impl Editor for AspectEditor {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+
+            fn can_resize(&self) -> bool {
+                true
+            }
+
+            fn min_size(&self) -> (u32, u32) {
+                self.min
+            }
+
+            fn max_size(&self) -> (u32, u32) {
+                self.max
+            }
+
+            fn aspect_ratio(&self) -> Option<(u32, u32)> {
+                Some(self.aspect)
+            }
+
+            fn set_size(&mut self, width: u32, height: u32) -> bool {
+                self.size = (width, height);
+                true
+            }
+
+            fn open(&mut self, _parent: RawWindowHandle, _ctx: moose_core::editor::PluginContext) {
+                self.open = true;
+            }
+
+            fn is_open(&self) -> bool {
+                self.open
+            }
+
+            fn close(&mut self) {
+                self.open = false;
+            }
+        }
+
+        struct HostState {
+            plugin: Mutex<*const clap_plugin>,
+            requests: Mutex<Vec<(u32, u32)>>,
+            sync_echo: AtomicBool,
+            host_gui: clap_host_gui,
+        }
+
+        unsafe extern "C" fn host_request_resize(
+            host: *const clap_host,
+            width: u32,
+            height: u32,
+        ) -> bool {
+            // SAFETY: `host_data` points to `HostState` live for the test.
+            let state = unsafe { &*(*host).host_data.cast::<HostState>() };
+            state.requests.lock().unwrap().push((width, height));
+            if state.sync_echo.load(Ordering::Acquire) {
+                let plugin = *state.plugin.lock().unwrap();
+                // SAFETY: `plugin` is live for the test.
+                let _ = unsafe { gui_set_size::<TestPlugin>(plugin, width, height) };
+            }
+            true
+        }
+
+        unsafe extern "C" fn host_get_extension(
+            host: *const clap_host,
+            ext_id: *const c_char,
+        ) -> *const c_void {
+            // SAFETY: `ext_id` is a valid NUL-terminated C string.
+            let id = unsafe { CStr::from_ptr(ext_id) };
+            if id == CLAP_EXT_GUI {
+                // SAFETY: `host_data` points to `HostState`.
+                let state = unsafe { &*(*host).host_data.cast::<HostState>() };
+                return (&raw const state.host_gui).cast();
+            }
+            ptr::null()
+        }
+
+        let state = HostState {
+            plugin: Mutex::new(ptr::null()),
+            requests: Mutex::new(Vec::new()),
+            sync_echo: AtomicBool::new(false),
+            host_gui: clap_host_gui {
+                resize_hints_changed: None,
+                request_resize: Some(host_request_resize),
+                request_show: None,
+                request_hide: None,
+                closed: None,
+            },
+        };
+
+        // SAFETY: `host`, `state`, and `descriptor` outlive `plugin`.
+        unsafe {
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const state).cast_mut().cast();
+            host.get_extension = Some(host_get_extension);
+
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            *state.plugin.lock().unwrap() = plugin;
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            // 1. Continuous 2:1 off-ratio drag above min_size: every drag step must
+            //    continue pushing back the fitted 2:1 size (not latched after step 1).
+            {
+                let mut gui = data.gui.enter();
+                gui.editor = Some(Box::new(AspectEditor {
+                    size: (616, 308),
+                    min: (400, 200),
+                    max: (2000, 1000),
+                    aspect: (2, 1),
+                    open: true,
+                }));
+                gui.gui_created = true;
+                gui.mode = GuiMode::Embedded;
+            }
+            data.scale.set_can_resize(true);
+            assert!(gui_set_size::<TestPlugin>(plugin, 900, 308));
+            assert!(gui_set_size::<TestPlugin>(plugin, 950, 308));
+            assert!(gui_set_size::<TestPlugin>(plugin, 1000, 308));
+            assert_eq!(
+                *state.requests.lock().unwrap(),
+                vec![(616, 308), (616, 308), (616, 308)],
+                "every off-ratio drag step above min_size must still correct onto 2:1"
+            );
+
+            // 2. Non-fixed-point 4:3 rounding (`800x400 -> 533x400 -> 533x399`):
+            //    the host's echoed `533x400` must still push back `533x399` and settle
+            //    cleanly without leaving a 1 px strip.
+            state.requests.lock().unwrap().clear();
+            state.sync_echo.store(true, Ordering::Release);
+            {
+                let mut gui = data.gui.enter();
+                gui.editor = Some(Box::new(AspectEditor {
+                    size: (800, 600),
+                    min: (300, 200),
+                    max: (1600, 1200),
+                    aspect: (4, 3),
+                    open: true,
+                }));
+            }
+            assert!(gui_set_size::<TestPlugin>(plugin, 800, 400));
+            assert_eq!(
+                *state.requests.lock().unwrap(),
+                vec![(533, 400), (533, 399)],
+                "4:3 rounding echo 533x400 must converge to fixed-point 533x399"
+            );
+            assert_eq!(data.gui.enter().editor.as_ref().unwrap().size(), (533, 399));
 
             gui_destroy::<TestPlugin>(plugin);
             clap_plugin_destroy::<TestPlugin>(plugin);

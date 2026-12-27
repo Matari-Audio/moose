@@ -120,8 +120,10 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=CoreMIDI");
     println!("cargo:rustc-link-lib=framework=Foundation");
     if is_macos {
-        // AppKit lives only on macOS; iOS uses UIKit (linked from
-        // the Swift extension binary, not the Rust framework).
+        // AppKit & QuartzCore (`CATransaction` in `au_v2_view.m`) live on macOS;
+        // iOS uses UIKit (linked from the Swift extension binary, not the Rust
+        // framework).
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
     }
 }

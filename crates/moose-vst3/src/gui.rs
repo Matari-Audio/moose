@@ -211,27 +211,35 @@ impl<P: PluginExport> Vst3Instance<P> {
             let Some(mut gui) = self.gui.try_enter() else {
                 return self.scale.busy_phys_size().unwrap_or((0, 0));
             };
+            // While a plugin-initiated `IPlugFrame::resizeView` is still
+            // unacked (`onSize` clears `in_flight_request_phys`), return the
+            // requested physical dimensions rather than draining a stale
+            // pre-request `pending_resize` or reporting stale `editor.size()`.
+            if let Some((ipw, iph)) = self.scale.in_flight_request_phys() {
+                return (ipw, iph);
+            }
+            if self.scale.has_pending_host_scale() {
+                self.host_queue.signal(HostSignal::EDITOR_WAKE);
+            }
             let pending = self.scale.take_pending_resize();
-            let mut deferred_resize = None;
             if let Some(editor) = gui.editor.as_mut() {
-                deferred_resize = sync_pending_host_scale(self, editor.as_mut());
                 self.note_window_scale(editor.as_ref());
                 if let Some((pw, ph)) = pending {
-                    apply_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
+                    apply_adopted_physical_resize(
+                        editor.as_mut(),
+                        pw,
+                        ph,
+                        self.scale.view_rect_scale(),
+                    );
                 }
             }
-            let out = if let Some(ref editor) = gui.editor {
+            if let Some(ref editor) = gui.editor {
                 let (pw, ph) = editor_phys_size(self, editor.as_ref());
                 self.store_phys_size(pw, ph);
                 (pw, ph)
             } else {
                 (0, 0)
-            };
-            drop(gui);
-            if let Some((pw, ph)) = deferred_resize {
-                let _ = com::request_resize(self.com_host(), pw, ph);
             }
-            out
         })
     }
 
@@ -277,7 +285,7 @@ impl<P: PluginExport> Vst3Instance<P> {
         self.note_window_scale(editor.as_ref());
         let mut drained_resize = false;
         if let Some((pw, ph)) = self.scale.take_pending_resize() {
-            apply_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
+            apply_adopted_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
             let (nw, nh) = editor_phys_size(self, editor.as_ref());
             self.store_phys_size(nw, nh);
             drained_resize = true;
@@ -312,22 +320,19 @@ impl<P: PluginExport> Vst3Instance<P> {
                 let Some(editor) = gui.editor.as_mut() else {
                     return (w, h);
                 };
-                let deferred_resize = sync_pending_host_scale(self, editor.as_mut());
+                if self.scale.has_pending_host_scale() {
+                    self.host_queue.signal(HostSignal::EDITOR_WAKE);
+                }
                 self.note_window_scale(editor.as_ref());
                 let view_scale = self.scale.view_rect_scale();
-                let out = if editor.can_resize() {
+                if editor.can_resize() {
                     let (lw, lh) = phys_to_logical(w, h, view_scale);
                     let (fw, fh) = fit_logical_size(lw, lh, editor.as_ref());
                     logical_to_phys(fw, fh, view_scale)
                 } else {
                     let (cw, ch) = editor.size();
                     logical_to_phys(cw, ch, view_scale)
-                };
-                drop(gui);
-                if let Some((pw, ph)) = deferred_resize {
-                    let _ = com::request_resize(self.com_host(), pw, ph);
                 }
-                out
             },
         )
     }
@@ -337,6 +342,8 @@ impl<P: PluginExport> Vst3Instance<P> {
             if w == 0 || h == 0 {
                 return;
             }
+            self.scale.bump_set_size_seq();
+            self.scale.clear_in_flight_request();
             if let Some(mut gui) = self.gui.try_enter() {
                 self.scale.clear_pending_resize();
                 if let Some(editor) = gui.editor.as_mut() {
@@ -350,6 +357,39 @@ impl<P: PluginExport> Vst3Instance<P> {
                 }
             } else {
                 self.scale.stash_pending_resize(w, h);
+                self.host_queue.signal(HostSignal::EDITOR_WAKE);
+            }
+        });
+    }
+
+    /// Adopt a host-accepted `(pw, ph)` resize when `IPlugFrame::resizeView`
+    /// returned `kResultOk` without synchronously echoing `IPlugView::onSize`.
+    pub(crate) fn gui_adopt_resize_if_unacked_impl(&self, pw: u32, ph: u32, seq_before: u64) {
+        run_extern_callback_with::<P, ()>("vst3", "gui_adopt_resize_if_unacked", (), || {
+            if pw == 0 || ph == 0 || self.scale.set_size_seq() != seq_before {
+                return;
+            }
+            if let Some(mut gui) = self.gui.try_enter() {
+                if self.scale.set_size_seq() != seq_before {
+                    return;
+                }
+                self.scale.clear_pending_resize();
+                if let Some(editor) = gui.editor.as_mut() {
+                    self.scale.bump_set_size_seq();
+                    let _ = sync_pending_host_scale(self, editor.as_mut());
+                    self.note_window_scale(editor.as_ref());
+                    apply_adopted_physical_resize(
+                        editor.as_mut(),
+                        pw,
+                        ph,
+                        self.scale.view_rect_scale(),
+                    );
+                    let (aw, ah) = editor_phys_size(self, editor.as_ref());
+                    self.store_phys_size(aw, ah);
+                }
+            } else if self.scale.set_size_seq() == seq_before {
+                self.scale.bump_set_size_seq();
+                self.scale.stash_pending_resize(pw, ph);
                 self.host_queue.signal(HostSignal::EDITOR_WAKE);
             }
         });
@@ -442,12 +482,18 @@ impl<P: PluginExport> Vst3Instance<P> {
             let first_window_dpi = self.scale.note_window_first_dpi(editor.as_ref());
             let mut drained_pending_resize = false;
             if let Some((pw, ph)) = self.scale.take_pending_resize() {
-                apply_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
+                apply_adopted_physical_resize(
+                    editor.as_mut(),
+                    pw,
+                    ph,
+                    self.scale.view_rect_scale(),
+                );
                 drained_pending_resize = true;
             }
             let (pw, ph) = editor_phys_size(self, editor.as_ref());
             self.store_phys_size(pw, ph);
             let is_open = editor.is_open();
+            gui.open = is_open;
             drop(gui);
             // If `note_window` just transitioned `window` from `None` to
             // `Some(dpi)` (`dpi != 1.0`) while the host sent no content scale,
@@ -467,12 +513,17 @@ impl<P: PluginExport> Vst3Instance<P> {
 
     pub(crate) fn gui_close_impl(&self) {
         run_extern_callback_with::<P, ()>("vst3", "gui_close", (), || {
-            if let Some(ref mut editor) = self.gui.enter().editor {
-                let diag = self.diagnostics.handle();
-                moose_core::diagnostics::with_active_session(&diag, || {
-                    editor.close();
-                });
-                self.diagnostics.record_editor_close_ok();
+            if let Some(mut gui) = self.gui.enter_unless_reentrant()
+                && gui.open
+            {
+                gui.open = false;
+                if let Some(ref mut editor) = gui.editor {
+                    let diag = self.diagnostics.handle();
+                    moose_core::diagnostics::with_active_session(&diag, || {
+                        editor.close();
+                    });
+                    self.diagnostics.record_editor_close_ok();
+                }
             }
         });
     }
@@ -570,6 +621,18 @@ pub(crate) fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, hos
         let (lw, lh) = phys_to_logical(w, h, host_scale);
         let (cw, ch) = clamp_logical_size(lw, lh, editor);
         editor.set_size(cw, ch);
+    }
+}
+
+/// Apply an accepted physical resize to `editor`, including discrete-preset
+/// `!can_resize()` editors whose own `request_resize` was accepted silently.
+fn apply_adopted_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
+    let (lw, lh) = phys_to_logical(w, h, host_scale);
+    if editor.can_resize() {
+        let (cw, ch) = clamp_logical_size(lw, lh, editor);
+        editor.set_size(cw, ch);
+    } else {
+        editor.set_size(lw, lh);
     }
 }
 
@@ -899,5 +962,67 @@ mod tests {
 
         let _held = inst.gui.enter();
         assert!(!inst.gui_view_event(HostViewEvent::Wheel(1.0)));
+    }
+
+    #[test]
+    fn gui_close_waits_for_other_thread_and_is_idempotent() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CloseCountEditor {
+            closes: Arc<AtomicUsize>,
+        }
+        impl Editor for CloseCountEditor {
+            fn size(&self) -> (u32, u32) {
+                (300, 200)
+            }
+            fn open(&mut self, _: RawWindowHandle, _: PluginContext) {}
+            fn close(&mut self) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let closes = Arc::new(AtomicUsize::new(0));
+        let inst = Arc::new(
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create"),
+        );
+        inst.gui.enter().editor = Some(Box::new(CloseCountEditor {
+            closes: Arc::clone(&closes),
+        }));
+        assert!(inst.gui_open_with(RawWindowHandle::X11(1)));
+
+        // Hold `inst.gui` on a second thread (e.g. off-thread `setState`), then
+        // call `gui_close_impl()` on the main thread: it must wait for the other
+        // thread to release instead of silently skipping `editor.close()`.
+        let ready = Arc::new(Barrier::new(2));
+        let holder = {
+            let inst = Arc::clone(&inst);
+            let ready = Arc::clone(&ready);
+            std::thread::spawn(move || {
+                let guard = inst.gui.enter();
+                ready.wait();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                drop(guard);
+            })
+        };
+        ready.wait();
+        inst.gui_close_impl();
+        holder.join().expect("holder thread finished");
+
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "gui_close_impl must wait for cross-thread contention and close once"
+        );
+
+        // Calling `gui_close_impl()` a second time (e.g. `View::attached`
+        // cleanup after `removed()` already closed the editor post-`drop(gui)`)
+        // must be idempotent and never double-close.
+        inst.gui_close_impl();
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "gui_close_impl must be idempotent"
+        );
     }
 }

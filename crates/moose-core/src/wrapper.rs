@@ -505,20 +505,32 @@ mod plugin_cell {
         /// back into it while the wrapper held it, which can never be
         /// waited out. Use [`Self::try_enter`] on such paths.
         pub fn enter(&self) -> PluginGuard<'_, T> {
+            self.enter_unless_reentrant().expect(
+                "plugin ownership cell re-entered on the same thread: author \
+                 editor code (e.g. request_resize called from set_size / \
+                 state_changed) reached back into the cell while the wrapper \
+                 still held it",
+            )
+        }
+
+        /// Take ownership, waiting while another thread holds the cell, or
+        /// return `None` when **this** thread already holds the cell.
+        ///
+        /// Intended for non-real-time teardown callbacks (e.g. VST3
+        /// `gui_close`) that must wait out cross-thread contention rather than
+        /// silently skipping cleanup, while tolerating same-thread re-entry
+        /// (e.g. `removed()` invoked re-entrantly inside `gui_open`) without
+        /// panicking.
+        pub fn enter_unless_reentrant(&self) -> Option<PluginGuard<'_, T>> {
             crate::rt::note_lock();
             let me = thread_token();
             loop {
                 if let Some(guard) = self.try_enter() {
-                    return guard;
+                    return Some(guard);
                 }
-                assert_ne!(
-                    self.owner.load(Ordering::Relaxed),
-                    me,
-                    "plugin ownership cell re-entered on the same thread: author \
-                     editor code (e.g. request_resize called from set_size / \
-                     state_changed) reached back into the cell while the wrapper \
-                     still held it"
-                );
+                if self.owner.load(Ordering::Relaxed) == me {
+                    return None;
+                }
                 self.park_until_released();
             }
         }
@@ -1340,6 +1352,30 @@ mod plugin_cell_tests {
             42,
             "saw the owner's write"
         );
+    }
+
+    #[test]
+    fn enter_unless_reentrant_declines_same_thread_and_waits_for_other_thread() {
+        let cell = std::sync::Arc::new(PluginCell::new(0u32));
+        let mut held = cell.enter();
+        assert!(
+            cell.enter_unless_reentrant().is_none(),
+            "same-thread re-entry must return None without panicking"
+        );
+        let waiter = {
+            let cell = std::sync::Arc::clone(&cell);
+            std::thread::spawn(move || {
+                let mut guard = cell
+                    .enter_unless_reentrant()
+                    .expect("cross-thread call must wait and acquire");
+                *guard += 1;
+                *guard
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        *held = 41;
+        drop(held);
+        assert_eq!(waiter.join().expect("waiter finished"), 42);
     }
 
     #[test]

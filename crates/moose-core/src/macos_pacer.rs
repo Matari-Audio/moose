@@ -9,8 +9,10 @@
 //!    lightweight per-module Objective-C trampoline (never retaining the
 //!    `NSView`). Records `CADisplayLink` via [`crate::diagnostics::record_pacer_mode`].
 //! 2. **Tier 2 (macOS 12–13 or viewless callers):** Creates a `CVDisplayLink`
-//!    (`CVDisplayLinkCreateWithActiveCGDisplays`) whose `CoreVideo` callback
-//!    coalesces via an atomic flag into a main-queue `libdispatch`
+//!    (`CVDisplayLinkCreateWithActiveCGDisplays`), binds it to the hosting
+//!    `NSView`'s display via `CVDisplayLinkSetCurrentCGDisplay` (updating as
+//!    the window enters a window or moves across displays), and coalesces its
+//!    `CoreVideo` callback via an atomic flag into a main-queue `libdispatch`
 //!    `DISPATCH_SOURCE_TYPE_DATA_OR` source. Records `CVDisplayLink`.
 //! 3. **Tier 3 (headless / CI / virtual display / iOS fallback):** Installs a
 //!    `10 ms` `CFRunLoopTimer` on `CFRunLoopGetMain()` in
@@ -21,6 +23,8 @@
 //! `on_tick` closure is always dropped strictly on the main thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::{Mutex, PoisonError};
 
 /// Fallback `CFRunLoopTimer` interval (`10 ms`) used when neither
 /// `CADisplayLink` nor `CVDisplayLink` is available (e.g., headless CI or
@@ -146,6 +150,82 @@ impl PacerSignal {
     }
 }
 
+/// Interval (in `CVDisplayLink` main-thread ticks) between periodic display-ID
+/// re-checks for a macOS 12–13 `NSView` that is already bound to a display.
+#[cfg(target_os = "macos")]
+const CV_DISPLAY_RECHECK_TICKS: u32 = 30;
+
+/// Synchronizes the `CGDirectDisplayID` bound to a macOS 12–13 `CVDisplayLink`
+/// (`0` = `kCGNullDirectDisplay` / unbound).
+///
+/// Serializes `CVDisplayLinkSetCurrentCGDisplay` against teardown (`detach`)
+/// and deduplicates redundant display switches. Factored over `H` so all state
+/// transitions are deterministically unit-tested on every OS.
+#[cfg(any(target_os = "macos", test))]
+struct CvDisplayTarget<H> {
+    state: Mutex<CvDisplayTargetState<H>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct CvDisplayTargetState<H> {
+    handle: Option<H>,
+    current_display_id: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<H> CvDisplayTarget<H> {
+    const fn new(handle: H) -> Self {
+        Self {
+            state: Mutex::new(CvDisplayTargetState {
+                handle: Some(handle),
+                current_display_id: 0,
+            }),
+        }
+    }
+
+    fn current_display_id(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current_display_id
+    }
+
+    /// Binds `display_id` via `bind_fn` iff the handle is live, `display_id`
+    /// is non-zero, and it differs from the currently bound display. Commits
+    /// `display_id` only when `bind_fn` succeeds.
+    fn sync_display<F>(&self, display_id: u32, bind_fn: F) -> bool
+    where
+        F: FnOnce(&H, u32) -> bool,
+    {
+        if display_id == 0 {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ref handle) = state.handle else {
+            return false;
+        };
+        if state.current_display_id == display_id {
+            return false;
+        }
+        if bind_fn(handle, display_id) {
+            state.current_display_id = display_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Detaches the underlying handle before `CVDisplayLinkStop` /
+    /// `CVDisplayLinkRelease` so neither the main-queue tick nor any concurrent
+    /// caller can touch the link after teardown begins.
+    fn detach(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handle = None;
+    }
+}
+
 /// Platform-agnostic 3-tier fallback selector (`CADisplayLink` ->
 /// `CVDisplayLink` -> `CFRunLoopTimer`), factored out so every fallback path is
 /// deterministically unit-tested on every OS.
@@ -173,11 +253,17 @@ where
 #[cfg(target_vendor = "apple")]
 mod imp {
     #[cfg(target_os = "macos")]
+    use std::cell::RefCell;
+    #[cfg(target_os = "macos")]
     use std::ffi::c_char;
     use std::ffi::{c_int, c_void};
     use std::rc::Rc;
     use std::sync::Arc;
+    #[cfg(target_os = "macos")]
+    use std::sync::OnceLock;
 
+    #[cfg(target_os = "macos")]
+    use super::{CV_DISPLAY_RECHECK_TICKS, CvDisplayTarget};
     use super::{FALLBACK_TIMER_MS, PacerSignal, PacerTier, select_tier};
 
     #[repr(C)]
@@ -282,10 +368,16 @@ mod imp {
         fn ivar_getOffset(ivar: *mut c_void) -> isize;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
+        fn objc_initWeak(location: *mut *mut c_void, val: *mut c_void) -> *mut c_void;
+        fn objc_loadWeakRetained(location: *mut *mut c_void) -> *mut c_void;
+        fn objc_destroyWeak(location: *mut *mut c_void);
+        fn objc_release(obj: *mut c_void);
     }
 
     #[cfg(target_os = "macos")]
     type CvReturn = i32;
+    #[cfg(target_os = "macos")]
+    type CgDirectDisplayId = u32;
     #[cfg(target_os = "macos")]
     const K_CV_RETURN_SUCCESS: CvReturn = 0;
 
@@ -303,6 +395,10 @@ mod imp {
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
         fn CVDisplayLinkCreateWithActiveCGDisplays(display_link_out: *mut *mut c_void) -> CvReturn;
+        fn CVDisplayLinkSetCurrentCGDisplay(
+            display_link: *mut c_void,
+            display_id: CgDirectDisplayId,
+        ) -> CvReturn;
         fn CVDisplayLinkSetOutputCallback(
             display_link: *mut c_void,
             callback: CvDisplayLinkOutputCallback,
@@ -311,6 +407,214 @@ mod imp {
         fn CVDisplayLinkStart(display_link: *mut c_void) -> CvReturn;
         fn CVDisplayLinkStop(display_link: *mut c_void) -> CvReturn;
         fn CVDisplayLinkRelease(display_link: *mut c_void);
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn msg_send_ptr0(recv: *mut c_void, sel: *mut c_void) -> *mut c_void {
+        // SAFETY: `objc_msgSend` is the Objective-C message dispatch entry point;
+        // transmuting to a matching 0-arg pointer-returning signature is required on Apple ABIs.
+        let send = unsafe {
+            std::mem::transmute::<
+                *const (),
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+            >(objc_msgSend as *const ())
+        };
+        // SAFETY: Caller guarantees `recv` and `sel` match a pointer-returning selector.
+        unsafe { send(recv, sel) }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn msg_send_ptr1(
+        recv: *mut c_void,
+        sel: *mut c_void,
+        arg: *const c_void,
+    ) -> *mut c_void {
+        // SAFETY: `objc_msgSend` transmuted to matching 1-arg pointer-returning signature.
+        let send = unsafe {
+            std::mem::transmute::<
+                *const (),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void,
+            >(objc_msgSend as *const ())
+        };
+        // SAFETY: Caller guarantees `recv` and `sel` match a 1-arg pointer-returning selector.
+        unsafe { send(recv, sel, arg) }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn msg_send_u32_0(recv: *mut c_void, sel: *mut c_void) -> u32 {
+        // SAFETY: `objc_msgSend` transmuted to matching 0-arg `unsigned int` signature.
+        let send = unsafe {
+            std::mem::transmute::<*const (), unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32>(
+                objc_msgSend as *const (),
+            )
+        };
+        // SAFETY: Caller guarantees `recv` and `sel` match an `unsigned int`-returning selector.
+        unsafe { send(recv, sel) }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct RawCvDisplayLink(*mut c_void);
+
+    // SAFETY: `CVDisplayLinkRef` is a thread-safe CoreVideo handle synchronized by
+    // `CvDisplayTarget`'s mutex and detached before `CVDisplayLinkRelease`.
+    #[cfg(target_os = "macos")]
+    unsafe impl Send for RawCvDisplayLink {}
+
+    #[cfg(target_os = "macos")]
+    fn bind_cv_display_link(link: &RawCvDisplayLink, display_id: CgDirectDisplayId) -> bool {
+        // SAFETY: `CvDisplayTarget::sync_display` holds its mutex and verifies the handle
+        // has not been detached before `CVDisplayLinkRelease`.
+        unsafe { CVDisplayLinkSetCurrentCGDisplay(link.0, display_id) == K_CV_RETURN_SUCCESS }
+    }
+
+    /// Zeroing weak Objective-C reference to a hosting `NSView`, avoiding any
+    /// retain cycle while guaranteeing `load_retained` never dereferences a
+    /// deallocated view.
+    #[cfg(target_os = "macos")]
+    struct WeakObjcRef {
+        slot: *mut *mut c_void,
+    }
+
+    #[cfg(target_os = "macos")]
+    struct RetainedObjcRef(*mut c_void);
+
+    #[cfg(target_os = "macos")]
+    impl RetainedObjcRef {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for RetainedObjcRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` holds a `+1` reference from `objc_loadWeakRetained`.
+                unsafe { objc_release(self.0) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl WeakObjcRef {
+        /// # Safety
+        /// `obj` must be a live Objective-C object pointer on the current thread.
+        unsafe fn new(obj: *mut c_void) -> Self {
+            let slot = Box::into_raw(Box::new(std::ptr::null_mut()));
+            // SAFETY: `slot` is a pinned heap word never moved until `Drop`; `obj` is live.
+            unsafe {
+                let _ = objc_initWeak(slot, obj);
+            }
+            Self { slot }
+        }
+
+        fn load_retained(&self) -> Option<RetainedObjcRef> {
+            // SAFETY: `self.slot` was registered with `objc_initWeak` and stays valid until `Drop`.
+            let ptr = unsafe { objc_loadWeakRetained(self.slot) };
+            (!ptr.is_null()).then_some(RetainedObjcRef(ptr))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for WeakObjcRef {
+        fn drop(&mut self) {
+            // SAFETY: `self.slot` was allocated via `Box::into_raw` and registered with `objc_initWeak`.
+            unsafe {
+                objc_destroyWeak(self.slot);
+                drop(Box::from_raw(self.slot));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ns_screen_number_key() -> *mut c_void {
+        static KEY: OnceLock<usize> = OnceLock::new();
+        *KEY.get_or_init(|| {
+            // SAFETY: Allocates an immortal `+1` `NSString` for `"NSScreenNumber"` without
+            // relying on an autorelease pool.
+            unsafe {
+                let cls = objc_getClass(c"NSString".as_ptr());
+                if cls.is_null() {
+                    return 0;
+                }
+                let alloc = msg_send_ptr0(cls, sel_registerName(c"alloc".as_ptr()));
+                if alloc.is_null() {
+                    return 0;
+                }
+                let key = msg_send_ptr1(
+                    alloc,
+                    sel_registerName(c"initWithUTF8String:".as_ptr()),
+                    c"NSScreenNumber".as_ptr().cast(),
+                );
+                key as usize
+            }
+        }) as *mut c_void
+    }
+
+    /// Queries the `CGDirectDisplayID` of the screen currently hosting `ns_view`,
+    /// or `None` if not on the main thread, detached from a window, or unavailable.
+    ///
+    /// # Safety
+    /// When non-null, `ns_view` must point to a live Objective-C `NSView`.
+    #[cfg(target_os = "macos")]
+    unsafe fn display_id_for_ns_view(ns_view: *mut c_void) -> Option<CgDirectDisplayId> {
+        if !on_main_thread() || ns_view.is_null() {
+            return None;
+        }
+        let key = ns_screen_number_key();
+        if key.is_null() {
+            return None;
+        }
+        // SAFETY: Called on the main thread with a live `NSView`; each step checks for `nil`.
+        unsafe {
+            let window = msg_send_ptr0(ns_view, sel_registerName(c"window".as_ptr()));
+            if window.is_null() {
+                return None;
+            }
+            let screen = msg_send_ptr0(window, sel_registerName(c"screen".as_ptr()));
+            if screen.is_null() {
+                return None;
+            }
+            let desc = msg_send_ptr0(screen, sel_registerName(c"deviceDescription".as_ptr()));
+            if desc.is_null() {
+                return None;
+            }
+            let num = msg_send_ptr1(desc, sel_registerName(c"objectForKey:".as_ptr()), key);
+            if num.is_null() {
+                return None;
+            }
+            let id = msg_send_u32_0(num, sel_registerName(c"unsignedIntValue".as_ptr()));
+            (id != 0).then_some(id)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct CvViewDisplaySync {
+        weak_view: WeakObjcRef,
+        binding: Arc<CvDisplayTarget<RawCvDisplayLink>>,
+        ticks_until_recheck: u32,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl CvViewDisplaySync {
+        fn maybe_rebind_on_main_thread(&mut self) {
+            let unbound = self.binding.current_display_id() == 0;
+            if !unbound {
+                if self.ticks_until_recheck > 0 {
+                    self.ticks_until_recheck -= 1;
+                    return;
+                }
+                self.ticks_until_recheck = CV_DISPLAY_RECHECK_TICKS;
+            }
+            let Some(view) = self.weak_view.load_retained() else {
+                return;
+            };
+            // SAFETY: Main thread (`gcd_tick_handler`) and `view` holds a live `+1` retain.
+            if let Some(id) = unsafe { display_id_for_ns_view(view.as_ptr()) } {
+                let _ = self.binding.sync_display(id, bind_cv_display_link);
+                self.ticks_until_recheck = CV_DISPLAY_RECHECK_TICKS;
+            }
+        }
     }
 
     fn on_main_thread() -> bool {
@@ -325,6 +629,8 @@ mod imp {
     struct MainThreadCtx {
         on_tick: Box<dyn Fn()>,
         signal: Arc<PacerSignal>,
+        #[cfg(target_os = "macos")]
+        cv_view_sync: RefCell<Option<CvViewDisplaySync>>,
     }
 
     /// Clones a stack-local strong `Rc<MainThreadCtx>` on the main thread.
@@ -355,7 +661,7 @@ mod imp {
 
         use super::{
             MainThreadCtx, NSRunLoopCommonModes, PacerInner, class_addIvar, class_addMethod,
-            class_getInstanceVariable, ivar_getOffset, objc_allocateClassPair,
+            class_getInstanceVariable, ivar_getOffset, msg_send_ptr0, objc_allocateClassPair,
             objc_disposeClassPair, objc_getClass, objc_msgSend, objc_registerClassPair,
             on_main_thread, retain_main_ctx, sel_registerName,
         };
@@ -373,19 +679,6 @@ mod imp {
 
         static TARGET_CLASS: OnceLock<Option<TargetClass>> = OnceLock::new();
         const CTX_IVAR_NAME: &CStr = c"_moosePacerCtx";
-
-        unsafe fn msg_send_ptr0(recv: *mut c_void, sel: *mut c_void) -> *mut c_void {
-            // SAFETY: `objc_msgSend` is the Objective-C message dispatch entry point;
-            // transmuting to a matching 0-arg pointer-returning signature is required on Apple ABIs.
-            let send = unsafe {
-                std::mem::transmute::<
-                    *const (),
-                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
-                >(objc_msgSend as *const ())
-            };
-            // SAFETY: Caller guarantees `recv` and `sel` match a pointer-returning selector.
-            unsafe { send(recv, sel) }
-        }
 
         unsafe fn msg_send_void0(recv: *mut c_void, sel: *mut c_void) {
             // SAFETY: `objc_msgSend` transmuted to matching 0-arg void signature.
@@ -502,6 +795,7 @@ mod imp {
                         if ivar.is_null() {
                             return None;
                         }
+                        crate::tasks::pin_module_for_shared_workers();
                         return Some(TargetClass {
                             cls: existing,
                             ivar_offset: ivar_getOffset(ivar),
@@ -534,6 +828,7 @@ mod imp {
                         return None;
                     }
                     objc_registerClassPair(cls);
+                    crate::tasks::pin_module_for_shared_workers();
                     let ivar = class_getInstanceVariable(cls, CTX_IVAR_NAME.as_ptr());
                     if ivar.is_null() {
                         return None;
@@ -702,7 +997,14 @@ mod imp {
         // SAFETY: Dispatched strictly on `_dispatch_main_q` (main thread) while the source
         // holds a strong `Rc<MainThreadCtx>` count (released only in `gcd_cancel_handler`).
         if let Some(ctx) = unsafe { retain_main_ctx(ctx_ptr.cast::<MainThreadCtx>()) } {
-            ctx.signal.run_main_tick(|| (ctx.on_tick)());
+            ctx.signal.run_main_tick(|| {
+                if let Ok(mut guard) = ctx.cv_view_sync.try_borrow_mut()
+                    && let Some(sync) = guard.as_mut()
+                {
+                    sync.maybe_rebind_on_main_thread();
+                }
+                (ctx.on_tick)();
+            });
         }
     }
 
@@ -717,7 +1019,8 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
-    fn try_start_cv_display_link(
+    unsafe fn try_start_cv_display_link(
+        ns_view: Option<*mut c_void>,
         signal: &Arc<PacerSignal>,
         ctx: &Rc<MainThreadCtx>,
     ) -> Option<PacerInner> {
@@ -727,6 +1030,13 @@ mod imp {
             || link.is_null()
         {
             return None;
+        }
+        let binding = Arc::new(CvDisplayTarget::new(RawCvDisplayLink(link)));
+        if let Some(view) = ns_view {
+            // SAFETY: Caller guarantees `view` is a live `NSView` on the main thread.
+            if let Some(display_id) = unsafe { display_id_for_ns_view(view) } {
+                let _ = binding.sync_display(display_id, bind_cv_display_link);
+            }
         }
         // SAFETY: Creates a coalescing `DATA_OR` source bound to `_dispatch_main_q`.
         let source = unsafe {
@@ -738,10 +1048,27 @@ mod imp {
             )
         };
         if source.is_null() {
+            binding.detach();
             // SAFETY: Releases the display link created above on failure.
             unsafe { CVDisplayLinkRelease(link) };
             return None;
         }
+
+        if let Some(view) = ns_view {
+            // SAFETY: `view` is a live `NSView` for the duration of `start`; `WeakObjcRef`
+            // takes a zeroing weak reference without retaining `view`. Installed before
+            // `dispatch_resume`/`CVDisplayLinkStart` so the very first tick observes it.
+            let weak_view = unsafe { WeakObjcRef::new(view) };
+            *ctx.cv_view_sync.borrow_mut() = Some(CvViewDisplaySync {
+                weak_view,
+                binding: Arc::clone(&binding),
+                ticks_until_recheck: CV_DISPLAY_RECHECK_TICKS,
+            });
+        }
+
+        // Pin this dylib before registering GCD / CoreVideo callbacks pointing
+        // into our text segment so `dlclose` cannot unmap live callbacks.
+        crate::tasks::pin_module_for_shared_workers();
 
         let main_ctx_raw = Rc::into_raw(Rc::clone(ctx)).cast_mut().cast::<c_void>();
         // SAFETY: `source` is valid and newly created; configuring handlers + resuming before
@@ -767,6 +1094,8 @@ mod imp {
         };
 
         if !started {
+            binding.detach();
+            *ctx.cv_view_sync.borrow_mut() = None;
             // SAFETY: `CVDisplayLinkStart` failed (callback never started), so releasing `link`,
             // reclaiming `cb_ctx`, and cancelling `source` cleans up every resource cleanly.
             unsafe {
@@ -783,6 +1112,7 @@ mod imp {
             display_link: link,
             source,
             cb_ctx,
+            binding,
         })
     }
 
@@ -872,6 +1202,7 @@ mod imp {
             display_link: *mut c_void,
             source: *mut c_void,
             cb_ctx: *mut CvCallbackCtx,
+            binding: Arc<CvDisplayTarget<RawCvDisplayLink>>,
         },
         CfRunLoopTimer {
             timer: *mut c_void,
@@ -911,6 +1242,8 @@ mod imp {
             let ctx = Rc::new(MainThreadCtx {
                 on_tick: Box::new(on_tick),
                 signal: Arc::clone(&signal),
+                #[cfg(target_os = "macos")]
+                cv_view_sync: RefCell::new(None),
             });
 
             let (tier, inner) = select_tier(
@@ -929,7 +1262,8 @@ mod imp {
                 || {
                     #[cfg(target_os = "macos")]
                     {
-                        try_start_cv_display_link(&signal, &ctx)
+                        // SAFETY: Caller guarantees any `Some(v)` is a live `NSView` on the main thread.
+                        unsafe { try_start_cv_display_link(view, &signal, &ctx) }
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
@@ -957,9 +1291,9 @@ mod imp {
     impl Drop for MacOsEditorPacer {
         fn drop(&mut self) {
             self.signal.request_stop();
-            match self.inner {
+            match &self.inner {
                 #[cfg(target_os = "macos")]
-                PacerInner::CaDisplayLink {
+                &PacerInner::CaDisplayLink {
                     display_link,
                     target,
                     ivar_offset,
@@ -992,21 +1326,25 @@ mod imp {
                     display_link,
                     source,
                     cb_ctx,
+                    binding,
                 } => {
-                    // SAFETY: `CVDisplayLinkStop` synchronizes with the CoreVideo callback thread
-                    // (which only does lock-free atomic CAS + `dispatch_source_merge_data`), so
-                    // after it returns `cb_ctx` cannot be accessed again. Cancelling `source` runs
+                    binding.detach();
+                    // SAFETY: `binding.detach()` ensures no main-queue tick can touch
+                    // `display_link` again, and `CVDisplayLinkStop`
+                    // synchronizes with the CoreVideo callback thread (which only does
+                    // lock-free atomic CAS + `dispatch_source_merge_data`), so after it
+                    // returns `cb_ctx` cannot be accessed again. Cancelling `source` runs
                     // `gcd_cancel_handler` on `_dispatch_main_q` to drop `Rc<MainThreadCtx>`.
                     unsafe {
-                        CVDisplayLinkStop(display_link);
-                        CVDisplayLinkRelease(display_link);
-                        let cb = Box::from_raw(cb_ctx);
+                        CVDisplayLinkStop(*display_link);
+                        CVDisplayLinkRelease(*display_link);
+                        let cb = Box::from_raw(*cb_ctx);
                         dispatch_release(cb.source);
-                        dispatch_source_cancel(source);
-                        dispatch_release(source);
+                        dispatch_source_cancel(*source);
+                        dispatch_release(*source);
                     }
                 }
-                PacerInner::CfRunLoopTimer { timer } => {
+                &PacerInner::CfRunLoopTimer { timer } => {
                     if on_main_thread() {
                         // SAFETY: Main thread; `CFRunLoopTimerInvalidate` synchronously triggers
                         // `cf_timer_release` (dropping `Rc<MainThreadCtx>`), and `CFRelease`
@@ -1207,5 +1545,53 @@ mod tests {
         // All tiers fail -> None.
         let res = select_tier(true, || None::<&str>, || None::<&str>, || None::<&str>);
         assert_eq!(res, None);
+    }
+
+    #[test]
+    fn cv_display_target_binds_dedups_rebinds_and_respects_detach() {
+        let target = CvDisplayTarget::new(42u32);
+        let mut applied = Vec::new();
+
+        // Zero (`kCGNullDirectDisplay`) is ignored and leaves target unbound.
+        assert!(!target.sync_display(0, |_, id| {
+            applied.push(id);
+            true
+        }));
+        assert_eq!(target.current_display_id(), 0);
+        assert_eq!(applied, [] as [u32; 0]);
+
+        // Failed bind does not commit the display ID.
+        assert!(!target.sync_display(101, |&handle, id| {
+            assert_eq!(handle, 42);
+            applied.push(id);
+            false
+        }));
+        assert_eq!(target.current_display_id(), 0);
+
+        // Initial successful bind commits and deduplicates repeated same-display calls.
+        assert!(target.sync_display(101, |_, id| {
+            applied.push(id);
+            true
+        }));
+        assert_eq!(target.current_display_id(), 101);
+        assert!(!target.sync_display(101, |_, id| {
+            applied.push(id);
+            true
+        }));
+
+        // Moving to a different display rebinds cleanly.
+        assert!(target.sync_display(202, |_, id| {
+            applied.push(id);
+            true
+        }));
+        assert_eq!(target.current_display_id(), 202);
+
+        // After detach (teardown), further display binds are no-ops.
+        target.detach();
+        assert!(!target.sync_display(303, |_, id| {
+            applied.push(id);
+            true
+        }));
+        assert_eq!(applied, vec![101, 101, 202]);
     }
 }
