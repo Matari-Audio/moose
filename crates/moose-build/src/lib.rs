@@ -519,13 +519,16 @@ pub struct LegacyStateConfig {
     pub aax_chunks: Vec<String>,
 }
 
-/// `[plugin.presets]` - factory-preset emission settings.
+/// `[plugin.presets]` - factory-preset and user-preset settings.
 #[derive(Deserialize, Debug)]
 pub struct PresetsConfig {
-    /// Directory of authored `.preset` TOML files, relative to the
-    /// plugin's crate directory. Defaults to `presets`.
-    #[serde(default = "default_presets_dir")]
-    pub factory_dir: String,
+    /// Optional override for the directory of authored `.preset` TOML
+    /// files, relative to the plugin's crate directory. When omitted,
+    /// `cargo moose` still picks up a conventional `presets/` directory
+    /// if present, without erroring when a plugin has no authored
+    /// factory presets on disk.
+    #[serde(default)]
+    pub factory_dir: Option<String>,
     /// Optional override for the `moose/<vendor>/<plugin>` subpath
     /// of the user-scope preset root (e.g. `"Acme/MySynth"`).
     /// Relative segments only; `..` is rejected. Resolves to
@@ -544,6 +547,15 @@ pub struct PresetsConfig {
 }
 
 impl PresetsConfig {
+    /// The configured authored factory-preset directory, or `"presets"`.
+    #[must_use]
+    pub fn factory_dir(&self) -> &str {
+        self.factory_dir
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .unwrap_or("presets")
+    }
+
     /// The configured preset file extension, or the default.
     #[must_use]
     pub fn extension(&self) -> &str {
@@ -569,10 +581,6 @@ pub fn preset_extension(plugin: &PluginDef) -> &str {
 #[must_use]
 pub fn param_index_dir(target_dir: &Path, crate_name: &str) -> PathBuf {
     target_dir.join("param-index").join(crate_name)
-}
-
-fn default_presets_dir() -> String {
-    "presets".to_string()
 }
 
 /// Resolve cargo's effective target directory for a given workspace root.
@@ -892,5 +900,32 @@ mod tests {
             extract_json_string(r#"{"version":1}"#, "target_directory"),
             None
         );
+    }
+
+    #[test]
+    fn presets_config_factory_dir_distinguishes_omitted_from_explicit() {
+        let user_only: crate::PresetsConfig = toml::from_str(
+            r#"
+            user_dir = "Acme/Synth"
+            extension = "acmepreset"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(user_only.factory_dir, None);
+        assert_eq!(user_only.factory_dir(), "presets");
+        assert_eq!(user_only.user_dir.as_deref(), Some("Acme/Synth"));
+        assert_eq!(user_only.extension(), "acmepreset");
+
+        let explicit: crate::PresetsConfig = toml::from_str(
+            r#"
+            factory_dir = "../../assets/presets"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.factory_dir.as_deref(),
+            Some("../../assets/presets")
+        );
+        assert_eq!(explicit.factory_dir(), "../../assets/presets");
     }
 }

@@ -82,16 +82,57 @@ pub(crate) struct FactoryPresets {
 }
 
 /// The plugin's authored-library directory (`presets/` next to the
-/// crate, or the `[plugin.presets]` override), whether or not it
-/// exists yet. `None` when the crate dir can't be located.
+/// crate, or the `[plugin.presets]` `factory_dir` override), whether
+/// or not it exists yet. `None` when the crate dir can't be located.
 pub(crate) fn authored_presets_dir(root: &Path, p: &PluginDef) -> Option<PathBuf> {
     let manifest = crate::util::locate_plugin_manifest(root, &p.crate_name)?;
     let crate_dir = manifest.parent()?;
-    let dir = p
-        .presets
+    Some(crate_dir.join(authored_presets_rel_dir(p)))
+}
+
+fn authored_presets_rel_dir(p: &PluginDef) -> &str {
+    p.presets
         .as_ref()
-        .map_or("presets", |c| c.factory_dir.as_str());
-    Some(crate_dir.join(dir))
+        .map_or("presets", moose_build::PresetsConfig::factory_dir)
+}
+
+fn explicit_factory_dir(p: &PluginDef) -> Option<&str> {
+    p.presets
+        .as_ref()
+        .and_then(|c| c.factory_dir.as_deref())
+        .filter(|d| !d.is_empty())
+}
+
+fn resolve_factory_presets_dir(
+    crate_dir: Option<&Path>,
+    p: &PluginDef,
+) -> Result<Option<PathBuf>, crate::CargoMooseError> {
+    let has_explicit_dir = explicit_factory_dir(p).is_some();
+
+    let Some(crate_dir) = crate_dir else {
+        if has_explicit_dir {
+            return Err(format!(
+                "[plugin.presets] factory_dir set for \"{}\" but its crate dir could not be located",
+                p.name
+            )
+            .into());
+        }
+        return Ok(None);
+    };
+
+    let dir = crate_dir.join(authored_presets_rel_dir(p));
+    if !dir.is_dir() {
+        if has_explicit_dir {
+            return Err(format!(
+                "[plugin.presets] points at {} but it does not exist",
+                dir.display()
+            )
+            .into());
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(dir))
 }
 
 /// Reject an unusable `[plugin.presets]` `user_dir` loudly at tool
@@ -113,38 +154,22 @@ pub(crate) fn validate_user_dir(p: &PluginDef) -> Res {
 
 /// Load and canonicalise the plugin's factory presets, stamping
 /// missing uuids back into the authored files. Returns `Ok(None)`
-/// when the plugin has no preset library: no `[plugin.presets]` in
-/// moose.toml and no `presets/` directory next to the crate. An
-/// explicit `[plugin.presets]` with a missing directory is an error.
+/// when the plugin has no preset library: no explicit `factory_dir`
+/// in `[plugin.presets]` and no `presets/` directory next to the
+/// crate. An explicit `[plugin.presets] factory_dir` pointing at a
+/// missing directory is an error.
 pub(crate) fn load_factory_presets(
     root: &Path,
     p: &PluginDef,
     config: &Config,
 ) -> Result<Option<FactoryPresets>, crate::CargoMooseError> {
     validate_user_dir(p)?;
-    let configured_dir = p.presets.as_ref().map(|c| c.factory_dir.clone());
+    let crate_dir = crate::util::locate_plugin_manifest(root, &p.crate_name)
+        .and_then(|manifest| manifest.parent().map(Path::to_path_buf));
 
-    let Some(dir) = authored_presets_dir(root, p) else {
-        if configured_dir.is_some() {
-            return Err(format!(
-                "[plugin.presets] set for \"{}\" but its crate dir could not be located",
-                p.name
-            )
-            .into());
-        }
+    let Some(dir) = resolve_factory_presets_dir(crate_dir.as_deref(), p)? else {
         return Ok(None);
     };
-
-    if !dir.is_dir() {
-        if configured_dir.is_some() {
-            return Err(format!(
-                "[plugin.presets] points at {} but it does not exist",
-                dir.display()
-            )
-            .into());
-        }
-        return Ok(None);
-    }
 
     let annotations = moose_build::presets::read_param_annotations(
         &crate::param_index::param_index_path(root, p),
@@ -478,4 +503,108 @@ pub(crate) fn emit_au_presets(
         dest_root.display()
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cargo-moose-presets-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn parse_plugin(extra_toml: &str) -> PluginDef {
+        let raw = format!(
+            r#"
+[vendor]
+name = "Acme"
+id = "com.acme"
+url = "https://acme.example"
+au_manufacturer = "Acme"
+
+[[plugin]]
+name = "Test"
+bundle_id = "test"
+crate = "test"
+category = "effect"
+fourcc = "Test"
+{extra_toml}
+"#
+        );
+        let cfg: Config = toml::from_str(&raw).unwrap();
+        cfg.plugin.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn user_dir_and_extension_without_factory_dir_does_not_require_presets_dir() {
+        let tmp = TempDir::new("user-only");
+        let plugin = parse_plugin(
+            r#"
+[plugin.presets]
+user_dir = "Acme/Test"
+extension = "testpreset"
+"#,
+        );
+        assert_eq!(
+            resolve_factory_presets_dir(Some(tmp.path()), &plugin).unwrap(),
+            None
+        );
+        assert_eq!(resolve_factory_presets_dir(None, &plugin).unwrap(), None);
+
+        let default_dir = tmp.path().join("presets");
+        fs::create_dir(&default_dir).unwrap();
+        assert_eq!(
+            resolve_factory_presets_dir(Some(tmp.path()), &plugin).unwrap(),
+            Some(default_dir)
+        );
+    }
+
+    #[test]
+    fn explicit_factory_dir_errors_when_missing_and_resolves_when_present() {
+        let tmp = TempDir::new("explicit");
+        let plugin = parse_plugin(
+            r#"
+[plugin.presets]
+factory_dir = "custom_presets"
+user_dir = "Acme/Test"
+"#,
+        );
+        let err = resolve_factory_presets_dir(Some(tmp.path()), &plugin).unwrap_err();
+        assert!(
+            err.to_string().contains("does not exist"),
+            "unexpected error: {err}"
+        );
+        assert!(resolve_factory_presets_dir(None, &plugin).is_err());
+
+        let custom = tmp.path().join("custom_presets");
+        fs::create_dir(&custom).unwrap();
+        assert_eq!(
+            resolve_factory_presets_dir(Some(tmp.path()), &plugin).unwrap(),
+            Some(custom)
+        );
+    }
 }
