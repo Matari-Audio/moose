@@ -14,10 +14,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
 mod archive;
 mod build;
-#[cfg(target_os = "macos")]
 mod bundle_link;
 mod codesign;
 mod locate;
@@ -28,13 +26,13 @@ pub(crate) use build::cargo_rustc_bin;
 pub(crate) use build::msvc_dynamic_crt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use build::rustup_has_target;
+pub(crate) use build::{
+    MacArch, apply_extra_features, cargo_build, cargo_build_debug, lipo_into, sccache_wrapper,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use build::{
-    MacArch, cargo_build_for_arch, cargo_build_multi_arch, cargo_build_multi_arch_with_profile,
-    lipo_into,
+    cargo_build_for_arch, cargo_build_multi_arch, cargo_build_multi_arch_with_profile,
 };
-pub(crate) use build::{apply_extra_features, cargo_build, cargo_build_debug, sccache_wrapper};
-#[cfg(target_os = "macos")]
 pub(crate) use bundle_link::{
     CLAP_EXPORTS, VST3_EXPORTS, link_macos_bundle, missing_staticlib_error,
 };
@@ -429,10 +427,9 @@ pub(crate) fn release_lib_for_target(root: &Path, stem: &str, target: Option<&st
 }
 
 /// Per-target path to the Rust staticlib for a given stem. Rust always
-/// emits `lib<stem>.a` regardless of platform. Used by the macOS
-/// bundle-format link path (VST3 / CLAP / VST2) which feeds the static
-/// archive to `clang -bundle` rather than the cdylib.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// emits `lib<stem>.a` on Unix/macOS and `<stem>.lib` on Windows. Used by
+/// the macOS bundle-format link path (VST3 / CLAP) which feeds the static
+/// archive to `clang -bundle` rather than the cdylib, and by static AAX.
 pub(crate) fn release_static_for_target(root: &Path, stem: &str, target: Option<&str>) -> PathBuf {
     let dir = match target {
         Some(t) => moose_build::target_dir(root).join(t).join(profile_subdir()),
@@ -447,16 +444,33 @@ pub(crate) fn release_static_for_target(root: &Path, stem: &str, target: Option<
     dir.join(filename)
 }
 
-/// Canonical path to the linked bundle binary for a given plugin +
-/// format. Both the install and package pipelines write to this path
-/// after `clang -bundle` finishes; stage/install steps read from it.
-/// No `lib` prefix because the file is a loadable executable, not a
-/// library.
-#[cfg(target_os = "macos")]
+/// Canonical path to the linked bundle binary for a given plugin, format,
+/// and optional target triple. Both the build, install, and package
+/// pipelines write to this path after `clang -bundle` finishes; stage /
+/// install steps read from it. No `lib` prefix because the file is a
+/// loadable executable, not a library.
+///
+/// When `target` is `Some(triple)`, outputs live under
+/// `target/<triple>/<profile>/` so multi-target builds (e.g.
+/// `aarch64-apple-darwin` + `x86_64-apple-darwin` in one invocation)
+/// never overwrite each other.
+pub(crate) fn release_bundle_bin_for_target(
+    root: &Path,
+    stem: &str,
+    format_suffix: &str,
+    target: Option<&str>,
+) -> PathBuf {
+    let dir = match target {
+        Some(t) => moose_build::target_dir(root).join(t).join(profile_subdir()),
+        None => moose_build::target_dir(root).join(profile_subdir()),
+    };
+    dir.join(format!("{stem}{format_suffix}.bundle-bin"))
+}
+
+/// Host / universal-lipo sibling of [`release_bundle_bin_for_target`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn release_bundle_bin(root: &Path, stem: &str, format_suffix: &str) -> PathBuf {
-    moose_build::target_dir(root)
-        .join(profile_subdir())
-        .join(format!("{stem}{format_suffix}.bundle-bin"))
+    release_bundle_bin_for_target(root, stem, format_suffix, None)
 }
 
 /// Return the Windows `%COMMONPROGRAMFILES%` directory (typically `C:\Program Files\Common Files`).
@@ -528,7 +542,6 @@ pub(crate) fn read_workspace_version(root: &Path) -> Result<String, crate::Cargo
 /// 3. Fallback to `[workspace.package].version` or `[package].version` in
 ///    `root/Cargo.toml` when `cargo metadata` is unavailable (e.g. synthetic
 ///    temp-dir fixtures without a real Cargo crate).
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn resolve_plugin_version(
     root: &Path,
     p: &crate::PluginDef,
@@ -1264,6 +1277,44 @@ mod tests {
         // loop shares one target cache.
         assert_eq!(default_target_cpu("x86_64-unknown-linux-gnu", true), None);
         assert_eq!(default_target_cpu("aarch64-apple-darwin", false), None);
+    }
+
+    #[test]
+    fn release_bundle_bin_for_target_isolates_per_target_outputs() {
+        let root = Path::new("/tmp/moose-bundle-bin-test");
+        let arm64 =
+            release_bundle_bin_for_target(root, "my_plugin", "_clap", Some("aarch64-apple-darwin"));
+        let x64 =
+            release_bundle_bin_for_target(root, "my_plugin", "_clap", Some("x86_64-apple-darwin"));
+        let host = release_bundle_bin_for_target(root, "my_plugin", "_clap", None);
+        let legacy = release_bundle_bin(root, "my_plugin", "_clap");
+
+        assert_ne!(arm64, x64);
+        assert!(
+            arm64.ends_with(
+                Path::new("aarch64-apple-darwin")
+                    .join(profile_subdir())
+                    .join("my_plugin_clap.bundle-bin")
+            ),
+            "unexpected arm64 path: {}",
+            arm64.display()
+        );
+        assert!(
+            x64.ends_with(
+                Path::new("x86_64-apple-darwin")
+                    .join(profile_subdir())
+                    .join("my_plugin_clap.bundle-bin")
+            ),
+            "unexpected x64 path: {}",
+            x64.display()
+        );
+        assert_eq!(host, legacy);
+        assert!(
+            host.ends_with(Path::new(&profile_subdir()).join("my_plugin_clap.bundle-bin")),
+            "unexpected host path: {}",
+            host.display()
+        );
+        assert_ne!(host, arm64);
     }
     use std::sync::atomic::AtomicU64;
 

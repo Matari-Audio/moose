@@ -6,9 +6,7 @@
 //! to system paths.
 
 use super::build_dylibs::{BuildFormat, build_format_dylibs, build_logic_dylibs};
-#[cfg(target_os = "macos")]
-use crate::commands::package::stage::stage_au2;
-use crate::commands::package::stage::{stage_clap, stage_vst3};
+use crate::commands::package::stage::{stage_au2, stage_clap, stage_vst3};
 use crate::util::{fs_ctx, parse_target_cpu_arg};
 use crate::{Res, deployment_target, detect_default_features, load_config, project_root};
 use moose_build::{BundleEntry, BundleManifest};
@@ -243,22 +241,18 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
                 ));
                 produced.push(entry(p, "vst3", filename));
             }
-            if au2 {
-                #[cfg(target_os = "macos")]
-                {
-                    // AU2 is macOS-only and only fires for host targets;
-                    // cross-target macOS builds (e.g. x86_64 from arm64)
-                    // are still macOS-host so the existing helper works.
-                    stage_au2(&root, p, &config, &plan.stage_dir, plan.target)?;
-                    let filename = format!("{}.component", p.file_stem());
-                    crate::log_output(format!(
-                        "AU:   {}",
-                        plan.stage_dir.join(&filename).display()
-                    ));
-                    produced.push(entry(p, "au2", filename));
-                }
-                // AU is macOS-only; the build phase already log_skip'd
-                // above for non-macOS, so nothing to do here.
+            if au2 && crate::target_os_of(&plan.triple) == "macos" {
+                // AU v2 is macOS-only by *target* OS: native macOS builds
+                // sign the bundle; cross-host builds produce an unsigned
+                // `.component` ready for macOS signing/validation.
+                // Non-macOS targets already emitted `log_skip` above.
+                stage_au2(&root, p, &config, &plan.stage_dir, plan.target)?;
+                let filename = format!("{}.component", p.file_stem());
+                crate::log_output(format!(
+                    "AU:   {}",
+                    plan.stage_dir.join(&filename).display()
+                ));
+                produced.push(entry(p, "au2", filename));
             }
             if aax {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]

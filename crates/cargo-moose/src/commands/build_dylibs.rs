@@ -107,8 +107,10 @@ pub(crate) fn build_format_dylibs(
 ) -> Res {
     // Platform gate first: emit a single skip line and exit cleanly, so
     // the caller's "if format_selected { build }" needs no cfg arms.
-    #[cfg(not(target_os = "macos"))]
-    if format == BuildFormat::Au2 {
+    // AU v2 is gated on the *target* OS so cross-host macOS builds on
+    // Linux/Windows can produce unsigned `.component` bundles.
+    let target_os = crate::target_os_of(target.unwrap_or_else(|| moose_build::host_triple()));
+    if format == BuildFormat::Au2 && target_os != "macos" {
         crate::log_skip(
             "AU v2: not supported on this platform. Audio Unit is macOS-only.".to_string(),
         );
@@ -251,11 +253,8 @@ pub(crate) fn build_format_dylibs(
         // Only for a macOS *target* - cross-compiling to Windows / Linux
         // keeps the cdylib, and `clang -bundle` can't relink a foreign-arch
         // static archive anyway.
-        #[cfg(target_os = "macos")]
-        if matches!(format, BuildFormat::Clap | BuildFormat::Vst3)
-            && crate::target_os_of(target.unwrap_or_else(|| moose_build::host_triple())) == "macos"
-        {
-            link_macos_bundle_for_plugin(root, p, format, target)?;
+        if matches!(format, BuildFormat::Clap | BuildFormat::Vst3) && target_os == "macos" {
+            link_macos_bundle_for_plugin(root, p, format, deployment_target, target)?;
         }
     }
 
@@ -387,18 +386,19 @@ fn write_shell_sidecar(root: &std::path::Path, crate_name: &str, logic_profile: 
 }
 
 /// Link a per-arch Rust staticlib into a macOS loadable bundle binary
-/// and place it at the canonical `target/<profile>/<stem>_<fmt>.bundle-bin`
-/// path. Idempotent over the input archs: each call replaces the
-/// previous bundle binary at that path.
+/// and place it at the per-target (or host) `.bundle-bin` path.
+/// Idempotent over the input archs: each call replaces the previous
+/// bundle binary at that path.
 ///
-/// `target` selects which `target/<triple>/release/` to read the
-/// `.a` from; `None` uses the host's `target/release/` (single-arch
-/// install / `cargo moose build` host-only path).
-#[cfg(target_os = "macos")]
+/// `target` selects which `target/<triple>/<profile>/` to read the `.a`
+/// from and write the `.bundle-bin` to; `None` uses the host's
+/// `target/<profile>/` (single-arch install / `cargo moose build`
+/// host-only path).
 fn link_macos_bundle_for_plugin(
     root: &Path,
     p: &PluginDef,
     format: BuildFormat,
+    deployment_target: &str,
     target: Option<&str>,
 ) -> Res {
     let staticlib = crate::release_static_for_target(root, &p.dylib_stem(), target);
@@ -417,7 +417,14 @@ fn link_macos_bundle_for_plugin(
                 format!("unrecognized cargo target triple {other} for macOS bundle link").into(),
             );
         }
+        #[cfg(target_os = "macos")]
         None => crate::MacArch::host(),
+        #[cfg(not(target_os = "macos"))]
+        None => {
+            return Err(
+                "internal error: macOS bundle link with no --target on a non-macOS host".into(),
+            );
+        }
     };
 
     let exports = match format {
@@ -426,13 +433,9 @@ fn link_macos_bundle_for_plugin(
         BuildFormat::Au2 | BuildFormat::Aax => unreachable!("caller gates on bundle formats"),
     };
 
-    let out = crate::release_bundle_bin(root, &p.dylib_stem(), format.dylib_suffix());
-    crate::link_macos_bundle(
-        &[(arch, staticlib)],
-        exports,
-        &crate::deployment_target(),
-        &out,
-    )?;
+    let out =
+        crate::release_bundle_bin_for_target(root, &p.dylib_stem(), format.dylib_suffix(), target);
+    crate::link_macos_bundle(&[(arch, staticlib)], exports, deployment_target, &out)?;
     Ok(())
 }
 

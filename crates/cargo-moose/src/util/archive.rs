@@ -40,8 +40,23 @@ impl Drop for DedupedArchive {
 /// which silently drops required objects. We therefore read the archive
 /// directly, drop only exact byte duplicates, and give preserved members
 /// unique filesystem names before recomposing the archive.
+#[cfg_attr(not(all(test, unix)), allow(dead_code))]
 pub(super) fn dedupe_archive_members(
     staticlib: &Path,
+) -> Result<DedupedArchive, crate::CargoMooseError> {
+    dedupe_archive_members_with_ar(staticlib, None)
+}
+
+/// Extract `staticlib`'s members into a temp directory then recompose a
+/// fresh archive using `ar_tool` (defaulting to `"ar"`).
+///
+/// Cross-host macOS builds must pass the target archiver (e.g.
+/// `AR_<triple>` / `CARGO_TARGET_<TRIPLE>_AR`) so the recomposed archive
+/// carries a BSD/Mach-O `__.SYMDEF` symbol table that Apple `ld64`
+/// accepts rather than a GNU `ar` index.
+pub(super) fn dedupe_archive_members_with_ar(
+    staticlib: &Path,
+    ar_tool: Option<&str>,
 ) -> Result<DedupedArchive, crate::CargoMooseError> {
     let parent = staticlib
         .parent()
@@ -111,17 +126,18 @@ pub(super) fn dedupe_archive_members(
     }
     // `-rcs`: replace (`-r`) + create-if-missing (`-c`) + write symbol
     // table (`-s`). One pass; no separate `ranlib` step.
-    let mut compose = Command::new("ar");
+    let ar = ar_tool.unwrap_or("ar");
+    let mut compose = Command::new(ar);
     compose.arg("-rcs").arg(&archive_path);
     for m in &members {
         compose.arg(m);
     }
     let composed = compose.output().map_err(|e| -> crate::CargoMooseError {
-        format!("invoking ar -rcs for archive dedupe: {e}").into()
+        format!("invoking {ar} -rcs for archive dedupe: {e}").into()
     })?;
     if !composed.status.success() {
         return Err(format!(
-            "ar -rcs failed for {}:\n{}",
+            "{ar} -rcs failed for {}:\n{}",
             archive_path.display(),
             String::from_utf8_lossy(&composed.stderr),
         )
@@ -292,7 +308,7 @@ fn archive_member_name(name: &str) -> String {
     name.trim_end_matches(['\0', '/']).to_string()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     fn member(out: &mut Vec<u8>, name: &str, bytes: &[u8]) {

@@ -10,12 +10,10 @@
 //! component loader is happy with `MH_DYLIB`, and ELF / PE don't carry
 //! the bundle vs dylib distinction.
 
-#![cfg(target_os = "macos")]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::archive::dedupe_archive_members;
+use super::archive::dedupe_archive_members_with_ar;
 use super::build::MacArch;
 
 /// Symbols a CLAP bundle must export so the host can find the
@@ -144,11 +142,84 @@ pub(crate) fn link_macos_bundle(
         clang_bundle_single(*arch, staticlib, exports, deployment_target, &slice_out)?;
         per_arch_outputs.push(slice_out);
     }
-    super::build::lipo_into(&per_arch_outputs, out_bundle_bin)?;
+    crate::lipo_into(&per_arch_outputs, out_bundle_bin)?;
     for slice in &per_arch_outputs {
         let _ = std::fs::remove_file(slice);
     }
     Ok(())
+}
+
+/// Normalize a Rust target triple into cc-rs's lowercase underscored form
+/// (e.g. `aarch64-apple-darwin` -> `aarch64_apple_darwin`).
+fn triple_env_lower(triple: &str) -> String {
+    triple.replace(['-', '.'], "_")
+}
+
+/// Normalize a Rust target triple into Cargo's uppercase env-var segment
+/// (e.g. `aarch64-apple-darwin` -> `AARCH64_APPLE_DARWIN`).
+fn triple_env_upper(triple: &str) -> String {
+    triple
+        .chars()
+        .map(|c| {
+            if c == '-' || c == '.' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+/// True when `program` refers to bare `clang` (either `"clang"` or a path
+/// ending in `/clang` / `\clang`), as opposed to a target-prefixed cross
+/// compiler wrapper such as `aarch64-apple-darwin24.5-clang`.
+fn is_bare_clang(program: &str) -> bool {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    base == "clang" || base == "clang.exe"
+}
+
+fn non_empty_env(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolve the Apple clang driver for `arch` along with whether to pass
+/// `-arch <arch_flag>`.
+///
+/// Lookup order: `CC_<triple_underscored>` -> `CARGO_TARGET_<TRIPLE_UPPER>_LINKER`
+/// -> `"clang"`.
+///
+/// Target-prefixed cross wrappers (e.g. `aarch64-apple-darwin24.5-clang`)
+/// already encode the target architecture and reject an explicit `-arch`
+/// flag (causing upstream clang to invoke the host `/usr/bin/ld` with
+/// `-m llvm`). Only bare `clang` receives `-arch <arch_flag>`.
+pub(crate) fn clang_for_arch(arch: MacArch) -> (String, bool) {
+    clang_for_arch_with(arch, |key| std::env::var(key).ok())
+}
+
+fn clang_for_arch_with(arch: MacArch, env: impl Fn(&str) -> Option<String>) -> (String, bool) {
+    let triple = arch.triple();
+    let cc_var = format!("CC_{}", triple_env_lower(triple));
+    let linker_var = format!("CARGO_TARGET_{}_LINKER", triple_env_upper(triple));
+    let program = non_empty_env(&env, &cc_var)
+        .or_else(|| non_empty_env(&env, &linker_var))
+        .unwrap_or_else(|| "clang".to_string());
+    let needs_arch_flag = is_bare_clang(&program);
+    (program, needs_arch_flag)
+}
+
+/// Resolve the Apple `ar` archiver for `arch` (`AR_<triple_underscored>` ->
+/// `CARGO_TARGET_<TRIPLE_UPPER>_AR`), or `None` to fall back to `"ar"`.
+pub(crate) fn ar_for_arch(arch: MacArch) -> Option<String> {
+    ar_for_arch_with(arch, |key| std::env::var(key).ok())
+}
+
+fn ar_for_arch_with(arch: MacArch, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let triple = arch.triple();
+    let ar_var = format!("AR_{}", triple_env_lower(triple));
+    let cargo_ar_var = format!("CARGO_TARGET_{}_AR", triple_env_upper(triple));
+    non_empty_env(&env, &ar_var).or_else(|| non_empty_env(&env, &cargo_ar_var))
 }
 
 fn clang_bundle_single(
@@ -162,6 +233,8 @@ fn clang_bundle_single(
         MacArch::Arm64 => "arm64",
         MacArch::X86_64 => "x86_64",
     };
+    let (clang, needs_arch_flag) = clang_for_arch(arch);
+    let ar = ar_for_arch(arch);
     // Some C-dep chains (notably skia-bindings, which carries a full
     // harfbuzz inside libskia.a) end up bundled into the rustc-emitted
     // staticlib *twice*: once via the depending rlib's embedded native
@@ -172,13 +245,14 @@ fn clang_bundle_single(
     // archive ahead of time; the `_deduped` binding keeps the temp
     // dir alive for the clang invocation and the cleanup runs on its
     // `Drop`.
-    let deduped = dedupe_archive_members(staticlib)?;
+    let deduped = dedupe_archive_members_with_ar(staticlib, ar.as_deref())?;
     let staticlib = deduped.path();
-    let mut cmd = Command::new("clang");
+    let mut cmd = Command::new(&clang);
+    cmd.arg("-bundle");
+    if needs_arch_flag {
+        cmd.args(["-arch", arch_flag]);
+    }
     cmd.args([
-        "-bundle",
-        "-arch",
-        arch_flag,
         // Clang spells the min-version flag as a single `=`-joined
         // token; the space-separated form gets parsed as `-m` + a
         // bare version string.
@@ -218,16 +292,126 @@ fn clang_bundle_single(
     cmd.arg(staticlib);
     cmd.arg("-o").arg(out);
 
+    let cross_hint = (!cfg!(target_os = "macos") && clang == "clang").then(|| {
+        format!(
+            "\nHint: set CC_{triple_lower} or CARGO_TARGET_{triple_upper}_LINKER to your \
+             macOS cross clang toolchain.",
+            triple_lower = triple_env_lower(arch.triple()),
+            triple_upper = triple_env_upper(arch.triple()),
+        )
+    });
     let output = cmd.output().map_err(|e| -> crate::CargoMooseError {
-        format!("invoking clang for bundle link: {e}").into()
+        format!(
+            "invoking `{clang}` for bundle link: {e}{}",
+            cross_hint.as_deref().unwrap_or("")
+        )
+        .into()
     })?;
     if !output.status.success() {
         return Err(format!(
-            "clang -bundle failed for {} ({arch_flag}):\n{}",
+            "`{clang}` -bundle failed for {} ({arch_flag}):\n{}{}",
             staticlib.display(),
             String::from_utf8_lossy(&output.stderr),
+            cross_hint.as_deref().unwrap_or(""),
         )
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn clang_for_arch_defaults_to_bare_clang_with_arch_flag() {
+        assert_eq!(
+            clang_for_arch_with(MacArch::Arm64, lookup(&[])),
+            ("clang".to_string(), true)
+        );
+        assert_eq!(
+            clang_for_arch_with(MacArch::X86_64, lookup(&[])),
+            ("clang".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn clang_for_arch_passes_arch_flag_for_full_path_bare_clang() {
+        let env = [("CC_aarch64_apple_darwin", "/usr/bin/clang")];
+        assert_eq!(
+            clang_for_arch_with(MacArch::Arm64, lookup(&env)),
+            ("/usr/bin/clang".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn clang_for_arch_omits_arch_flag_for_cross_triple_wrapper() {
+        let env = [
+            (
+                "CC_aarch64_apple_darwin",
+                "/opt/apple-cross/bin/aarch64-apple-darwin24.5-clang",
+            ),
+            (
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER",
+                "/opt/apple-cross/bin/fallback-clang",
+            ),
+        ];
+        assert_eq!(
+            clang_for_arch_with(MacArch::Arm64, lookup(&env)),
+            (
+                "/opt/apple-cross/bin/aarch64-apple-darwin24.5-clang".to_string(),
+                false
+            )
+        );
+
+        let fallback_env = [
+            ("CC_x86_64_apple_darwin", "   "),
+            (
+                "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER",
+                "x86_64-apple-darwin24.5-clang",
+            ),
+        ];
+        assert_eq!(
+            clang_for_arch_with(MacArch::X86_64, lookup(&fallback_env)),
+            ("x86_64-apple-darwin24.5-clang".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn ar_for_arch_prefers_ar_over_cargo_target_ar() {
+        assert_eq!(ar_for_arch_with(MacArch::Arm64, lookup(&[])), None);
+
+        let both = [
+            ("AR_aarch64_apple_darwin", "/opt/cross/aarch64-ar"),
+            (
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_AR",
+                "/opt/cross/cargo-ar",
+            ),
+        ];
+        assert_eq!(
+            ar_for_arch_with(MacArch::Arm64, lookup(&both)),
+            Some("/opt/cross/aarch64-ar".to_string())
+        );
+
+        let cargo_only = [
+            ("AR_x86_64_apple_darwin", ""),
+            (
+                "CARGO_TARGET_X86_64_APPLE_DARWIN_AR",
+                "/opt/cross/x86_64-apple-darwin24.5-ar",
+            ),
+        ];
+        assert_eq!(
+            ar_for_arch_with(MacArch::X86_64, lookup(&cargo_only)),
+            Some("/opt/cross/x86_64-apple-darwin24.5-ar".to_string())
+        );
+    }
 }

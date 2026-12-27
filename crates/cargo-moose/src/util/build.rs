@@ -6,9 +6,7 @@
 //! `build`, and `screenshot` commands fire goes through one of the
 //! `cargo_build*` wrappers here.
 
-#[cfg(target_os = "macos")]
 use std::fs;
-#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -400,7 +398,7 @@ fn cargo_build_one(
     env_vars: &[(&str, &str)],
     extra_args: &[&str],
     targets: &[&str],
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] deployment_target: &str,
+    deployment_target: &str,
     profile: &str,
 ) -> crate::Res {
     for triple in targets {
@@ -413,8 +411,9 @@ fn cargo_build_one(
     let msvc_plan = resolve_msvc_plan(targets)?;
 
     let mut cmd = build_cargo_command(profile);
-    #[cfg(target_os = "macos")]
-    cmd.env("MACOSX_DEPLOYMENT_TARGET", deployment_target);
+    if cfg!(target_os = "macos") || targets.iter().any(|t| crate::target_os_of(t) == "macos") {
+        cmd.env("MACOSX_DEPLOYMENT_TARGET", deployment_target);
+    }
     apply_target_cpu(&mut cmd, targets, profile);
     if let Some(wrapper) = sccache_wrapper() {
         // Cache rustc invocations at the input-hash level. Wins
@@ -837,18 +836,15 @@ fn which(name: &str) -> Option<std::ffi::OsString> {
     None
 }
 
-/// Apple architecture. Used by both AU v3 install and `cargo moose package`
-/// to drive per-arch cargo builds and lipo into universal binaries. Defined
-/// unconditionally so cross-platform codepaths can reference it without a
-/// cfg matrix - only the macOS arms actually touch lipo/xcodebuild.
-#[cfg(target_os = "macos")]
+/// Apple architecture. Used by cross-host macOS bundle linking, AU v3
+/// install, and `cargo moose package` to drive per-arch builds and `lipo`
+/// into universal binaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MacArch {
     X86_64,
     Arm64,
 }
 
-#[cfg(target_os = "macos")]
 impl MacArch {
     pub(crate) fn triple(self) -> &'static str {
         match self {
@@ -857,6 +853,7 @@ impl MacArch {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn cmake_arch(self) -> &'static str {
         match self {
             Self::X86_64 => "x86_64",
@@ -864,6 +861,7 @@ impl MacArch {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn host() -> Self {
         if cfg!(target_arch = "aarch64") {
             MacArch::Arm64
@@ -873,12 +871,24 @@ impl MacArch {
     }
 }
 
+/// Resolve the `lipo` executable from `LIPO` (if non-empty), defaulting to
+/// `"lipo"`.
+pub(crate) fn lipo_tool() -> String {
+    lipo_tool_with(|key| std::env::var(key).ok())
+}
+
+fn lipo_tool_with(env: impl Fn(&str) -> Option<String>) -> String {
+    env("LIPO")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "lipo".to_string())
+}
+
 /// Combine per-arch dylibs into a single (fat) Mach-O at `output`.
 ///
 /// Single-arch inputs are copied through; the output path matches the legacy
 /// non-universal layout (`target/release/...`) so the per-format stage
 /// functions don't need to know whether the build was universal.
-#[cfg(target_os = "macos")]
 pub(crate) fn lipo_into(inputs: &[PathBuf], output: &Path) -> crate::Res {
     if inputs.is_empty() {
         return Err("lipo_into: no inputs".into());
@@ -892,16 +902,19 @@ pub(crate) fn lipo_into(inputs: &[PathBuf], output: &Path) -> crate::Res {
         fs::copy(&inputs[0], output)?;
         return Ok(());
     }
-    let mut cmd = Command::new("lipo");
+    let lipo = lipo_tool();
+    let mut cmd = Command::new(&lipo);
     cmd.arg("-create");
     for i in inputs {
         cmd.arg(i);
     }
     cmd.arg("-output").arg(output);
-    let status = cmd.status()?;
+    let status = cmd.status().map_err(|e| -> crate::CargoMooseError {
+        format!("invoking `{lipo}` -create for {}: {e}", output.display()).into()
+    })?;
     if !status.success() {
         return Err(format!(
-            "lipo -create failed combining {} slices into {}",
+            "{lipo} -create failed combining {} slices into {}",
             inputs.len(),
             output.display()
         )
@@ -1146,6 +1159,19 @@ mod rustflags_tests {
         assert!(
             args.ends_with(&["--profile".to_string(), "fast".to_string()]),
             "{args:?}"
+        );
+    }
+
+    #[test]
+    fn lipo_tool_honors_env_and_defaults_to_lipo() {
+        assert_eq!(super::lipo_tool_with(|_| None), "lipo");
+        assert_eq!(super::lipo_tool_with(|_| Some(String::new())), "lipo");
+        assert_eq!(super::lipo_tool_with(|_| Some("   ".to_string())), "lipo");
+        assert_eq!(
+            super::lipo_tool_with(|k| {
+                (k == "LIPO").then(|| "/opt/cross/bin/aarch64-apple-darwin24.5-lipo".to_string())
+            }),
+            "/opt/cross/bin/aarch64-apple-darwin24.5-lipo"
         );
     }
 }

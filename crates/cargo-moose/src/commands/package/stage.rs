@@ -6,9 +6,6 @@ use super::PkgFormat;
 use crate::commands::install::presets;
 #[cfg(target_os = "macos")]
 use crate::install_scope::PkgScope;
-// Every `xml_escape` call site here is a macOS plist renderer (compiled on
-// macOS and in cross-platform unit tests).
-#[cfg(any(target_os = "macos", test))]
 use crate::preset_codec::xml_escape;
 use crate::{Config, PluginDef, Res};
 #[cfg(target_os = "macos")]
@@ -80,7 +77,6 @@ pub(crate) fn build_preset_component(
 /// macOS uses the loadable-bundle layout that hosts like Bitwig expect
 /// (`{name}.clap/Contents/MacOS/<name>` + `Info.plist`). Linux and
 /// Windows keep the flat `.so` / `.dll` renamed `.clap`.
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub(crate) fn stage_clap(
     root: &Path,
     p: &PluginDef,
@@ -96,7 +92,7 @@ pub(crate) fn stage_clap(
     let triple = target.unwrap_or_else(|| moose_build::host_triple());
     let bundle = staging.join(format!("{}.clap", p.file_stem()));
     if crate::target_os_of(triple) == "macos" {
-        stage_clap_macos(root, p, config, &bundle, identity)
+        stage_clap_macos(root, p, config, &bundle, identity, target)
     } else {
         stage_clap_shared_lib(root, p, config, staging, &bundle, target)
     }
@@ -105,7 +101,6 @@ pub(crate) fn stage_clap(
 /// Return Apple's period-separated numeric core (`MAJOR.MINOR.PATCH`) for
 /// `CFBundleVersion` by stripping any `-prerelease` or `+build` suffix, while
 /// `CFBundleShortVersionString` retains the full `SemVer` string.
-#[cfg(any(target_os = "macos", test))]
 fn cf_bundle_version(version: &str) -> &str {
     version.split(['-', '+']).next().unwrap_or(version)
 }
@@ -146,7 +141,6 @@ pub(crate) fn render_pkgbuild_component_plist(bundle_name: &str) -> String {
 /// Render `Contents/Info.plist` for a macOS CLAP or VST3 bundle, stamping the
 /// plugin's full `SemVer` into `CFBundleShortVersionString` and its numeric
 /// `MAJOR.MINOR.PATCH` core into `CFBundleVersion`.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn render_bundle_info_plist(
     p: &PluginDef,
     config: &Config,
@@ -190,7 +184,6 @@ pub(crate) fn render_bundle_info_plist(
 ///
 /// Returns `Err` when `version` is malformed or overflows AU's 16/8/8-bit
 /// packed bounds (`major <= 65535`, `minor <= 255`, `patch <= 255`).
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn render_au2_info_plist(
     p: &PluginDef,
     config: &Config,
@@ -258,17 +251,17 @@ pub(crate) fn render_au2_info_plist(
 }
 
 /// macOS `.clap`: an `MH_BUNDLE` under `Contents/MacOS` + plist + sealed
-/// factory presets + codesign. Needs a macOS host (`clang -bundle` +
-/// `codesign`).
-#[cfg(target_os = "macos")]
+/// factory presets + codesign (skipped on cross-host builds, which emit an
+/// unsigned bundle ready to sign on macOS).
 fn stage_clap_macos(
     root: &Path,
     p: &PluginDef,
     config: &Config,
     bundle: &Path,
     identity: &str,
+    target: Option<&str>,
 ) -> Res {
-    let dylib = crate::release_bundle_bin(root, &p.dylib_stem(), "_clap");
+    let dylib = crate::release_bundle_bin_for_target(root, &p.dylib_stem(), "_clap", target);
     if !dylib.exists() {
         return Err(format!("Missing: {}", dylib.display()).into());
     }
@@ -290,19 +283,16 @@ fn stage_clap_macos(
             &format!("{}-clap", p.bundle_id),
         )?;
     }
+    #[cfg(target_os = "macos")]
     codesign_bundle(bundle.to_str().unwrap(), identity, false)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = identity;
+        crate::vprintln!(
+            "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
+        );
+    }
     Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn stage_clap_macos(
-    _root: &Path,
-    _p: &PluginDef,
-    _config: &Config,
-    _bundle: &Path,
-    _identity: &str,
-) -> Res {
-    Err("cargo-moose: building a macOS CLAP bundle requires a macOS host".into())
 }
 
 /// Single-file `.clap` for Linux / Windows: the cdylib renamed to
@@ -353,17 +343,23 @@ pub(crate) fn stage_vst3(
     let triple = target.unwrap_or_else(|| moose_build::host_triple());
     let bundle = staging.join(format!("{}.vst3", p.file_stem()));
     if crate::target_os_of(triple) == "macos" {
-        stage_vst3_macos(root, p, config, &bundle)
+        stage_vst3_macos(root, p, config, &bundle, target)
     } else {
         stage_vst3_shared_lib(root, p, &bundle, triple, target)
     }
 }
 
 /// macOS `.vst3`: an `MH_BUNDLE` under `Contents/MacOS` + plist +
-/// codesign. Needs a macOS host.
-#[cfg(target_os = "macos")]
-fn stage_vst3_macos(root: &Path, p: &PluginDef, config: &Config, bundle: &Path) -> Res {
-    let dylib = crate::release_bundle_bin(root, &p.dylib_stem(), "_vst3");
+/// codesign (skipped on cross-host builds, which emit an unsigned bundle
+/// ready to sign on macOS).
+fn stage_vst3_macos(
+    root: &Path,
+    p: &PluginDef,
+    config: &Config,
+    bundle: &Path,
+    target: Option<&str>,
+) -> Res {
+    let dylib = crate::release_bundle_bin_for_target(root, &p.dylib_stem(), "_vst3", target);
     if !dylib.exists() {
         return Err(format!("Missing: {}", dylib.display()).into());
     }
@@ -375,23 +371,26 @@ fn stage_vst3_macos(root: &Path, p: &PluginDef, config: &Config, bundle: &Path) 
 
     let plist = render_bundle_info_plist(p, config, &exec_name, &version);
     fs::write(bundle.join("Contents/Info.plist"), &plist)?;
-    // Before signing: the seal covers Contents/Resources.
+    // Before signing: the seal covers Contents/Resources. Only a native
+    // macOS host-arch binary can be dlopened to query moduleinfo.json.
+    let host_arch =
+        cfg!(target_os = "macos") && target.is_none_or(|t| t == moose_build::host_triple());
     if let Some(json) =
-        crate::vst3_moduleinfo::generate(&macos_dir.join(&exec_name), &exec_name, true)
+        crate::vst3_moduleinfo::generate(&macos_dir.join(&exec_name), &exec_name, host_arch)
     {
         crate::vst3_moduleinfo::write(bundle, &json)?;
     }
+    #[cfg(target_os = "macos")]
     codesign_bundle(
         bundle.to_str().unwrap(),
         &crate::application_identity(),
         false,
     )?;
+    #[cfg(not(target_os = "macos"))]
+    crate::vprintln!(
+        "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
+    );
     Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn stage_vst3_macos(_root: &Path, _p: &PluginDef, _config: &Config, _bundle: &Path) -> Res {
-    Err("cargo-moose: building a macOS VST3 bundle requires a macOS host".into())
 }
 
 /// Linux / Windows `.vst3`: the cdylib into
@@ -449,8 +448,8 @@ fn vst3_inner_extension(triple: &str) -> &'static str {
 }
 
 /// Stage an AU v2 bundle (`.component` directory) into the staging
-/// directory. Audio Unit is macOS-only.
-#[cfg(target_os = "macos")]
+/// directory. Audio Unit is macOS-only by target; cross-host builds emit
+/// an unsigned `.component` bundle ready to sign on macOS.
 pub(crate) fn stage_au2(
     root: &Path,
     p: &PluginDef,
@@ -480,11 +479,16 @@ pub(crate) fn stage_au2(
             &format!("{}-au-bundle", p.bundle_id),
         )?;
     }
+    #[cfg(target_os = "macos")]
     codesign_bundle(
         bundle.to_str().unwrap(),
         &crate::application_identity(),
         false,
     )?;
+    #[cfg(not(target_os = "macos"))]
+    crate::vprintln!(
+        "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
+    );
     Ok(())
 }
 

@@ -66,7 +66,6 @@ pub(crate) use util::tmp_manifests;
 // `read_workspace_version` is consumed by all three packagers
 // (macOS / Windows / Linux tarball), so it stays unconditional.
 pub(crate) use util::read_workspace_version;
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) use util::resolve_plugin_version;
 
 // `release_lib_for_target` resolves a per-triple build output path; it
@@ -75,11 +74,12 @@ pub(crate) use util::resolve_plugin_version;
 pub(crate) use util::release_lib_for_target;
 // `target_os_of` maps a target triple to its OS so the build + staging
 // pipeline lays out bundles by target, not the build host. Always available.
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use util::release_bundle_bin;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) use util::release_static_for_target;
-pub(crate) use util::target_os_of;
+pub(crate) use util::{
+    CLAP_EXPORTS, MacArch, VST3_EXPORTS, link_macos_bundle, lipo_into, missing_staticlib_error,
+    release_bundle_bin_for_target, release_static_for_target, target_os_of,
+};
 
 // `tag_info` formats the doctor/packager status prefix; the `doctor`
 // command runs on every platform, so this stays unconditional.
@@ -99,10 +99,9 @@ pub(crate) use util::rustup_has_target;
 pub(crate) use config::MacosPackagingConfig;
 #[cfg(target_os = "macos")]
 pub(crate) use util::{
-    CLAP_EXPORTS, MacArch, VST3_EXPORTS, cargo_build_for_arch, cargo_build_multi_arch,
-    cargo_build_multi_arch_with_profile, copy_dir_recursive, extract_team_id,
-    is_production_identity, link_macos_bundle, lipo_into, missing_staticlib_error, run_codesign,
-    run_silent, tmp_au_v3,
+    cargo_build_for_arch, cargo_build_multi_arch, cargo_build_multi_arch_with_profile,
+    copy_dir_recursive, extract_team_id, is_production_identity, run_codesign, run_silent,
+    tmp_au_v3,
 };
 
 // Windows-only: VS / MSVC discovery + Program Files path helpers,
