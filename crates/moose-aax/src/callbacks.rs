@@ -291,6 +291,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 editor_builder,
                 delay,
                 render_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),
+                processing: std::sync::atomic::AtomicBool::new(false),
                 ui_thread: AtomicU64::new(crate::instance::current_thread_token()),
                 editor_gestures: EditorGestures::default(),
                 automation: info.automation,
@@ -332,6 +333,8 @@ pub(crate) unsafe extern "C" fn cb_destroy<P: PluginExport>(ctx: *mut c_void) {
         // thread can still reach the instance when the box is freed, and `inst` is not used after
         // that.
         let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+        inst.processing.store(false, Ordering::Release);
+        inst.diagnostics.disarm_audio_process();
         if let Some(signal) = &inst.persist_signal {
             signal.close();
         }
@@ -379,6 +382,8 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
             let mut audio = enter_plugin(&inst.audio);
             // Mark unprepared before any fallible/author call so a panic or error cannot
             // leave the previous prepared state active.
+            inst.processing.store(false, Ordering::Release);
+            inst.diagnostics.disarm_audio_process();
             audio.prepared = false;
             audio.sample_rate = sr;
             audio.max_frames = mf;
@@ -410,8 +415,6 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
     match prepared_ok {
         Some(true) => {
             inst.panic_latch.clear();
-            inst.diagnostics
-                .milestone(moose_core::diagnostics::Milestone::AudioProcessEnter, "aax");
         }
         Some(false) => {}
         None => inst.panic_latch.report(),
@@ -521,6 +524,14 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
                 audio.output_events.clear();
                 audio.staging_status = MOOSE_AAX_EVENT_INVALID;
                 return MOOSE_AAX_EVENT_INVALID;
+            }
+            // Arm `AudioProcessEnter` strictly when real audio processing starts (wait-free,
+            // zero allocations/locks) so AAX scans / idle `ResetFieldData` never leave stale
+            // `audio_process_enter` sentinels.
+            if !inst.processing.load(Ordering::Relaxed)
+                && !inst.processing.swap(true, Ordering::AcqRel)
+            {
+                inst.diagnostics.request_arm_audio_process();
             }
             let _block_timing = inst.panic_latch.begin_audio_block_timing_for_mode(
                 nf,

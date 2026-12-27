@@ -121,6 +121,8 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     pub(crate) delay: ReportedDelay,
     /// Current `ProcessMode` discriminant (`0` realtime, `1` buffered, `2` offline).
     pub(crate) render_mode: AtomicU8,
+    /// `true` once the first real audio render block has started since the last reset.
+    pub(crate) processing: std::sync::atomic::AtomicBool,
     /// Lock-free token of the host UI/main thread (`create_with_sink` / `drain_host_queue`).
     pub(crate) ui_thread: AtomicU64,
     /// Bounded off-UI-thread editor gesture queue drained on `TimerWakeup`.

@@ -110,25 +110,19 @@ pub(crate) fn com_teardown<R>(
 }
 
 /// Run `body`, turning a panic into `fallback` after `on_panic`.
+///
+/// Silenced against the global panic hook so each panic is recorded once with its real
+/// `file:line:col` source location instead of double-reporting or collapsing under a fixed label.
 pub(crate) fn catch_panic<R>(
     what: &str,
     fallback: R,
     body: impl FnOnce() -> R,
     on_panic: impl FnOnce(),
 ) -> R {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-        Ok(r) => r,
-        Err(payload) => {
-            on_panic();
-            let msg = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("<non-string panic payload>");
-            eprintln!("[moose vst3] panic in {what}: {msg}");
-            fallback
-        }
-    }
+    moose_core::diagnostics::capture_panic_boundary_with(what, fallback, body, |msg| {
+        on_panic();
+        eprintln!("[moose vst3] panic in {what}: {msg}");
+    })
 }
 
 pub(crate) fn registration() -> Option<&'static Registration> {
@@ -472,5 +466,84 @@ mod tests {
         let ids: std::collections::HashSet<i32> = tree.units.iter().map(|u| u.id).collect();
         assert_eq!(ids.len(), tree.units.len());
         assert!(tree.units.iter().skip(1).all(|u| u.id > 0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires host filesystem (miri isolation)")]
+    fn catch_panic_silences_global_hook_and_records_distinct_real_locations() {
+        let tmp = std::env::temp_dir().join(format!(
+            "moose-vst3-catch-panic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+
+        let plugin_id = "com.example.vst3.catchpanic";
+        let guard = moose_core::diagnostics::SessionGuard::begin_in(
+            &tmp,
+            moose_core::diagnostics::SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "DemoVst3".to_owned(),
+                plugin_version: "1.0.0".to_owned(),
+                git_sha: "deadbeef".to_owned(),
+                format: moose_core::info::HostFormat::Vst3,
+                host_name: "Cubase".to_owned(),
+            },
+        );
+        let handle = guard.handle();
+
+        let mut tripped = 0usize;
+        let r1 = moose_core::diagnostics::with_active_session(&handle, || {
+            catch_panic(
+                "IPlugView::attached",
+                -1i32,
+                || panic!("first distinct panic"),
+                || tripped += 1,
+            )
+        });
+        let r2 = moose_core::diagnostics::with_active_session(&handle, || {
+            catch_panic(
+                "IPlugView::attached",
+                -2i32,
+                || panic!("second distinct panic"),
+                || tripped += 1,
+            )
+        });
+        assert_eq!(r1, -1);
+        assert_eq!(r2, -2);
+        assert_eq!(tripped, 2);
+
+        drop(guard);
+
+        let pending = moose_core::diagnostics::take_pending_crash_reports_in(&tmp, plugin_id);
+        assert_eq!(
+            pending.len(),
+            2,
+            "each panic must be reported exactly once (silenced global hook) and distinct sites must not collapse"
+        );
+        let locs: Vec<&str> = pending
+            .iter()
+            .map(|p| {
+                let detail = p.report.panic.as_ref().expect("panic detail");
+                assert_eq!(detail.action, "IPlugView::attached");
+                assert_ne!(
+                    detail.location, "vst3::com",
+                    "panic location must be real file:line:col, not hardcoded vst3::com"
+                );
+                assert!(
+                    detail.location.contains("com/mod.rs:")
+                        || detail.location.contains(r"com\mod.rs:"),
+                    "unexpected panic location: {}",
+                    detail.location
+                );
+                detail.location.as_str()
+            })
+            .collect();
+        assert_ne!(
+            locs[0], locs[1],
+            "distinct panic lines must retain distinct locations"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

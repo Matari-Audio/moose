@@ -7,8 +7,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    AudioPerfSummary, Breadcrumb, DiagnosticsReport, MAX_BREADCRUMBS, NativeCrashDetail,
-    PanicDetail, ReportKind, SCHEMA_VERSION,
+    AudioPerfSummary, Breadcrumb, DiagnosticsReport, GpuErrorRecord, MAX_BREADCRUMBS,
+    NativeCrashDetail, PanicDetail, ReportKind, SCHEMA_VERSION, UiNeverVisibleRecord,
 };
 
 /// Maximum JSON document size accepted by the parser (256 KiB).
@@ -55,6 +55,26 @@ fn push_kv_u64(out: &mut String, first: &mut bool, key: &str, value: u64) {
     let _ = write!(out, "\":{value}");
 }
 
+fn push_kv_i64(out: &mut String, first: &mut bool, key: &str, value: i64) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push('"');
+    push_escaped(out, key);
+    let _ = write!(out, "\":{value}");
+}
+
+fn push_kv_bool(out: &mut String, first: &mut bool, key: &str, value: bool) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push('"');
+    push_escaped(out, key);
+    out.push_str(if value { "\":true" } else { "\":false" });
+}
+
 /// Serialize a [`DiagnosticsReport`] to compact, valid JSON.
 #[must_use]
 pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
@@ -78,6 +98,9 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         &report.plugin_version,
     );
     push_kv_str(&mut out, &mut first, "git_sha", &report.git_sha);
+    if !report.monorepo_sha.is_empty() {
+        push_kv_str(&mut out, &mut first, "monorepo_sha", &report.monorepo_sha);
+    }
     push_kv_str(&mut out, &mut first, "format", &report.format);
     push_kv_str(&mut out, &mut first, "host_name", &report.host_name);
     push_kv_str(&mut out, &mut first, "host_process", &report.host_process);
@@ -171,10 +194,37 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         "elapsed_since_milestone_ms",
         report.elapsed_since_milestone_ms,
     );
-
+    push_v2_scalar_fields(&mut out, &mut first, report);
     push_detail_sections(&mut out, report);
+    push_v2_detail_sections(&mut out, report);
     out.push('}');
     out
+}
+
+fn push_v2_scalar_fields(out: &mut String, first: &mut bool, report: &DiagnosticsReport) {
+    if !report.exit_class.is_empty() {
+        push_kv_str(out, first, "exit_class", &report.exit_class);
+    }
+    if report.process_uptime_ms != 0 {
+        push_kv_u64(out, first, "process_uptime_ms", report.process_uptime_ms);
+    }
+    if report.blocks_done != 0 {
+        push_kv_u64(out, first, "blocks_done", report.blocks_done);
+    }
+    if report.set_processing_count != 0 {
+        push_kv_u64(
+            out,
+            first,
+            "set_processing_count",
+            report.set_processing_count,
+        );
+    }
+    if !report.native_report_id.is_empty() {
+        push_kv_str(out, first, "native_report_id", &report.native_report_id);
+    }
+    if let Some(recovered_ms) = report.recovered_after_ms {
+        push_kv_u64(out, first, "recovered_after_ms", recovered_ms);
+    }
 }
 
 fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
@@ -271,6 +321,89 @@ fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
     }
 }
 
+fn push_v2_detail_sections(out: &mut String, report: &DiagnosticsReport) {
+    if let Some(uv) = &report.ui_never_visible {
+        out.push_str(",\"ui_never_visible\":{");
+        let mut uf = true;
+        push_kv_u64(out, &mut uf, "open_ms", uv.open_ms);
+        push_kv_u64(out, &mut uf, "shown_frames", u64::from(uv.shown_frames));
+        push_kv_u64(out, &mut uf, "busy_frames", u64::from(uv.busy_frames));
+        push_kv_u64(out, &mut uf, "hidden_frames", u64::from(uv.hidden_frames));
+        push_kv_u64(out, &mut uf, "retry_frames", u64::from(uv.retry_frames));
+        push_kv_bool(out, &mut uf, "view_hidden", uv.view_hidden);
+        push_kv_bool(out, &mut uf, "has_window", uv.has_window);
+        push_kv_u64(out, &mut uf, "occlusion_bits", uv.occlusion_bits);
+        push_kv_u64(out, &mut uf, "view_w", u64::from(uv.view_w));
+        push_kv_u64(out, &mut uf, "view_h", u64::from(uv.view_h));
+        push_kv_u64(out, &mut uf, "layer_w", u64::from(uv.layer_w));
+        push_kv_u64(out, &mut uf, "layer_h", u64::from(uv.layer_h));
+        push_kv_u64(out, &mut uf, "drawable_w", u64::from(uv.drawable_w));
+        push_kv_u64(out, &mut uf, "drawable_h", u64::from(uv.drawable_h));
+        push_kv_u64(out, &mut uf, "scale_pct", u64::from(uv.scale_pct));
+        push_kv_str(out, &mut uf, "backend", &uv.backend);
+        push_kv_str(out, &mut uf, "reason", &uv.reason);
+        out.push('}');
+    }
+
+    if let Some(ge) = &report.gpu_error {
+        out.push_str(",\"gpu_error\":{");
+        let mut gf = true;
+        push_kv_str(out, &mut gf, "stage", &ge.stage);
+        push_kv_str(out, &mut gf, "api_call", &ge.api_call);
+        push_kv_str(out, &mut gf, "domain", &ge.domain);
+        push_kv_i64(out, &mut gf, "code", ge.code);
+        push_kv_str(out, &mut gf, "pipeline_id", &ge.pipeline_id);
+        push_kv_str(out, &mut gf, "pixel_format", &ge.pixel_format);
+        push_kv_u64(out, &mut gf, "prims", u64::from(ge.prims));
+        push_kv_u64(out, &mut gf, "draws", u64::from(ge.draws));
+        let _ = write!(
+            out,
+            ",\"atlas_size\":[{},{}]",
+            ge.atlas_size[0], ge.atlas_size[1]
+        );
+        push_kv_u64(out, &mut gf, "upload_bytes", ge.upload_bytes);
+        push_kv_u64(out, &mut gf, "staging_capacity", ge.staging_capacity);
+        push_kv_u64(out, &mut gf, "attempt", u64::from(ge.attempt));
+        push_kv_str(out, &mut gf, "action", &ge.action);
+        push_kv_str(out, &mut gf, "message", &ge.message);
+        out.push('}');
+    }
+
+    if !report.recent_frame_ms.is_empty() {
+        out.push_str(",\"recent_frame_ms\":[");
+        for (idx, ms) in report
+            .recent_frame_ms
+            .iter()
+            .take(super::watchdog::RECENT_FRAME_RING_LEN)
+            .enumerate()
+        {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{ms}");
+        }
+        out.push(']');
+    }
+
+    if !report.hang_frames.is_empty() {
+        out.push_str(",\"hang_frames\":[");
+        for (idx, frame) in report
+            .hang_frames
+            .iter()
+            .take(super::veh::MAX_CALLER_RVAS)
+            .enumerate()
+        {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            push_escaped(out, frame);
+            out.push('"');
+        }
+        out.push(']');
+    }
+}
+
 /// Parses a JSON object into its fields, in order. `None` on malformed or oversized input.
 #[must_use]
 pub(crate) fn parse_fields(bytes: &[u8]) -> Option<Vec<(String, JsonValue)>> {
@@ -303,6 +436,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         plugin_name: String::new(),
         plugin_version: String::new(),
         git_sha: String::new(),
+        monorepo_sha: String::new(),
         format: String::new(),
         host_name: String::new(),
         host_process: String::new(),
@@ -331,10 +465,20 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         last_milestone: String::new(),
         last_milestone_at_ms: 0,
         elapsed_since_milestone_ms: 0,
+        exit_class: String::new(),
+        process_uptime_ms: 0,
+        blocks_done: 0,
+        set_processing_count: 0,
+        native_report_id: String::new(),
         breadcrumbs: Vec::new(),
         panic: None,
         native_crash: None,
         audio_perf: None,
+        ui_never_visible: None,
+        gpu_error: None,
+        recent_frame_ms: Vec::new(),
+        hang_frames: Vec::new(),
+        recovered_after_ms: None,
     };
 
     for (key, value) in fields {
@@ -350,6 +494,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "plugin_name" => report.plugin_name = value.into_string()?,
             "plugin_version" => report.plugin_version = value.into_string()?,
             "git_sha" => report.git_sha = value.into_string()?,
+            "monorepo_sha" => report.monorepo_sha = value.into_string()?,
             "format" => report.format = value.into_string()?,
             "host_name" => report.host_name = value.into_string()?,
             "host_process" => report.host_process = value.into_string()?,
@@ -380,6 +525,14 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "last_milestone" => report.last_milestone = value.into_string()?,
             "last_milestone_at_ms" => report.last_milestone_at_ms = value.as_u64()?,
             "elapsed_since_milestone_ms" => report.elapsed_since_milestone_ms = value.as_u64()?,
+            "exit_class" => report.exit_class = value.into_string()?,
+            "process_uptime_ms" => report.process_uptime_ms = value.as_u64()?,
+            "blocks_done" => report.blocks_done = value.as_u64()?,
+            "set_processing_count" => report.set_processing_count = value.as_u64()?,
+            "native_report_id" => report.native_report_id = value.into_string()?,
+            "recovered_after_ms" if !matches!(value, JsonValue::Null) => {
+                report.recovered_after_ms = Some(value.as_u64()?);
+            }
             "breadcrumbs" => {
                 let JsonValue::Array(items) = value else {
                     return None;
@@ -398,6 +551,9 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "audio_perf" if !matches!(value, JsonValue::Null) => {
                 report.audio_perf = Some(parse_audio_perf(value)?);
             }
+            "ui_never_visible" | "gpu_error" | "recent_frame_ms" | "hang_frames" => {
+                apply_v2_field(&mut report, key.as_str(), value)?;
+            }
             _ => {}
         }
     }
@@ -406,6 +562,46 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         return None;
     }
     Some(report)
+}
+
+fn apply_v2_field(report: &mut DiagnosticsReport, key: &str, value: JsonValue) -> Option<()> {
+    match key {
+        "ui_never_visible" if !matches!(value, JsonValue::Null) => {
+            report.ui_never_visible = Some(parse_ui_never_visible(value)?);
+        }
+        "gpu_error" if !matches!(value, JsonValue::Null) => {
+            report.gpu_error = Some(parse_gpu_error(value)?);
+        }
+        "recent_frame_ms" => {
+            let JsonValue::Array(items) = value else {
+                return None;
+            };
+            report
+                .recent_frame_ms
+                .reserve(items.len().min(super::watchdog::RECENT_FRAME_RING_LEN));
+            for item in items
+                .into_iter()
+                .take(super::watchdog::RECENT_FRAME_RING_LEN)
+            {
+                report
+                    .recent_frame_ms
+                    .push(u32::try_from(item.as_u64()?).ok()?);
+            }
+        }
+        "hang_frames" => {
+            let JsonValue::Array(items) = value else {
+                return None;
+            };
+            report
+                .hang_frames
+                .reserve(items.len().min(super::veh::MAX_CALLER_RVAS));
+            for item in items.into_iter().take(super::veh::MAX_CALLER_RVAS) {
+                report.hang_frames.push(item.into_string()?);
+            }
+        }
+        _ => {}
+    }
+    Some(())
 }
 
 fn parse_breadcrumb(value: JsonValue) -> Option<Breadcrumb> {
@@ -506,10 +702,79 @@ fn parse_audio_perf(value: JsonValue) -> Option<AudioPerfSummary> {
     Some(perf)
 }
 
+fn parse_ui_never_visible(value: JsonValue) -> Option<UiNeverVisibleRecord> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut rec = UiNeverVisibleRecord::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "open_ms" => rec.open_ms = v.as_u64()?,
+            "shown_frames" => rec.shown_frames = u32::try_from(v.as_u64()?).ok()?,
+            "busy_frames" => rec.busy_frames = u32::try_from(v.as_u64()?).ok()?,
+            "hidden_frames" => rec.hidden_frames = u32::try_from(v.as_u64()?).ok()?,
+            "retry_frames" => rec.retry_frames = u32::try_from(v.as_u64()?).ok()?,
+            "view_hidden" => rec.view_hidden = v.as_bool()?,
+            "has_window" => rec.has_window = v.as_bool()?,
+            "occlusion_bits" => rec.occlusion_bits = v.as_u64()?,
+            "view_w" => rec.view_w = u32::try_from(v.as_u64()?).ok()?,
+            "view_h" => rec.view_h = u32::try_from(v.as_u64()?).ok()?,
+            "layer_w" => rec.layer_w = u32::try_from(v.as_u64()?).ok()?,
+            "layer_h" => rec.layer_h = u32::try_from(v.as_u64()?).ok()?,
+            "drawable_w" => rec.drawable_w = u32::try_from(v.as_u64()?).ok()?,
+            "drawable_h" => rec.drawable_h = u32::try_from(v.as_u64()?).ok()?,
+            "scale_pct" => rec.scale_pct = u32::try_from(v.as_u64()?).ok()?,
+            "backend" => rec.backend = v.into_string()?,
+            "reason" => rec.reason = v.into_string()?,
+            _ => {}
+        }
+    }
+    Some(rec)
+}
+
+fn parse_gpu_error(value: JsonValue) -> Option<GpuErrorRecord> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut rec = GpuErrorRecord::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "stage" => rec.stage = v.into_string()?,
+            "api_call" => rec.api_call = v.into_string()?,
+            "domain" => rec.domain = v.into_string()?,
+            "code" => rec.code = v.as_i64()?,
+            "pipeline_id" => rec.pipeline_id = v.into_string()?,
+            "pixel_format" => rec.pixel_format = v.into_string()?,
+            "prims" => rec.prims = u32::try_from(v.as_u64()?).ok()?,
+            "draws" => rec.draws = u32::try_from(v.as_u64()?).ok()?,
+            "atlas_size" => {
+                let JsonValue::Array(items) = v else {
+                    return None;
+                };
+                if items.len() != 2 {
+                    return None;
+                }
+                rec.atlas_size = [
+                    u32::try_from(items[0].as_u64()?).ok()?,
+                    u32::try_from(items[1].as_u64()?).ok()?,
+                ];
+            }
+            "upload_bytes" => rec.upload_bytes = v.as_u64()?,
+            "staging_capacity" => rec.staging_capacity = v.as_u64()?,
+            "attempt" => rec.attempt = u32::try_from(v.as_u64()?).ok()?,
+            "action" => rec.action = v.into_string()?,
+            "message" => rec.message = v.into_string()?,
+            _ => {}
+        }
+    }
+    Some(rec)
+}
+
 pub(crate) enum JsonValue {
     Null,
-    Bool,
+    Bool(bool),
     Number(u64),
+    SignedNumber(i64),
     String(String),
     Array(Vec<Self>),
     Object(Vec<(String, Self)>),
@@ -519,6 +784,22 @@ impl JsonValue {
     pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(n) => Some(*n),
+            Self::SignedNumber(n) => u64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::SignedNumber(n) => Some(*n),
+            Self::Number(n) => i64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -586,8 +867,13 @@ impl<'a> Parser<'a> {
             b'[' => self.parse_array(depth + 1),
             b'"' => self.parse_string().map(JsonValue::String),
             b'0'..=b'9' => self.parse_u64().map(JsonValue::Number),
-            b't' => self.consume_literal(b"true").map(|()| JsonValue::Bool),
-            b'f' => self.consume_literal(b"false").map(|()| JsonValue::Bool),
+            b'-' => self.parse_i64().map(JsonValue::SignedNumber),
+            b't' => self
+                .consume_literal(b"true")
+                .map(|()| JsonValue::Bool(true)),
+            b'f' => self
+                .consume_literal(b"false")
+                .map(|()| JsonValue::Bool(false)),
             b'n' => self.consume_literal(b"null").map(|()| JsonValue::Null),
             _ => None,
         }
@@ -726,5 +1012,25 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
         s.parse::<u64>().ok()
+    }
+
+    fn parse_i64(&mut self) -> Option<i64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        s.parse::<i64>().ok()
     }
 }

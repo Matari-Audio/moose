@@ -805,7 +805,8 @@ mod state_tests {
 
         let pending = take_pending_crash_reports_in(&tmp, plugin_id);
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+        assert_eq!(pending[0].report.kind, ReportKind::UncleanExit);
+        assert!(pending[0].report.set_processing_count >= 1);
         assert_eq!(
             pending[0].report.last_milestone,
             Milestone::AudioProcessEnter.as_str()
@@ -1118,12 +1119,12 @@ mod state_tests {
         let orphan_path = crash_sentinel.with_file_name("active-999999-1.json");
         fs::write(&orphan_path, orphaned.to_json()).expect("write orphaned sentinel");
         let pending = take_pending_crash_reports_in(&tmp, crash_id);
-        let freeze = pending
+        let promoted = pending
             .iter()
-            .find(|p| p.report.kind == ReportKind::FreezeOrCrash)
-            .expect("orphaned lazily-armed sentinel must promote to freeze_or_crash");
+            .find(|p| p.report.kind == ReportKind::UncleanExit)
+            .expect("orphaned lazily-armed sentinel must promote to unclean_exit");
         assert_eq!(
-            freeze.report.last_milestone,
+            promoted.report.last_milestone,
             Milestone::AudioProcessEnter.as_str()
         );
 

@@ -1612,4 +1612,65 @@ mod tests {
             (cbs.destroy)(ctx);
         }
     }
+
+    #[test]
+    fn aax_reset_does_not_arm_audio_process_sentinel_until_first_process_block() {
+        use moose_core::diagnostics::{Milestone, flush_diagnostics};
+
+        let cbs = callbacks::<TestPlugin>();
+        // SAFETY: single-threaded unit test invoking generated AAX callbacks on a valid instance.
+        unsafe {
+            let ctx = (cbs.create_with_sink)(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<crate::instance::AaxInstance<TestPlugin>>();
+            let sentinel = inst.diagnostics.sentinel_path().to_path_buf();
+
+            (cbs.reset)(ctx, 48_000.0, 64);
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "AAX cb_reset alone must not arm AudioProcessEnter sentinel"
+            );
+            assert_eq!(
+                inst.diagnostics.handle().snapshot().last_milestone,
+                Milestone::PluginCreate.as_str()
+            );
+
+            let in_l = [0.25f32; 16];
+            let in_r = [0.25f32; 16];
+            let mut out_l = [0.0f32; 16];
+            let mut out_r = [0.0f32; 16];
+            let in_ptrs = [in_l.as_ptr(), in_r.as_ptr()];
+            let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+            let status = (cbs.process_native)(
+                ctx,
+                in_ptrs.as_ptr(),
+                out_ptrs.as_mut_ptr(),
+                2,
+                2,
+                1,
+                1,
+                16,
+                std::ptr::null(),
+                0,
+                MOOSE_AAX_EVENT_END,
+                std::ptr::null(),
+            );
+            assert_eq!(status, MOOSE_AAX_EVENT_END);
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "clean first AAX process block must leave sentinel disarmed"
+            );
+            let snap = inst.diagnostics.handle().snapshot();
+            assert!(snap.blocks_done >= 1);
+            assert!(snap.set_processing_count >= 1);
+
+            (cbs.reset)(ctx, 96_000.0, 128);
+            assert!(flush_diagnostics());
+            assert!(!sentinel.exists());
+
+            (cbs.destroy)(ctx);
+        }
+    }
 }

@@ -30,7 +30,16 @@ use super::{MAX_STACK_SCAN_BYTES, append_caller_rvas_from_iter, push_caller_rva}
 
 const PATH_CAP: usize = 512;
 const OUT_BUF_CAP: usize = 4096;
-const SIGNALS: [libc::c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE];
+/// Synchronous crash signals handled by the Unix crash reporter.
+/// Includes `SIGABRT` (abort / fatal assertion / C++ terminate); deliberately excludes `SIGTRAP`
+/// so attached debuggers remain undisturbed.
+pub(crate) const SIGNALS: [libc::c_int; 5] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGABRT,
+];
 /// Maximum distance below a writable stack VMA where a stack-overflow `sp` may land inside a
 /// guard region.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -55,6 +64,7 @@ fn signal_name(signal: libc::c_int) -> &'static str {
         libc::SIGBUS => "SIGBUS",
         libc::SIGILL => "SIGILL",
         libc::SIGFPE => "SIGFPE",
+        libc::SIGABRT => "SIGABRT",
         _ => "SIGNAL",
     }
 }
@@ -99,6 +109,7 @@ struct Slot {
     host_name: FixedStr<64>,
     host_process: FixedStr<96>,
     pid: u32,
+    process_start_id: u64,
     instance_id: u64,
     os_version: FixedStr<96>,
     gpu_backend: FixedStr<32>,
@@ -123,6 +134,7 @@ impl Slot {
             host_name: FixedStr::empty(),
             host_process: FixedStr::empty(),
             pid: 0,
+            process_start_id: 0,
             instance_id: 0,
             os_version: FixedStr::empty(),
             gpu_backend: FixedStr::empty(),
@@ -170,7 +182,8 @@ static OWN_EXEC_END: AtomicUsize = AtomicUsize::new(0);
 static OWN_NAME: Mutex<FixedStr<96>> = Mutex::new(FixedStr::empty());
 static REFCOUNT: Mutex<usize> = Mutex::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-static OLD_ACTIONS: SyncCell<[Option<libc::sigaction>; 4]> = SyncCell(UnsafeCell::new([None; 4]));
+static OLD_ACTIONS: SyncCell<[Option<libc::sigaction>; SIGNALS.len()]> =
+    SyncCell(UnsafeCell::new([None; SIGNALS.len()]));
 
 fn self_module_anchor() {}
 
@@ -416,6 +429,7 @@ pub(crate) fn publish_veh_snapshot(crash_file_path: &Path, meta: &VehMetadataSna
     slot.host_name.set(meta.host_name);
     slot.host_process.set(meta.host_process);
     slot.pid = meta.pid;
+    slot.process_start_id = meta.process_start_id;
     slot.instance_id = meta.instance_id;
     slot.os_version.set(meta.os_version);
     slot.gpu_backend.set(meta.gpu_backend);
@@ -713,13 +727,22 @@ extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     let regs = unsafe { fault_regs(uc) };
     let base = OWN_BASE.load(Ordering::Acquire);
     let end = OWN_END.load(Ordering::Acquire);
-    let ours = address_in_module_range(regs.pc, base, end);
-    if ours
+    let pc_in_ours = address_in_module_range(regs.pc, base, end);
+    // `SIGABRT` (`abort()` / `std::process::abort()`) typically delivers with `pc` inside libc or
+    // `libsystem_kernel`, so we allow `write_report` to verify whether any caller frame on the
+    // aborting thread's stack belongs to our module before writing a report.
+    let mut ours = pc_in_ours;
+    if (pc_in_ours || (sig == libc::SIGABRT && base != 0 && end > base))
         && WRITING
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
-        write_report(sig, regs, base, end);
+        let wrote = write_report(sig, regs, base, end, pc_in_ours);
+        if wrote {
+            ours = true;
+        } else {
+            WRITING.store(false, Ordering::Release);
+        }
     }
     // SAFETY: `info`/`uc` are forwarded unchanged to the previous handler.
     unsafe { chain(sig, info, uc, ours) };
@@ -1046,12 +1069,18 @@ unsafe fn scan_stack_linux_safe(
     (reported_limit, reported_base, count)
 }
 
-fn write_report(sig: libc::c_int, regs: FaultRegs, base: usize, end: usize) {
+fn write_report(
+    sig: libc::c_int,
+    regs: FaultRegs,
+    base: usize,
+    end: usize,
+    pc_in_ours: bool,
+) -> bool {
     let idx = ACTIVE_SLOT.load(Ordering::Acquire);
     // SAFETY: `idx` is 0 or 1 and the published slot is never written while active.
     let slot = unsafe { &*SLOTS[idx].0.get() };
     if !slot.ready || slot.path[0] == 0 {
-        return;
+        return false;
     }
     let meta = VehMetadataSnapshot {
         plugin_id: slot.plugin_id.as_str(),
@@ -1062,6 +1091,7 @@ fn write_report(sig: libc::c_int, regs: FaultRegs, base: usize, end: usize) {
         host_name: slot.host_name.as_str(),
         host_process: slot.host_process.as_str(),
         pid: slot.pid,
+        process_start_id: slot.process_start_id,
         instance_id: slot.instance_id,
         os: std::env::consts::OS,
         os_version: slot.os_version.as_str(),
@@ -1130,6 +1160,16 @@ fn write_report(sig: libc::c_int, regs: FaultRegs, base: usize, end: usize) {
         };
         (vma_limit, vma_base, count)
     };
+    // For `SIGABRT` delivered inside libc/libsystem_kernel, only write a report if at least one
+    // caller frame on this thread's stack lies inside our own module's executable code.
+    if !pc_in_ours && caller_count == 0 {
+        return false;
+    }
+    let fault_pc = if pc_in_ours {
+        regs.pc as u64
+    } else {
+        (base as u64).saturating_add(caller_rvas_buf[0])
+    };
     let crash_ctx = NativeCrashContext {
         thread_name,
         stack_base: stack_base as u64,
@@ -1146,12 +1186,12 @@ fn write_report(sig: libc::c_int, regs: FaultRegs, base: usize, end: usize) {
         &meta,
         sig as u32,
         signal_name(sig),
-        regs.pc as u64,
+        fault_pc,
         base as u64,
         &crash_ctx,
     );
     if len == 0 {
-        return;
+        return false;
     }
     // SAFETY: `slot.path` is NUL-terminated (it is shorter than `PATH_CAP`); `open`, `write`
     // and `close` are async-signal-safe.
@@ -1162,7 +1202,7 @@ fn write_report(sig: libc::c_int, regs: FaultRegs, base: usize, end: usize) {
             0o644 as libc::c_uint,
         );
         if fd < 0 {
-            return;
+            return false;
         }
         let mut done = 0usize;
         while done < len {
@@ -1177,6 +1217,7 @@ fn write_report(sig: libc::c_int, regs: FaultRegs, base: usize, end: usize) {
         }
         let _ = libc::close(fd);
     }
+    true
 }
 
 /// Hands the signal to whatever was installed before us.
@@ -1193,15 +1234,27 @@ unsafe fn chain(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_v
     };
     let target = old.sa_sigaction;
     if target == libc::SIG_DFL || target == libc::SIG_IGN {
-        // Restore the default action and return: the faulting instruction re-executes and
-        // the kernel terminates the process as it would have without us.
         let _ = ours;
-        // SAFETY: plain `sigaction` reset; async-signal-safe.
+        if target == libc::SIG_IGN && sig == libc::SIGABRT {
+            return;
+        }
+        // Restore the default action and return: for hardware traps the faulting instruction
+        // re-executes; for `SIGABRT`, unblock and re-raise so direct `raise(SIGABRT)` terminates
+        // with the exact same default signal disposition.
+        // SAFETY: `sigaction`, `sigemptyset`, `sigaddset`, `sigprocmask`, `raise` are POSIX
+        // async-signal-safe.
         unsafe {
             let mut dfl: libc::sigaction = std::mem::zeroed();
             dfl.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&raw mut dfl.sa_mask);
             let _ = libc::sigaction(sig, &raw const dfl, std::ptr::null_mut());
+            if sig == libc::SIGABRT {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                libc::sigaddset(&raw mut set, libc::SIGABRT);
+                let _ = libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+                let _ = libc::raise(libc::SIGABRT);
+            }
         }
         return;
     }
@@ -1585,5 +1638,75 @@ mod tests {
         assert!(super::address_in_module_range(here, base, end));
         assert!(super::address_in_module_range(here, exec_lo, exec_hi));
         assert!(!super::address_in_module_range(end, base, end));
+    }
+
+    #[test]
+    fn installed_signals_include_sigabrt_and_exclude_sigtrap() {
+        assert!(super::SIGNALS.contains(&libc::SIGABRT));
+        assert!(!super::SIGNALS.contains(&libc::SIGTRAP));
+        assert_eq!(super::signal_name(libc::SIGABRT), "SIGABRT");
+    }
+
+    const SIGABRT_CHILD_ENV: &str = "MOOSE_UNIX_CRASH_TEST_SIGABRT_CHILD_DIR";
+    const SIGABRT_TEST_NAME: &str =
+        "diagnostics::veh::unix_impl::tests::sigabrt_writes_native_crash_report_with_caller_rvas";
+
+    #[inline(never)]
+    fn trigger_sigabrt_inside_module() -> ! {
+        // SAFETY: Intentional abort in an isolated child test subprocess to prove our
+        // SIGABRT handler captures in-module caller RVAs and chains cleanly.
+        unsafe { libc::abort() }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "spawns subprocess and triggers real SIGABRT")]
+    fn sigabrt_writes_native_crash_report_with_caller_rvas() {
+        if let Ok(dir) = std::env::var(SIGABRT_CHILD_ENV) {
+            let root = std::path::PathBuf::from(dir);
+            let info = crate::diagnostics::SessionInfo {
+                plugin_id: "sigabrt-probe".to_owned(),
+                plugin_name: "SigabrtProbe".to_owned(),
+                plugin_version: "1.0.0".to_owned(),
+                git_sha: "deadbeef".to_owned(),
+                format: crate::HostFormat::Clap,
+                host_name: "TestHost".to_owned(),
+            };
+            let _guard = crate::diagnostics::SessionGuard::begin_in(&root, info);
+            trigger_sigabrt_inside_module();
+        }
+
+        let dir = std::env::temp_dir().join(format!("moose-sigabrt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                SIGABRT_TEST_NAME,
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SIGABRT_CHILD_ENV, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("spawn child");
+        assert!(!status.success(), "child must terminate on SIGABRT");
+
+        let plugin_dir = dir.join("sigabrt-probe");
+        let report = std::fs::read_dir(&plugin_dir)
+            .expect("plugin dir")
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().starts_with("native-crash-"))
+            .map(|e| std::fs::read_to_string(e.path()).expect("read report"))
+            .expect("SIGABRT must write a native-crash report");
+        let parsed = crate::diagnostics::DiagnosticsReport::from_json(report.as_bytes())
+            .expect("report parses");
+        let crash = parsed.native_crash.expect("native_crash detail");
+        assert_eq!(crash.exception_name, "SIGABRT");
+        assert!(
+            !crash.caller_rvas.is_empty(),
+            "SIGABRT report must capture in-module caller_rvas"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

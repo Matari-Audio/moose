@@ -1375,7 +1375,8 @@ pub fn start_audio<P: PluginExport>(opts: &Options) -> Result<AudioHandles<P>, B
 }
 
 /// Like [`start_audio`], binding the standalone `PanicLatch` hang probe to `diag` and
-/// emitting [`moose_core::diagnostics::Milestone::AudioProcessEnter`] before starting audio.
+/// arming [`moose_core::diagnostics::Milestone::AudioProcessEnter`] lazily when the first
+/// real audio callback runs (disarming cleanly when audio stops).
 ///
 /// # Errors
 /// Returns an error for the same startup failures as [`start_audio`].
@@ -1569,6 +1570,8 @@ fn start_session<P: PluginExport>(
         output_channel_route: Arc::new(AtomicUsize::new(0)),
         layout: Arc::new(AtomicUsize::new(request.layout)),
         api: Arc::new(Mutex::new(request.api)),
+        diag: diag.cloned(),
+        audio_started: Arc::new(AtomicBool::new(false)),
         #[cfg(feature = "playback")]
         playback: playback.clone(),
         #[cfg(feature = "playback")]
@@ -1578,10 +1581,6 @@ fn start_session<P: PluginExport>(
     };
     if let Some(diag) = diag {
         res.panic_latch.bind_session(diag);
-        diag.record_milestone(
-            moose_core::diagnostics::Milestone::AudioProcessEnter,
-            "standalone",
-        );
     }
 
     let (tx, rx) = mpsc::channel::<EngineCmd>();
@@ -1726,6 +1725,11 @@ struct OutputResources<P: PluginExport> {
     layout: Arc<AtomicUsize>,
     /// The committed audio API.
     api: Arc<Mutex<Option<cpal::HostId>>>,
+    /// Optional diagnostics session handle used to arm/disarm `AudioProcessEnter` strictly
+    /// when the real cpal audio callback runs/stops.
+    diag: Option<moose_core::diagnostics::SessionHandle>,
+    /// `true` once the live output callback has entered at least once since stream start.
+    audio_started: Arc<AtomicBool>,
     /// Optional `.wav` playback source (gated on the `playback`
     /// feature). When present, summed into the input bus alongside
     /// the mic ring - see the matrix in `cli.rs::HELP`.
@@ -1825,6 +1829,10 @@ impl<P: PluginExport> Worker<P> {
         // callbacks before `AudioHandles::drop` releases `SESSION`.
         self.res.input_enabled.store(false, Ordering::Release);
         self.live = None;
+        self.res.audio_started.store(false, Ordering::Release);
+        if let Some(diag) = &self.res.diag {
+            diag.disarm_audio_process();
+        }
         self.res.panic_latch.report();
     }
 
@@ -1876,6 +1884,10 @@ impl<P: PluginExport> Worker<P> {
         }
         if reopen_output {
             self.live = None;
+            self.res.audio_started.store(false, Ordering::Release);
+            if let Some(diag) = &self.res.diag {
+                diag.disarm_audio_process();
+            }
         }
         // Frames captured at the old width must not reach the new layout.
         while self.res.input_ring.pop().is_some() {}
@@ -2115,6 +2127,8 @@ fn build_output_stream<P: PluginExport>(
     let in_route_a = Arc::clone(&res.input_channel_route);
     let out_route_a = Arc::clone(&res.output_channel_route);
     let transport_a = res.transport.clone();
+    let diag_a = res.diag.clone();
+    let audio_started_a = Arc::clone(&res.audio_started);
     #[cfg(feature = "playback")]
     let playback_a = res.playback.clone();
     #[cfg(feature = "playback")]
@@ -2155,6 +2169,12 @@ fn build_output_stream<P: PluginExport>(
         .build_output_stream(
             config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                if let Some(diag) = diag_a.as_ref()
+                    && !audio_started_a.load(Ordering::Relaxed)
+                    && !audio_started_a.swap(true, Ordering::AcqRel)
+                {
+                    diag.request_arm_audio_process();
+                }
                 audio_callback::<P>(
                     data,
                     spec.channels,
@@ -4088,6 +4108,62 @@ mod host_control_tests {
 
         state.shutdown();
         state_worker.join().unwrap();
+    }
+
+    #[test]
+    fn standalone_sentinel_arms_on_first_block_and_disarms_on_stop() {
+        use moose_core::diagnostics::{Milestone, SessionGuard, SessionInfo, flush_diagnostics};
+
+        let tmp =
+            std::env::temp_dir().join(format!("moose-standalone-sentinel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let info = SessionInfo {
+            plugin_id: "com.example.standalone.sentinel".to_owned(),
+            plugin_name: "StandaloneTest".to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: "deadbeef".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "Standalone".to_owned(),
+        };
+        let guard = SessionGuard::begin_in(&tmp, info);
+        let handle = guard.handle();
+        let sentinel = guard.sentinel_path().to_path_buf();
+
+        // Session setup alone must not arm AudioProcessEnter.
+        assert!(flush_diagnostics());
+        assert!(!sentinel.exists());
+
+        // Arming lazily on first output callback and stopping before a block completes disarms cleanly.
+        let audio_started = AtomicBool::new(false);
+        if !audio_started.swap(true, Ordering::AcqRel) {
+            handle.request_arm_audio_process();
+        }
+        assert!(flush_diagnostics());
+        assert!(sentinel.exists());
+        assert_eq!(
+            handle.snapshot().last_milestone,
+            Milestone::AudioProcessEnter.as_str()
+        );
+
+        audio_started.store(false, Ordering::Release);
+        handle.disarm_audio_process();
+        assert!(flush_diagnostics());
+        assert!(!sentinel.exists());
+
+        // Real audio callback completes and increments blocks_done while leaving sentinel disarmed.
+        let mut h = CallbackHarness::new(64);
+        h.panic_latch.bind_session(&handle);
+        if !audio_started.swap(true, Ordering::AcqRel) {
+            handle.request_arm_audio_process();
+        }
+        let mut out = vec![0.0f32; 16 * 2];
+        h.invoke(&mut out, 2);
+        assert!(flush_diagnostics());
+        assert!(!sentinel.exists());
+        assert!(handle.snapshot().blocks_done >= 1);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
