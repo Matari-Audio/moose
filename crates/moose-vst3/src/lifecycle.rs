@@ -35,7 +35,10 @@ use moose_core::rt::RtSection;
 use moose_core::state;
 use moose_core::tasks::InstanceContext;
 use moose_core::thread::{MainThread, MainThreadCell};
-use moose_core::wrapper::{PluginCell, apply_queued_state, enter_plugin, run_extern_callback_with};
+use moose_core::wrapper::{
+    PluginCell, apply_queued_state, enter_plugin, run_extern_callback_latched,
+    run_extern_callback_with,
+};
 use moose_params::{MidiSource, ParamFunction, ParamRange, Params, PersistChangeSignal};
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -236,7 +239,13 @@ impl<P: PluginExport> Vst3Instance<P> {
     }
 
     pub(crate) fn reset_impl(&self, sample_rate: f64, max_frames: u32, process_mode: i32) {
-        run_extern_callback_with::<P, ()>("vst3", "reset", (), || {
+        if self.panic_latch.is_failed() {
+            return;
+        }
+        // `setProcessing(false)` may run on the audio thread: use the RT-safe panic
+        // latch (matching CLAP `reset`) so we never enter `enter_host_callback_probe`,
+        // allocate, lock, or print on the audio thread.
+        let _ = run_extern_callback_latched::<P, ()>(&self.panic_latch, "VST3", "reset", || {
             let Some(mut audio) = self.audio.try_enter() else {
                 return;
             };
@@ -267,11 +276,13 @@ impl<P: PluginExport> Vst3Instance<P> {
     ) {
         if processing {
             self.processing.store(true, Ordering::Release);
+            self.diagnostics.request_arm_audio_process();
         } else {
             self.reset_impl(sample_rate, max_frames, process_mode);
             self.processing.store(false, Ordering::Release);
             self.pending_state.mark_audio_inactive();
             self.snapshot.mark_audio_inactive();
+            self.diagnostics.request_disarm_audio_process();
         }
     }
 
@@ -279,12 +290,8 @@ impl<P: PluginExport> Vst3Instance<P> {
         run_extern_callback_with::<P, ()>("vst3", "set_active", (), || {
             self.active.store(active, Ordering::Relaxed);
             self.processing.store(false, Ordering::Release);
-            if active {
-                self.diagnostics.milestone(
-                    moose_core::diagnostics::Milestone::AudioProcessEnter,
-                    "vst3",
-                );
-            } else {
+            if !active {
+                self.diagnostics.disarm_audio_process();
                 self.pending_state.mark_audio_inactive();
                 self.snapshot.mark_audio_inactive();
                 let mut plugin = enter_plugin(&self.plugin);

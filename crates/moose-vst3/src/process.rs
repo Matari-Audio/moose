@@ -60,8 +60,14 @@ impl<P: PluginExport> Vst3Instance<P> {
                     return;
                 }
 
-                // Strictly wait-free plugin entry.
-                self.processing.store(true, Ordering::Release);
+                // Strictly wait-free plugin entry. Hosts that skip `setProcessing(true)`
+                // arm `AudioProcessEnter` lazily on the `false -> true` transition with
+                // zero allocations and zero locks.
+                if !self.processing.load(Ordering::Relaxed)
+                    && !self.processing.swap(true, Ordering::AcqRel)
+                {
+                    self.diagnostics.request_arm_audio_process();
+                }
                 let Some(mut plugin) = self.plugin.try_enter() else {
                     for ch in 0..num_output_channels as usize {
                         let ptr = *outputs.add(ch);

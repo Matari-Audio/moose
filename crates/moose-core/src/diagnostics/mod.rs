@@ -47,7 +47,7 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::info::{HostFormat, HostIdentity, PluginInfo};
@@ -93,6 +93,7 @@ static BUILD_GIT_SHA: OnceLock<String> = OnceLock::new();
 type ReportHandler = Arc<dyn Fn(PendingCrashReport) + Send + Sync + 'static>;
 static REPORT_HANDLER: Mutex<Option<ReportHandler>> = Mutex::new(None);
 static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new());
+static LIVE_SESSIONS: Mutex<Vec<Weak<SessionInner>>> = Mutex::new(Vec::new());
 static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -493,6 +494,17 @@ const fn format_label(format: HostFormat) -> &'static str {
     }
 }
 
+const fn format_detail(format: HostFormat) -> &'static str {
+    match format {
+        HostFormat::Clap => "clap",
+        HostFormat::Vst3 => "vst3",
+        HostFormat::Au => "au",
+        HostFormat::Aax => "aax",
+        HostFormat::Lv2 => "lv2",
+        HostFormat::Standalone => "standalone",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioSentinel {
     /// `AudioProcessEnter` has not yet armed the sentinel.
@@ -501,6 +513,24 @@ enum AudioSentinel {
     Armed,
     /// First audio activation has already been handled or disarmed; do not re-arm on reactivation.
     Done,
+}
+
+const AUDIO_SENTINEL_IDLE: u8 = 0;
+const AUDIO_SENTINEL_ARMED: u8 = 1;
+const AUDIO_SENTINEL_DONE: u8 = 2;
+
+const AUDIO_DESIRED_IDLE: u8 = 0;
+const AUDIO_DESIRED_ARMED: u8 = 1;
+
+impl AudioSentinel {
+    #[inline]
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Idle => AUDIO_SENTINEL_IDLE,
+            Self::Armed => AUDIO_SENTINEL_ARMED,
+            Self::Done => AUDIO_SENTINEL_DONE,
+        }
+    }
 }
 
 struct SessionState {
@@ -552,9 +582,12 @@ struct SessionInner {
     sentinel_path: PathBuf,
     veh_crash_path: PathBuf,
     host_process: String,
+    audio_enter_detail: &'static str,
     allow_test_harness: bool,
     enabled: bool,
     last_idle_visit_ms: AtomicU64,
+    audio_sentinel_fast: AtomicU8,
+    audio_desired: AtomicU8,
     host_callback_probe: OnceLock<HangProbe>,
     audio_perf: Mutex<Option<Arc<AudioPerfTracker>>>,
     state: Mutex<SessionState>,
@@ -592,7 +625,33 @@ impl SessionHandle {
     /// Records a cold lifecycle milestone, appending to the bounded breadcrumb ring and
     /// atomically flushing the active session sentinel.
     pub fn record_milestone(&self, milestone: Milestone, detail: &str) {
+        if milestone == Milestone::AudioProcessEnter {
+            self.0
+                .audio_desired
+                .store(AUDIO_DESIRED_ARMED, Ordering::Release);
+        }
         self.0.record_milestone(milestone, detail);
+    }
+
+    /// Audio-thread safe: requests arming the `AudioProcessEnter` freeze sentinel
+    /// without allocating or acquiring locks.
+    #[inline]
+    pub fn request_arm_audio_process(&self) {
+        self.0.request_arm_audio_process();
+    }
+
+    /// Audio-thread safe: requests disarming a pending `AudioProcessEnter` sentinel
+    /// without allocating or acquiring locks.
+    #[inline]
+    pub fn request_disarm_audio_process(&self) {
+        self.0.request_disarm_audio_process();
+    }
+
+    /// Cold-path (main thread): disarms an armed `AudioProcessEnter` sentinel when audio
+    /// processing stops or deactivates before any audio block has completed, returning
+    /// the audio sentinel to `Idle` so a later start can still catch genuine crashes.
+    pub fn disarm_audio_process(&self) {
+        self.0.disarm_audio_process();
     }
 
     /// Updates the session's active GPU backend, adapter, and driver metadata.
@@ -853,19 +912,26 @@ impl SessionInner {
     }
 
     fn record_milestone(&self, milestone: Milestone, detail: &str) {
+        if milestone == Milestone::AudioProcessEnter
+            && self.audio_sentinel_fast.load(Ordering::Acquire) != AUDIO_SENTINEL_IDLE
+        {
+            return;
+        }
         let capture = self.capture_allowed_fast();
         let ts_ms = platform::now_unix_ms();
         let detail = truncate_str(detail, MAX_DETAIL_CHARS);
-        let (sentinel_op, veh_meta) = {
+        let veh_meta = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Self::refresh_git_sha_if_default(&mut st.report);
-            // Ignore duplicate or out-of-order `AudioProcessEnter` before mutating
-            // breadcrumbs or `last_milestone` so it can never clobber `audio_process_ok`
-            // or an active editor milestone.
-            if milestone == Milestone::AudioProcessEnter && st.audio_sentinel != AudioSentinel::Idle
+            // Ignore duplicate, cancelled, or out-of-order `AudioProcessEnter` before
+            // mutating breadcrumbs or `last_milestone` so it can never clobber
+            // `audio_process_ok`, an active editor milestone, or a concurrent disarm.
+            if milestone == Milestone::AudioProcessEnter
+                && (st.audio_sentinel != AudioSentinel::Idle
+                    || self.audio_desired.load(Ordering::Acquire) != AUDIO_DESIRED_ARMED)
             {
                 return;
             }
@@ -947,18 +1013,133 @@ impl SessionInner {
                     }
                 }
             };
-            (op, st.report.clone())
+            // Enqueue the sentinel mutation while holding `st` (leaf writer lock)
+            // BEFORE publishing `audio_sentinel_fast` so no concurrent caller can
+            // observe the updated fast state before the writer job is queued.
+            match op {
+                SentinelOp::Write(body) => {
+                    self.enqueue_sentinel_write(body);
+                }
+                SentinelOp::Remove => {
+                    self.enqueue_sentinel_remove();
+                }
+                SentinelOp::None => {}
+            }
+            self.audio_sentinel_fast
+                .store(st.audio_sentinel.as_u8(), Ordering::Release);
+            st.report.clone()
         };
 
-        match sentinel_op {
-            SentinelOp::Write(body) => {
-                self.enqueue_sentinel_write(body);
+        if capture {
+            self.publish_veh(&veh_meta);
+        }
+    }
+
+    #[inline]
+    fn request_arm_audio_process(&self) {
+        let state = self.audio_sentinel_fast.load(Ordering::Acquire);
+        if state == AUDIO_SENTINEL_DONE {
+            return;
+        }
+        let prev = self
+            .audio_desired
+            .swap(AUDIO_DESIRED_ARMED, Ordering::AcqRel);
+        if prev != AUDIO_DESIRED_ARMED || state != AUDIO_SENTINEL_ARMED {
+            watchdog::wake_now();
+        }
+    }
+
+    #[inline]
+    fn request_disarm_audio_process(&self) {
+        let prev = self
+            .audio_desired
+            .swap(AUDIO_DESIRED_IDLE, Ordering::AcqRel);
+        let state = self.audio_sentinel_fast.load(Ordering::Acquire);
+        if state == AUDIO_SENTINEL_DONE {
+            return;
+        }
+        if prev != AUDIO_DESIRED_IDLE || state == AUDIO_SENTINEL_ARMED {
+            watchdog::wake_now();
+        }
+    }
+
+    #[inline]
+    fn needs_audio_reconcile(&self) -> bool {
+        let state = self.audio_sentinel_fast.load(Ordering::Acquire);
+        if state == AUDIO_SENTINEL_DONE {
+            return false;
+        }
+        let desired = self.audio_desired.load(Ordering::Acquire);
+        (desired == AUDIO_DESIRED_ARMED && state == AUDIO_SENTINEL_IDLE)
+            || (desired == AUDIO_DESIRED_IDLE && state == AUDIO_SENTINEL_ARMED)
+    }
+
+    fn reconcile_audio_sentinel(&self) {
+        for _ in 0..4 {
+            let state = self.audio_sentinel_fast.load(Ordering::Acquire);
+            if state == AUDIO_SENTINEL_DONE {
+                return;
             }
-            SentinelOp::Remove => {
+            let desired = self.audio_desired.load(Ordering::Acquire);
+            if desired == AUDIO_DESIRED_ARMED && state == AUDIO_SENTINEL_IDLE {
+                self.record_milestone(Milestone::AudioProcessEnter, self.audio_enter_detail);
+            } else if desired == AUDIO_DESIRED_IDLE && state == AUDIO_SENTINEL_ARMED {
+                self.disarm_audio_process_inner(false);
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn disarm_audio_process(&self) {
+        // Clear any pending audio-thread arm request first, then serialize
+        // against `self.state` if an arm was pending so an in-flight watchdog
+        // reconcile cannot land a write after deactivate returns.
+        let prev = self
+            .audio_desired
+            .swap(AUDIO_DESIRED_IDLE, Ordering::AcqRel);
+        self.disarm_audio_process_inner(prev != AUDIO_DESIRED_IDLE);
+    }
+
+    fn disarm_audio_process_inner(&self, force_lock: bool) {
+        if !force_lock && self.audio_sentinel_fast.load(Ordering::Acquire) != AUDIO_SENTINEL_ARMED {
+            return;
+        }
+        let capture = self.capture_allowed_fast();
+        let veh_meta = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.audio_sentinel != AudioSentinel::Armed {
+                return;
+            }
+            st.audio_sentinel = AudioSentinel::Idle;
+            if !st.editor_armed && st.report.last_milestone == Milestone::AudioProcessEnter.as_str()
+            {
+                let prev = st
+                    .breadcrumbs
+                    .iter()
+                    .rev()
+                    .find(|b| b.milestone != Milestone::AudioProcessEnter.as_str())
+                    .map(|b| (b.milestone.clone(), b.ts_ms));
+                if let Some((milestone, ts_ms)) = prev {
+                    st.report.last_milestone = milestone;
+                    st.report.last_milestone_at_ms = ts_ms;
+                } else {
+                    Milestone::PluginCreate
+                        .as_str()
+                        .clone_into(&mut st.report.last_milestone);
+                    st.report.last_milestone_at_ms = st.report.started_at_ms;
+                }
+            }
+            if !st.editor_armed && self.enabled {
                 self.enqueue_sentinel_remove();
             }
-            SentinelOp::None => {}
-        }
+            self.audio_sentinel_fast
+                .store(AUDIO_SENTINEL_IDLE, Ordering::Release);
+            st.report.clone()
+        };
         if capture {
             self.publish_veh(&veh_meta);
         }
@@ -1054,6 +1235,8 @@ impl SessionInner {
             st.report.last_milestone_at_ms = ts_ms;
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.disarm_audio();
+            self.audio_sentinel_fast
+                .store(st.audio_sentinel.as_u8(), Ordering::Release);
             st.editor_armed = false;
         }
         if self.enabled {
@@ -1277,6 +1460,10 @@ impl SessionInner {
             st.report.last_milestone_at_ms = ts_ms;
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.disarm_audio();
+            self.audio_desired
+                .store(AUDIO_DESIRED_IDLE, Ordering::Release);
+            self.audio_sentinel_fast
+                .store(st.audio_sentinel.as_u8(), Ordering::Release);
             st.editor_armed = false;
             st.destroyed = true;
             armed
@@ -1450,9 +1637,12 @@ impl SessionGuard {
             sentinel_path,
             veh_crash_path,
             host_process,
+            audio_enter_detail: format_detail(info.format),
             allow_test_harness,
             enabled,
             last_idle_visit_ms: AtomicU64::new(0),
+            audio_sentinel_fast: AtomicU8::new(AUDIO_SENTINEL_IDLE),
+            audio_desired: AtomicU8::new(AUDIO_DESIRED_IDLE),
             host_callback_probe: OnceLock::new(),
             audio_perf: Mutex::new(None),
             state: Mutex::new(SessionState {
@@ -1472,6 +1662,15 @@ impl SessionGuard {
             let _ = fs::create_dir_all(&inner.dir);
             veh::acquire_veh();
             inner.publish_veh(&report);
+            watchdog::ensure_thread();
+        }
+
+        {
+            let mut live = LIVE_SESSIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            live.retain(|w| w.strong_count() > 0);
+            live.push(Arc::downgrade(&inner));
         }
 
         *PROCESS_ACTIVE_SESSION
@@ -1489,7 +1688,34 @@ impl SessionGuard {
 
     /// Records a cold lifecycle milestone on this session.
     pub fn milestone(&self, milestone: Milestone, detail: &str) {
+        if milestone == Milestone::AudioProcessEnter {
+            self.inner
+                .audio_desired
+                .store(AUDIO_DESIRED_ARMED, Ordering::Release);
+        }
         self.inner.record_milestone(milestone, detail);
+    }
+
+    /// Audio-thread safe: requests arming the `AudioProcessEnter` freeze sentinel
+    /// without allocating or acquiring locks.
+    #[inline]
+    pub fn request_arm_audio_process(&self) {
+        self.inner.request_arm_audio_process();
+    }
+
+    /// Audio-thread safe: requests disarming a pending `AudioProcessEnter` sentinel
+    /// without allocating or acquiring locks.
+    #[inline]
+    pub fn request_disarm_audio_process(&self) {
+        self.inner.request_disarm_audio_process();
+    }
+
+    /// Cold-path (main thread): disarms a pending `AudioProcessEnter` sentinel when
+    /// audio processing stops or deactivates before any audio block has completed,
+    /// returning the audio sentinel to `Idle` so a later start can still catch genuine
+    /// first-block crashes.
+    pub fn disarm_audio_process(&self) {
+        self.inner.disarm_audio_process();
     }
 
     /// Updates GPU backend, adapter, and driver version on this session.
@@ -1787,10 +2013,54 @@ pub fn take_pending_crash_reports(plugin_id: &str) -> Vec<PendingCrashReport> {
     take_pending_crash_reports_in(&default_diagnostics_root(), plugin_id)
 }
 
-/// Flushes queued non-fatal diagnostic writes on the background writer thread up to a
-/// bounded timeout. Returns `true` if all queued jobs finished before timing out.
+/// Serializes cold audio-sentinel drain passes (`watchdog::run` and `flush_diagnostics`)
+/// so a `flush_diagnostics()` caller never returns before a concurrent watchdog pass that
+/// already claimed a pending transition (`audio_desired` or `first_block_ok`) has finished
+/// submitting the resulting sentinel write/remove job to the async writer.
+///
+/// Cold path only — real-time audio threads never acquire this lock.
+static AUDIO_DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Cold pass: reconciles every live session whose audio thread published a lock-free
+/// `request_arm_audio_process` or `request_disarm_audio_process` transition.
+fn drain_audio_sentinel_transitions() {
+    let pending: Vec<Arc<SessionInner>> = {
+        let mut live = LIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        live.retain(|w| {
+            let Some(inner) = w.upgrade() else {
+                return false;
+            };
+            if inner.needs_audio_reconcile() {
+                out.push(inner);
+            }
+            true
+        });
+        out
+    };
+    for session in pending {
+        session.reconcile_audio_sentinel();
+    }
+}
+
+/// Cold pass: drains both audio-sentinel arm/disarm requests and first-block-ok completions
+/// under `AUDIO_DRAIN_LOCK` so all resulting writer jobs are enqueued before returning.
+pub(crate) fn drain_audio_lifecycle_transitions() {
+    let _guard = AUDIO_DRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drain_audio_sentinel_transitions();
+    watchdog::drain_audio_process_ok();
+}
+
+/// Flushes pending audio-sentinel transitions and queued non-fatal diagnostic writes on
+/// the background writer thread up to a bounded timeout. Returns `true` if all queued
+/// jobs finished before timing out.
 #[must_use]
 pub fn flush_diagnostics() -> bool {
+    drain_audio_lifecycle_transitions();
     writer::flush(writer::DEFAULT_FLUSH_TIMEOUT)
 }
 

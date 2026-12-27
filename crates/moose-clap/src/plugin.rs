@@ -230,6 +230,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_destroy<P: PluginExport>(plugin: *co
                 signal.close();
             }
             (*data_ptr).host_queue.close();
+            (*data_ptr).deferred_offthread_resize.close();
             if let Some(mut gui) = (*data_ptr).gui.try_enter() {
                 gui.editor_timer.stop((*data_ptr).host.as_ptr());
                 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
@@ -394,10 +395,6 @@ pub(crate) unsafe extern "C" fn clap_plugin_activate<P: PluginExport>(
                         eprintln!("{msg}");
                     }
                 });
-                data.diagnostics.milestone(
-                    moose_core::diagnostics::Milestone::AudioProcessEnter,
-                    "clap",
-                );
                 data.active.store(true, Ordering::Release);
                 true
             }
@@ -426,6 +423,8 @@ pub(crate) unsafe extern "C" fn clap_plugin_deactivate<P: PluginExport>(
         // SAFETY: `data.host` is live for the instance's lifetime.
         unsafe { data.host.debug_assert_main_thread(data.host_thread_check) };
         data.active.store(false, Ordering::Release);
+        data.processing.store(false, Ordering::Release);
+        data.diagnostics.disarm_audio_process();
         data.pending_state.mark_audio_inactive();
         data.snapshot.mark_audio_inactive();
         if data.feedback.clear_poly_mod() {
@@ -487,6 +486,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_start_processing<P: PluginExport>(
             return false;
         }
         data.processing.store(true, Ordering::Release);
+        data.diagnostics.request_arm_audio_process();
         true
     })
 }
@@ -502,6 +502,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_stop_processing<P: PluginExport>(
     let _ =
         run_extern_callback_latched::<P, ()>(&data.panic_latch, "CLAP", "stop_processing", || {
             data.processing.store(false, Ordering::Release);
+            data.diagnostics.request_disarm_audio_process();
             data.pending_state.mark_audio_inactive();
             data.snapshot.mark_audio_inactive();
             if data.feedback.clear_poly_mod() && data.feedback.has_waker() {

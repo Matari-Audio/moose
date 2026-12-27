@@ -165,6 +165,7 @@ struct FrameCore {
     expect: (i32, i32),
     resizes: AtomicU32,
     bad: AtomicBool,
+    recorded: std::sync::Mutex<Vec<(i32, i32)>>,
     #[cfg(target_os = "linux")]
     threads: Option<std::sync::Arc<threads::State>>,
 }
@@ -175,6 +176,7 @@ impl FrameCore {
             expect: (w, h),
             resizes: AtomicU32::new(0),
             bad: AtomicBool::new(false),
+            recorded: std::sync::Mutex::new(Vec::new()),
             #[cfg(target_os = "linux")]
             threads: None,
         }
@@ -192,6 +194,7 @@ impl FrameCore {
         // SAFETY: The component under test calls `resizeView` with a valid `ViewRect` that lives
         // for the call.
         let r = unsafe { &*rect };
+        self.recorded.lock().unwrap().push((r.right, r.bottom));
         if (r.right, r.bottom) != self.expect {
             self.bad.store(true, SeqCst);
         }
@@ -1725,6 +1728,80 @@ mod threads {
         frame.pump();
         assert_eq!(st.calls(), "x");
     }
+
+    #[test]
+    fn rapid_queued_resizes_coalesce_to_latest() {
+        let st = Arc::new(State {
+            ui: std::thread::current().id(),
+            calls: Mutex::new(String::new()),
+            ctx: std::sync::OnceLock::new(),
+            flood: AtomicBool::new(false),
+            burst: AtomicI32::new(0),
+            worker_on_begin: AtomicBool::new(false),
+            emit_on_resize: AtomicBool::new(false),
+        });
+        let mut core = FrameCore::new(780, 490);
+        core.threads = Some(st.clone());
+        let frame = ComWrapper::new(LoopFrame::new(core));
+        let reg = registration::<B>(descriptor(), Vec::new());
+        let com = component(reg);
+        let c: &Component = &com;
+        let normal = handler(&st, Kind::Normal);
+        // SAFETY: `c` is a live interface owned by this test; pointers outlive each call.
+        assert_eq!(unsafe { c.setComponentHandler(hp(&normal)) }, kResultOk);
+        // SAFETY: `createView` returns a valid `IPlugView` owned by this test.
+        let view = unsafe { ComPtr::from_raw(c.createView(c"editor".as_ptr())) }.unwrap();
+        let fp = frame_ptr(&frame);
+        // SAFETY: `frame` outlives `view`.
+        assert_eq!(unsafe { view.setFrame(fp) }, kResultOk);
+
+        let ctx = ctx_of(&com);
+
+        // Enqueue 10 rapid resize requests from off the UI thread (simulating grip drag).
+        let ctx_drag = ctx.clone();
+        off_ui(move || {
+            for step in 0..10_u32 {
+                let w = 600 + step * 20;
+                let h = 400 + step * 10;
+                assert!(request_resize(&ctx_drag, w, h));
+            }
+        });
+
+        let (queued_ops, _) = com.host.edit_counts();
+        assert_eq!(
+            queued_ops, 1,
+            "10 rapid off-thread Resize ops must coalesce to a single queued op"
+        );
+        frame.pump();
+        assert_eq!(
+            *frame.core.recorded.lock().unwrap(),
+            vec![(780, 490)],
+            "host IPlugFrame::resizeView must receive only the final coalesced size"
+        );
+        assert_eq!(st.calls(), "r");
+
+        // Interleaved parameter edits keep their order while stale Resizes coalesce to latest.
+        st.clear();
+        frame.core.recorded.lock().unwrap().clear();
+        let ctx_mix = ctx.clone();
+        off_ui(move || {
+            begin_edit(&ctx_mix, 7);
+            assert!(request_resize(&ctx_mix, 640, 420));
+            perform_edit(&ctx_mix, 7, 0.5);
+            assert!(request_resize(&ctx_mix, 780, 490));
+            end_edit(&ctx_mix, 7);
+        });
+        frame.pump();
+        assert_eq!(
+            *frame.core.recorded.lock().unwrap(),
+            vec![(780, 490)],
+            "interleaved Resize ops must not replay stale intermediate sizes"
+        );
+        assert_eq!(st.calls(), "bpre");
+
+        // SAFETY: detaching frame before dropping `view` and `frame`.
+        assert_eq!(unsafe { view.setFrame(std::ptr::null_mut()) }, kResultOk);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2946,7 +3023,7 @@ mod input_merge {
     use moose_core::process::{ProcessContext, ProcessStatus};
     use moose_core::snapshot::SnapshotSlot;
     use moose_test_fixtures::host_value_fixture::{TestParams, TestPlugin};
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::cell::{Cell, RefCell};
     use std::sync::Arc;
 
@@ -2964,24 +3041,34 @@ mod input_merge {
             }
         });
     }
-    // SAFETY: forwards every call to `System` unchanged.
+    #[cfg(feature = "rt-paranoid")]
+    const BACKING_ALLOC: moose_core::rt::RtCheckAlloc = moose_core::rt::RtCheckAlloc::new();
+    #[cfg(not(feature = "rt-paranoid"))]
+    const BACKING_ALLOC: std::alloc::System = std::alloc::System;
+
+    // SAFETY: forwards every call to `BACKING_ALLOC` unchanged.
     unsafe impl GlobalAlloc for CountingAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             note_heap_op();
-            // SAFETY: Forwards `GlobalAlloc::alloc`'s caller contract to `System` unchanged.
-            unsafe { System.alloc(layout) }
+            // SAFETY: Forwards `GlobalAlloc::alloc`'s caller contract to `BACKING_ALLOC` unchanged.
+            unsafe { BACKING_ALLOC.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_heap_op();
+            // SAFETY: Forwards `GlobalAlloc::alloc_zeroed`'s caller contract to `BACKING_ALLOC` unchanged.
+            unsafe { BACKING_ALLOC.alloc_zeroed(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             note_heap_op();
-            // SAFETY: Forwards `GlobalAlloc::dealloc`'s caller contract to `System`, which
+            // SAFETY: Forwards `GlobalAlloc::dealloc`'s caller contract to `BACKING_ALLOC`, which
             // allocated `ptr`.
-            unsafe { System.dealloc(ptr, layout) }
+            unsafe { BACKING_ALLOC.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             note_heap_op();
-            // SAFETY: Forwards `GlobalAlloc::realloc`'s caller contract to `System`, which
+            // SAFETY: Forwards `GlobalAlloc::realloc`'s caller contract to `BACKING_ALLOC`, which
             // allocated `ptr`.
-            unsafe { System.realloc(ptr, layout, new_size) }
+            unsafe { BACKING_ALLOC.realloc(ptr, layout, new_size) }
         }
     }
     #[global_allocator]

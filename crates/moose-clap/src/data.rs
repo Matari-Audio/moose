@@ -302,6 +302,11 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     /// `gui_can_resize`, and the resize closure reach it through the shared
     /// `&ClapPluginData` without re-entering the `gui` cell.
     pub(crate) scale: EditorViewportCoordinator,
+    /// Timed fallback for off-main-thread accepted `request_resize` calls so
+    /// asynchronous hosts (e.g. Linux X11) deliver `gui_set_size` monotonically
+    /// without premature `N -> N-1 -> N` bounces, while silent-`true` hosts still
+    /// settle after a short fallback delay.
+    pub(crate) deferred_offthread_resize: crate::gui::DeferredOffThreadResize,
     /// Legacy slot retained for struct-literal compatibility in `lib.rs`;
     /// deferred physical resizes are coordinated via `scale`.
     #[allow(

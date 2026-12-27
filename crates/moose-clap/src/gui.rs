@@ -77,13 +77,213 @@ use clap_sys::plugin::clap_plugin;
 use moose_core::config::ProcessMode;
 use moose_core::editor::{Editor, RawWindowHandle, fit_logical_size};
 use moose_core::export::PluginExport;
-use moose_core::host_queue::HostSignal;
+use moose_core::host_queue::{HostQueue, HostSignal};
 use moose_core::wrapper::{run_extern_callback_latched, run_extern_callback_with};
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Fallback delay before applying an off-main-thread accepted `request_resize`
+/// when a silent-`true` CLAP host never sends `gui_set_size`.
+///
+/// Async hosts (e.g. Linux X11 DAWs) return `true` from `[thread-safe]`
+/// `request_resize` and deliver `gui_set_size` on the host main thread a few
+/// milliseconds later. Waiting briefly avoids racing ahead of the host's
+/// asynchronous `gui_set_size` and causing `N -> N-1 -> N` grip-drag bounces,
+/// while still honoring CLAP's silent-`true` contract if the host never calls
+/// `gui_set_size`.
+pub(crate) const OFF_THREAD_RESIZE_FALLBACK_DELAY: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct PendingOffThreadResize {
+    pw: u32,
+    ph: u32,
+    seq_at_request: u64,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct DeferredResizeInner {
+    pending: Option<PendingOffThreadResize>,
+    wake_queue: Option<Arc<HostQueue>>,
+    waiter_active: bool,
+    closed: bool,
+}
+
+/// Coalescing timed fallback for off-main-thread accepted CLAP `request_resize`
+/// calls that did not receive a synchronous `gui_set_size`.
+pub(crate) struct DeferredOffThreadResize {
+    state: Arc<(Mutex<DeferredResizeInner>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for DeferredOffThreadResize {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeferredOffThreadResize {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(DeferredResizeInner::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    /// Record the latest off-main-thread accepted physical `(pw, ph)` and arm
+    /// a single coalescing timer to wake the host main thread if no
+    /// `gui_set_size` arrives before [`OFF_THREAD_RESIZE_FALLBACK_DELAY`].
+    pub(crate) fn arm(&self, pw: u32, ph: u32, seq_at_request: u64, host_queue: Arc<HostQueue>) {
+        let should_spawn = {
+            let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.closed {
+                return;
+            }
+            inner.pending = Some(PendingOffThreadResize {
+                pw,
+                ph,
+                seq_at_request,
+                deadline: Instant::now() + OFF_THREAD_RESIZE_FALLBACK_DELAY,
+            });
+            inner.wake_queue = Some(host_queue);
+            if inner.waiter_active {
+                false
+            } else {
+                inner.waiter_active = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let mut slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = slot.take() {
+            let _ = prev.join();
+        }
+        let state = Arc::clone(&self.state);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("moose-clap-resize-fallback".into())
+            .spawn(move || {
+                loop {
+                    let wake = {
+                        let mut inner = state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        if inner.closed {
+                            inner.waiter_active = false;
+                            return;
+                        }
+                        let Some(pending) = inner.pending else {
+                            inner.waiter_active = false;
+                            return;
+                        };
+                        let now = Instant::now();
+                        if now < pending.deadline {
+                            let wait = pending.deadline.saturating_duration_since(now);
+                            let (guard, _) = state
+                                .1
+                                .wait_timeout(inner, wait)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            drop(guard);
+                            continue;
+                        }
+                        inner.waiter_active = false;
+                        inner.wake_queue.take()
+                    };
+                    if let Some(queue) = wake {
+                        queue.signal(HostSignal::EDITOR_WAKE);
+                    }
+                    return;
+                }
+            })
+        {
+            *slot = Some(handle);
+        } else {
+            // Thread spawn failed (OS resource limit): fall back to waking
+            // the main thread directly once without blocking.
+            let wake = {
+                let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.waiter_active = false;
+                inner.wake_queue.take()
+            };
+            if let Some(queue) = wake {
+                queue.signal(HostSignal::EDITOR_WAKE);
+            }
+        }
+    }
+
+    /// Cancel any pending off-thread fallback (e.g. once the host delivers
+    /// `gui_set_size` or the editor closes).
+    pub(crate) fn cancel(&self) {
+        let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.pending.is_some() || inner.wake_queue.is_some() {
+            inner.pending = None;
+            inner.wake_queue = None;
+            self.state.1.notify_all();
+        }
+    }
+
+    /// Permanently close and join any active fallback waiter during plugin
+    /// teardown so no thread outlives the instance or module.
+    pub(crate) fn close(&self) {
+        {
+            let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.closed = true;
+            inner.pending = None;
+            inner.wake_queue = None;
+            self.state.1.notify_all();
+        }
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// Whether a deferred off-thread resize has reached its fallback deadline
+    /// with no intervening host `gui_set_size`.
+    #[must_use]
+    pub(crate) fn has_due(&self, current_seq: u64) -> bool {
+        let inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .pending
+            .is_some_and(|p| p.seq_at_request == current_seq && Instant::now() >= p.deadline)
+    }
+
+    /// Take the deferred off-thread resize if its fallback deadline has elapsed
+    /// and no host `gui_set_size` arrived in the meantime.
+    #[must_use]
+    pub(crate) fn take_if_due(&self, current_seq: u64) -> Option<(u32, u32)> {
+        let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = inner.pending?;
+        if pending.seq_at_request != current_seq {
+            inner.pending = None;
+            inner.wake_queue = None;
+            self.state.1.notify_all();
+            return None;
+        }
+        if Instant::now() < pending.deadline {
+            return None;
+        }
+        inner.pending = None;
+        inner.wake_queue = None;
+        self.state.1.notify_all();
+        Some((pending.pw, pending.ph))
+    }
+}
+
+impl Drop for DeferredOffThreadResize {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GUI extension
@@ -372,6 +572,7 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
         // cell (e.g. a stray `request_resize`).
         let editor = {
             let mut gui = data.gui.enter();
+            data.deferred_offthread_resize.cancel();
             data.floating_visible.store(false, Ordering::Release);
             let _ = data.host_queue.take(HostSignal::FLOATING_CLOSED);
             gui.visible = false;
@@ -393,6 +594,10 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             moose_core::diagnostics::with_active_session(&diag, || {
                 editor.close();
             });
+            // Cancel again after `editor.close()` so an in-flight off-thread resize
+            // emitted while the editor was tearing down cannot arm a fallback for a
+            // subsequent editor reopen.
+            data.deferred_offthread_resize.cancel();
             data.diagnostics.record_editor_close_ok();
         }
     })
@@ -494,8 +699,15 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
             return true;
         };
         // Replay any pending host scale and apply a resize stashed while the
-        // cell was busy before reporting.
+        // cell was busy (or an overdue off-thread silent-`true` fallback)
+        // before reporting.
         let pending = data.scale.take_pending_resize();
+        let overdue_fallback = if pending.is_none() {
+            data.deferred_offthread_resize
+                .take_if_due(data.scale.set_size_seq())
+        } else {
+            None
+        };
         if let Some(editor) = gui.editor.as_mut() {
             if let Some(scale) = data.scale.host()
                 && data.scale.applied_host_scale() != Some(scale)
@@ -506,6 +718,13 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
             data.scale.note_window(editor.as_ref());
             if let Some((pw, ph)) = pending {
                 apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+            } else if let Some((pw, ph)) = overdue_fallback {
+                apply_physical_resize_if_changed(
+                    editor.as_mut(),
+                    pw,
+                    ph,
+                    data.scale.view_rect_scale(),
+                );
             }
         }
         if let Some(ref editor) = gui.editor {
@@ -1069,7 +1288,11 @@ pub(crate) unsafe extern "C" fn gui_suggest_title<P: PluginExport>(
 )]
 pub(crate) fn drain_pending_viewport<P: PluginExport>(data: &crate::data::ClapPluginData<P>) {
     data.scale.record_ui_thread();
-    if !data.scale.has_pending_host_scale() && data.scale.peek_pending_resize().is_none() {
+    let seq = data.scale.set_size_seq();
+    if !data.scale.has_pending_host_scale()
+        && data.scale.peek_pending_resize().is_none()
+        && !data.deferred_offthread_resize.has_due(seq)
+    {
         return;
     }
     let Some(mut gui) = data.gui.try_enter() else {
@@ -1090,7 +1313,14 @@ pub(crate) fn drain_pending_viewport<P: PluginExport>(data: &crate::data::ClapPl
     data.scale.note_window(editor.as_ref());
     let mut drained_resize = false;
     if let Some((pw, ph)) = data.scale.take_pending_resize() {
+        data.deferred_offthread_resize.cancel();
         apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+        drained_resize = true;
+    } else if let Some((pw, ph)) = data
+        .deferred_offthread_resize
+        .take_if_due(data.scale.set_size_seq())
+    {
+        apply_physical_resize_if_changed(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
         drained_resize = true;
     }
     let (lw, lh) = editor.size();
@@ -1131,11 +1361,14 @@ pub(crate) unsafe fn is_clap_main_thread<P: PluginExport>(
 /// synchronously calling `gui_set_size` (explicitly permitted by CLAP `gui.h`):
 /// - Tracks `(pw, ph)` via `begin_in_flight_request` so a re-entrant
 ///   `gui_get_size` while `data.gui` is contended reports `(pw, ph)`.
-/// - When `request_resize` returns `true` and `set_size_seq` did NOT increment
-///   synchronously, applies `(pw, ph)` immediately if on the main thread and
-///   `data.gui.try_enter()` succeeds, else stashes `(pw, ph)` and raises
-///   `HostSignal::EDITOR_WAKE` (never overwriting a synchronous host-clamped
-///   `gui_set_size`).
+/// - On the main thread, when `request_resize` returns `true` and
+///   `set_size_seq` did NOT increment synchronously, applies `(pw, ph)`
+///   immediately if `data.gui.try_enter()` succeeds, else stashes `(pw, ph)`
+///   and raises `HostSignal::EDITOR_WAKE`.
+/// - Off the main thread (e.g. Linux X11 editor threads), never eagerly stashes
+///   or forces `editor.set_size` on return — waits for the host's asynchronous
+///   `gui_set_size` (or parent X11 resize) and arms a timed fallback
+///   ([`DeferredOffThreadResize`]) only if the host never sends `gui_set_size`.
 ///
 /// # Safety
 /// `data` belongs to a live `ClapPluginData<P>` instance.
@@ -1170,26 +1403,38 @@ pub(crate) unsafe fn request_host_resize_for_data<P: PluginExport>(
     if accepted && data.scale.set_size_seq() == seq_before {
         // SAFETY: `data` belongs to the live instance.
         let on_main = unsafe { is_clap_main_thread(data) };
-        if on_main && let Some(mut gui) = data.gui.try_enter() {
-            if data.scale.set_size_seq() == seq_before {
-                data.scale.clear_pending_resize();
-                if let Some(editor) = gui.editor.as_mut() {
-                    if let Some(scale) = data.scale.host()
-                        && data.scale.applied_host_scale() != Some(scale)
-                    {
-                        editor.set_scale_factor(scale);
-                        data.scale.set_applied_host_scale(scale);
+        if on_main {
+            if let Some(mut gui) = data.gui.try_enter() {
+                if data.scale.set_size_seq() == seq_before {
+                    data.scale.clear_pending_resize();
+                    data.deferred_offthread_resize.cancel();
+                    if let Some(editor) = gui.editor.as_mut() {
+                        if let Some(scale) = data.scale.host()
+                            && data.scale.applied_host_scale() != Some(scale)
+                        {
+                            editor.set_scale_factor(scale);
+                            data.scale.set_applied_host_scale(scale);
+                        }
+                        data.scale.note_window(editor.as_ref());
+                        apply_physical_resize(
+                            editor.as_mut(),
+                            pw,
+                            ph,
+                            data.scale.view_rect_scale(),
+                        );
+                        let adopted = editor.size();
+                        let phys = data.scale.logical_to_phys(adopted.0, adopted.1);
+                        data.scale.store_last_phys_size(phys.0, phys.1);
                     }
-                    data.scale.note_window(editor.as_ref());
-                    apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
-                    let adopted = editor.size();
-                    let phys = data.scale.logical_to_phys(adopted.0, adopted.1);
-                    data.scale.store_last_phys_size(phys.0, phys.1);
                 }
+            } else if data.scale.set_size_seq() == seq_before {
+                data.deferred_offthread_resize.cancel();
+                data.scale.stash_pending_resize(pw, ph);
+                data.host_queue.signal(HostSignal::EDITOR_WAKE);
             }
         } else if data.scale.set_size_seq() == seq_before {
-            data.scale.stash_pending_resize(pw, ph);
-            data.host_queue.signal(HostSignal::EDITOR_WAKE);
+            data.deferred_offthread_resize
+                .arm(pw, ph, seq_before, Arc::clone(&data.host_queue));
         }
     }
     accepted
@@ -1213,6 +1458,7 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
     run_latched_main_callback::<P, bool>(data, "gui_set_size", false, || {
         data.scale.record_ui_thread();
         data.scale.bump_set_size_seq();
+        data.deferred_offthread_resize.cancel();
         // A host answering a plugin `request_resize` (`request_host_resize_for_data`)
         // synchronously calls `set_size` back here while an outer GUI callback
         // (open / set_scale / a re-entrant set_size) still holds the cell.
@@ -1358,6 +1604,21 @@ pub(crate) fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, hos
         editor.set_size(cw, ch);
     } else {
         editor.set_size(lw, lh);
+    }
+}
+
+/// Apply an overdue off-thread fallback physical `(w, h)` only when the editor
+/// has not already converged to the fitted logical size (e.g. via a native X11
+/// parent resize).
+fn apply_physical_resize_if_changed(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
+    let (lw, lh) = scale_physical_to_logical(w, h, host_scale);
+    let target = if editor.can_resize() {
+        fit_logical_size(lw, lh, editor)
+    } else {
+        (lw, lh)
+    };
+    if editor.size() != target {
+        editor.set_size(target.0, target.1);
     }
 }
 
@@ -2173,6 +2434,7 @@ mod silent_resize_and_anchor_tests {
         size: (u32, u32),
         resizable: bool,
         open: Arc<AtomicBool>,
+        set_size_log: Arc<Mutex<Vec<(u32, u32)>>>,
     }
 
     impl Editor for ResizeProbeEditor {
@@ -2190,6 +2452,7 @@ mod silent_resize_and_anchor_tests {
         }
         fn set_size(&mut self, width: u32, height: u32) -> bool {
             self.size = (width, height);
+            self.set_size_log.lock().unwrap().push((width, height));
             true
         }
         fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
@@ -2200,6 +2463,88 @@ mod silent_resize_and_anchor_tests {
         }
         fn close(&mut self) {
             self.open.store(false, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn clap_off_thread_request_resize_does_not_bounce_on_late_older_set_size() {
+        let state = HostState {
+            behavior: Mutex::new(HostResizeBehavior::SilentTrue),
+            plugin: Mutex::new(ptr::null()),
+            requested: Mutex::new(Vec::new()),
+            reentrant_size: Mutex::new(None),
+            callbacks_requested: AtomicU32::new(0),
+        };
+        let set_size_log = Arc::new(Mutex::new(Vec::new()));
+        // SAFETY: Test owns host, descriptor, and plugin instance until `clap_plugin_destroy`.
+        unsafe {
+            let mut host: clap_host = std::mem::zeroed();
+            host.clap_version = CLAP_VERSION;
+            host.host_data = (&raw const state).cast_mut().cast();
+            host.get_extension = Some(host_get_extension);
+            host.request_callback = Some(host_request_callback);
+
+            let descriptor = DescriptorHolder::new(&TestPlugin::info());
+            let plugin = create_plugin_instance::<TestPlugin>(
+                &raw const descriptor.descriptor,
+                &raw const host,
+            );
+            assert!(!plugin.is_null());
+            *state.plugin.lock().unwrap() = plugin;
+            assert!(clap_plugin_init::<TestPlugin>(plugin));
+
+            let data = data_from_plugin::<TestPlugin>(plugin);
+            data.scale.record_ui_thread();
+            {
+                let mut gui = data.gui.enter();
+                gui.editor = Some(Box::new(ResizeProbeEditor {
+                    size: (500, 400),
+                    resizable: true,
+                    open: Arc::new(AtomicBool::new(true)),
+                    set_size_log: Arc::clone(&set_size_log),
+                }));
+                gui.gui_created = true;
+                gui.mode = GuiMode::Embedded;
+            }
+            data.scale.set_can_resize(true);
+            let ctx = editor_context::<TestPlugin>(plugin);
+
+            // Simulate an off-main-thread X11 editor issuing two rapid grip-drag
+            // `request_resize` calls (N-1 then N) to an async CLAP host that returns
+            // `true` immediately and delivers `gui_set_size` asynchronously on main.
+            let ctx_worker = ctx.clone();
+            std::thread::spawn(move || {
+                assert!(ctx_worker.request_resize(600, 480));
+                assert!(ctx_worker.request_resize(700, 560));
+            })
+            .join()
+            .expect("worker resize");
+
+            // Must NOT eagerly stash into `pending_resize` or prematurely force
+            // `editor.set_size(700, 560)` before the host's async `gui_set_size` arrives.
+            assert_eq!(
+                data.scale.peek_pending_resize(),
+                None,
+                "off-thread accepted request_resize must not eagerly stash pending_resize"
+            );
+            clap_plugin_on_main_thread::<TestPlugin>(plugin);
+            assert!(
+                set_size_log.lock().unwrap().is_empty(),
+                "on_main_thread before fallback delay must not prematurely call editor.set_size: {:?}",
+                *set_size_log.lock().unwrap()
+            );
+
+            // Now the host's older asynchronous `gui_set_size(N-1)` arrives, followed by `N`.
+            assert!(gui_set_size::<TestPlugin>(plugin, 600, 480));
+            assert!(gui_set_size::<TestPlugin>(plugin, 700, 560));
+
+            assert_eq!(
+                *set_size_log.lock().unwrap(),
+                vec![(600, 480), (700, 560)],
+                "editor must transition monotonically without N -> N-1 -> N bounce"
+            );
+
+            clap_plugin_destroy::<TestPlugin>(plugin);
         }
     }
 
@@ -2236,6 +2581,7 @@ mod silent_resize_and_anchor_tests {
                     size: (500, 400),
                     resizable: true,
                     open: Arc::new(AtomicBool::new(true)),
+                    set_size_log: Arc::new(Mutex::new(Vec::new())),
                 }));
                 gui.gui_created = true;
                 gui.mode = GuiMode::Embedded;
@@ -2265,8 +2611,10 @@ mod silent_resize_and_anchor_tests {
             assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
             assert_eq!((w, h), (960, 720));
 
-            // 3. Off-main-thread silent-`true`: stashes + wakes main thread instead of
-            //    touching `data.gui` off-thread.
+            // 3. Off-main-thread silent-`true`: does NOT eagerly stash or apply
+            //    synchronously (avoiding `N -> N-1 -> N` bounces on async X11
+            //    hosts), and wakes + applies after the timed fallback when the
+            //    host never sends `gui_set_size`.
             *state.behavior.lock().unwrap() = HostResizeBehavior::SilentTrue;
             state.callbacks_requested.store(0, Ordering::Release);
             let ctx_worker = ctx.clone();
@@ -2275,8 +2623,23 @@ mod silent_resize_and_anchor_tests {
                     .join()
                     .expect("worker resize")
             );
-            assert_eq!(data.scale.peek_pending_resize(), Some((1024, 768)));
-            assert!(state.callbacks_requested.load(Ordering::Acquire) >= 1);
+            assert_eq!(data.scale.peek_pending_resize(), None);
+            clap_plugin_on_main_thread::<TestPlugin>(plugin);
+            assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
+            assert_eq!(
+                (w, h),
+                (960, 720),
+                "off-thread silent-true must wait for host set_size before fallback deadline"
+            );
+            let deadline =
+                Instant::now() + OFF_THREAD_RESIZE_FALLBACK_DELAY + Duration::from_secs(1);
+            while state.callbacks_requested.load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed off-thread resize fallback did not wake host main thread"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             clap_plugin_on_main_thread::<TestPlugin>(plugin);
             assert!(gui_get_size::<TestPlugin>(plugin, &raw mut w, &raw mut h));
             assert_eq!((w, h), (1024, 768));

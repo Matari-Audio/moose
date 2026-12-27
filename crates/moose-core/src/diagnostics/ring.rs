@@ -555,10 +555,13 @@ impl AudioPerfTracker {
     /// allocations, zero locks.
     #[inline]
     pub fn mark_first_block_ok(&self) {
-        if self.first_block_ok.load(Ordering::Relaxed) == 0 {
-            let _ =
-                self.first_block_ok
-                    .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed);
+        if self.first_block_ok.load(Ordering::Relaxed) == 0
+            && self
+                .first_block_ok
+                .compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+        {
+            super::watchdog::wake_now();
         }
     }
 

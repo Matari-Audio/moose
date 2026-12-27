@@ -1365,19 +1365,34 @@ impl Host {
         self.run_op(op)
     }
 
+    /// Enqueue `op`, coalescing pending `EditOp::Resize` ops so rapid drag
+    /// steps replace any stale queued size instead of replaying every
+    /// intermediate size on drain.
+    fn push_edit_op(pending: &mut VecDeque<EditOp>, op: EditOp) {
+        if let EditOp::Resize(w, h) = op {
+            if let Some(EditOp::Resize(pw, ph)) = pending.back_mut() {
+                *pw = w;
+                *ph = h;
+                return;
+            }
+            pending.retain(|queued| !matches!(queued, EditOp::Resize(..)));
+        }
+        pending.push_back(op);
+    }
+
     fn try_queue(&self, op: EditOp) -> bool {
         let mut e = lock(&self.edits);
         if e.closed {
             return true;
         }
         if e.draining {
-            e.pending.push_back(op);
+            Self::push_edit_op(&mut e.pending, op);
             return true;
         }
         if self.may_deliver(&e) {
             return false;
         }
-        e.pending.push_back(op);
+        Self::push_edit_op(&mut e.pending, op);
         self.wake_edits(&e);
         true
     }
@@ -1396,7 +1411,7 @@ impl Host {
         if e.pending.is_empty() && self.may_deliver(&e) {
             return false;
         }
-        e.pending.push_back(op);
+        Self::push_edit_op(&mut e.pending, op);
         self.wake_edits(&e);
         true
     }

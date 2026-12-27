@@ -723,6 +723,415 @@ mod state_tests {
     }
 
     #[test]
+    fn vst3_inactive_and_stopped_lifecycle_leaves_no_stale_audio_process_sentinel() {
+        use moose_core::diagnostics::{
+            DiagnosticsReport, Milestone, ReportKind, SessionGuard, SessionInfo, flush_diagnostics,
+            take_pending_crash_reports_in,
+        };
+        use moose_core::info::{HostFormat, HostIdentity};
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp = std::env::temp_dir().join(format!(
+            "moose-vst3-audio-sentinel-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp);
+
+        let plugin_id = "com.example.vst3.sentinel";
+        let mut info = TestPlugin::info();
+        info.bundle_id = plugin_id;
+        let mut inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        inst.diagnostics = SessionGuard::begin_in(
+            &tmp,
+            SessionInfo::from_plugin_info(&info, &HostIdentity::new(HostFormat::Vst3)),
+        );
+        inst.panic_latch.bind_session(&inst.diagnostics.handle());
+        let sentinel = inst.diagnostics.sentinel_path().to_path_buf();
+
+        // (a) Bare `set_active(true) -> set_active(false)` without processing must NEVER arm
+        // or leave behind an `AudioProcessEnter` sentinel.
+        assert!(inst.prepare_impl(48_000., 512, 0));
+        inst.set_active_impl(true);
+        assert!(flush_diagnostics());
+        assert!(
+            !sentinel.exists(),
+            "bare set_active(true) without set_processing(true) must not arm AudioProcessEnter sentinel"
+        );
+        inst.set_active_impl(false);
+        assert!(flush_diagnostics());
+        assert!(!sentinel.exists());
+
+        // (b) `set_processing(true) -> set_processing(false)` without calling `process()`
+        // arms on start and disarms cleanly on stop (no stale sentinel on disk).
+        inst.set_active_impl(true);
+        inst.set_processing_impl(true, 48_000., 512, 0);
+        assert!(flush_diagnostics());
+        assert!(
+            sentinel.exists(),
+            "set_processing(true) must arm AudioProcessEnter sentinel"
+        );
+        inst.set_processing_impl(false, 48_000., 512, 0);
+        assert!(flush_diagnostics());
+        assert!(
+            !sentinel.exists(),
+            "set_processing(false) without process() must disarm AudioProcessEnter sentinel"
+        );
+
+        // (c) `set_processing(true) -> set_active(false)` also disarms cleanly.
+        inst.set_processing_impl(true, 48_000., 512, 0);
+        assert!(flush_diagnostics());
+        assert!(sentinel.exists());
+        inst.set_active_impl(false);
+        assert!(flush_diagnostics());
+        assert!(
+            !sentinel.exists(),
+            "set_active(false) must disarm any pending AudioProcessEnter sentinel"
+        );
+
+        // (d) Genuine un-disarmed crash during active processing still fires
+        // `freeze_or_crash (audio_process_enter)` on next launch.
+        inst.set_active_impl(true);
+        inst.set_processing_impl(true, 48_000., 512, 0);
+        assert!(flush_diagnostics());
+        assert!(sentinel.exists());
+        let raw = fs::read(&sentinel).expect("read armed sentinel");
+        let mut orphaned = DiagnosticsReport::from_json(&raw).expect("parse armed sentinel");
+        orphaned.process_start_id ^= 0xDEAD_BEEF;
+        fs::write(&sentinel, orphaned.to_json()).expect("write orphaned sentinel");
+
+        let pending = take_pending_crash_reports_in(&tmp, plugin_id);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+        assert_eq!(
+            pending[0].report.last_milestone,
+            Milestone::AudioProcessEnter.as_str()
+        );
+
+        drop(inst);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct LazyInFlightPlugin {
+        params: Arc<moose_params::DynamicParams<0>>,
+        meters: Arc<moose_core::meters::MeterStore>,
+        snapshot: Arc<moose_core::snapshot::SnapshotSlot>,
+    }
+
+    std::thread_local! {
+        static IN_FLIGHT_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    impl moose_core::plugin::PluginRuntime for LazyInFlightPlugin {
+        type Sample = f32;
+        fn info() -> moose_core::info::PluginInfo {
+            TestPlugin::info()
+        }
+        fn reset(&mut self, _: &moose_core::config::AudioConfig) {}
+        fn process(
+            &mut self,
+            _: &mut moose_core::buffer::AudioBuffer<f32>,
+            _: &moose_core::events::EventList,
+            _: &mut moose_core::process::ProcessContext,
+        ) -> moose_core::process::ProcessStatus {
+            IN_FLIGHT_PROBE.with(|slot| {
+                if let Some(f) = slot.borrow_mut().as_mut() {
+                    moose_core::rt::allow_alloc(f);
+                }
+            });
+            moose_core::process::ProcessStatus::Normal
+        }
+    }
+
+    impl PluginExport for LazyInFlightPlugin {
+        type Params = moose_params::DynamicParams<0>;
+        fn create() -> Self {
+            Self {
+                params: Arc::new(moose_params::DynamicParams::new()),
+                meters: moose_core::meters::MeterStore::new(),
+                snapshot: moose_core::snapshot::SnapshotSlot::new(),
+            }
+        }
+        fn params(&self) -> &Self::Params {
+            &self.params
+        }
+        fn params_arc(&self) -> Arc<Self::Params> {
+            Arc::clone(&self.params)
+        }
+        fn meter_store(&self) -> Arc<moose_core::meters::MeterStore> {
+            Arc::clone(&self.meters)
+        }
+        fn snapshot_slot(&self) -> Arc<moose_core::snapshot::SnapshotSlot> {
+            Arc::clone(&self.snapshot)
+        }
+    }
+
+    #[test]
+    fn vst3_set_processing_and_lazy_process_arm_are_rt_allocation_free() {
+        use moose_core::diagnostics::{Milestone, SessionGuard, SessionInfo, flush_diagnostics};
+        use moose_core::info::{HostFormat, HostIdentity};
+        use moose_core::rt::RtSection;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp = std::env::temp_dir().join(format!(
+            "moose-vst3-rt-set-processing-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp);
+
+        let plugin_id = "com.example.vst3.rt.sentinel";
+        let mut info = TestPlugin::info();
+        info.bundle_id = plugin_id;
+        let mut inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        inst.diagnostics = SessionGuard::begin_in(
+            &tmp,
+            SessionInfo::from_plugin_info(&info, &HostIdentity::new(HostFormat::Vst3)),
+        );
+        inst.panic_latch.bind_session(&inst.diagnostics.handle());
+        let sentinel = inst.diagnostics.sentinel_path().to_path_buf();
+
+        assert!(inst.prepare_impl(48_000.0, 64, 0));
+        inst.set_active_impl(true);
+
+        // Confirm the `rt-paranoid` global allocator is genuinely active when enabled
+        // so the zero-allocation assertions below cannot pass vacuously.
+        #[cfg(feature = "rt-paranoid")]
+        {
+            let ((), probe_allocs) = moose_core::rt::audit(|| {
+                let _rt = RtSection::enter();
+                std::hint::black_box(Box::new(std::hint::black_box(1_u32)));
+            });
+            assert!(
+                probe_allocs > 0,
+                "rt-paranoid allocation checker must be active in moose-vst3 tests"
+            );
+        }
+
+        // (a) `set_processing_impl(true)` and `set_processing_impl(false)` inside `RtSection`
+        //     on fresh audio threads (so no thread-local host-callback probe is pre-warmed by
+        //     `prepare_impl`/`set_active_impl`) must perform zero heap allocations while arming
+        //     and disarming the sentinel.
+        let start_allocs = std::thread::scope(|s| {
+            s.spawn(|| {
+                let ((), allocs) = moose_core::rt::audit(|| {
+                    let _rt = RtSection::enter();
+                    inst.set_processing_impl(true, 48_000.0, 64, 0);
+                });
+                allocs
+            })
+            .join()
+            .expect("setProcessing(true) thread panicked")
+        });
+        assert_eq!(
+            start_allocs, 0,
+            "VST3 setProcessing(true) must perform zero heap allocations on a fresh audio thread"
+        );
+        assert!(flush_diagnostics());
+        assert!(sentinel.exists());
+
+        let stop_allocs = std::thread::scope(|s| {
+            s.spawn(|| {
+                let ((), allocs) = moose_core::rt::audit(|| {
+                    let _rt = RtSection::enter();
+                    inst.set_processing_impl(false, 48_000.0, 64, 0);
+                });
+                allocs
+            })
+            .join()
+            .expect("setProcessing(false) thread panicked")
+        });
+        assert_eq!(
+            stop_allocs, 0,
+            "VST3 setProcessing(false) must perform zero heap allocations on a fresh audio thread"
+        );
+        assert!(flush_diagnostics());
+        assert!(!sentinel.exists());
+
+        // (b) Gap 3e (healthy path): a VST3 host that skips `setProcessing(true)` and calls
+        //     `process_block` directly lazily arms `AudioProcessEnter` on the `false -> true`
+        //     transition with zero allocations.
+        let in_l = [0.25_f32; 64];
+        let in_r = [0.25_f32; 64];
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        let in_ptrs = [
+            in_l.as_ptr().cast::<std::ffi::c_void>(),
+            in_r.as_ptr().cast::<std::ffi::c_void>(),
+        ];
+        let mut out_ptrs = [
+            out_l.as_mut_ptr().cast::<std::ffi::c_void>(),
+            out_r.as_mut_ptr().cast::<std::ffi::c_void>(),
+        ];
+        let bus_channels = [2_u32];
+        let mut args = crate::ProcessArgs {
+            inputs: &in_ptrs,
+            outputs: &mut out_ptrs,
+            in_bus_channels: &bus_channels,
+            in_bus_active: 1,
+            out_bus_channels: &bus_channels,
+            out_bus_active: 1,
+            num_frames: 64,
+            transport: None,
+            process_mode: 0,
+        };
+        let (ok, proc_allocs) = moose_core::rt::audit(|| {
+            let _rt = RtSection::enter();
+            inst.audio_block_impl(64, |b| {
+                // SAFETY: `in_ptrs` and `out_ptrs` point to valid 64-sample `f32` buffers.
+                unsafe { b.inst.process_block::<f32>(b.audio, &mut args) }
+            })
+        });
+        assert_eq!(ok, Some(true));
+        assert_eq!(
+            proc_allocs, 0,
+            "VST3 lazy process_block arming must perform zero heap allocations"
+        );
+        assert!(flush_diagnostics());
+        assert!(
+            inst.diagnostics
+                .handle()
+                .snapshot()
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == Milestone::AudioProcessEnter.as_str()),
+            "VST3 process_block without prior setProcessing(true) must record AudioProcessEnter"
+        );
+        drop(inst);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vst3_lazy_process_without_set_processing_arms_sentinel_for_crash() {
+        use moose_core::diagnostics::{
+            DiagnosticsReport, Milestone, ReportKind, SessionGuard, SessionInfo, flush_diagnostics,
+            take_pending_crash_reports_in,
+        };
+        use moose_core::info::{HostFormat, HostIdentity};
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp = std::env::temp_dir().join(format!(
+            "moose-vst3-lazy-crash-sentinel-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp);
+
+        let in_l = [0.25_f32; 64];
+        let in_r = [0.25_f32; 64];
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        let in_ptrs = [
+            in_l.as_ptr().cast::<std::ffi::c_void>(),
+            in_r.as_ptr().cast::<std::ffi::c_void>(),
+        ];
+        let mut out_ptrs = [
+            out_l.as_mut_ptr().cast::<std::ffi::c_void>(),
+            out_r.as_mut_ptr().cast::<std::ffi::c_void>(),
+        ];
+        let bus_channels = [2_u32];
+
+        // Gap 3e (in-flight crash path): a host that skips `setProcessing(true)` and
+        // crashes/freezes inside the first `process_block` has the lazily armed sentinel
+        // on disk while `process()` is executing, promoting to `freeze_or_crash (audio_process_enter)`
+        // on next launch; once the first block completes cleanly, the sentinel disarms.
+        let crash_id = "com.example.vst3.rt.lazy.crash";
+        let mut crash_info = LazyInFlightPlugin::info();
+        crash_info.bundle_id = crash_id;
+        let mut crash_inst =
+            Vst3Instance::<LazyInFlightPlugin>::create(crate::lifecycle::vst3_test_host())
+                .expect("create crash inst");
+        crash_inst.diagnostics = SessionGuard::begin_in(
+            &tmp,
+            SessionInfo::from_plugin_info(&crash_info, &HostIdentity::new(HostFormat::Vst3)),
+        );
+        crash_inst
+            .panic_latch
+            .bind_session(&crash_inst.diagnostics.handle());
+        let crash_sentinel = crash_inst.diagnostics.sentinel_path().to_path_buf();
+
+        assert!(crash_inst.prepare_impl(48_000.0, 64, 0));
+        crash_inst.set_active_impl(true);
+        assert!(flush_diagnostics());
+        assert!(
+            !crash_sentinel.exists(),
+            "bare set_active(true) must not arm sentinel before lazy process_block"
+        );
+
+        let captured_sentinel: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_sentinel);
+        let sentinel_clone = crash_sentinel.clone();
+        IN_FLIGHT_PROBE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(flush_diagnostics());
+                assert!(
+                    sentinel_clone.exists(),
+                    "sentinel must be armed on disk while inside lazy first VST3 process_block"
+                );
+                let bytes = fs::read(&sentinel_clone).expect("read in-flight armed sentinel");
+                *captured_clone.lock().unwrap() = Some(bytes);
+            }));
+        });
+
+        let mut crash_args = crate::ProcessArgs {
+            inputs: &in_ptrs,
+            outputs: &mut out_ptrs,
+            in_bus_channels: &bus_channels,
+            in_bus_active: 1,
+            out_bus_channels: &bus_channels,
+            out_bus_active: 1,
+            num_frames: 64,
+            transport: None,
+            process_mode: 0,
+        };
+        let block_ok = crash_inst.audio_block_impl(64, |b| {
+            // SAFETY: `in_ptrs` and `out_ptrs` point to valid 64-sample `f32` buffers.
+            unsafe { b.inst.process_block::<f32>(b.audio, &mut crash_args) }
+        });
+        IN_FLIGHT_PROBE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        assert_eq!(block_ok, Some(true));
+        assert!(flush_diagnostics());
+        assert!(
+            !crash_sentinel.exists(),
+            "clean first VST3 block must disarm the lazily armed sentinel"
+        );
+
+        let raw = captured_sentinel
+            .lock()
+            .unwrap()
+            .take()
+            .expect("in-flight probe must capture armed sentinel during first block");
+        let mut orphaned = DiagnosticsReport::from_json(&raw).expect("parse armed sentinel");
+        orphaned.process_start_id ^= 0xDEAD_BEEF;
+        let orphan_path = crash_sentinel.with_file_name("active-999999-1.json");
+        fs::write(&orphan_path, orphaned.to_json()).expect("write orphaned sentinel");
+        let pending = take_pending_crash_reports_in(&tmp, crash_id);
+        let freeze = pending
+            .iter()
+            .find(|p| p.report.kind == ReportKind::FreezeOrCrash)
+            .expect("orphaned lazily-armed sentinel must promote to freeze_or_crash");
+        assert_eq!(
+            freeze.report.last_milestone,
+            Milestone::AudioProcessEnter.as_str()
+        );
+
+        drop(crash_inst);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn rejected_load_fails_and_keeps_the_previous_state() {
         use moose_params::Params;
         for phase in ["inactive", "stopped"] {

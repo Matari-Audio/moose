@@ -2047,6 +2047,7 @@ unsafe fn create_gated<P: PluginExport>(
             remote_pages,
             transport_slot: TransportSlot::new(),
             scale: moose_core::editor::EditorScale::default(),
+            deferred_offthread_resize: crate::gui::DeferredOffThreadResize::new(),
             pending_resize: AtomicU64::new(0),
             extensions: Extensions::<P>::new(),
             audio: PluginCell::new(ClapAudio {
@@ -2861,9 +2862,18 @@ mod host_state_tests {
                     .handle()
                     .snapshot()
                     .last_milestone,
-                "audio_process_enter"
+                "plugin_create"
             );
             assert!(clap_plugin_start_processing::<ContextActivePlugin>(plugin));
+            assert!(moose_core::diagnostics::flush_diagnostics());
+            assert_eq!(
+                data_from_plugin::<ContextActivePlugin>(plugin)
+                    .diagnostics
+                    .handle()
+                    .snapshot()
+                    .last_milestone,
+                "audio_process_enter"
+            );
             let hash = data_from_plugin::<ContextActivePlugin>(plugin).plugin_id_hash;
 
             let (tx_started, rx_started) = std::sync::mpsc::sync_channel::<()>(1);
