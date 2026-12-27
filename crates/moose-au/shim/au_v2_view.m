@@ -85,6 +85,33 @@ static void moose_au_v2_view_init(void) {
     // cut the container loose without racing AppKit for its properties.
     atomic_bool _detached;
     BOOL _inSetFrameSize;
+    BOOL _inWindowSync;
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self != nil) {
+        // macOS 14 Sonoma / 15 Sequoia flipped `NSView.clipsToBounds` default
+        // from `YES` to `NO`, allowing subviews/layers to bleed outside the
+        // AUv2 container bounds. Re-enable clipping when supported at runtime.
+#if defined(__MAC_14_0)
+        if (@available(macOS 14.0, *)) {
+            if ([self respondsToSelector:@selector(setClipsToBounds:)]) {
+                self.clipsToBounds = YES;
+            }
+        }
+#else
+        SEL setClipsSel = NSSelectorFromString(@"setClipsToBounds:");
+        if (setClipsSel != NULL && [self respondsToSelector:setClipsSel]) {
+            void (*setter)(id, SEL, BOOL) =
+                (void (*)(id, SEL, BOOL))[self methodForSelector:setClipsSel];
+            if (setter != NULL) {
+                setter(self, setClipsSel, YES);
+            }
+        }
+#endif
+    }
+    return self;
 }
 
 - (BOOL)isAttached {
@@ -161,22 +188,96 @@ static void moose_au_v2_view_init(void) {
     }
 }
 
+/// Synchronizes container size, direct subview frames, layout/display flags,
+/// and (when `notifyVisible` is set) editor visibility once attached to a live
+/// `NSWindow`. Guarded by `_inWindowSync` and `_inSetFrameSize` so AUv2 hosts
+/// attaching the view after `uiViewForAudioUnit:` get an immediate bounds/scale
+/// sync without re-entrancy loops.
+- (void)syncBoundsAndVisibilityForWindow:(BOOL)notifyVisible {
+    if (_inWindowSync || ![self isAttached] || self.window == nil) return;
+    _inWindowSync = YES;
+    BOOL prevInSetFrameSize = _inSetFrameSize;
+    _inSetFrameSize = YES;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    NSSize currentSize = self.frame.size;
+    NSSize target = currentSize;
+    if (self.callbacks->gui_can_resize != NULL &&
+        self.callbacks->gui_can_resize(self.rustCtx) != 0) {
+        uint32_t reqW = (currentSize.width >= 1.0 && currentSize.width <= 16384.0)
+                            ? (uint32_t)llround(currentSize.width)
+                            : 0;
+        uint32_t reqH = (currentSize.height >= 1.0 && currentSize.height <= 16384.0)
+                            ? (uint32_t)llround(currentSize.height)
+                            : 0;
+        if (reqW > 0 && reqH > 0 && self.callbacks->gui_set_size != NULL) {
+            self.callbacks->gui_set_size(self.rustCtx, reqW, reqH);
+        }
+        if ([self isAttached]) {
+            uint32_t fitW = 0, fitH = 0;
+            self.callbacks->gui_get_size(self.rustCtx, &fitW, &fitH);
+            if (fitW > 0 && fitH > 0) {
+                target = NSMakeSize((CGFloat)fitW, (CGFloat)fitH);
+            }
+        }
+    } else {
+        uint32_t natW = 0, natH = 0;
+        self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
+        if (natW > 0 && natH > 0) {
+            target = NSMakeSize((CGFloat)natW, (CGFloat)natH);
+        }
+    }
+
+    if (fabs(currentSize.width - target.width) >= 0.5 ||
+        fabs(currentSize.height - target.height) >= 0.5) {
+        [super setFrameSize:target];
+    }
+
+    NSRect bounds = self.bounds;
+    for (NSView *subview in self.subviews) {
+        if (!NSEqualRects(subview.frame, bounds)) {
+            [subview setFrame:bounds];
+        }
+        [subview setNeedsLayout:YES];
+        [subview setNeedsDisplay:YES];
+    }
+    [self setNeedsLayout:YES];
+    [self setNeedsDisplay:YES];
+
+    [CATransaction commit];
+    _inSetFrameSize = prevInSetFrameSize;
+
+    if (notifyVisible && [self isAttached] &&
+        self.callbacks->abi_version >= 0x4D41750Fu &&
+        self.callbacks->gui_set_visible != NULL) {
+        self.callbacks->gui_set_visible(self.rustCtx, 1);
+    }
+    _inWindowSync = NO;
+}
+
 /// Reattaching to a window restores visibility without tearing down or
 /// recreating editor state; only if the editor was never opened (or was
-/// explicitly closed) do we call `gui_open`.
+/// explicitly closed) do we call `gui_open`. When already open and not hidden
+/// (including initial host attach right after `uiViewForAudioUnit:`), sync
+/// bounds, subview frames, display/layout, and visibility immediately.
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if (![self isAttached]) return;
     if (self.window != nil) {
+        BOOL notifyVisible = NO;
         if (self.editorOpen && self.editorHidden && ![self isHidden]) {
             self.editorHidden = NO;
-            if (self.callbacks->abi_version >= 0x4D41750Fu &&
-                self.callbacks->gui_set_visible != NULL) {
-                self.callbacks->gui_set_visible(self.rustCtx, 1);
-            }
+            notifyVisible = YES;
+        } else if (self.editorOpen && !self.editorHidden && ![self isHidden]) {
+            notifyVisible = YES;
         } else if (!self.editorOpen) {
             self.editorOpen = self.callbacks->gui_open(self.rustCtx, (__bridge void *)self) != 0;
             self.editorHidden = NO;
+        }
+        if (self.editorOpen && !self.editorHidden) {
+            [self syncBoundsAndVisibilityForWindow:notifyVisible];
         }
     }
 }

@@ -4,10 +4,15 @@
 //! rates (60 / 120 Hz `ProMotion`) without fixed-interval host timer drift:
 //!
 //! 1. **Tier 1 (macOS 14+ Sonoma — native 60/120 Hz `ProMotion`):** When a live
-//!    `NSView` is supplied and responds to `displayLinkWithTarget:selector:`,
-//!    creates a `CADisplayLink` added to `NSRunLoopCommonModes` targeting a
-//!    lightweight per-module Objective-C trampoline (never retaining the
-//!    `NSView`). Records `CADisplayLink` via [`crate::diagnostics::record_pacer_mode`].
+//!    `NSView` is attached to both a hosting `NSWindow` and `NSScreen` and
+//!    responds to `displayLinkWithTarget:selector:`, creates a `CADisplayLink`
+//!    added to `NSRunLoopCommonModes` targeting a lightweight per-module
+//!    Objective-C trampoline (never retaining the `NSView`). Detached views
+//!    (`window == nil` or `window.screen == nil`) skip Tier 1 immediately, and
+//!    a one-shot [`CA_LIVENESS_TIMEOUT_MS`] watchdog falls back seamlessly to
+//!    Tier 2 / Tier 3 if a host window (e.g. `AUHostingServiceXPC` `ViewBridge`)
+//!    delivers zero ticks. Records `CADisplayLink` via
+//!    [`crate::diagnostics::record_pacer_mode`].
 //! 2. **Tier 2 (macOS 12–13 or viewless callers):** Creates a `CVDisplayLink`
 //!    (`CVDisplayLinkCreateWithActiveCGDisplays`), binds it to the hosting
 //!    `NSView`'s display via `CVDisplayLinkSetCurrentCGDisplay` (updating as
@@ -22,7 +27,9 @@
 //! stop flag and tears down the active backend while ensuring the `!Send`
 //! `on_tick` closure is always dropped strictly on the main thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(any(target_os = "macos", test))]
 use std::sync::{Mutex, PoisonError};
 
@@ -30,6 +37,17 @@ use std::sync::{Mutex, PoisonError};
 /// `CADisplayLink` nor `CVDisplayLink` is available (e.g., headless CI or
 /// virtual displays).
 pub const FALLBACK_TIMER_MS: u32 = 10;
+
+/// One-shot liveness deadline (`250 ms`) after starting Tier 1
+/// (`CADisplayLink`).
+///
+/// On macOS 14/15 `AUHostingServiceXPC` `ViewBridge` `NSServiceWindow` hosts,
+/// `-[NSView displayLinkWithTarget:selector:]` can succeed on a view whose
+/// `window` and `screen` are both non-nil yet never deliver a tick. If zero
+/// ticks arrive before this deadline while the pacer is still active, the
+/// watchdog invalidates the stalled `CADisplayLink` and falls back seamlessly
+/// to Tier 2 (`CVDisplayLink`) or Tier 3 (`CFRunLoopTimer`).
+pub const CA_LIVENESS_TIMEOUT_MS: u32 = 250;
 
 /// Active pacing tier selected by `MacOsEditorPacer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +74,60 @@ impl PacerTier {
             Self::CfRunLoopTimer => "CFRunLoopTimer10ms",
         }
     }
+
+    #[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
+    #[must_use]
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::CaDisplayLink => 0,
+            Self::CvDisplayLink => 1,
+            Self::CfRunLoopTimer => 2,
+        }
+    }
+
+    #[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
+    #[must_use]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::CaDisplayLink,
+            1 => Self::CvDisplayLink,
+            _ => Self::CfRunLoopTimer,
+        }
+    }
+}
+
+/// Window/screen attachment snapshot for an `NSView` evaluated before selecting
+/// Tier 1 (`CADisplayLink`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewDisplayAttachment {
+    has_window: bool,
+    has_screen: bool,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl ViewDisplayAttachment {
+    /// Returns `true` only when the view is attached to both an `NSWindow` and
+    /// an `NSScreen`. Detached views (such as `AUv2` `uiViewForAudioUnit:` or
+    /// off-screen VST3/CLAP host attach) must skip Tier 1 `CADisplayLink` and
+    /// fall through to Tier 2 (`CVDisplayLink`) / Tier 3 (`CFRunLoopTimer`).
+    #[must_use]
+    const fn allows_ca_display_link(self) -> bool {
+        self.has_window && self.has_screen
+    }
+}
+
+/// Outcome of the Tier 1 `CADisplayLink` liveness watchdog check.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaLivenessDecision {
+    /// The pacer was stopped before the watchdog fired — take no action.
+    Stopped,
+    /// Tier 1 delivered at least one tick — keep `CADisplayLink`.
+    StayOnCaDisplayLink,
+    /// Tier 1 delivered zero ticks by the deadline — invalidate it and switch
+    /// to Tier 2 (`CVDisplayLink`) or Tier 3 (`CFRunLoopTimer`).
+    FallbackToLowerTier,
 }
 
 /// RAII guard that keeps `vblank_pending` set for the entire duration of a
@@ -74,13 +146,16 @@ impl Drop for MainTickGuard<'_> {
     }
 }
 
-/// Shared stop + `VSync` coalescing state between background display-link
-/// callbacks (`CVDisplayLink`) and main-thread tick delivery.
+/// Shared stop + `VSync` coalescing + Tier 1 liveness state between background
+/// display-link callbacks (`CVDisplayLink`) and main-thread tick delivery.
 #[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
 struct PacerSignal {
     stop: AtomicBool,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     vblank_pending: AtomicBool,
+    #[cfg(any(target_os = "macos", test))]
+    ca_ticks: AtomicU64,
+    active_tier: AtomicU8,
 }
 
 #[cfg_attr(not(any(target_vendor = "apple", test)), allow(dead_code))]
@@ -90,6 +165,9 @@ impl PacerSignal {
         Self {
             stop: AtomicBool::new(false),
             vblank_pending: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", test))]
+            ca_ticks: AtomicU64::new(0),
+            active_tier: AtomicU8::new(PacerTier::CfRunLoopTimer.to_u8()),
         }
     }
 
@@ -100,6 +178,35 @@ impl PacerSignal {
     #[must_use]
     fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    fn set_active_tier(&self, tier: PacerTier) {
+        self.active_tier.store(tier.to_u8(), Ordering::Release);
+    }
+
+    #[must_use]
+    fn active_tier(&self) -> PacerTier {
+        PacerTier::from_u8(self.active_tier.load(Ordering::Acquire))
+    }
+
+    /// Records one Tier 1 `CADisplayLink` tick delivery.
+    #[cfg(any(target_os = "macos", test))]
+    fn record_ca_tick(&self) {
+        self.ca_ticks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Evaluates whether Tier 1 `CADisplayLink` proved live by the watchdog
+    /// deadline or must fall back to Tier 2 / Tier 3.
+    #[cfg(any(target_os = "macos", test))]
+    #[must_use]
+    fn evaluate_ca_liveness(&self) -> CaLivenessDecision {
+        if self.is_stopped() {
+            CaLivenessDecision::Stopped
+        } else if self.ca_ticks.load(Ordering::Acquire) > 0 {
+            CaLivenessDecision::StayOnCaDisplayLink
+        } else {
+            CaLivenessDecision::FallbackToLowerTier
+        }
     }
 
     /// Marks one `VSync` tick pending for the main queue.
@@ -250,9 +357,44 @@ where
     start_run_loop().map(|inner| (PacerTier::CfRunLoopTimer, inner))
 }
 
+/// Platform-agnostic Tier 1 `CADisplayLink` liveness fallback transition.
+///
+/// Evaluates [`PacerSignal::evaluate_ca_liveness`]: when Tier 1 delivered zero
+/// ticks while active, tears down the stalled Tier 1 backend via `teardown_ca`
+/// and selects Tier 2 (`CVDisplayLink`) or Tier 3 (`CFRunLoopTimer`), updating
+/// [`PacerSignal::set_active_tier`] on success.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_ca_liveness<T, FTearDown, F2, F3>(
+    signal: &PacerSignal,
+    teardown_ca: FTearDown,
+    start_core_video: F2,
+    start_run_loop: F3,
+) -> Option<(PacerTier, T)>
+where
+    FTearDown: FnOnce(),
+    F2: FnOnce() -> Option<T>,
+    F3: FnOnce() -> Option<T>,
+{
+    match signal.evaluate_ca_liveness() {
+        CaLivenessDecision::Stopped | CaLivenessDecision::StayOnCaDisplayLink => None,
+        CaLivenessDecision::FallbackToLowerTier => {
+            teardown_ca();
+            if signal.is_stopped() {
+                return None;
+            }
+            let replacement = select_tier(false, || None, start_core_video, start_run_loop);
+            if let Some((new_tier, _)) = &replacement {
+                signal.set_active_tier(*new_tier);
+            }
+            replacement
+        }
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 mod imp {
     #[cfg(target_os = "macos")]
+    use std::cell::Cell;
     use std::cell::RefCell;
     #[cfg(target_os = "macos")]
     use std::ffi::c_char;
@@ -263,7 +405,10 @@ mod imp {
     use std::sync::OnceLock;
 
     #[cfg(target_os = "macos")]
-    use super::{CV_DISPLAY_RECHECK_TICKS, CvDisplayTarget};
+    use super::{
+        CA_LIVENESS_TIMEOUT_MS, CV_DISPLAY_RECHECK_TICKS, CvDisplayTarget, ViewDisplayAttachment,
+        resolve_ca_liveness,
+    };
     use super::{FALLBACK_TIMER_MS, PacerSignal, PacerTier, select_tier};
 
     #[repr(C)]
@@ -551,6 +696,36 @@ mod imp {
         }) as *mut c_void
     }
 
+    /// Probes whether `ns_view` is currently attached to a hosting `NSWindow`
+    /// and `NSScreen` on the main thread.
+    ///
+    /// # Safety
+    /// When non-null, `ns_view` must point to a live Objective-C `NSView`.
+    #[cfg(target_os = "macos")]
+    unsafe fn view_display_attachment(ns_view: *mut c_void) -> ViewDisplayAttachment {
+        if !on_main_thread() || ns_view.is_null() {
+            return ViewDisplayAttachment {
+                has_window: false,
+                has_screen: false,
+            };
+        }
+        // SAFETY: Called on the main thread with a live `NSView`; each selector returns `nil` or a live ObjC pointer.
+        unsafe {
+            let window = msg_send_ptr0(ns_view, sel_registerName(c"window".as_ptr()));
+            if window.is_null() {
+                return ViewDisplayAttachment {
+                    has_window: false,
+                    has_screen: false,
+                };
+            }
+            let screen = msg_send_ptr0(window, sel_registerName(c"screen".as_ptr()));
+            ViewDisplayAttachment {
+                has_window: true,
+                has_screen: !screen.is_null(),
+            }
+        }
+    }
+
     /// Queries the `CGDirectDisplayID` of the screen currently hosting `ns_view`,
     /// or `None` if not on the main thread, detached from a window, or unavailable.
     ///
@@ -663,7 +838,7 @@ mod imp {
             MainThreadCtx, NSRunLoopCommonModes, PacerInner, class_addIvar, class_addMethod,
             class_getInstanceVariable, ivar_getOffset, msg_send_ptr0, objc_allocateClassPair,
             objc_disposeClassPair, objc_getClass, objc_msgSend, objc_registerClassPair,
-            on_main_thread, retain_main_ctx, sel_registerName,
+            on_main_thread, retain_main_ctx, sel_registerName, view_display_attachment,
         };
 
         #[derive(Clone, Copy)]
@@ -773,6 +948,7 @@ mod imp {
             if let Some(ctx) = unsafe { retain_main_ctx(ptr) }
                 && !ctx.signal.is_stopped()
             {
+                ctx.signal.record_ca_tick();
                 (ctx.on_tick)();
             }
         }
@@ -841,12 +1017,6 @@ mod imp {
             })
         }
 
-        pub(super) struct CaTeardown {
-            pub(super) display_link: *mut c_void,
-            pub(super) target: *mut c_void,
-            pub(super) ivar_offset: isize,
-        }
-
         pub(super) unsafe fn teardown_on_main_thread(
             display_link: *mut c_void,
             target: *mut c_void,
@@ -873,18 +1043,11 @@ mod imp {
             }
         }
 
-        pub(super) unsafe extern "C" fn teardown_trampoline(raw: *mut c_void) {
-            if raw.is_null() {
-                return;
-            }
-            // SAFETY: `raw` was created with `Box::into_raw` in `MacOsEditorPacer::drop` and
-            // dispatched to `_dispatch_main_q`.
-            let td = unsafe { Box::from_raw(raw.cast::<CaTeardown>()) };
-            // SAFETY: Running on `_dispatch_main_q` (main thread).
-            unsafe { teardown_on_main_thread(td.display_link, td.target, td.ivar_offset) };
-        }
-
         /// Attempts to start a macOS 14+ `CADisplayLink` attached to `ns_view`.
+        ///
+        /// Rejects detached views (`[ns_view window] == nil` or
+        /// `[[ns_view window] screen] == nil`) so callers fall through cleanly
+        /// to Tier 2 (`CVDisplayLink`) / Tier 3 (`CFRunLoopTimer`).
         ///
         /// # Safety
         /// Must be called on the main thread with a live non-null `NSView` pointer.
@@ -893,6 +1056,10 @@ mod imp {
             ctx: &Rc<MainThreadCtx>,
         ) -> Option<PacerInner> {
             if !on_main_thread() || ns_view.is_null() {
+                return None;
+            }
+            // SAFETY: `ns_view` is a live `NSView` on the main thread per caller contract.
+            if !unsafe { view_display_attachment(ns_view) }.allows_ca_display_link() {
                 return None;
             }
             // SAFETY: `ns_view` is a live `NSView` on the main thread per caller contract.
@@ -1139,19 +1306,6 @@ mod imp {
         drop(unsafe { Rc::from_raw(info.cast::<MainThreadCtx>()) });
     }
 
-    unsafe extern "C" fn cf_release_on_main(timer: *mut c_void) {
-        if timer.is_null() {
-            return;
-        }
-        // SAFETY: Runs on `_dispatch_main_q` via off-thread `Drop`; `CFRunLoopTimerInvalidate`
-        // synchronously invokes `cf_timer_release` (dropping `!Send` `Rc<MainThreadCtx>`), so both
-        // invalidation and the balancing `CFRelease` must execute on the main thread.
-        unsafe {
-            CFRunLoopTimerInvalidate(timer);
-            CFRelease(timer);
-        }
-    }
-
     fn try_start_cf_timer(ctx: &Rc<MainThreadCtx>) -> Option<PacerInner> {
         let info = Rc::into_raw(Rc::clone(ctx)).cast_mut().cast::<c_void>();
         let mut timer_ctx = CfRunLoopTimerContext {
@@ -1209,18 +1363,240 @@ mod imp {
         },
     }
 
+    /// Tears down a [`PacerInner`] backend strictly on the main thread.
+    ///
+    /// # Safety
+    /// Must run on the host main thread; `inner` must hold live OS handles
+    /// created by `MacOsEditorPacer`.
+    unsafe fn teardown_inner_on_main_thread(inner: PacerInner) {
+        match inner {
+            #[cfg(target_os = "macos")]
+            PacerInner::CaDisplayLink {
+                display_link,
+                target,
+                ivar_offset,
+            } => {
+                // SAFETY: Main thread; invalidates & releases `CADisplayLink` and
+                // frees the main-thread `Rc<MainThreadCtx>`.
+                unsafe {
+                    ca_tier::teardown_on_main_thread(display_link, target, ivar_offset);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            PacerInner::CvDisplayLink {
+                display_link,
+                source,
+                cb_ctx,
+                binding,
+            } => {
+                binding.detach();
+                // SAFETY: `binding.detach()` ensures no main-queue tick can touch
+                // `display_link` again, and `CVDisplayLinkStop` synchronizes with the
+                // CoreVideo callback thread (which only does lock-free atomic CAS +
+                // `dispatch_source_merge_data`), so after it returns `cb_ctx` cannot
+                // be accessed again. Cancelling `source` runs `gcd_cancel_handler` on
+                // `_dispatch_main_q` to drop `Rc<MainThreadCtx>`.
+                unsafe {
+                    CVDisplayLinkStop(display_link);
+                    CVDisplayLinkRelease(display_link);
+                    let cb = Box::from_raw(cb_ctx);
+                    dispatch_release(cb.source);
+                    dispatch_source_cancel(source);
+                    dispatch_release(source);
+                }
+            }
+            PacerInner::CfRunLoopTimer { timer } => {
+                // SAFETY: Main thread; `CFRunLoopTimerInvalidate` synchronously triggers
+                // `cf_timer_release` (dropping `Rc<MainThreadCtx>`), and `CFRelease`
+                // balances `CFRunLoopTimerCreate`.
+                unsafe {
+                    CFRunLoopTimerInvalidate(timer);
+                    CFRelease(timer);
+                }
+            }
+        }
+    }
+
+    /// Main-thread-only controller owning the active pacing backend plus the
+    /// optional Tier 1 `CADisplayLink` liveness watchdog so runtime fallback
+    /// and cross-thread `Drop` share one race-free ownership boundary.
+    struct MainThreadController {
+        ctx: Rc<MainThreadCtx>,
+        active: RefCell<Option<PacerInner>>,
+        #[cfg(target_os = "macos")]
+        watchdog_timer: Cell<*mut c_void>,
+        #[cfg(target_os = "macos")]
+        weak_view: RefCell<Option<WeakObjcRef>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn retain_controller(
+        ptr: *const MainThreadController,
+    ) -> Option<Rc<MainThreadController>> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `ptr` owns a live strong count on the main thread.
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" fn ca_liveness_watchdog_release(info: *const c_void) {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: CoreFoundation invokes `release` once when finalizing the watchdog timer
+        // on the main thread, balancing `Rc::into_raw` in `arm_ca_liveness_watchdog`.
+        drop(unsafe { Rc::from_raw(info.cast::<MainThreadController>()) });
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" fn ca_liveness_watchdog_callout(_timer: *mut c_void, info: *mut c_void) {
+        // SAFETY: Runs on `CFRunLoopGetMain()` (main thread) while the timer holds a
+        // strong `Rc<MainThreadController>` ref until `ca_liveness_watchdog_release`.
+        let Some(controller) = (unsafe { retain_controller(info.cast::<MainThreadController>()) })
+        else {
+            return;
+        };
+        // Reclaim our owned `+1` timer reference now so `Drop` never double-releases it.
+        // CoreFoundation holds its own callout-scoped retain until this callback returns.
+        let owned_timer = controller.watchdog_timer.replace(std::ptr::null_mut());
+        if !owned_timer.is_null() {
+            // SAFETY: Main thread; balances `CFRunLoopTimerCreate`.
+            unsafe {
+                CFRunLoopTimerInvalidate(owned_timer);
+                CFRelease(owned_timer);
+            }
+        }
+
+        if controller.active.borrow().is_none() {
+            *controller.weak_view.borrow_mut() = None;
+            return;
+        }
+
+        let replacement = resolve_ca_liveness(
+            &controller.ctx.signal,
+            || {
+                if let Some(old_inner) = controller.active.borrow_mut().take() {
+                    // SAFETY: Main thread; invalidates & releases the stalled `CADisplayLink`.
+                    unsafe { teardown_inner_on_main_thread(old_inner) };
+                }
+            },
+            || {
+                let weak_view = controller.weak_view.borrow_mut().take();
+                let retained_view = weak_view.as_ref().and_then(WeakObjcRef::load_retained);
+                let view_ptr = retained_view.as_ref().map(RetainedObjcRef::as_ptr);
+                // SAFETY: Main thread; `view_ptr` (if `Some`) stays live via `retained_view`.
+                unsafe {
+                    try_start_cv_display_link(view_ptr, &controller.ctx.signal, &controller.ctx)
+                }
+            },
+            || try_start_cf_timer(&controller.ctx),
+        );
+        // Clear any remaining weak view reference once the one-shot watchdog completes.
+        *controller.weak_view.borrow_mut() = None;
+
+        if let Some((new_tier, new_inner)) = replacement {
+            if controller.ctx.signal.is_stopped() {
+                // SAFETY: Off-thread `Drop` raced while constructing the fallback backend;
+                // tear down immediately on the main thread.
+                unsafe { teardown_inner_on_main_thread(new_inner) };
+            } else {
+                *controller.active.borrow_mut() = Some(new_inner);
+                crate::diagnostics::record_pacer_mode(new_tier.diagnostics_label());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn arm_ca_liveness_watchdog(controller: &Rc<MainThreadController>) {
+        let info = Rc::into_raw(Rc::clone(controller))
+            .cast_mut()
+            .cast::<c_void>();
+        let mut timer_ctx = CfRunLoopTimerContext {
+            version: 0,
+            info,
+            retain: None,
+            release: Some(ca_liveness_watchdog_release),
+            copy_description: None,
+        };
+        let timeout_secs = f64::from(CA_LIVENESS_TIMEOUT_MS) / 1000.0;
+        // SAFETY: Main thread; creates a one-shot (`interval = 0.0`) `CFRunLoopTimer` on
+        // `CFRunLoopGetMain()` in `kCFRunLoopCommonModes`, reclaiming `info` on any failure.
+        unsafe {
+            let fire_date = CFAbsoluteTimeGetCurrent() + timeout_secs;
+            let timer = CFRunLoopTimerCreate(
+                std::ptr::null(),
+                fire_date,
+                0.0,
+                0,
+                0,
+                ca_liveness_watchdog_callout,
+                &raw mut timer_ctx,
+            );
+            if timer.is_null() {
+                drop(Rc::from_raw(info.cast::<MainThreadController>()));
+                return;
+            }
+            let main_rl = CFRunLoopGetMain();
+            if main_rl.is_null() {
+                CFRunLoopTimerInvalidate(timer);
+                CFRelease(timer);
+                return;
+            }
+            controller.watchdog_timer.set(timer);
+            CFRunLoopAddTimer(main_rl, timer, kCFRunLoopCommonModes);
+        }
+    }
+
+    unsafe fn teardown_controller_on_main_thread(raw: *const MainThreadController) {
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: Runs strictly on the main thread; consumes the `+1` `Rc` owned by
+        // `MacOsEditorPacer`.
+        let controller = unsafe { Rc::from_raw(raw) };
+        #[cfg(target_os = "macos")]
+        {
+            let wd = controller.watchdog_timer.replace(std::ptr::null_mut());
+            if !wd.is_null() {
+                // SAFETY: Main thread; invalidating the watchdog timer before releasing
+                // guarantees `ca_liveness_watchdog_callout` never fires after teardown.
+                unsafe {
+                    CFRunLoopTimerInvalidate(wd);
+                    CFRelease(wd);
+                }
+            }
+            *controller.weak_view.borrow_mut() = None;
+        }
+        if let Some(inner) = controller.active.borrow_mut().take() {
+            // SAFETY: Main thread; tears down whichever backend is currently active.
+            unsafe { teardown_inner_on_main_thread(inner) };
+        }
+        drop(controller);
+    }
+
+    unsafe extern "C" fn teardown_controller_trampoline(raw: *mut c_void) {
+        // SAFETY: Dispatched to `_dispatch_main_q` from off-thread `MacOsEditorPacer::drop`;
+        // `raw` is the `+1` `Rc<MainThreadController>` pointer owned by `MacOsEditorPacer`.
+        unsafe { teardown_controller_on_main_thread(raw.cast::<MainThreadController>()) };
+    }
+
     /// 3-tier macOS/Apple embedded-editor `VSync` pacer delivering ticks on the
     /// host main thread.
     pub struct MacOsEditorPacer {
-        inner: PacerInner,
-        tier: PacerTier,
+        controller: *const MainThreadController,
         signal: Arc<PacerSignal>,
     }
 
-    // SAFETY: `signal` is atomic, and `Drop` handles off-thread teardown safely by stopping
-    // immediately and bouncing main-thread ObjC / `Rc<MainThreadCtx>` release to `_dispatch_main_q`.
+    // SAFETY: `signal` is atomic, and `controller` is never dereferenced off the main thread;
+    // `Drop` sets the atomic stop flag immediately and bounces `Rc<MainThreadController>`
+    // teardown to `_dispatch_main_q` when invoked off-thread.
     unsafe impl Send for MacOsEditorPacer {}
-    // SAFETY: No `&self` method mutates underlying OS handles.
+    // SAFETY: No `&self` method dereferences `controller` or mutates OS handles.
     unsafe impl Sync for MacOsEditorPacer {}
 
     impl MacOsEditorPacer {
@@ -1246,8 +1622,16 @@ mod imp {
                 cv_view_sync: RefCell::new(None),
             });
 
+            #[cfg(target_os = "macos")]
+            let ca_eligible = view.is_some_and(|v| {
+                // SAFETY: Caller guarantees `v` is a live `NSView` on the main thread.
+                unsafe { view_display_attachment(v) }.allows_ca_display_link()
+            });
+            #[cfg(not(target_os = "macos"))]
+            let ca_eligible = false;
+
             let (tier, inner) = select_tier(
-                view.is_some(),
+                ca_eligible,
                 || {
                     #[cfg(target_os = "macos")]
                     {
@@ -1273,99 +1657,58 @@ mod imp {
                 || try_start_cf_timer(&ctx),
             )?;
 
+            signal.set_active_tier(tier);
             crate::diagnostics::record_pacer_mode(tier.diagnostics_label());
+
+            let controller = Rc::new(MainThreadController {
+                ctx,
+                active: RefCell::new(Some(inner)),
+                #[cfg(target_os = "macos")]
+                watchdog_timer: Cell::new(std::ptr::null_mut()),
+                #[cfg(target_os = "macos")]
+                weak_view: RefCell::new(None),
+            });
+
+            #[cfg(target_os = "macos")]
+            if tier == PacerTier::CaDisplayLink {
+                if let Some(v) = view {
+                    // SAFETY: `v` is a live `NSView` on the main thread for the duration of `start`.
+                    *controller.weak_view.borrow_mut() = Some(unsafe { WeakObjcRef::new(v) });
+                }
+                arm_ca_liveness_watchdog(&controller);
+            }
+
             Some(Self {
-                inner,
-                tier,
+                controller: Rc::into_raw(controller),
                 signal,
             })
         }
 
-        /// Returns the active [`PacerTier`] selected at startup.
+        /// Returns the currently active [`PacerTier`] (reflecting any automatic
+        /// Tier 1 liveness fallback).
         #[must_use]
-        pub const fn tier(&self) -> PacerTier {
-            self.tier
+        pub fn tier(&self) -> PacerTier {
+            self.signal.active_tier()
         }
     }
 
     impl Drop for MacOsEditorPacer {
         fn drop(&mut self) {
             self.signal.request_stop();
-            match &self.inner {
-                #[cfg(target_os = "macos")]
-                &PacerInner::CaDisplayLink {
-                    display_link,
-                    target,
-                    ivar_offset,
-                } => {
-                    if on_main_thread() {
-                        // SAFETY: On the main thread; invalidates & releases `CADisplayLink` and
-                        // frees the main-thread `Rc<MainThreadCtx>`.
-                        unsafe {
-                            ca_tier::teardown_on_main_thread(display_link, target, ivar_offset);
-                        }
-                    } else {
-                        let td = Box::into_raw(Box::new(ca_tier::CaTeardown {
-                            display_link,
-                            target,
-                            ivar_offset,
-                        }));
-                        // SAFETY: Dispatches `teardown_trampoline` to `_dispatch_main_q` so ObjC
-                        // invalidation and `!Send` closure drop run strictly on the main thread.
-                        unsafe {
-                            dispatch_async_f(
-                                &raw const _dispatch_main_q,
-                                td.cast(),
-                                ca_tier::teardown_trampoline,
-                            );
-                        }
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                PacerInner::CvDisplayLink {
-                    display_link,
-                    source,
-                    cb_ctx,
-                    binding,
-                } => {
-                    binding.detach();
-                    // SAFETY: `binding.detach()` ensures no main-queue tick can touch
-                    // `display_link` again, and `CVDisplayLinkStop`
-                    // synchronizes with the CoreVideo callback thread (which only does
-                    // lock-free atomic CAS + `dispatch_source_merge_data`), so after it
-                    // returns `cb_ctx` cannot be accessed again. Cancelling `source` runs
-                    // `gcd_cancel_handler` on `_dispatch_main_q` to drop `Rc<MainThreadCtx>`.
-                    unsafe {
-                        CVDisplayLinkStop(*display_link);
-                        CVDisplayLinkRelease(*display_link);
-                        let cb = Box::from_raw(*cb_ctx);
-                        dispatch_release(cb.source);
-                        dispatch_source_cancel(*source);
-                        dispatch_release(*source);
-                    }
-                }
-                &PacerInner::CfRunLoopTimer { timer } => {
-                    if on_main_thread() {
-                        // SAFETY: Main thread; `CFRunLoopTimerInvalidate` synchronously triggers
-                        // `cf_timer_release` (dropping `Rc<MainThreadCtx>`), and `CFRelease`
-                        // balances `CFRunLoopTimerCreate`.
-                        unsafe {
-                            CFRunLoopTimerInvalidate(timer);
-                            CFRelease(timer);
-                        }
-                    } else {
-                        // SAFETY: `self.signal.request_stop()` above ensures any queued callout
-                        // exits without invoking `on_tick`. Handing `timer` to `_dispatch_main_q`
-                        // guarantees `CFRunLoopTimerInvalidate` (which synchronously runs
-                        // `cf_timer_release`) and `CFRelease` execute strictly on the main thread.
-                        unsafe {
-                            dispatch_async_f(
-                                &raw const _dispatch_main_q,
-                                timer,
-                                cf_release_on_main,
-                            );
-                        }
-                    }
+            if on_main_thread() {
+                // SAFETY: Main thread; invalidates any pending watchdog timer, tears down
+                // the active pacing backend, and drops `Rc<MainThreadController>`.
+                unsafe { teardown_controller_on_main_thread(self.controller) };
+            } else {
+                // SAFETY: `self.signal.request_stop()` above suppresses ticks and watchdog
+                // fallback immediately; bouncing `self.controller` to `_dispatch_main_q`
+                // guarantees ObjC/CF invalidation and `!Send` `Rc` drops run on the main thread.
+                unsafe {
+                    dispatch_async_f(
+                        &raw const _dispatch_main_q,
+                        self.controller.cast_mut().cast(),
+                        teardown_controller_trampoline,
+                    );
                 }
             }
         }
@@ -1593,5 +1936,146 @@ mod tests {
             true
         }));
         assert_eq!(applied, vec![101, 101, 202]);
+    }
+
+    #[test]
+    fn detached_window_or_screen_rejects_tier1_ca_display_link() {
+        let cases = [
+            (
+                "window == nil",
+                ViewDisplayAttachment {
+                    has_window: false,
+                    has_screen: false,
+                },
+                false,
+            ),
+            (
+                "window == nil with stray screen",
+                ViewDisplayAttachment {
+                    has_window: false,
+                    has_screen: true,
+                },
+                false,
+            ),
+            (
+                "window != nil, screen == nil",
+                ViewDisplayAttachment {
+                    has_window: true,
+                    has_screen: false,
+                },
+                false,
+            ),
+            (
+                "window != nil, screen != nil",
+                ViewDisplayAttachment {
+                    has_window: true,
+                    has_screen: true,
+                },
+                true,
+            ),
+        ];
+
+        for (label, attachment, expect_ca) in cases {
+            assert_eq!(
+                attachment.allows_ca_display_link(),
+                expect_ca,
+                "attachment eligibility mismatch for {label}"
+            );
+            let mut ca_tried = false;
+            let res = select_tier(
+                attachment.allows_ca_display_link(),
+                || {
+                    ca_tried = true;
+                    Some("ca")
+                },
+                || Some("cv"),
+                || Some("cf"),
+            );
+            if expect_ca {
+                assert!(ca_tried, "{label} should attempt Tier 1");
+                assert_eq!(res, Some((PacerTier::CaDisplayLink, "ca")), "{label}");
+            } else {
+                assert!(!ca_tried, "{label} must skip Tier 1 CADisplayLink");
+                assert_eq!(res, Some((PacerTier::CvDisplayLink, "cv")), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn ca_liveness_falls_back_on_zero_ticks_and_stays_when_ticks_arrive() {
+        const { assert!(CA_LIVENESS_TIMEOUT_MS >= 200 && CA_LIVENESS_TIMEOUT_MS <= 250) };
+
+        // 1. Zero ticks at deadline while active -> tear down Tier 1 and fall back to Tier 2.
+        let stalled = PacerSignal::new();
+        stalled.set_active_tier(PacerTier::CaDisplayLink);
+        assert_eq!(
+            stalled.evaluate_ca_liveness(),
+            CaLivenessDecision::FallbackToLowerTier
+        );
+        let mut torn_down = false;
+        let fallback =
+            resolve_ca_liveness(&stalled, || torn_down = true, || Some("cv"), || Some("cf"));
+        assert!(torn_down, "stalled CADisplayLink must be torn down");
+        assert_eq!(fallback, Some((PacerTier::CvDisplayLink, "cv")));
+        assert_eq!(stalled.active_tier(), PacerTier::CvDisplayLink);
+
+        // 2. Zero ticks at deadline when CVDisplayLink also fails -> Tier 3 CFRunLoopTimer.
+        let stalled_headless = PacerSignal::new();
+        stalled_headless.set_active_tier(PacerTier::CaDisplayLink);
+        let fallback_cf =
+            resolve_ca_liveness(&stalled_headless, || {}, || None::<&str>, || Some("cf"));
+        assert_eq!(fallback_cf, Some((PacerTier::CfRunLoopTimer, "cf")));
+        assert_eq!(stalled_headless.active_tier(), PacerTier::CfRunLoopTimer);
+
+        // 3. Ticks > 0 before deadline -> stay on Tier 1 without tearing down or switching.
+        let live = PacerSignal::new();
+        live.set_active_tier(PacerTier::CaDisplayLink);
+        live.record_ca_tick();
+        assert_eq!(
+            live.evaluate_ca_liveness(),
+            CaLivenessDecision::StayOnCaDisplayLink
+        );
+        let mut live_torn_down = false;
+        let mut core_video_ran = false;
+        let mut run_loop_ran = false;
+        let res = resolve_ca_liveness(
+            &live,
+            || live_torn_down = true,
+            || {
+                core_video_ran = true;
+                Some("cv")
+            },
+            || {
+                run_loop_ran = true;
+                Some("cf")
+            },
+        );
+        assert!(res.is_none());
+        assert!(!live_torn_down, "live CADisplayLink must not be torn down");
+        assert!(
+            !core_video_ran && !run_loop_ran,
+            "live CADisplayLink must not start fallback"
+        );
+        assert_eq!(live.active_tier(), PacerTier::CaDisplayLink);
+
+        // 4. Stopped before deadline (even with 0 ticks) -> no-op.
+        let stopped = PacerSignal::new();
+        stopped.set_active_tier(PacerTier::CaDisplayLink);
+        stopped.request_stop();
+        assert_eq!(stopped.evaluate_ca_liveness(), CaLivenessDecision::Stopped);
+        let mut stopped_torn_down = false;
+        let mut stopped_fallback = false;
+        let res = resolve_ca_liveness(
+            &stopped,
+            || stopped_torn_down = true,
+            || {
+                stopped_fallback = true;
+                Some("cv")
+            },
+            || Some("cf"),
+        );
+        assert!(res.is_none());
+        assert!(!stopped_torn_down);
+        assert!(!stopped_fallback);
     }
 }
