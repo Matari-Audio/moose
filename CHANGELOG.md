@@ -4,6 +4,12 @@ Notable changes per release.
 
 ## Unreleased
 
+## 7.2.1 (2026-12-27)
+
+- fix: Format fractional percentage boost ranges (such as 0..2 for 0%..200%) as percentages while keeping percentage-point and integer ranges unscaled.
+- fix: Format percentage parameters according to their declared range so non-normalized percent ranges (such as 0..100 or -100..100) display and round-trip without multiplying by 100.
+- fix: Allow `[plugin.presets]` tables that configure only `user_dir` or `extension` without requiring an on-disk `presets/` factory directory.
+
 ## 7.2.0 (2026-12-27)
 
 - feat(core): `ScopeTap`, `EditorGate`, and `AudioBuffer::output_ref`.
