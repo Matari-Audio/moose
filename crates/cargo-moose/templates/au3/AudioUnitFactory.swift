@@ -1659,12 +1659,26 @@ class AudioUnitFactory: AUViewController, AUAudioUnitFactory {
         guard w > 0, h > 0 else { return }
 
         // w/h are in logical points - use directly.
-        guiPtSize = NSSize(width: CGFloat(w), height: CGFloat(h))
+        var targetPtSize = NSSize(width: CGFloat(w), height: CGFloat(h))
         logger.info("setupGUI: \(w)x\(h) view=\(self.view.frame.width)x\(self.view.frame.height)")
 
-        let container = NSView(frame: NSRect(origin: .zero, size: guiPtSize))
-        cb.pointee.gui_open(ctx, Unmanaged.passUnretained(container).toOpaque())
+        let container = NSView(frame: NSRect(origin: .zero, size: targetPtSize))
+        guard cb.pointee.gui_open(ctx, Unmanaged.passUnretained(container).toOpaque()) != 0 else {
+            logger.error("setupGUI: gui_open failed (\(w)x\(h)); leaving guiSetUp=false for retry")
+            return
+        }
 
+        // Re-query size after open so any resize requested during `editor.open`
+        // survives into `guiPtSize`, `container.frame`, and `preferredContentSize`.
+        var openW: UInt32 = 0
+        var openH: UInt32 = 0
+        cb.pointee.gui_get_size(ctx, &openW, &openH)
+        if openW > 0, openH > 0 {
+            targetPtSize = NSSize(width: CGFloat(openW), height: CGFloat(openH))
+            container.frame = NSRect(origin: .zero, size: targetPtSize)
+        }
+
+        guiPtSize = targetPtSize
         for sub in self.view.subviews { sub.removeFromSuperview() }
         #if os(macOS)
         if !didInitialLayout {

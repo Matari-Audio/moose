@@ -37,6 +37,8 @@ pub mod aax {
             assert!(SHIM_TYPES_H.contains("MooseAaxCallbacks"));
             assert!(GUI_CPP.contains("kMooseAaxViewScalingUpdated"));
             assert!(GUI_CPP.contains("editor_set_scale"));
+            assert!(GUI_CPP.contains("mLastDpi = dpi;"));
+            assert!(GUI_CPP.contains("ReconcileWindowsContainerExtent"));
         }
 
         #[cfg(unix)]
@@ -130,7 +132,7 @@ int main() {
 pub mod au3 {
     #[cfg(target_os = "macos")]
     pub use moose_shim_types::AU_SHIM_TYPES_H as SHIM_TYPES_H;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub const SWIFT_SOURCE: &str = include_str!("../templates/au3/AudioUnitFactory.swift");
     #[cfg(target_os = "macos")]
     pub const BRIDGING_HEADER: &str = include_str!("../templates/au3/BridgingHeader.h");
@@ -264,6 +266,37 @@ pub mod au3 {
             assert!(plist.contains("<string>Acme &amp; Co: Dry &lt; Wet</string>"));
             assert!(plist.contains("<string>A&amp;C</string>"));
             assert!(plist.contains("<string>FX &amp; Tools</string>"));
+        }
+
+        #[test]
+        fn au3_swift_checks_gui_open_before_latching_gui_setup() {
+            let fn_start = SWIFT_SOURCE
+                .find("private func setupGUIIfReady()")
+                .expect("AudioUnitFactory.swift must define setupGUIIfReady()");
+            let body = &SWIFT_SOURCE[fn_start..];
+            let open_guard = body
+                .find("guard cb.pointee.gui_open(ctx, Unmanaged.passUnretained(container).toOpaque()) != 0 else")
+                .expect("setupGUIIfReady must guard on gui_open return value != 0");
+            let requery_size = body
+                .find("cb.pointee.gui_get_size(ctx, &openW, &openH)")
+                .expect("setupGUIIfReady must re-query gui_get_size after gui_open succeeds");
+            let commit_size = body
+                .find("guiPtSize = targetPtSize")
+                .expect("setupGUIIfReady must commit targetPtSize after re-query");
+            let remove_subviews = body
+                .find("for sub in self.view.subviews { sub.removeFromSuperview() }")
+                .expect("setupGUIIfReady must replace subviews after open");
+            let add_subview = body
+                .find("self.view.addSubview(container)")
+                .expect("setupGUIIfReady must add container after open");
+            let latch = body
+                .find("guiSetUp = true")
+                .expect("setupGUIIfReady must set guiSetUp = true after open");
+            assert!(open_guard < requery_size);
+            assert!(requery_size < commit_size);
+            assert!(commit_size < remove_subviews);
+            assert!(open_guard < add_subview);
+            assert!(open_guard < latch);
         }
     }
 }

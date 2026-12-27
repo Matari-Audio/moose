@@ -533,39 +533,21 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
         inst.editor_gestures
             .drain(&inst.host_queue, |gesture| deliver_gesture(inst, gesture));
         apply_pending_resize(inst);
-        let mut scale_resize = None;
+        crate::callbacks::apply_pending_host_scale(inst);
         if let Some(mut gui) = inst.gui.try_enter() {
             let gui_open = gui.open;
             if let Some(editor) = gui.editor.as_mut() {
-                if !inst.is_macos_view()
-                    && let Some(scale) = inst.scale.host()
-                    && inst.scale.applied_host_scale() != Some(scale)
-                {
-                    editor.set_scale_factor(scale);
-                    inst.scale.set_applied_host_scale(scale);
-                    let (lw, lh) = editor.size();
-                    let (pw, ph) = inst.logical_to_view(lw, lh);
-                    inst.scale.store_last_phys_size(pw, ph);
-                    if gui_open && editor.is_open() && pw > 0 && ph > 0 {
-                        scale_resize = Some((pw, ph));
-                    }
-                }
                 if let Some((pw, ph)) = inst.scale.take_pending_resize()
                     && editor.can_resize()
                 {
                     let (lw, lh) = inst.view_to_logical(pw, ph);
                     let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
                     let _ = editor.set_size(cw, ch);
-                    scale_resize = None;
                 }
                 if gui_open {
                     editor.idle();
                 }
             }
-        }
-        if let Some((pw, ph)) = scale_resize {
-            // SAFETY: UI-thread drain inside `with_open` after releasing `gui`.
-            let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
         }
     });
 }
