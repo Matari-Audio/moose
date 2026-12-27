@@ -146,7 +146,7 @@ checksum = "8ae3f5d315924270530207e2a68396c3cc547f6dca3fbdca317cfb1a51edb593"
 
 [[package]]
 name = "cargo-moose"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "base64",
  "hound",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "moose"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-aax",
  "moose-au",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "moose-aax"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-core",
  "moose-derive",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "moose-au"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "cc",
  "crossbeam-queue",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "moose-build"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "base64",
  "moose-utils",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "moose-clap"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "clap-sys",
  "crossbeam-queue",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "moose-core"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "backtrace",
  "bitflags 2.13.0",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "moose-derive"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-build",
  "moose-params",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "moose-driver"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "hound",
  "moose",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "moose-dsp"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "bytemuck",
  "moose-simd",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "moose-example-gain"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "clap-sys",
  "hound",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "moose-example-multiport"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "clap-sys",
  "moose",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "moose-example-sidechain"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "clap-sys",
  "moose",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "moose-example-synth"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "clap-sys",
  "moose",
@@ -1040,18 +1040,18 @@ dependencies = [
 
 [[package]]
 name = "moose-font"
-version = "7.1.0"
+version = "7.2.0"
 
 [[package]]
 name = "moose-grain"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-core",
 ]
 
 [[package]]
 name = "moose-install"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "ed25519-dalek",
  "moose-core",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "moose-loader"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "crc32fast",
  "libloading 0.9.0",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "moose-loader-tests"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "cc",
  "clap-sys",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "moose-params"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "bitflags 2.13.0",
  "proptest",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "moose-plugin"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -1111,11 +1111,11 @@ dependencies = [
 
 [[package]]
 name = "moose-shim-types"
-version = "7.1.0"
+version = "7.2.0"
 
 [[package]]
 name = "moose-simd"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "moose-standalone"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "cpal",
  "crossbeam-queue",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "moose-test"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-build",
  "moose-core",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "moose-test-fixtures"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose-core",
  "moose-derive",
@@ -1165,14 +1165,14 @@ dependencies = [
 
 [[package]]
 name = "moose-utils"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "moose-vst3"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "libc",
  "moose-core",
@@ -1622,14 +1622,14 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reload-fixture-common"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose",
 ]
 
 [[package]]
 name = "reload-fixture-keep-a"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose",
  "moose-loader",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "reload-fixture-keep-b"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose",
  "moose-loader",
@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "reload-fixture-reset"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "moose",
  "moose-loader",

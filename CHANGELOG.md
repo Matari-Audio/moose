@@ -4,6 +4,8 @@ Notable changes per release.
 
 ## Unreleased
 
+## 7.2.0 (2026-12-27)
+
 - feat(core): `ScopeTap`, `EditorGate`, and `AudioBuffer::output_ref`.
 - feat(dsp): Cached FFT plans, `RealFft`, `OverlapAdd`, more windows, note names and SplitMix64.
 - **fix: CLAP main-thread callbacks cannot nest without end.** A host that calls
@@ -107,6 +109,11 @@ Notable changes per release.
   the default.
 - **breaking: one undo.** `moose_core::undo::History` replaces `UndoLog`;
   `Compare` replaces `CompareSlot`.
+- feat: Add click-free RT-safe OutputStage DSP helper (bypass, delta, polarity, output trim, post-bypass mono) in moose-dsp and assert_bypass_contract in moose-test.
+- feat: ScopeTap::read_range copies any part of the kept history.
+- improvement: Switch default preset extension to .moosepreset and user preset directory to moose/ with automatic read-fallback for legacy preset files and folders.
+- fix: Prevent plugin editor frame pacing on Windows and macOS from starving the host DAW UI thread or delaying transport clicks and keystrokes.
+- fix: Scope diagnostics opt-out configuration to each session's base directory to eliminate cross-process test races, and clear scripted events on zero-frame consistency snapshots in moose-test.
 
 ## 7.1.0 (2026-12-01)
 
