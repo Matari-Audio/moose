@@ -2053,7 +2053,8 @@ fn clap_inactive_and_stopped_lifecycle_leaves_no_stale_audio_process_sentinel() 
 
             let pending = take_pending_crash_reports_in(&tmp, plugin_id);
             assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+            assert_eq!(pending[0].report.kind, ReportKind::UncleanExit);
+            assert!(pending[0].report.set_processing_count >= 1);
             assert_eq!(
                 pending[0].report.last_milestone,
                 Milestone::AudioProcessEnter.as_str()

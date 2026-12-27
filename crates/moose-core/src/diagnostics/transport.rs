@@ -553,6 +553,22 @@ pub(crate) fn redact_report(report: &DiagnosticsReport) -> DiagnosticsReport {
         nc.module_name = redact_text(&nc.module_name);
         nc.thread_name = redact_text(&nc.thread_name);
     }
+    if let Some(uv) = &mut r.ui_never_visible {
+        uv.backend = redact_text(&uv.backend);
+        uv.reason = redact_text(&uv.reason);
+    }
+    if let Some(ge) = &mut r.gpu_error {
+        ge.stage = redact_text(&ge.stage);
+        ge.api_call = redact_text(&ge.api_call);
+        ge.domain = redact_text(&ge.domain);
+        ge.pipeline_id = redact_text(&ge.pipeline_id);
+        ge.pixel_format = redact_text(&ge.pixel_format);
+        ge.action = redact_text(&ge.action);
+        ge.message = redact_text(&ge.message);
+    }
+    for frame in &mut r.hang_frames {
+        *frame = redact_text(frame);
+    }
     r
 }
 

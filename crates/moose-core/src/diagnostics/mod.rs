@@ -44,7 +44,7 @@ mod writer;
 #[cfg(not(miri))]
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -60,8 +60,8 @@ pub use transport::{
 };
 pub(crate) use watchdog::enter_host_callback_probe;
 pub use watchdog::{
-    AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, OFFLINE_AUDIO_HANG_MS, StageScope,
-    SuspendScope, UI_HANG_MS, WatchdogStage,
+    AUDIO_HANG_MS, HOST_CALLBACK_HANG_MS, HangProbe, HangScope, OFFLINE_AUDIO_HANG_MS,
+    RECENT_FRAME_RING_LEN, StageScope, SuspendScope, UI_HANG_MS, WatchdogStage,
 };
 
 /// Schema version of serialized [`DiagnosticsReport`] documents.
@@ -82,6 +82,20 @@ const MAX_INCIDENTS_PER_SESSION_BURST: u32 = 16;
 /// Rolling burst window for per-session non-fatal incident rate limiting.
 const INCIDENT_BURST_WINDOW_MS: u64 = 10_000;
 
+/// Maximum distinct `(action, location)` caught panics persisted per session.
+const MAX_CAUGHT_PANICS_PER_SESSION: usize = 8;
+/// Maximum distinct `(stage, code)` GPU errors persisted per plugin per process.
+const MAX_GPU_ERRORS_PER_PLUGIN: usize = 8;
+/// Process uptime threshold (ms) below which an uncorroborated stale sentinel is classified
+/// as `"short_lived"` (typical of DAW plugin scanners or brief startup probes).
+pub const SHORT_LIVED_UPTIME_MS: u64 = 5_000;
+
+/// Stable wire values for [`DiagnosticsReport::exit_class`].
+pub const EXIT_CLASS_CLEAN: &str = "clean";
+pub const EXIT_CLASS_NATIVE_CRASH: &str = "native_crash";
+pub const EXIT_CLASS_SHORT_LIVED: &str = "short_lived";
+pub const EXIT_CLASS_UNKNOWN: &str = "unknown";
+
 /// Bounded timeout used on `SessionGuard::drop` when an armed sentinel must be cleared.
 const DESTROY_SENTINEL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -89,13 +103,16 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 static SUPPRESSED_INCIDENTS: AtomicU64 = AtomicU64::new(0);
 static BUILD_GIT_SHA: OnceLock<String> = OnceLock::new();
+static BUILD_MONOREPO_SHA: OnceLock<String> = OnceLock::new();
 
 type ReportHandler = Arc<dyn Fn(PendingCrashReport) + Send + Sync + 'static>;
 static REPORT_HANDLER: Mutex<Option<ReportHandler>> = Mutex::new(None);
 static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new());
 static LIVE_SESSIONS: Mutex<Vec<Weak<SessionInner>>> = Mutex::new(Vec::new());
 static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+type GpuIncidentKey = (String, i64);
+type GpuIncidentMap = HashMap<String, HashSet<GpuIncidentKey>>;
+static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<GpuIncidentMap>> = OnceLock::new();
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// `(kind, plugin, stage)` keys already reported this process (hang / error).
 static EMITTED_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -109,8 +126,8 @@ fn in_flight_reports() -> &'static Mutex<HashSet<PathBuf>> {
     IN_FLIGHT_REPORTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn emitted_gpu_incidents() -> &'static Mutex<HashSet<String>> {
-    EMITTED_GPU_INCIDENTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn emitted_gpu_incidents() -> &'static Mutex<HashMap<String, HashSet<(String, i64)>>> {
+    EMITTED_GPU_INCIDENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn auto_dispatched_plugins() -> &'static Mutex<HashSet<String>> {
@@ -131,6 +148,50 @@ fn compiled_git_sha() -> &'static str {
     option_env!("MOOSE_BUILD_GIT_SHA")
         .map(str::trim)
         .unwrap_or("")
+}
+
+fn compiled_monorepo_sha() -> &'static str {
+    if let Some(sha) = option_env!("MOOSE_BUILD_MONOREPO_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sha;
+    }
+    option_env!("MATARI_MONOREPO_SHA")
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+/// Registers the monorepo build git SHA once per process so reports preserve it alongside
+/// `git_sha` when built from a monorepo checkout.
+pub fn set_build_monorepo_sha(sha: &str) {
+    let trimmed = sha.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = BUILD_MONOREPO_SHA.set(trimmed.to_owned());
+    if let Some(session) = current_session() {
+        session.0.backfill_monorepo_sha(trimmed);
+    }
+}
+
+fn current_monorepo_sha() -> String {
+    if let Some(sha) = BUILD_MONOREPO_SHA.get() {
+        return sha.clone();
+    }
+    #[cfg(not(miri))]
+    for key in ["MOOSE_MONOREPO_SHA", "MATARI_MONOREPO_SHA"] {
+        if let Ok(env_sha) = std::env::var(key)
+            && !env_sha.trim().is_empty()
+        {
+            return env_sha.trim().to_owned();
+        }
+    }
+    let compiled = compiled_monorepo_sha();
+    if !compiled.is_empty() {
+        return compiled.to_owned();
+    }
+    String::new()
 }
 
 /// Registers the plugin build's git SHA once per process so all reports include it.
@@ -182,6 +243,9 @@ pub enum Milestone {
     GpuDeviceOk,
     SwapchainAttachEnter,
     SwapchainAttachOk,
+    /// First editor frame was submitted/encoded (does NOT disarm the crash sentinel).
+    FirstFrameSubmitted,
+    /// First editor frame actually presented visibly (`Shown` or CPU present; disarms sentinel).
     FirstFramePresentOk,
     RepeatedIdleVisit,
     EditorCloseOk,
@@ -203,6 +267,7 @@ impl Milestone {
             Self::GpuDeviceOk => "gpu_device_ok",
             Self::SwapchainAttachEnter => "swapchain_attach_enter",
             Self::SwapchainAttachOk => "swapchain_attach_ok",
+            Self::FirstFrameSubmitted => "first_frame_submitted",
             Self::FirstFramePresentOk => "first_frame_present_ok",
             Self::RepeatedIdleVisit => "repeated_idle_visit",
             Self::EditorCloseOk => "editor_close_ok",
@@ -228,6 +293,11 @@ pub enum ReportKind {
     Hang,
     /// A recoverable framework or plugin error reported through [`record_error`].
     Error,
+    /// Editor stayed open without ever presenting a visible (`Shown`) frame.
+    UiNeverVisible,
+    /// Stale dead-PID sentinel without a corroborating native crash, panic, or watchdog hang
+    /// (e.g. short-lived host scanner or abrupt host exit).
+    UncleanExit,
 }
 
 impl ReportKind {
@@ -241,6 +311,8 @@ impl ReportKind {
             Self::GpuFailure => "gpu_failure",
             Self::Hang => "hang",
             Self::Error => "error",
+            Self::UiNeverVisible => "ui_never_visible",
+            Self::UncleanExit => "unclean_exit",
         }
     }
 
@@ -252,6 +324,8 @@ impl ReportKind {
             "gpu_failure" => Some(Self::GpuFailure),
             "hang" => Some(Self::Hang),
             "error" => Some(Self::Error),
+            "ui_never_visible" => Some(Self::UiNeverVisible),
+            "unclean_exit" => Some(Self::UncleanExit),
             _ => None,
         }
     }
@@ -300,6 +374,89 @@ pub struct NativeCrashDetail {
     pub caller_rvas: Vec<u64>,
 }
 
+/// Borrowed payload passed to [`record_ui_never_visible`] when an editor opens but never
+/// reaches a visible (`Shown`) frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiNeverVisibleDetail<'a> {
+    pub open_ms: u64,
+    pub shown_frames: u32,
+    pub busy_frames: u32,
+    pub hidden_frames: u32,
+    pub retry_frames: u32,
+    pub view_hidden: bool,
+    pub has_window: bool,
+    pub occlusion_bits: u64,
+    pub view_w: u32,
+    pub view_h: u32,
+    pub layer_w: u32,
+    pub layer_h: u32,
+    pub drawable_w: u32,
+    pub drawable_h: u32,
+    pub scale_pct: u32,
+    pub backend: &'a str,
+    pub reason: &'a str,
+}
+
+/// Owned [`UiNeverVisibleDetail`] persisted inside [`DiagnosticsReport::ui_never_visible`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiNeverVisibleRecord {
+    pub open_ms: u64,
+    pub shown_frames: u32,
+    pub busy_frames: u32,
+    pub hidden_frames: u32,
+    pub retry_frames: u32,
+    pub view_hidden: bool,
+    pub has_window: bool,
+    pub occlusion_bits: u64,
+    pub view_w: u32,
+    pub view_h: u32,
+    pub layer_w: u32,
+    pub layer_h: u32,
+    pub drawable_w: u32,
+    pub drawable_h: u32,
+    pub scale_pct: u32,
+    pub backend: String,
+    pub reason: String,
+}
+
+/// Borrowed structured GPU failure metadata passed to [`record_gpu_error`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuErrorDetail<'a> {
+    pub stage: &'a str,
+    pub api_call: &'a str,
+    pub domain: &'a str,
+    pub code: i64,
+    pub pipeline_id: &'a str,
+    pub pixel_format: &'a str,
+    pub prims: u32,
+    pub draws: u32,
+    pub atlas_size: [u32; 2],
+    pub upload_bytes: u64,
+    pub staging_capacity: u64,
+    pub attempt: u32,
+    pub action: &'a str,
+    pub message: &'a str,
+}
+
+/// Owned structured GPU error persisted inside [`DiagnosticsReport::gpu_error`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuErrorRecord {
+    pub stage: String,
+    pub api_call: String,
+    pub domain: String,
+    pub code: i64,
+    pub pipeline_id: String,
+    pub pixel_format: String,
+    pub prims: u32,
+    pub draws: u32,
+    pub atlas_size: [u32; 2],
+    pub upload_bytes: u64,
+    pub staging_capacity: u64,
+    pub attempt: u32,
+    pub action: String,
+    pub message: String,
+}
+
 /// Self-contained, transport-agnostic diagnostic record for a crash, panic, or freeze-kill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagnosticsReport {
@@ -310,6 +467,8 @@ pub struct DiagnosticsReport {
     pub plugin_name: String,
     pub plugin_version: String,
     pub git_sha: String,
+    /// Optional monorepo commit SHA (`""` when unset; omitted from JSON when empty).
+    pub monorepo_sha: String,
     pub format: String,
     pub host_name: String,
     pub host_process: String,
@@ -339,10 +498,28 @@ pub struct DiagnosticsReport {
     pub last_milestone: String,
     pub last_milestone_at_ms: u64,
     pub elapsed_since_milestone_ms: u64,
+    /// Exit classification (`"clean"`, `"native_crash"`, `"short_lived"`, `"unknown"`, or `""`).
+    pub exit_class: String,
+    /// Observed process uptime in milliseconds at last milestone or promotion (`0` when unset).
+    pub process_uptime_ms: u64,
+    /// Total completed audio blocks observed for this instance (`0` when unset).
+    pub blocks_done: u64,
+    /// Number of times audio processing activation was entered for this instance.
+    pub set_processing_count: u64,
+    /// Matched `native-crash-*.json` report ID when `exit_class == "native_crash"`.
+    pub native_report_id: String,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub panic: Option<PanicDetail>,
     pub native_crash: Option<NativeCrashDetail>,
     pub audio_perf: Option<AudioPerfSummary>,
+    pub ui_never_visible: Option<UiNeverVisibleRecord>,
+    pub gpu_error: Option<GpuErrorRecord>,
+    /// Last up to 16 completed frame/scope durations (ms) preceding a hang report.
+    pub recent_frame_ms: Vec<u32>,
+    /// Best-effort stalled-thread stack frames (`module+0xRVA`) captured on hang.
+    pub hang_frames: Vec<String>,
+    /// Duration (ms) after which a stalled probe later recovered, if observed.
+    pub recovered_after_ms: Option<u64>,
 }
 
 /// Alias for [`DiagnosticsReport`] for callers using bundle terminology.
@@ -541,6 +718,8 @@ struct SessionState {
     destroyed: bool,
     incident_window_start_ms: u64,
     incident_window_count: u32,
+    emitted_panics: HashSet<(String, String)>,
+    ui_never_visible_emitted: bool,
 }
 
 impl SessionState {
@@ -588,6 +767,7 @@ struct SessionInner {
     last_idle_visit_ms: AtomicU64,
     audio_sentinel_fast: AtomicU8,
     audio_desired: AtomicU8,
+    set_processing_count: AtomicU64,
     host_callback_probe: OnceLock<HangProbe>,
     audio_perf: Mutex<Option<Arc<AudioPerfTracker>>>,
     state: Mutex<SessionState>,
@@ -626,6 +806,7 @@ impl SessionHandle {
     /// atomically flushing the active session sentinel.
     pub fn record_milestone(&self, milestone: Milestone, detail: &str) {
         if milestone == Milestone::AudioProcessEnter {
+            self.0.set_processing_count.fetch_add(1, Ordering::Relaxed);
             self.0
                 .audio_desired
                 .store(AUDIO_DESIRED_ARMED, Ordering::Release);
@@ -692,14 +873,27 @@ impl SessionHandle {
         self.0.record_editor_close_ok();
     }
 
-    /// Records a caught Rust panic as an immutable `panic-*.json` pending report.
+    /// Records a caught Rust panic as an immutable `panic-*.json` pending report
+    /// (deduplicated once per `(action, location)` per session, capped at 8).
     pub fn record_panic(&self, action: &str, location: &str, message: &str, backtrace: &str) {
         self.0.record_panic(action, location, message, backtrace);
     }
 
+    /// Records a `ui_never_visible` report once per session when an editor opens without
+    /// ever presenting a visible (`Shown`) frame.
+    pub fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
+        self.0.record_ui_never_visible(detail);
+    }
+
+    /// Records a structured GPU error as a `gpu-failure-*.json` pending report
+    /// (deduplicated per `(plugin, stage, code)`, capped at 8 distinct errors per plugin).
+    pub fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
+        self.0.record_gpu_error(detail);
+    }
+
     /// Records a non-fatal GPU failure (probe, swapchain attach, device-lost, or CPU fallback)
-    /// as an immutable `gpu-failure-*.json` pending report (rate-limited once per `(plugin, stage)`
-    /// per process).
+    /// as an immutable `gpu-failure-*.json` pending report (backwards-compatible wrapper over
+    /// [`Self::record_gpu_error`], deduplicated per `(plugin, stage, code=0)`).
     pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
         self.0.record_gpu_failure(stage, detail);
     }
@@ -713,7 +907,7 @@ impl SessionHandle {
     /// (rate-limited once per `(plugin, stage)` per process).
     pub fn record_error(&self, stage: &str, detail: &str) {
         self.0
-            .record_incident(ReportKind::Error, "error", stage, detail, stage, None);
+            .record_incident(ReportKind::Error, "error", stage, detail, stage, None, None);
     }
 
     /// Records how one editor visit went. Call once when the editor closes, with how long it
@@ -781,6 +975,14 @@ impl SessionInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|t| t.summary())
+    }
+
+    fn completed_blocks(&self) -> u64 {
+        self.audio_perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |t| t.completed_block_count())
     }
 
     /// Cold watchdog check: returns `true` when the attached [`AudioPerfTracker`] has a
@@ -902,11 +1104,72 @@ impl SessionInner {
         }
     }
 
+    fn try_reserve_gpu_error(
+        plugin_id: &str,
+        stage: &str,
+        code: i64,
+        st: &mut SessionState,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = emitted_gpu_incidents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (stage.to_owned(), code);
+        if let Some(seen) = guard.get(plugin_id)
+            && (seen.contains(&key) || seen.len() >= MAX_GPU_ERRORS_PER_PLUGIN)
+        {
+            if seen.len() >= MAX_GPU_ERRORS_PER_PLUGIN && !seen.contains(&key) {
+                SUPPRESSED_INCIDENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        if !guard.contains_key(plugin_id) && guard.len() >= MAX_EMITTED_INCIDENT_KEYS {
+            SUPPRESSED_INCIDENTS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !st.allow_non_fatal_incident(now_ms) {
+            return false;
+        }
+        guard.entry(plugin_id.to_owned()).or_default().insert(key)
+    }
+
+    fn backfill_monorepo_sha(&self, sha: &str) {
+        let capture = self.capture_allowed_fast();
+        let compiled = compiled_monorepo_sha();
+        let serialized = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.report.monorepo_sha == sha {
+                return;
+            }
+            if !st.report.monorepo_sha.is_empty() && st.report.monorepo_sha != compiled {
+                return;
+            }
+            sha.clone_into(&mut st.report.monorepo_sha);
+            if capture && st.sentinel_armed() {
+                Some(json::serialize_report(&st.report))
+            } else {
+                None
+            }
+        };
+        if let Some(body) = serialized {
+            self.enqueue_sentinel_write(body);
+        }
+    }
+
     fn refresh_git_sha_if_default(report: &mut DiagnosticsReport) {
         if let Some(sha) = BUILD_GIT_SHA.get() {
             let compiled = compiled_git_sha();
             if report.git_sha.is_empty() || report.git_sha == compiled {
                 sha.clone_into(&mut report.git_sha);
+            }
+        }
+        if let Some(mono) = BUILD_MONOREPO_SHA.get() {
+            let compiled = compiled_monorepo_sha();
+            if report.monorepo_sha.is_empty() || report.monorepo_sha == compiled {
+                mono.clone_into(&mut report.monorepo_sha);
             }
         }
     }
@@ -919,6 +1182,8 @@ impl SessionInner {
         }
         let capture = self.capture_allowed_fast();
         let ts_ms = platform::now_unix_ms();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let detail = truncate_str(detail, MAX_DETAIL_CHARS);
         let veh_meta = {
             let mut st = self
@@ -935,6 +1200,9 @@ impl SessionInner {
             {
                 return;
             }
+            st.report.blocks_done = blocks_done;
+            st.report.set_processing_count = set_processing_count;
+            st.report.process_uptime_ms = ts_ms.saturating_sub(st.report.started_at_ms);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
             }
@@ -1037,6 +1305,7 @@ impl SessionInner {
 
     #[inline]
     fn request_arm_audio_process(&self) {
+        self.set_processing_count.fetch_add(1, Ordering::Relaxed);
         let state = self.audio_sentinel_fast.load(Ordering::Acquire);
         if state == AUDIO_SENTINEL_DONE {
             return;
@@ -1254,24 +1523,40 @@ impl SessionInner {
             .name()
             .unwrap_or("unnamed")
             .to_owned();
+        let action_clean = truncate_str(action, 128);
+        let location_clean = truncate_str(&transport::redact_text(location), 256);
         let audio_perf = self.current_audio_perf_summary();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let report = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dedup_key = (action_clean.clone(), location_clean.clone());
+            if st.emitted_panics.contains(&dedup_key) {
+                return;
+            }
+            if st.emitted_panics.len() >= MAX_CAUGHT_PANICS_PER_SESSION {
+                SUPPRESSED_INCIDENTS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            st.emitted_panics.insert(dedup_key);
             Self::refresh_git_sha_if_default(&mut st.report);
             let mut r = st.report.clone();
             r.kind = ReportKind::Panic;
             r.report_id = format!("panic-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
             r.detected_at_ms = now_ms;
+            r.process_uptime_ms = now_ms.saturating_sub(r.started_at_ms);
+            r.blocks_done = blocks_done;
+            r.set_processing_count = set_processing_count;
             r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
             r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             r.audio_perf = audio_perf;
             r.panic = Some(PanicDetail {
-                action: truncate_str(action, 128),
+                action: action_clean,
                 thread: truncate_str(&thread_name, 128),
-                location: truncate_str(&transport::redact_text(location), 256),
+                location: location_clean,
                 message: truncate_str(&transport::redact_text(message), 1024),
                 backtrace: truncate_str(&transport::redact_text(backtrace), MAX_BACKTRACE_CHARS),
             });
@@ -1285,14 +1570,179 @@ impl SessionInner {
         }
     }
 
-    fn record_gpu_failure(&self, stage: &str, detail: &str) {
+    fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
         if !self.capture_allowed_fast() {
             return;
         }
-        let stage_clean = truncate_str(stage, 64);
-        let detail_clean = truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS);
         let now_ms = platform::now_unix_ms();
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backend_clean = truncate_str(&transport::redact_text(detail.backend), 64);
+        let reason_clean = truncate_str(&transport::redact_text(detail.reason), MAX_DETAIL_CHARS);
+        let crumb_detail = truncate_str(
+            &format!(
+                "open_ms={} shown={} busy={} hidden={} retry={} view={}x{} layer={}x{} drawable={}x{} scale={} view_hidden={} has_window={} occ=0x{:x} backend={} reason={}",
+                detail.open_ms,
+                detail.shown_frames,
+                detail.busy_frames,
+                detail.hidden_frames,
+                detail.retry_frames,
+                detail.view_w,
+                detail.view_h,
+                detail.layer_w,
+                detail.layer_h,
+                detail.drawable_w,
+                detail.drawable_h,
+                detail.scale_pct,
+                detail.view_hidden,
+                detail.has_window,
+                detail.occlusion_bits,
+                backend_clean,
+                reason_clean,
+            ),
+            MAX_DETAIL_CHARS,
+        );
+        let record = UiNeverVisibleRecord {
+            open_ms: detail.open_ms,
+            shown_frames: detail.shown_frames,
+            busy_frames: detail.busy_frames,
+            hidden_frames: detail.hidden_frames,
+            retry_frames: detail.retry_frames,
+            view_hidden: detail.view_hidden,
+            has_window: detail.has_window,
+            occlusion_bits: detail.occlusion_bits,
+            view_w: detail.view_w,
+            view_h: detail.view_h,
+            layer_w: detail.layer_w,
+            layer_h: detail.layer_h,
+            drawable_w: detail.drawable_w,
+            drawable_h: detail.drawable_h,
+            scale_pct: detail.scale_pct,
+            backend: backend_clean,
+            reason: reason_clean,
+        };
+        let audio_perf = self.current_audio_perf_summary();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
+        let report = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.ui_never_visible_emitted {
+                return;
+            }
+            st.ui_never_visible_emitted = true;
+            Self::refresh_git_sha_if_default(&mut st.report);
+            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
+                st.breadcrumbs.pop_front();
+            }
+            st.breadcrumbs.push_back(Breadcrumb {
+                ts_ms: now_ms,
+                milestone: "ui.never_visible".to_owned(),
+                detail: crumb_detail,
+            });
+            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            let mut r = st.report.clone();
+            r.kind = ReportKind::UiNeverVisible;
+            r.report_id = format!(
+                "ui-never-visible-{now_ms}-{}-{}-{seq}",
+                r.pid, r.instance_id
+            );
+            r.detected_at_ms = now_ms;
+            r.process_uptime_ms = now_ms.saturating_sub(r.started_at_ms);
+            r.blocks_done = blocks_done;
+            r.set_processing_count = set_processing_count;
+            "ui.never_visible".clone_into(&mut r.last_milestone);
+            r.last_milestone_at_ms = now_ms;
+            r.elapsed_since_milestone_ms = 0;
+            r.audio_perf = audio_perf;
+            r.ui_never_visible = Some(record);
+            r
+        };
+        let dst = self.dir.join(format!("{}.json", report.report_id));
+        let body = json::serialize_report(&report);
+        self.enqueue_report_write(dst, report, body);
+    }
+
+    fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
+        self.record_gpu_error_impl(detail, true);
+    }
+
+    fn record_gpu_failure(&self, stage: &str, detail: &str) {
+        let structured = GpuErrorDetail {
+            stage,
+            message: detail,
+            ..Default::default()
+        };
+        self.record_gpu_error_impl(&structured, false);
+    }
+
+    fn record_gpu_error_impl(&self, detail: &GpuErrorDetail<'_>, include_structured: bool) {
+        if !self.capture_allowed_fast() {
+            return;
+        }
+        let stage_clean = truncate_str(detail.stage, 64);
+        let msg_clean = truncate_str(&transport::redact_text(detail.message), MAX_DETAIL_CHARS);
+        let crumb_detail = if include_structured
+            && (!detail.api_call.is_empty()
+                || !detail.domain.is_empty()
+                || detail.code != 0
+                || !detail.action.is_empty())
+        {
+            let mut summary = String::new();
+            if !detail.api_call.is_empty() {
+                summary.push_str(&truncate_str(&transport::redact_text(detail.api_call), 48));
+            }
+            if !detail.domain.is_empty() {
+                if !summary.is_empty() {
+                    summary.push(' ');
+                }
+                summary.push_str(&truncate_str(&transport::redact_text(detail.domain), 48));
+            }
+            if detail.code != 0 {
+                if !summary.is_empty() {
+                    summary.push(' ');
+                }
+                let _ =
+                    std::fmt::Write::write_fmt(&mut summary, format_args!("code={}", detail.code));
+            }
+            if !detail.action.is_empty() {
+                if !summary.is_empty() {
+                    summary.push(' ');
+                }
+                summary.push_str("action=");
+                summary.push_str(&truncate_str(&transport::redact_text(detail.action), 32));
+            }
+            if !msg_clean.is_empty() {
+                if !summary.is_empty() {
+                    summary.push_str(": ");
+                }
+                summary.push_str(&msg_clean);
+            }
+            truncate_str(&summary, MAX_DETAIL_CHARS)
+        } else {
+            msg_clean.clone()
+        };
+        let structured_record = include_structured.then(|| GpuErrorRecord {
+            stage: stage_clean.clone(),
+            api_call: truncate_str(&transport::redact_text(detail.api_call), 64),
+            domain: truncate_str(&transport::redact_text(detail.domain), 64),
+            code: detail.code,
+            pipeline_id: truncate_str(&transport::redact_text(detail.pipeline_id), 64),
+            pixel_format: truncate_str(&transport::redact_text(detail.pixel_format), 64),
+            prims: detail.prims,
+            draws: detail.draws,
+            atlas_size: detail.atlas_size,
+            upload_bytes: detail.upload_bytes,
+            staging_capacity: detail.staging_capacity,
+            attempt: detail.attempt,
+            action: truncate_str(&transport::redact_text(detail.action), 64),
+            message: msg_clean,
+        });
+        let now_ms = platform::now_unix_ms();
+        let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let report = {
             let mut st = self
                 .state
@@ -1305,24 +1755,26 @@ impl SessionInner {
             st.breadcrumbs.push_back(Breadcrumb {
                 ts_ms: now_ms,
                 milestone: format!("gpu_failure:{stage_clean}"),
-                detail: detail_clean,
+                detail: crumb_detail,
             });
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
-            // Deduplicate the entire cascading GPU-fallback chain (`gpu.submit_failed` ->
-            // `gpu.surface_detached` -> `software_render`) to at most 1 incident per plugin
-            // per process while retaining every breadcrumb in memory.
-            let plugin_key = st.report.plugin_id.clone();
-            if !Self::try_reserve_incident(emitted_gpu_incidents(), plugin_key, &mut st, now_ms) {
+            let plugin_id = st.report.plugin_id.clone();
+            if !Self::try_reserve_gpu_error(&plugin_id, &stage_clean, detail.code, &mut st, now_ms)
+            {
                 return;
             }
             let mut r = st.report.clone();
             r.kind = ReportKind::GpuFailure;
             r.report_id = format!("gpu-failure-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
             r.detected_at_ms = now_ms;
+            r.process_uptime_ms = now_ms.saturating_sub(r.started_at_ms);
+            r.blocks_done = blocks_done;
+            r.set_processing_count = set_processing_count;
             r.last_milestone = format!("gpu_failure:{stage_clean}");
             r.last_milestone_at_ms = now_ms;
             r.elapsed_since_milestone_ms = 0;
             r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            r.gpu_error = structured_record;
             r
         };
         let dst = self.dir.join(format!("{}.json", report.report_id));
@@ -1357,6 +1809,7 @@ impl SessionInner {
     /// milestone (`<kind>:<stage>`) so the server groups by it. When `sentinel_milestone` is
     /// `Some`, the breadcrumb and active sentinel record that finer-grained label (e.g.
     /// `hang:<stage>:<substage>`) while the incident report keeps `<kind>:<stage>`.
+    #[allow(clippy::too_many_arguments)]
     fn record_incident(
         &self,
         kind: ReportKind,
@@ -1365,6 +1818,7 @@ impl SessionInner {
         detail: &str,
         dedup: &str,
         sentinel_milestone: Option<&str>,
+        hang_extra: Option<(&[u32], &[String])>,
     ) {
         if !self.capture_allowed_fast() {
             return;
@@ -1379,12 +1833,17 @@ impl SessionInner {
         let now_ms = platform::now_unix_ms();
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
         let audio_perf = self.current_audio_perf_summary();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let (sentinel_body, veh_meta, report) = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Self::refresh_git_sha_if_default(&mut st.report);
+            st.report.blocks_done = blocks_done;
+            st.report.set_processing_count = set_processing_count;
+            st.report.process_uptime_ms = now_ms.saturating_sub(st.report.started_at_ms);
             let elapsed_since_prev = now_ms.saturating_sub(st.report.last_milestone_at_ms);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
@@ -1415,10 +1874,25 @@ impl SessionInner {
                 r.kind = kind;
                 r.report_id = format!("{prefix}-{now_ms}-{}-{}-{seq}", r.pid, r.instance_id);
                 r.detected_at_ms = now_ms;
+                r.process_uptime_ms = now_ms.saturating_sub(r.started_at_ms);
+                r.blocks_done = blocks_done;
+                r.set_processing_count = set_processing_count;
                 r.elapsed_since_milestone_ms = elapsed_since_prev;
                 r.last_milestone = label;
                 r.last_milestone_at_ms = now_ms;
                 r.audio_perf = audio_perf;
+                if let Some((recent_ms, frames)) = hang_extra {
+                    r.recent_frame_ms = recent_ms
+                        .iter()
+                        .copied()
+                        .take(watchdog::RECENT_FRAME_RING_LEN)
+                        .collect();
+                    r.hang_frames = frames
+                        .iter()
+                        .take(veh::MAX_CALLER_RVAS)
+                        .map(|f| truncate_str(&transport::redact_text(f), 128))
+                        .collect();
+                }
                 Some(r)
             } else {
                 None
@@ -1438,8 +1912,42 @@ impl SessionInner {
         }
     }
 
+    fn record_hang_recovery(&self, stage: &str, recovered_after_ms: u64) {
+        if !self.capture_allowed_fast() {
+            return;
+        }
+        let now_ms = platform::now_unix_ms();
+        let stage_clean = truncate_str(stage, 64);
+        let serialized = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
+                st.breadcrumbs.pop_front();
+            }
+            st.breadcrumbs.push_back(Breadcrumb {
+                ts_ms: now_ms,
+                milestone: format!("hang_recovered:{stage_clean}"),
+                detail: format!("recovered_after_ms={recovered_after_ms}"),
+            });
+            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+            st.report.recovered_after_ms = Some(recovered_after_ms);
+            if st.sentinel_armed() {
+                Some(json::serialize_report(&st.report))
+            } else {
+                None
+            }
+        };
+        if let Some(body) = serialized {
+            self.enqueue_sentinel_write(body);
+        }
+    }
+
     fn clear_on_destroy(&self) {
         let ts_ms = platform::now_unix_ms();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let was_armed = {
             let mut st = self
                 .state
@@ -1458,6 +1966,10 @@ impl SessionInner {
                 .as_str()
                 .clone_into(&mut st.report.last_milestone);
             st.report.last_milestone_at_ms = ts_ms;
+            st.report.process_uptime_ms = ts_ms.saturating_sub(st.report.started_at_ms);
+            st.report.blocks_done = blocks_done;
+            st.report.set_processing_count = set_processing_count;
+            EXIT_CLASS_CLEAN.clone_into(&mut st.report.exit_class);
             st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.disarm_audio();
             self.audio_desired
@@ -1478,12 +1990,16 @@ impl SessionInner {
 
     fn snapshot(&self) -> DiagnosticsReport {
         let audio_perf = self.current_audio_perf_summary();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::refresh_git_sha_if_default(&mut st.report);
         st.report.audio_perf = audio_perf;
+        st.report.blocks_done = blocks_done;
+        st.report.set_processing_count = set_processing_count;
         st.report.clone()
     }
 
@@ -1497,6 +2013,7 @@ impl SessionInner {
             host_name: &report.host_name,
             host_process: &report.host_process,
             pid: report.pid,
+            process_start_id: report.process_start_id,
             instance_id: report.instance_id,
             os: &report.os,
             os_version: &report.os_version,
@@ -1594,6 +2111,7 @@ impl SessionGuard {
             plugin_name: info.plugin_name,
             plugin_version: info.plugin_version,
             git_sha: current_git_sha(&info.git_sha),
+            monorepo_sha: truncate_str(&current_monorepo_sha(), 64),
             format: format_label(info.format).to_owned(),
             host_name: info.host_name,
             host_process: host_process.clone(),
@@ -1622,10 +2140,20 @@ impl SessionGuard {
             last_milestone: Milestone::PluginCreate.as_str().to_owned(),
             last_milestone_at_ms: now_ms,
             elapsed_since_milestone_ms: 0,
+            exit_class: String::new(),
+            process_uptime_ms: 0,
+            blocks_done: 0,
+            set_processing_count: 0,
+            native_report_id: String::new(),
             breadcrumbs: vec![initial_crumb],
             panic: None,
             native_crash: None,
             audio_perf: None,
+            ui_never_visible: None,
+            gpu_error: None,
+            recent_frame_ms: Vec::new(),
+            hang_frames: Vec::new(),
+            recovered_after_ms: None,
         };
 
         // Do NOT arm or write the freeze sentinel on bare `plugin_create`: DAW scanners
@@ -1643,6 +2171,7 @@ impl SessionGuard {
             last_idle_visit_ms: AtomicU64::new(0),
             audio_sentinel_fast: AtomicU8::new(AUDIO_SENTINEL_IDLE),
             audio_desired: AtomicU8::new(AUDIO_DESIRED_IDLE),
+            set_processing_count: AtomicU64::new(0),
             host_callback_probe: OnceLock::new(),
             audio_perf: Mutex::new(None),
             state: Mutex::new(SessionState {
@@ -1653,6 +2182,8 @@ impl SessionGuard {
                 destroyed: false,
                 incident_window_start_ms: now_ms,
                 incident_window_count: 0,
+                emitted_panics: HashSet::new(),
+                ui_never_visible_emitted: false,
             }),
         });
 
@@ -1689,6 +2220,9 @@ impl SessionGuard {
     /// Records a cold lifecycle milestone on this session.
     pub fn milestone(&self, milestone: Milestone, detail: &str) {
         if milestone == Milestone::AudioProcessEnter {
+            self.inner
+                .set_processing_count
+                .fetch_add(1, Ordering::Relaxed);
             self.inner
                 .audio_desired
                 .store(AUDIO_DESIRED_ARMED, Ordering::Release);
@@ -1762,7 +2296,18 @@ impl SessionGuard {
             .record_panic(action, location, message, backtrace);
     }
 
-    /// Records a non-fatal GPU failure for this session (rate-limited once per `(plugin, stage)`).
+    /// Records a `ui_never_visible` report once for this session.
+    pub fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
+        self.inner.record_ui_never_visible(detail);
+    }
+
+    /// Records a structured GPU error for this session (deduped per `(stage, code)`, cap 8).
+    pub fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
+        self.inner.record_gpu_error(detail);
+    }
+
+    /// Records a non-fatal GPU failure for this session (backwards-compatible wrapper over
+    /// [`Self::record_gpu_error`]).
     pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
         self.inner.record_gpu_failure(stage, detail);
     }
@@ -1877,8 +2422,35 @@ pub fn record_pacer_mode(mode: &str) {
     }
 }
 
+/// Records a `ui_never_visible` report once per session against the currently active session
+/// (no-op if none) when an editor opens without ever presenting a visible (`Shown`) frame.
+pub fn record_ui_never_visible(detail: &UiNeverVisibleDetail<'_>) {
+    #[cfg(miri)]
+    {
+        let _ = detail;
+    }
+    #[cfg(not(miri))]
+    if let Some(session) = current_session() {
+        session.record_ui_never_visible(detail);
+    }
+}
+
+/// Records a structured GPU error against the currently active session (no-op if none;
+/// deduplicated per `(plugin, stage, code)` with a cap of 8 distinct errors per plugin).
+pub fn record_gpu_error(detail: &GpuErrorDetail<'_>) {
+    #[cfg(miri)]
+    {
+        let _ = detail;
+    }
+    #[cfg(not(miri))]
+    if let Some(session) = current_session() {
+        session.record_gpu_error(detail);
+    }
+}
+
 /// Records a non-fatal GPU failure (probe, swapchain attach, device-lost, or CPU fallback)
-/// against the currently active session (no-op if none; rate-limited once per `(plugin, stage)`).
+/// against the currently active session (no-op if none; backwards-compatible wrapper over
+/// [`record_gpu_error`]).
 pub fn record_gpu_failure(stage: &str, detail: &str) {
     #[cfg(miri)]
     {
@@ -1927,6 +2499,8 @@ pub(crate) fn record_hang(
     stage: &str,
     substage: Option<&str>,
     stalled_ms: u64,
+    recent_frame_ms: &[u32],
+    hang_frames: &[String],
 ) {
     let (sentinel_stage, detail, dedup) = match substage {
         Some(sub) if !sub.is_empty() => (
@@ -1953,7 +2527,15 @@ pub(crate) fn record_hang(
         &detail,
         &dedup,
         Some(&sentinel_stage),
+        Some((recent_frame_ms, hang_frames)),
     );
+}
+
+/// Called by the watchdog thread when a stalled probe subsequently exits its scope and
+/// recovers. Emits a single bounded `hang_recovered:<stage>` breadcrumb and records
+/// `recovered_after_ms` on the session.
+pub(crate) fn record_hang_recovery(session: &SessionHandle, stage: &str, recovered_after_ms: u64) {
+    session.0.record_hang_recovery(stage, recovered_after_ms);
 }
 
 /// Records a caught Rust panic against the currently active session (no-op if none).
@@ -1976,21 +2558,48 @@ pub fn record_caught_panic(action: &str, location: &str, message: &str, backtrac
 ///
 /// Cold / non-audio boundaries only.
 pub fn capture_panic_boundary<R>(action: &str, fallback: R, body: impl FnOnce() -> R) -> R {
+    capture_panic_boundary_with(action, fallback, body, |_| {})
+}
+
+/// Executes `body` under a silenced [`std::panic::catch_unwind`] boundary so the global panic
+/// hook captures the real source location (`file:line:col`) without double-reporting.
+///
+/// If `body` panics, invokes `on_panic(msg)` and records the panic once against the active
+/// diagnostics session before returning `fallback`. Cold / non-audio boundaries only.
+pub fn capture_panic_boundary_with<R>(
+    action: &str,
+    fallback: R,
+    body: impl FnOnce() -> R,
+    on_panic: impl FnOnce(&str),
+) -> R {
+    // Ensure the silencing panic hook is installed on cold paths (e.g. factory COM methods
+    // invoked before any plugin instance creates a `PanicLatch`) so panics are reported once
+    // with their real `file:line:col` location instead of double-reporting via the global hook.
+    crate::wrapper::quiet_panic_hook::install();
     // Silenced: this boundary records the panic itself, so the global hook must not.
     match crate::wrapper::quiet_panic_hook::silenced(|| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
     }) {
         Ok(value) => value,
         Err(payload) => {
+            let msg = extract_panic_payload(&payload);
+            on_panic(msg);
             #[cfg(miri)]
             {
-                let _ = (action, payload);
+                let _ = action;
             }
             #[cfg(not(miri))]
             {
-                let msg = extract_panic_payload(&payload);
                 let bt = format!("{}", Backtrace::force_capture());
-                let location = extract_location_from_backtrace(&bt);
+                let location = crate::wrapper::quiet_panic_hook::with_location(|loc| {
+                    let trimmed = loc.trim();
+                    trimmed.strip_prefix("at ").unwrap_or(trimmed).to_owned()
+                });
+                let location = if location.is_empty() {
+                    extract_location_from_backtrace(&bt)
+                } else {
+                    location
+                };
                 record_caught_panic(action, &location, msg, &bt);
             }
             fallback
@@ -2143,9 +2752,56 @@ fn promote_stale_sentinels(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     let now_ms = platform::now_unix_ms();
-    for entry in entries.flatten() {
-        let path = entry.path();
+
+    // First pass: index corroborating native crash and panic reports by `(pid, process_start_id)`
+    // so promoted sentinels are accurately classified instead of crying wolf on host scanners.
+    let mut native_by_pid_start: HashMap<(u32, u64), String> = HashMap::new();
+    let mut native_by_pid_started: HashMap<(u32, u64), String> = HashMap::new();
+    let mut panic_by_pid_start: HashSet<(u32, u64)> = HashSet::new();
+    let mut panic_by_pid_started: HashSet<(u32, u64)> = HashSet::new();
+
+    for path in &paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !has_json_extension(name) {
+            continue;
+        }
+        let is_native = name.starts_with("native-crash-");
+        let is_panic = name.starts_with("panic-");
+        if !is_native && !is_panic {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let Some(rep) = json::parse_report(&bytes) else {
+            continue;
+        };
+        if is_native {
+            if rep.process_start_id != 0 {
+                native_by_pid_start
+                    .entry((rep.pid, rep.process_start_id))
+                    .or_insert_with(|| rep.report_id.clone());
+            }
+            if rep.started_at_ms != 0 {
+                native_by_pid_started
+                    .entry((rep.pid, rep.started_at_ms))
+                    .or_insert(rep.report_id);
+            }
+        } else {
+            if rep.process_start_id != 0 {
+                panic_by_pid_start.insert((rep.pid, rep.process_start_id));
+            }
+            if rep.started_at_ms != 0 {
+                panic_by_pid_started.insert((rep.pid, rep.started_at_ms));
+            }
+        }
+    }
+
+    for path in paths {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -2169,19 +2825,76 @@ fn promote_stale_sentinels(dir: &Path) {
         }
         // The process ended while nothing of ours was running: a scanner or the user closed it.
         // Crashes in our own code have a native crash report, so this file says nothing.
+        // `first_frame_submitted` intentionally keeps the editor-startup sentinel armed until
+        // `first_frame_present_ok`, so it must be preserved and promoted just like `*_enter`.
+        let is_editor_startup = report.last_milestone == Milestone::EditorOpenEnter.as_str()
+            || report.last_milestone == Milestone::WindowCreateEnter.as_str()
+            || report.last_milestone == Milestone::GpuProbeEnter.as_str()
+            || report.last_milestone == Milestone::SwapchainAttachEnter.as_str()
+            || report.last_milestone == Milestone::FirstFrameSubmitted.as_str();
         if !(report.last_milestone.ends_with("_enter")
+            || report.last_milestone == Milestone::FirstFrameSubmitted.as_str()
             || report.last_milestone.starts_with("hang:"))
         {
             let _ = fs::remove_file(&path);
             continue;
         }
-        report.kind = ReportKind::FreezeOrCrash;
+
+        let observed_uptime = report.process_uptime_ms.max(
+            report
+                .last_milestone_at_ms
+                .saturating_sub(report.started_at_ms),
+        );
+        report.process_uptime_ms = observed_uptime;
         report.detected_at_ms = now_ms.max(report.last_milestone_at_ms);
         report.elapsed_since_milestone_ms = report
             .detected_at_ms
             .saturating_sub(report.last_milestone_at_ms);
+
+        let matched_native = if report.process_start_id != 0 {
+            native_by_pid_start
+                .get(&(report.pid, report.process_start_id))
+                .or_else(|| {
+                    (report.started_at_ms != 0)
+                        .then(|| native_by_pid_started.get(&(report.pid, report.started_at_ms)))
+                        .flatten()
+                })
+        } else if report.started_at_ms != 0 {
+            native_by_pid_started.get(&(report.pid, report.started_at_ms))
+        } else {
+            None
+        };
+
+        let matched_panic = (report.process_start_id != 0
+            && panic_by_pid_start.contains(&(report.pid, report.process_start_id)))
+            || (report.started_at_ms != 0
+                && panic_by_pid_started.contains(&(report.pid, report.started_at_ms)));
+
+        let prefix = if let Some(native_id) = matched_native {
+            EXIT_CLASS_NATIVE_CRASH.clone_into(&mut report.exit_class);
+            native_id.clone_into(&mut report.native_report_id);
+            report.kind = ReportKind::FreezeOrCrash;
+            "freeze-or-crash"
+        } else if report.last_milestone.starts_with("hang:") || matched_panic || is_editor_startup {
+            // Editor startup freezes (`editor_open_enter` / `window_create_enter` /
+            // `gpu_probe_enter` / `swapchain_attach_enter` / `first_frame_submitted`) stop
+            // advancing `process_uptime_ms` at the milestone; never demote them to
+            // `unclean_exit` / `short_lived`.
+            EXIT_CLASS_UNKNOWN.clone_into(&mut report.exit_class);
+            report.kind = ReportKind::FreezeOrCrash;
+            "freeze-or-crash"
+        } else if observed_uptime < SHORT_LIVED_UPTIME_MS {
+            EXIT_CLASS_SHORT_LIVED.clone_into(&mut report.exit_class);
+            report.kind = ReportKind::UncleanExit;
+            "unclean-exit"
+        } else {
+            EXIT_CLASS_UNKNOWN.clone_into(&mut report.exit_class);
+            report.kind = ReportKind::UncleanExit;
+            "unclean-exit"
+        };
+
         report.report_id = format!(
-            "freeze-or-crash-{}-{}-{}",
+            "{prefix}-{}-{}-{}",
             report.detected_at_ms, report.pid, report.instance_id
         );
         let dst = dir.join(format!("{}.json", report.report_id));
@@ -2387,6 +3100,8 @@ fn dispatch_live_report_inner(
 fn is_pending_report_filename(name: &str) -> bool {
     has_json_extension(name)
         && (name.starts_with("freeze-or-crash-")
+            || name.starts_with("unclean-exit-")
+            || name.starts_with("ui-never-visible-")
             || name.starts_with("panic-")
             || name.starts_with("native-crash-")
             || name.starts_with("gpu-failure-")

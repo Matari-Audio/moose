@@ -241,6 +241,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 delay,
                 render_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),
                 prepared_flag: std::sync::atomic::AtomicBool::new(false),
+                processing: std::sync::atomic::AtomicBool::new(false),
                 prepared_rate_bits: AtomicU64::new(0),
                 prepared_max_frames: std::sync::atomic::AtomicUsize::new(0),
                 prepared_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),
@@ -396,6 +397,7 @@ pub(crate) unsafe fn finalize_destroy<P: PluginExport>(raw: *mut AuInstance<P>) 
                 });
                 (*raw).diagnostics.record_editor_close_ok();
             }
+            (*raw).diagnostics.disarm_audio_process();
             (*raw).host_queue.close();
             // Dropping `AuInstance` tears down dispatch sources, plugin, and
             // finally `host_sink` (invoking `release_user_data` last, after
@@ -432,6 +434,8 @@ pub(crate) unsafe extern "C" fn cb_set_active<P: PluginExport>(
 
             inst.lifecycle_state
                 .store(LIFECYCLE_INACTIVE, Ordering::Release);
+            inst.processing.store(false, Ordering::Release);
+            inst.diagnostics.disarm_audio_process();
             {
                 let mut audio = inst.audio.enter();
                 inst.prepared_flag.store(false, Ordering::Release);
@@ -607,6 +611,8 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 return;
             }
             inst.prepared_flag.store(false, Ordering::Release);
+            inst.processing.store(false, Ordering::Release);
+            inst.diagnostics.disarm_audio_process();
             audio.prepared = false;
             inst.render_catalog.reclaim();
             inst.render_catalog.install(&mut audio.catalog);
@@ -651,8 +657,6 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 .store(max_frames, Ordering::Relaxed);
             inst.prepared_mode.store(mode_raw, Ordering::Relaxed);
             inst.prepared_flag.store(true, Ordering::Release);
-            inst.diagnostics
-                .milestone(moose_core::diagnostics::Milestone::AudioProcessEnter, "au");
         });
     }
 }
@@ -1597,6 +1601,14 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
             }
             return;
         };
+
+        // Arm `AudioProcessEnter` strictly when real audio rendering starts (wait-free,
+        // zero allocations/locks) so AU validation/scanners or idle `AudioUnitInitialize`
+        // never leave behind stale `audio_process_enter` sentinels.
+        if !inst.processing.load(Ordering::Relaxed) && !inst.processing.swap(true, Ordering::AcqRel)
+        {
+            inst.diagnostics.request_arm_audio_process();
+        }
 
         // Apply any pending state-load before per-block work so the
         // plugin sees consistent params and extra state for the

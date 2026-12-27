@@ -148,6 +148,8 @@ pub(crate) struct AuInstance<P: PluginExport> {
     /// so render-thread `AudioUnitReset` can detect `same_config` without taking a
     /// blocking `audio.enter()`.
     pub(crate) prepared_flag: std::sync::atomic::AtomicBool,
+    /// `true` once the first real audio render block has begun since the last uninitialize/reset.
+    pub(crate) processing: std::sync::atomic::AtomicBool,
     pub(crate) prepared_rate_bits: AtomicU64,
     pub(crate) prepared_max_frames: std::sync::atomic::AtomicUsize,
     pub(crate) prepared_mode: AtomicU8,

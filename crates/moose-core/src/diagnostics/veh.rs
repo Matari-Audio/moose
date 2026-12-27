@@ -501,6 +501,7 @@ pub struct VehMetadataSnapshot<'a> {
     pub host_name: &'a str,
     pub host_process: &'a str,
     pub pid: u32,
+    pub process_start_id: u64,
     pub instance_id: u64,
     pub os: &'a str,
     pub os_version: &'a str,
@@ -679,6 +680,9 @@ pub fn format_native_crash_with_context_into(
     w.kv_str(&mut first, "host_name", meta.host_name);
     w.kv_str(&mut first, "host_process", meta.host_process);
     w.kv_u64(&mut first, "pid", u64::from(meta.pid));
+    if meta.process_start_id != 0 {
+        w.kv_u64(&mut first, "process_start_id", meta.process_start_id);
+    }
     w.kv_u64(&mut first, "instance_id", meta.instance_id);
     w.kv_str(&mut first, "os", meta.os);
     w.kv_str(&mut first, "os_version", meta.os_version);
@@ -752,14 +756,23 @@ mod win_impl {
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, CONTEXT, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
-        RemoveVectoredExceptionHandler,
+        GetThreadContext, RemoveVectoredExceptionHandler,
     };
     use windows_sys::Win32::System::Kernel::NT_TIB;
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadStackLimits};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetCurrentThreadStackLimits, OpenThread,
+        ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+        THREAD_SUSPEND_RESUME,
+    };
 
     use super::{
         MAX_CALLER_RVAS, MAX_THREAD_NAME_BYTES, NativeCrashContext, STATUS_STACK_OVERFLOW,
@@ -829,6 +842,7 @@ mod win_impl {
         host_name: FixedStr<64>,
         host_process: FixedStr<96>,
         pid: u32,
+        process_start_id: u64,
         instance_id: u64,
         os_version: FixedStr<64>,
         gpu_backend: FixedStr<32>,
@@ -853,6 +867,7 @@ mod win_impl {
                 host_name: FixedStr::empty(),
                 host_process: FixedStr::empty(),
                 pid: 0,
+                process_start_id: 0,
                 instance_id: 0,
                 os_version: FixedStr::empty(),
                 gpu_backend: FixedStr::empty(),
@@ -886,6 +901,16 @@ mod win_impl {
     static VEH_CALLER_RVAS: SyncCell<[u64; MAX_CALLER_RVAS]> =
         SyncCell(UnsafeCell::new([0; MAX_CALLER_RVAS]));
     static VEH_WRITING: AtomicBool = AtomicBool::new(false);
+    #[derive(Clone, Copy)]
+    struct OwnModuleBounds {
+        base: usize,
+        end: usize,
+        exec_base: usize,
+        exec_end: usize,
+        name: FixedStr<96>,
+    }
+
+    static OWN_MODULE_BOUNDS: std::sync::OnceLock<OwnModuleBounds> = std::sync::OnceLock::new();
     static OWN_MODULE: AtomicUsize = AtomicUsize::new(0);
     static OWN_MODULE_END: AtomicUsize = AtomicUsize::new(0);
     static OWN_EXEC_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -903,6 +928,47 @@ mod win_impl {
     });
 
     fn self_module_anchor() {}
+
+    /// Cold-path only: queries our own PE image base, bounds, executable section range, and
+    /// module filename once and caches them for lock-free / loader-lock-free reads by the VEH
+    /// handler and watchdog stalled-thread frame capture.
+    fn init_own_module_cache() -> Option<OwnModuleBounds> {
+        if let Some(cached) = OWN_MODULE_BOUNDS.get() {
+            return Some(*cached);
+        }
+        let (own_mod, own_name) = query_own_module();
+        if own_mod == 0 {
+            return None;
+        }
+        // SAFETY: `own_mod` is our own live loaded PE module base; reading its first 4096 bytes
+        // (one mapped PE header page) on a cold lifecycle thread is always valid.
+        let header_page = unsafe { std::slice::from_raw_parts(own_mod as *const u8, 4096) };
+        let size_of_image = parse_pe_size_of_image(header_page)?;
+        let own_end = own_mod.saturating_add(size_of_image);
+        let (exec_base, exec_end) =
+            parse_pe_exec_range(header_page).map_or((own_mod, own_end), |(lo, hi)| {
+                let start = own_mod.saturating_add(lo).min(own_end);
+                let end = own_mod.saturating_add(hi).min(own_end);
+                if end > start {
+                    (start, end)
+                } else {
+                    (own_mod, own_end)
+                }
+            });
+        OWN_MODULE.store(own_mod, Ordering::Release);
+        OWN_MODULE_END.store(own_end, Ordering::Release);
+        OWN_EXEC_BASE.store(exec_base, Ordering::Release);
+        OWN_EXEC_END.store(exec_end, Ordering::Release);
+        let bounds = OwnModuleBounds {
+            base: own_mod,
+            end: own_end,
+            exec_base,
+            exec_end,
+            name: own_name,
+        };
+        let _ = OWN_MODULE_BOUNDS.set(bounds);
+        Some(*OWN_MODULE_BOUNDS.get().unwrap_or(&bounds))
+    }
 
     fn query_own_module() -> (usize, FixedStr<96>) {
         let mut hmod: HMODULE = std::ptr::null_mut();
@@ -946,31 +1012,9 @@ mod win_impl {
         if reg.refcount != 1 {
             return;
         }
-        let (own_mod, _) = query_own_module();
-        if own_mod == 0 {
+        if init_own_module_cache().is_none() {
             return;
         }
-        // SAFETY: `own_mod` is our own live loaded PE module base; reading its first 4096 bytes
-        // (one mapped PE header page) on a cold lifecycle thread is always valid.
-        let header_page = unsafe { std::slice::from_raw_parts(own_mod as *const u8, 4096) };
-        let Some(size_of_image) = parse_pe_size_of_image(header_page) else {
-            return;
-        };
-        let own_end = own_mod.saturating_add(size_of_image);
-        let (exec_base, exec_end) =
-            parse_pe_exec_range(header_page).map_or((own_mod, own_end), |(lo, hi)| {
-                let start = own_mod.saturating_add(lo).min(own_end);
-                let end = own_mod.saturating_add(hi).min(own_end);
-                if end > start {
-                    (start, end)
-                } else {
-                    (own_mod, own_end)
-                }
-            });
-        OWN_MODULE.store(own_mod, Ordering::Release);
-        OWN_MODULE_END.store(own_end, Ordering::Release);
-        OWN_EXEC_BASE.store(exec_base, Ordering::Release);
-        OWN_EXEC_END.store(exec_end, Ordering::Release);
 
         // Resolve `ntdll!NtQueryInformationThread` once on a cold thread so the VEH callback
         // can query `ThreadNameInformation` into a static buffer with zero heap allocation and
@@ -1019,7 +1063,7 @@ mod win_impl {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cur = ACTIVE_SLOT.load(Ordering::Relaxed);
         let next = 1 - cur;
-        let (_, own_name) = query_own_module();
+        let own_name = init_own_module_cache().map_or_else(FixedStr::empty, |m| m.name);
 
         let mut slot = VehSlot::empty();
         let mut w_len = 0usize;
@@ -1043,6 +1087,7 @@ mod win_impl {
         slot.host_name.set(meta.host_name);
         slot.host_process.set(meta.host_process);
         slot.pid = meta.pid;
+        slot.process_start_id = meta.process_start_id;
         slot.instance_id = meta.instance_id;
         slot.os_version.set(meta.os_version);
         slot.gpu_backend.set(meta.gpu_backend);
@@ -1289,6 +1334,7 @@ mod win_impl {
                 host_name: slot.host_name.as_str(),
                 host_process: slot.host_process.as_str(),
                 pid: slot.pid,
+                process_start_id: slot.process_start_id,
                 instance_id: slot.instance_id,
                 os: std::env::consts::OS,
                 os_version: slot.os_version.as_str(),
@@ -1397,10 +1443,254 @@ mod win_impl {
 
         EXCEPTION_CONTINUE_SEARCH
     }
+
+    /// RAII wrapper around a Win32 thread `HANDLE` obtained via `OpenThread`.
+    /// Closes the handle automatically on drop so handles can never leak.
+    pub(crate) struct OwnedThreadHandle(isize);
+
+    impl OwnedThreadHandle {
+        /// Opens a handle to the calling thread with `SUSPEND_RESUME | GET_CONTEXT |
+        /// QUERY_INFORMATION`, returning `(tid, Some(handle))` on success.
+        pub(crate) fn open_current() -> (u32, Option<Self>) {
+            // SAFETY: `GetCurrentThreadId` has no preconditions.
+            let tid = unsafe { GetCurrentThreadId() };
+            if tid == 0 {
+                return (0, None);
+            }
+            // SAFETY: `OpenThread` returns null on failure and a fresh handle we own on success.
+            let handle = unsafe {
+                OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    0,
+                    tid,
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                (tid, None)
+            } else {
+                (tid, Some(Self(handle as isize)))
+            }
+        }
+
+        pub(crate) fn current_tid() -> u32 {
+            // SAFETY: `GetCurrentThreadId` reads the current thread's TEB without side effects.
+            unsafe { GetCurrentThreadId() }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0 as HANDLE
+        }
+    }
+
+    impl Drop for OwnedThreadHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` is an owned handle returned by `OpenThread`, closed once here.
+                unsafe {
+                    let _ = CloseHandle(self.0 as HANDLE);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    #[repr(C, align(16))]
+    struct AlignedContext(CONTEXT);
+
+    struct ResumeGuard(HANDLE);
+    impl Drop for ResumeGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was successfully suspended by `SuspendThread` in our caller.
+            unsafe {
+                let _ = ResumeThread(self.0);
+            }
+        }
+    }
+
+    unsafe fn extract_context_pc(ctx: *const CONTEXT) -> usize {
+        if ctx.is_null() {
+            return 0;
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+        {
+            // SAFETY: caller guarantees `ctx` is a valid x86_64 `CONTEXT`.
+            unsafe { usize::try_from((*ctx).Rip).unwrap_or(0) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: caller guarantees `ctx` is a valid aarch64 `CONTEXT`.
+            unsafe { usize::try_from((*ctx).Pc).unwrap_or(0) }
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            // SAFETY: caller guarantees `ctx` is a valid x86 `CONTEXT`.
+            unsafe { (*ctx).Eip as usize }
+        }
+    }
+
+    /// Captures bounded `module+0xRVA` stack frames from a stalled non-audio Windows thread.
+    ///
+    /// Safety contract:
+    /// - Performs ZERO Windows loader-lock calls (`GetModuleHandleExW` / `GetModuleFileNameW`)
+    ///   anywhere on the hang path — uses only the `OnceLock`-cached own-module bounds populated
+    ///   at cold `acquire_veh` time, so a stalled thread holding the OS loader lock can never
+    ///   deadlock the watchdog before it writes the hang report.
+    /// - Performs ZERO heap allocations and ZERO mutex locks between `SuspendThread` and
+    ///   `ResumeThread`.
+    /// - Always resumes the thread via `ResumeGuard` before formatting any `String` frames.
+    /// - Never called on audio probes; skips gracefully if `SuspendThread`/`GetThreadContext` fails.
+    pub(crate) fn capture_stalled_thread_frames(handle: &OwnedThreadHandle) -> Vec<String> {
+        let Some(own) = OWN_MODULE_BOUNDS.get().copied() else {
+            return Vec::new();
+        };
+        let own_mod = own.base;
+        let own_end = own.end;
+        let scan_exec_base = own.exec_base;
+        let scan_exec_end = own.exec_end;
+
+        // Pre-allocate all stack scratch buffers BEFORE suspending the target thread.
+        // SAFETY: `CONTEXT` is a plain Win32 POD struct; zero-initializing before setting
+        // `ContextFlags` is the documented Win32 pattern.
+        let mut ctx: AlignedContext = unsafe { std::mem::zeroed() };
+        #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+        {
+            // CONTEXT_AMD64 (0x0010_0000) | CONTEXT_CONTROL (0x1) | CONTEXT_INTEGER (0x2).
+            ctx.0.ContextFlags = 0x0010_0003;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // CONTEXT_ARM64 (0x0040_0000) | CONTEXT_CONTROL (0x1) | CONTEXT_INTEGER (0x2).
+            ctx.0.ContextFlags = 0x0040_0003;
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            // CONTEXT_i386 (0x0001_0000) | CONTEXT_CONTROL (0x1) | CONTEXT_INTEGER (0x2).
+            ctx.0.ContextFlags = 0x0001_0003;
+        }
+        let mut raw_rvas = [0u64; MAX_CALLER_RVAS];
+        let mut rva_count = 0usize;
+        let mut captured_pc = 0usize;
+
+        {
+            let raw_handle = handle.raw();
+            // SAFETY: `raw_handle` is a valid non-audio thread handle with `THREAD_SUSPEND_RESUME`.
+            let prev_suspend = unsafe { SuspendThread(raw_handle) };
+            if prev_suspend == u32::MAX {
+                return Vec::new();
+            }
+            // RAII guard guarantees `ResumeThread` runs immediately when this block exits,
+            // strictly before any allocation or formatting below.
+            let _resume = ResumeGuard(raw_handle);
+
+            // SAFETY: thread is suspended and `ctx.0` is 16-byte aligned with `ContextFlags` set.
+            if unsafe { GetThreadContext(raw_handle, &raw mut ctx.0) } != 0 {
+                // SAFETY: `GetThreadContext` populated `ctx.0`.
+                let pc = unsafe { extract_context_pc(&raw const ctx.0) };
+                // SAFETY: `GetThreadContext` populated `ctx.0`.
+                let (rsp, fp, lr) = unsafe { extract_context_regs(&raw const ctx.0) };
+                captured_pc = pc;
+
+                if rsp != 0 {
+                    // SAFETY: `MEMORY_BASIC_INFORMATION` is plain POD.
+                    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: `VirtualQuery` is a pure kernel memory-map query with a valid
+                    // output pointer `mbi`; it does not touch the process heap or loader lock.
+                    let queried = unsafe {
+                        VirtualQuery(
+                            rsp as *const c_void,
+                            &raw mut mbi,
+                            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                        )
+                    };
+                    let readable_prot = PAGE_READONLY
+                        | PAGE_READWRITE
+                        | PAGE_WRITECOPY
+                        | PAGE_EXECUTE_READ
+                        | PAGE_EXECUTE_READWRITE
+                        | PAGE_EXECUTE_WRITECOPY;
+                    let is_readable = queried != 0
+                        && mbi.State == MEM_COMMIT
+                        && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+                        && (mbi.Protect & readable_prot) != 0;
+                    if is_readable {
+                        let region_lo = mbi.BaseAddress as usize;
+                        let region_hi = region_lo.saturating_add(mbi.RegionSize);
+                        // SAFETY: `[region_lo, region_hi)` is a committed, readable, non-guard
+                        // region containing the suspended thread's live stack pointer `rsp`.
+                        rva_count = unsafe {
+                            collect_caller_rvas_live(
+                                rsp,
+                                fp,
+                                lr,
+                                region_lo,
+                                region_hi,
+                                false,
+                                own_mod,
+                                scan_exec_base,
+                                scan_exec_end,
+                                pc,
+                                &mut raw_rvas,
+                            )
+                        };
+                    }
+                }
+            }
+            // `_resume` drops here -> `ResumeThread(raw_handle)` executes IMMEDIATELY.
+        }
+
+        // Target thread is now resumed. Format strictly against cached own-module bounds
+        // without touching any Windows module-loader APIs (loader-lock safe).
+        super::format_stalled_thread_frames(
+            captured_pc,
+            &raw_rvas[..rva_count],
+            own_mod,
+            own_end,
+            own.name.as_str(),
+        )
+    }
+}
+
+/// Formats captured stalled-thread PC and caller RVAs strictly against cached own-module bounds
+/// without performing any OS loader-lock module lookup.
+#[cfg(any(test, all(target_os = "windows", not(miri))))]
+pub(crate) fn format_stalled_thread_frames(
+    captured_pc: usize,
+    raw_rvas: &[u64],
+    own_mod: usize,
+    own_end: usize,
+    own_name: &str,
+) -> Vec<String> {
+    let own_label = if own_name.is_empty() {
+        "plugin"
+    } else {
+        own_name
+    };
+    let mut frames = Vec::with_capacity(raw_rvas.len().saturating_add(1).min(MAX_CALLER_RVAS));
+    if captured_pc != 0 {
+        if address_in_module_range(captured_pc, own_mod, own_end) {
+            let pc_rva = (captured_pc - own_mod) as u64;
+            frames.push(format!("{own_label}+0x{pc_rva:x}"));
+        } else {
+            frames.push(format!("external@0x{captured_pc:x}"));
+        }
+    }
+    for &rva in raw_rvas {
+        if frames.len() >= MAX_CALLER_RVAS {
+            break;
+        }
+        let entry = format!("{own_label}+0x{rva:x}");
+        if !frames.iter().any(|existing| existing == &entry) {
+            frames.push(entry);
+        }
+    }
+    frames
 }
 
 #[cfg(all(target_os = "windows", not(miri)))]
-pub(crate) use win_impl::{acquire_veh, publish_veh_snapshot, release_veh};
+pub(crate) use win_impl::{
+    OwnedThreadHandle, acquire_veh, capture_stalled_thread_frames, publish_veh_snapshot,
+    release_veh,
+};
 
 #[cfg(all(unix, not(miri)))]
 mod unix_impl;
@@ -1436,6 +1726,7 @@ mod tests {
             host_name: "TestHost",
             host_process: "testhost",
             pid: 9001,
+            process_start_id: 12345,
             instance_id: 4,
             os: "windows",
             os_version: "Windows 10.0.26100",

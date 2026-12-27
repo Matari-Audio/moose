@@ -2881,4 +2881,74 @@ mod large_state_tests {
             cb_destroy::<P>(ctx);
         }
     }
+
+    #[test]
+    fn au_reset_does_not_arm_audio_process_sentinel_until_first_render_block() {
+        use crate::callbacks::{
+            cb_create_with_sink, cb_destroy, cb_process, cb_reset, cb_set_active,
+        };
+        use crate::ffi::MooseAuHostSink;
+        use crate::instance::AuInstance;
+        use crate::large_state_fixture::LargePlugin;
+        use moose_core::diagnostics::{Milestone, flush_diagnostics};
+
+        type P = LargePlugin<16>;
+
+        // SAFETY: `sink` outlives `ctx`; stereo 16-frame buffers match `cb_process` counts.
+        unsafe {
+            let sink = MooseAuHostSink::default();
+            let ctx = cb_create_with_sink::<P>(&raw const sink);
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<P>>();
+            let sentinel = inst.diagnostics.sentinel_path().to_path_buf();
+
+            cb_reset::<P>(ctx, 48_000.0, 64);
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "AU cb_reset alone must not arm AudioProcessEnter sentinel"
+            );
+            assert_eq!(
+                inst.diagnostics.handle().snapshot().last_milestone,
+                Milestone::PluginCreate.as_str()
+            );
+
+            // First real render block arms and immediately completes AudioProcessOk.
+            let in_l = [0.25f32; 16];
+            let in_r = [0.25f32; 16];
+            let mut out_l = [0.0f32; 16];
+            let mut out_r = [0.0f32; 16];
+            let in_ptrs = [in_l.as_ptr(), in_r.as_ptr()];
+            let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+            cb_process::<P>(
+                ctx,
+                in_ptrs.as_ptr(),
+                out_ptrs.as_mut_ptr(),
+                2,
+                2,
+                16,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+            assert!(flush_diagnostics());
+            assert!(
+                !sentinel.exists(),
+                "clean first AU render block must leave sentinel disarmed"
+            );
+            let snap = inst.diagnostics.handle().snapshot();
+            assert!(snap.blocks_done >= 1);
+            assert!(snap.set_processing_count >= 1);
+
+            cb_set_active::<P>(ctx, 0);
+            assert!(flush_diagnostics());
+            assert!(!sentinel.exists());
+
+            cb_destroy::<P>(ctx);
+        }
+    }
 }

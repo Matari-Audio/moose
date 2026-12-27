@@ -165,6 +165,7 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
         plugin_name: "DemoSynth".to_owned(),
         plugin_version: "2.0.0".to_owned(),
         git_sha: "deadbeef".to_owned(),
+        monorepo_sha: String::new(),
         format: "CLAP".to_owned(),
         host_name: "Bitwig Studio".to_owned(),
         host_process: "Bitwig Studio.exe".to_owned(),
@@ -213,6 +214,16 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
         panic: None,
         native_crash: None,
         audio_perf: None,
+        exit_class: String::new(),
+        process_uptime_ms: 0,
+        blocks_done: 0,
+        set_processing_count: 0,
+        native_report_id: String::new(),
+        recovered_after_ms: None,
+        ui_never_visible: None,
+        gpu_error: None,
+        recent_frame_ms: Vec::new(),
+        hang_frames: Vec::new(),
     };
 
     let active_path = plugin_dir.join(format!("active-{stale_pid}-7.json"));
@@ -231,6 +242,8 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
 
     let item = pending.into_iter().next().expect("one pending report");
     assert_eq!(item.report.kind, ReportKind::FreezeOrCrash);
+    assert_eq!(item.report.exit_class, super::EXIT_CLASS_UNKNOWN);
+    assert_eq!(item.report.process_uptime_ms, 420);
     assert_eq!(item.report.last_milestone, "swapchain_attach_enter");
     assert_eq!(item.report.host_process, "Bitwig Studio.exe");
     assert_eq!(item.report.os_version, "Windows 10.0.26100");
@@ -333,11 +346,27 @@ fn breadcrumb_ring_and_pending_report_rotation_stay_bounded() {
         Some("step-49")
     );
 
-    // Emit more than MAX_PENDING_REPORTS panic records and verify rotation caps disk files.
-    for i in 0..(MAX_PENDING_REPORTS + 5) {
-        guard.record_panic("process", "src/lib.rs:42:5", &format!("panic #{i}"), "bt");
+    // Emit more than MAX_PENDING_REPORTS panic records across sessions (respecting the
+    // per-session cap of 8 distinct `(action, location)` panics) and verify rotation caps disk files.
+    for i in 0..8 {
+        guard.record_panic(
+            "process",
+            &format!("src/lib.rs:42:{i}"),
+            &format!("panic #{i}"),
+            "bt",
+        );
     }
     drop(guard);
+    let guard2 = SessionGuard::begin_in(&tmp.0, sample_info("com.example.bounded"));
+    for i in 8..(MAX_PENDING_REPORTS + 5) {
+        guard2.record_panic(
+            "process",
+            &format!("src/lib.rs:43:{i}"),
+            &format!("panic #{i}"),
+            "bt",
+        );
+    }
+    drop(guard2);
 
     let pending = take_pending_crash_reports_in(&tmp.0, "com.example.bounded");
     assert!(
@@ -377,11 +406,21 @@ fn begin_in_session_respects_own_base_dir_opt_out_independently() {
     // and honor a mid-session opt-out in its own `base_dir` immediately.
     let guard_on = SessionGuard::begin_in(&tmp_active.0, sample_info("com.example.on"));
     for i in 0..2 {
-        guard_on.record_panic("process", "src/lib.rs:2:1", &format!("before-{i}"), "bt");
+        guard_on.record_panic(
+            "process",
+            &format!("src/lib.rs:2:{i}"),
+            &format!("before-{i}"),
+            "bt",
+        );
     }
     super::transport::set_auto_upload_enabled_in(&tmp_active.0, false);
     for i in 0..3 {
-        guard_on.record_panic("process", "src/lib.rs:3:1", &format!("during-{i}"), "bt");
+        guard_on.record_panic(
+            "process",
+            &format!("src/lib.rs:3:{i}"),
+            &format!("during-{i}"),
+            "bt",
+        );
     }
     assert_eq!(
         take_pending_crash_reports_in(&tmp_active.0, "com.example.on").len(),
@@ -394,10 +433,25 @@ fn begin_in_session_respects_own_base_dir_opt_out_independently() {
         "opted-out base_dir must suppress dispatch_pending_crash_reports_in"
     );
     super::transport::set_auto_upload_enabled_in(&tmp_active.0, true);
-    for i in 0..(MAX_PENDING_REPORTS + 5) {
-        guard_on.record_panic("process", "src/lib.rs:4:1", &format!("after-{i}"), "bt");
+    for i in 0..6 {
+        guard_on.record_panic(
+            "process",
+            &format!("src/lib.rs:4:{i}"),
+            &format!("after-{i}"),
+            "bt",
+        );
     }
     drop(guard_on);
+    let guard_on2 = SessionGuard::begin_in(&tmp_active.0, sample_info("com.example.on"));
+    for i in 6..(MAX_PENDING_REPORTS + 5) {
+        guard_on2.record_panic(
+            "process",
+            &format!("src/lib.rs:5:{i}"),
+            &format!("after-{i}"),
+            "bt",
+        );
+    }
+    drop(guard_on2);
     let pending = take_pending_crash_reports_in(&tmp_active.0, "com.example.on");
     assert_eq!(pending.len(), MAX_PENDING_REPORTS);
 }
@@ -442,6 +496,7 @@ fn windows_rva_veh_module_guard_and_zero_alloc_json_roundtrip() {
         host_name: "Bitwig Studio",
         host_process: "Bitwig Studio.exe",
         pid: 4242,
+        process_start_id: 0x1234_5678,
         instance_id: 3,
         os: "windows",
         os_version: "Windows 10.0.26100",
@@ -869,6 +924,8 @@ fn gpu_fallback_chain_deduplicates_to_single_incident_per_process() {
 
     with_active_session(&handle, || {
         record_gpu_failure("gpu.submit_failed", "device removed");
+        // Repeated same (stage, code=0) must deduplicate.
+        record_gpu_failure("gpu.submit_failed", "device removed again");
         record_gpu_failure("gpu.surface_detached", "swapchain lost");
         record_gpu_failure("gpu.surface_attach_failed", "reattach failed");
         record_software_render("runtime.surface_detached", "falling back to CPU");
@@ -887,18 +944,18 @@ fn gpu_fallback_chain_deduplicates_to_single_incident_per_process() {
     assert!(milestones.contains(&"software_render:runtime.surface_detached"));
     drop(guard);
 
-    // Exactly 1 pending incident is emitted for the entire cascade.
+    // Distinct `(stage, code)` GPU failures emit separately (up to cap 8), while duplicate
+    // `(stage, code)` pairs deduplicate and software_render shares the same bucket when capped.
     let pending = take_pending_crash_reports_in(&tmp.0, "com.example.gpuchain");
-    assert_eq!(
-        pending.len(),
-        1,
-        "cascading GPU fallback chain must emit exactly 1 incident per plugin per process"
-    );
-    assert_eq!(pending[0].report.kind, ReportKind::GpuFailure);
-    assert_eq!(
-        pending[0].report.last_milestone,
-        "gpu_failure:gpu.submit_failed"
-    );
+    let gpu_milestones: Vec<&str> = pending
+        .iter()
+        .filter(|p| p.report.kind == ReportKind::GpuFailure)
+        .map(|p| p.report.last_milestone.as_str())
+        .collect();
+    assert_eq!(gpu_milestones.len(), 3);
+    assert!(gpu_milestones.contains(&"gpu_failure:gpu.submit_failed"));
+    assert!(gpu_milestones.contains(&"gpu_failure:gpu.surface_detached"));
+    assert!(gpu_milestones.contains(&"gpu_failure:gpu.surface_attach_failed"));
 
     // A separate plugin in the same process is unaffected by the first plugin's dedupe.
     let other = SessionGuard::begin_in(&tmp.0, sample_info("com.example.gpuchain.other"));
@@ -1742,7 +1799,7 @@ fn headless_first_audio_block_disarms_sentinel_while_crash_before_ok_still_promo
 
     let pending = take_pending_crash_reports_in(&tmp.0, crash_id);
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+    assert_eq!(pending[0].report.kind, ReportKind::UncleanExit);
     assert_eq!(
         pending[0].report.last_milestone,
         Milestone::AudioProcessEnter.as_str()
@@ -1844,6 +1901,8 @@ fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
         "audio.process",
         Some(super::WatchdogStage::AudioDsp.as_str()),
         3_000,
+        &[],
+        &[],
     );
 
     // Active sentinel on disk must now carry the hang stage milestone and breadcrumb
@@ -1877,6 +1936,8 @@ fn record_hang_links_watchdog_stage_into_active_sentinel_and_promoted_report() {
         "audio.process",
         Some(super::WatchdogStage::AudioDsp.as_str()),
         3_500,
+        &[],
+        &[],
     );
 
     // Simulate force-kill of both instances by rewriting their sentinels with a dead start ID.
@@ -2589,7 +2650,7 @@ fn disarm_audio_process_clears_idle_sentinel_and_preserves_rearm_and_editor_open
     fs::write(&sentinel, orphaned.to_json()).expect("write orphaned sentinel");
     let pending = take_pending_crash_reports_in(&tmp.0, id);
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].report.kind, ReportKind::FreezeOrCrash);
+    assert_eq!(pending[0].report.kind, ReportKind::UncleanExit);
     assert_eq!(
         pending[0].report.last_milestone,
         Milestone::AudioProcessEnter.as_str()
@@ -2673,4 +2734,378 @@ fn disarm_audio_process_clears_idle_sentinel_and_preserves_rearm_and_editor_open
         "main-thread disarm_audio_process must clear any pending arm request"
     );
     drop(guard_rt);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn first_frame_submitted_keeps_sentinel_armed_until_present_ok() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("first-frame-submitted");
+    let id = "com.example.firstframe";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let sentinel = guard.sentinel_path().to_path_buf();
+
+    guard.milestone(Milestone::EditorOpenEnter, "vst3");
+    assert!(super::flush_diagnostics());
+    assert!(sentinel.exists());
+    guard.milestone(Milestone::FirstFrameSubmitted, "wgpu-submit");
+    assert!(super::flush_diagnostics());
+    assert!(
+        sentinel.exists(),
+        "FirstFrameSubmitted must NOT disarm the editor startup sentinel"
+    );
+    assert_eq!(
+        guard.handle().snapshot().last_milestone,
+        Milestone::FirstFrameSubmitted.as_str()
+    );
+
+    guard.milestone(Milestone::FirstFramePresentOk, "shown");
+    assert!(super::flush_diagnostics());
+    assert!(
+        !sentinel.exists(),
+        "FirstFramePresentOk must disarm the editor startup sentinel"
+    );
+    drop(guard);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn ui_never_visible_emits_once_per_session_and_round_trips_json() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("ui-never-visible");
+    let id = "com.example.uinv";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let handle = guard.handle();
+
+    let detail = super::UiNeverVisibleDetail {
+        open_ms: 4_250,
+        shown_frames: 0,
+        busy_frames: 12,
+        hidden_frames: 48,
+        retry_frames: 3,
+        view_hidden: true,
+        has_window: false,
+        occlusion_bits: 0x0000_0002,
+        view_w: 1280,
+        view_h: 720,
+        layer_w: 2560,
+        layer_h: 1440,
+        drawable_w: 0,
+        drawable_h: 0,
+        scale_pct: 200,
+        backend: "Metal",
+        reason: "layer_zero_drawable",
+    };
+
+    with_active_session(&handle, || {
+        super::record_ui_never_visible(&detail);
+        // Second call in the same session must deduplicate.
+        super::record_ui_never_visible(&detail);
+    });
+    drop(guard);
+
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    assert_eq!(pending.len(), 1);
+    let rep = &pending[0].report;
+    assert_eq!(rep.kind, ReportKind::UiNeverVisible);
+    let parsed = rep.ui_never_visible.as_ref().expect("ui_never_visible");
+    assert_eq!(parsed.open_ms, 4_250);
+    assert_eq!(parsed.busy_frames, 12);
+    assert_eq!(parsed.hidden_frames, 48);
+    assert_eq!(parsed.retry_frames, 3);
+    assert!(parsed.view_hidden);
+    assert!(!parsed.has_window);
+    assert_eq!(parsed.occlusion_bits, 2);
+    assert_eq!(parsed.layer_w, 2560);
+    assert_eq!(parsed.scale_pct, 200);
+    assert_eq!(parsed.backend, "Metal");
+    assert_eq!(parsed.reason, "layer_zero_drawable");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn caught_panic_dedups_per_action_location_caps_and_ignores_silenced() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("caught-panic-dedup");
+    let id = "com.example.caughtpanic";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let handle = guard.handle();
+
+    with_active_session(&handle, || {
+        // Must record even inside quiet_panic_hook::silenced (VST3 timer context).
+        crate::wrapper::quiet_panic_hook::silenced(|| {
+            super::record_caught_panic("timer.tick", "gui.rs:569", "boom 1", "bt1");
+            // Same (action, location) must deduplicate.
+            super::record_caught_panic("timer.tick", "gui.rs:569", "boom 2", "bt2");
+        });
+        // Emit 10 more distinct locations; session cap is 8 total.
+        for i in 0..10 {
+            let loc = format!("mod.rs:{i}");
+            super::record_caught_panic("timer.tick", &loc, "distinct boom", "");
+        }
+    });
+    drop(guard);
+
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    assert_eq!(pending.len(), 8);
+    assert!(pending.iter().all(|p| p.report.kind == ReportKind::Panic));
+    assert!(pending.iter().any(|p| {
+        p.report
+            .panic
+            .as_ref()
+            .is_some_and(|d| d.location == "gui.rs:569" && d.message == "boom 1")
+    }));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn gpu_error_dedups_by_stage_and_code_caps_at_eight_and_round_trips() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("gpu-error-v2");
+    let id = "com.example.gpuerror.v2";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let handle = guard.handle();
+
+    let first = super::GpuErrorDetail {
+        stage: "present",
+        api_call: "IDXGISwapChain::Present",
+        domain: "DXGI",
+        code: -2_005_270_523, // DXGI_ERROR_DEVICE_REMOVED (0x887A0005 as i32 -> i64)
+        pipeline_id: "quad.msdf",
+        pixel_format: "Bgra8UnormSrgb",
+        prims: 1_240,
+        draws: 18,
+        atlas_size: [2048, 2048],
+        upload_bytes: 65_536,
+        staging_capacity: 262_144,
+        attempt: 1,
+        action: "recreate_swapchain",
+        message: "device removed",
+    };
+
+    with_active_session(&handle, || {
+        super::record_gpu_error(&first);
+        // Duplicate (stage, code) must be suppressed.
+        super::record_gpu_error(&first);
+        // Same stage, different code must emit.
+        let mut second = first;
+        second.code = -2_005_270_521;
+        super::record_gpu_error(&second);
+        // Emit 10 more distinct codes; per-plugin cap is 8.
+        for c in 1..=10i64 {
+            let mut next = first;
+            next.stage = "submit";
+            next.code = c;
+            super::record_gpu_error(&next);
+        }
+    });
+    drop(guard);
+
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    assert_eq!(pending.len(), 8);
+    let matched = pending
+        .iter()
+        .find_map(|p| {
+            p.report
+                .gpu_error
+                .as_ref()
+                .filter(|g| g.code == -2_005_270_523)
+        })
+        .expect("structured gpu_error with negative i64 code must round-trip");
+    assert_eq!(matched.stage, "present");
+    assert_eq!(matched.api_call, "IDXGISwapChain::Present");
+    assert_eq!(matched.domain, "DXGI");
+    assert_eq!(matched.pipeline_id, "quad.msdf");
+    assert_eq!(matched.pixel_format, "Bgra8UnormSrgb");
+    assert_eq!(matched.prims, 1_240);
+    assert_eq!(matched.draws, 18);
+    assert_eq!(matched.atlas_size, [2048, 2048]);
+    assert_eq!(matched.upload_bytes, 65_536);
+    assert_eq!(matched.staging_capacity, 262_144);
+    assert_eq!(matched.attempt, 1);
+    assert_eq!(matched.action, "recreate_swapchain");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn exit_class_classifies_native_crash_short_lived_unknown_and_round_trips_monorepo_sha() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("exit-class");
+    let id = "com.example.exitclass";
+    let dir = tmp.0.join(id);
+    fs::create_dir_all(&dir).expect("create plugin dir");
+
+    let base_report = |pid: u32, start_id: u64, uptime_ms: u64| -> DiagnosticsReport {
+        let mut r = SessionGuard::begin_in(&tmp.0, sample_info("com.example.exitclass.tpl"))
+            .handle()
+            .snapshot();
+        r.plugin_id = id.to_owned();
+        r.pid = pid;
+        r.process_start_id = start_id;
+        r.started_at_ms = 1_700_000_000_000;
+        r.last_milestone = Milestone::AudioProcessEnter.as_str().to_owned();
+        r.last_milestone_at_ms = r.started_at_ms + uptime_ms;
+        r.process_uptime_ms = uptime_ms;
+        r.blocks_done = 42;
+        r.set_processing_count = 3;
+        r.monorepo_sha = "0123456789abcdef".to_owned();
+        r
+    };
+
+    // 1. Matched native crash -> FreezeOrCrash + exit_class="native_crash" + native_report_id.
+    let mut native = base_report(999_999_901, 0xAAAA_1111, 1_200);
+    native.kind = ReportKind::NativeCrash;
+    native.report_id = "native-crash-1700000001200-999999901-1".to_owned();
+    fs::write(
+        dir.join("native-crash-1700000001200-999999901-1.json"),
+        native.to_json(),
+    )
+    .expect("write native crash");
+    let s_native = base_report(999_999_901, 0xAAAA_1111, 1_200);
+    fs::write(dir.join("active-999999901-1.json"), s_native.to_json()).expect("write sentinel");
+
+    // 2. Short-lived scanner (< 5000ms, no native crash) -> UncleanExit + exit_class="short_lived".
+    let s_short = base_report(999_999_902, 0xBBBB_2222, 850);
+    fs::write(dir.join("active-999999902-2.json"), s_short.to_json()).expect("write sentinel");
+
+    // 3. Long-lived abrupt exit (>= 5000ms, no native crash) -> UncleanExit + exit_class="unknown".
+    let s_unknown = base_report(999_999_903, 0xCCCC_3333, 12_500);
+    fs::write(dir.join("active-999999903-3.json"), s_unknown.to_json()).expect("write sentinel");
+
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    let r_native = pending
+        .iter()
+        .find(|p| p.report.pid == 999_999_901 && p.report.kind == ReportKind::FreezeOrCrash)
+        .expect("matched native sentinel promotes to FreezeOrCrash");
+    assert_eq!(r_native.report.exit_class, super::EXIT_CLASS_NATIVE_CRASH);
+    assert_eq!(
+        r_native.report.native_report_id,
+        "native-crash-1700000001200-999999901-1"
+    );
+    assert_eq!(r_native.report.blocks_done, 42);
+    assert_eq!(r_native.report.set_processing_count, 3);
+    assert_eq!(r_native.report.monorepo_sha, "0123456789abcdef");
+
+    let r_short = pending
+        .iter()
+        .find(|p| p.report.pid == 999_999_902)
+        .expect("short-lived sentinel promotes to UncleanExit");
+    assert_eq!(r_short.report.kind, ReportKind::UncleanExit);
+    assert_eq!(r_short.report.exit_class, super::EXIT_CLASS_SHORT_LIVED);
+    assert_eq!(r_short.report.process_uptime_ms, 850);
+
+    let r_unknown = pending
+        .iter()
+        .find(|p| p.report.pid == 999_999_903)
+        .expect("unknown sentinel promotes to UncleanExit");
+    assert_eq!(r_unknown.report.kind, ReportKind::UncleanExit);
+    assert_eq!(r_unknown.report.exit_class, super::EXIT_CLASS_UNKNOWN);
+    assert_eq!(r_unknown.report.process_uptime_ms, 12_500);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn first_frame_submitted_and_editor_open_enter_promote_as_freeze_or_crash_even_when_short_lived() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("editor-startup-promote");
+    let id = "com.example.editorstartup";
+    let dir = tmp.0.join(id);
+    fs::create_dir_all(&dir).expect("create plugin dir");
+
+    let make_sentinel = |pid: u32, inst: u64, milestone: Milestone, uptime_ms: u64| {
+        let mut r = SessionGuard::begin_in(&tmp.0, sample_info("com.example.editorstartup.tpl"))
+            .handle()
+            .snapshot();
+        r.plugin_id = id.to_owned();
+        r.pid = pid;
+        r.instance_id = inst;
+        r.process_start_id = 0;
+        r.started_at_ms = 1_700_000_000_000;
+        r.last_milestone = milestone.as_str().to_owned();
+        r.last_milestone_at_ms = r.started_at_ms + uptime_ms;
+        r.process_uptime_ms = uptime_ms;
+        r
+    };
+
+    // Dead PIDs at any editor-startup milestone (`first_frame_submitted`, `editor_open_enter`,
+    // `window_create_enter`, `gpu_probe_enter`) with short uptime must NOT be deleted or
+    // demoted to `unclean_exit` / `short_lived`.
+    let cases = [
+        (999_999_911u32, 1u64, Milestone::FirstFrameSubmitted, 900u64),
+        (999_999_912, 2, Milestone::EditorOpenEnter, 1_000),
+        (999_999_913, 3, Milestone::WindowCreateEnter, 500),
+        (999_999_914, 4, Milestone::GpuProbeEnter, 600),
+    ];
+    let paths: Vec<_> = cases
+        .iter()
+        .map(|&(pid, inst, milestone, uptime_ms)| {
+            let path = dir.join(format!("active-{pid}-{inst}.json"));
+            let sentinel = make_sentinel(pid, inst, milestone, uptime_ms);
+            fs::write(&path, sentinel.to_json()).expect("write editor-startup sentinel");
+            path
+        })
+        .collect();
+
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    for path in &paths {
+        assert!(!path.exists(), "promoted sentinel {path:?} must be removed");
+    }
+
+    for &(pid, _, milestone, _) in &cases {
+        let promoted = pending
+            .iter()
+            .find(|p| p.report.pid == pid)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} dead-PID sentinel must be preserved and promoted",
+                    milestone.as_str()
+                )
+            });
+        assert_eq!(promoted.report.kind, ReportKind::FreezeOrCrash);
+        assert_eq!(promoted.report.last_milestone, milestone.as_str());
+        assert_eq!(promoted.report.exit_class, super::EXIT_CLASS_UNKNOWN);
+        assert!(
+            promoted
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("freeze-or-crash-")),
+            "{} sentinel must use freeze-or-crash-* prefix",
+            milestone.as_str()
+        );
+    }
+}
+
+#[test]
+fn format_stalled_thread_frames_uses_cached_own_module_without_loader_lookup() {
+    let base = 0x7FF6_1000_0000usize;
+    let end = base + 0x0040_0000;
+
+    // PC inside own module + duplicate caller RVA is deduplicated.
+    let in_own = super::veh::format_stalled_thread_frames(
+        base + 0x1234,
+        &[0x1234, 0x5678],
+        base,
+        end,
+        "demo.vst3",
+    );
+    assert_eq!(in_own, vec!["demo.vst3+0x1234", "demo.vst3+0x5678"]);
+
+    // PC outside own module (e.g. inside GPU driver / OS loader lock) is recorded without
+    // calling any module-loader API, followed by own-module caller RVAs.
+    let external = super::veh::format_stalled_thread_frames(
+        0x7FFA_9999_0010,
+        &[0x2200, 0x3300],
+        base,
+        end,
+        "demo.vst3",
+    );
+    assert_eq!(
+        external,
+        vec![
+            "external@0x7ffa99990010",
+            "demo.vst3+0x2200",
+            "demo.vst3+0x3300",
+        ]
+    );
 }

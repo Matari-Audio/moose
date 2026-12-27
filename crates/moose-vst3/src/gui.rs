@@ -456,75 +456,75 @@ impl<P: PluginExport> Vst3Instance<P> {
     }
 
     pub(crate) fn gui_open_with(&self, handle: RawWindowHandle) -> bool {
-        run_extern_callback_with::<P, bool>("vst3", "gui_open", false, || {
-            let mut gui = self.gui.enter();
-            let Some(ref mut editor) = gui.editor else {
-                return false;
-            };
-            if let Some(scale) = self.reported_host_scale() {
-                editor.set_scale_factor(scale);
-                self.scale.set_applied_host_scale(scale);
-            }
-            let (pw, ph) = editor_phys_size(self, editor.as_ref());
-            self.store_phys_size(pw, ph);
-            let context = editor_context(self);
-            let diag = self.diagnostics.handle();
-            self.diagnostics
-                .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "vst3");
-            moose_core::diagnostics::with_active_session(&diag, || {
+        let diag = self.diagnostics.handle();
+        moose_core::diagnostics::with_active_session(&diag, || {
+            run_extern_callback_with::<P, bool>("vst3", "gui_open", false, || {
+                let mut gui = self.gui.enter();
+                let Some(ref mut editor) = gui.editor else {
+                    return false;
+                };
+                if let Some(scale) = self.reported_host_scale() {
+                    editor.set_scale_factor(scale);
+                    self.scale.set_applied_host_scale(scale);
+                }
+                let (pw, ph) = editor_phys_size(self, editor.as_ref());
+                self.store_phys_size(pw, ph);
+                let context = editor_context(self);
+                self.diagnostics
+                    .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "vst3");
                 editor.open(handle, context);
-            });
-            self.scale.set_can_resize(editor.can_resize());
-            if let Some(scale) = self.reported_host_scale() {
-                editor.set_scale_factor(scale);
-                self.scale.set_applied_host_scale(scale);
-            }
-            let first_window_dpi = self.scale.note_window_first_dpi(editor.as_ref());
-            let mut drained_pending_resize = false;
-            if let Some((pw, ph)) = self.scale.take_pending_resize() {
-                apply_adopted_physical_resize(
-                    editor.as_mut(),
-                    pw,
-                    ph,
-                    self.scale.view_rect_scale(),
-                );
-                drained_pending_resize = true;
-            }
-            let (pw, ph) = editor_phys_size(self, editor.as_ref());
-            self.store_phys_size(pw, ph);
-            let is_open = editor.is_open();
-            gui.open = is_open;
-            drop(gui);
-            // If `note_window` just transitioned `window` from `None` to
-            // `Some(dpi)` (`dpi != 1.0`) while the host sent no content scale,
-            // ask the host to resize its VST3 frame to physical pixels.
-            if is_open
-                && !drained_pending_resize
-                && !cfg!(target_os = "macos")
-                && first_window_dpi.is_some()
-                && pw > 0
-                && ph > 0
-            {
-                let _ = com::request_resize(self.com_host(), pw, ph);
-            }
-            is_open
+                self.scale.set_can_resize(editor.can_resize());
+                if let Some(scale) = self.reported_host_scale() {
+                    editor.set_scale_factor(scale);
+                    self.scale.set_applied_host_scale(scale);
+                }
+                let first_window_dpi = self.scale.note_window_first_dpi(editor.as_ref());
+                let mut drained_pending_resize = false;
+                if let Some((pw, ph)) = self.scale.take_pending_resize() {
+                    apply_adopted_physical_resize(
+                        editor.as_mut(),
+                        pw,
+                        ph,
+                        self.scale.view_rect_scale(),
+                    );
+                    drained_pending_resize = true;
+                }
+                let (pw, ph) = editor_phys_size(self, editor.as_ref());
+                self.store_phys_size(pw, ph);
+                let is_open = editor.is_open();
+                gui.open = is_open;
+                drop(gui);
+                // If `note_window` just transitioned `window` from `None` to
+                // `Some(dpi)` (`dpi != 1.0`) while the host sent no content scale,
+                // ask the host to resize its VST3 frame to physical pixels.
+                if is_open
+                    && !drained_pending_resize
+                    && !cfg!(target_os = "macos")
+                    && first_window_dpi.is_some()
+                    && pw > 0
+                    && ph > 0
+                {
+                    let _ = com::request_resize(self.com_host(), pw, ph);
+                }
+                is_open
+            })
         })
     }
 
     pub(crate) fn gui_close_impl(&self) {
-        run_extern_callback_with::<P, ()>("vst3", "gui_close", (), || {
-            if let Some(mut gui) = self.gui.enter_unless_reentrant()
-                && gui.open
-            {
-                gui.open = false;
-                if let Some(ref mut editor) = gui.editor {
-                    let diag = self.diagnostics.handle();
-                    moose_core::diagnostics::with_active_session(&diag, || {
+        let diag = self.diagnostics.handle();
+        moose_core::diagnostics::with_active_session(&diag, || {
+            run_extern_callback_with::<P, ()>("vst3", "gui_close", (), || {
+                if let Some(mut gui) = self.gui.enter_unless_reentrant()
+                    && gui.open
+                {
+                    gui.open = false;
+                    if let Some(ref mut editor) = gui.editor {
                         editor.close();
-                    });
-                    self.diagnostics.record_editor_close_ok();
+                        self.diagnostics.record_editor_close_ok();
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -556,44 +556,56 @@ impl<P: PluginExport> Vst3Instance<P> {
     }
 
     pub(crate) fn gui_on_fd_impl(&self) {
-        run_extern_callback_with::<P, ()>("vst3", "gui_on_fd", (), || {
-            if let Some(mut gui) = self.gui.try_enter()
-                && let Some(editor) = gui.editor.as_mut()
-            {
-                editor.on_fd();
-            }
+        let diag = self.diagnostics.handle();
+        moose_core::diagnostics::with_active_session(&diag, || {
+            run_extern_callback_with::<P, ()>("vst3", "gui_on_fd", (), || {
+                if let Some(mut gui) = self.gui.try_enter()
+                    && let Some(editor) = gui.editor.as_mut()
+                {
+                    editor.on_fd();
+                }
+            });
         });
     }
 
     pub(crate) fn gui_on_timer_impl(&self) {
-        run_extern_callback_with::<P, ()>("vst3", "gui_on_timer", (), || {
-            if let Some(mut gui) = self.gui.try_enter()
-                && let Some(editor) = gui.editor.as_mut()
-            {
-                editor.on_timer();
-            }
+        let diag = self.diagnostics.handle();
+        moose_core::diagnostics::with_active_session(&diag, || {
+            run_extern_callback_with::<P, ()>("vst3", "gui_on_timer", (), || {
+                if let Some(mut gui) = self.gui.try_enter()
+                    && let Some(editor) = gui.editor.as_mut()
+                {
+                    editor.on_timer();
+                }
+            });
         });
     }
 
     pub(crate) fn gui_on_key_impl(&self, event: moose_core::HostKeyEvent) -> bool {
-        run_extern_callback_with::<P, bool>("vst3", "gui_on_key", false, || {
-            let Some(mut gui) = self.gui.try_enter() else {
-                return false;
-            };
-            gui.editor
-                .as_mut()
-                .is_some_and(|editor| editor.on_host_key(event))
+        let diag = self.diagnostics.handle();
+        moose_core::diagnostics::with_active_session(&diag, || {
+            run_extern_callback_with::<P, bool>("vst3", "gui_on_key", false, || {
+                let Some(mut gui) = self.gui.try_enter() else {
+                    return false;
+                };
+                gui.editor
+                    .as_mut()
+                    .is_some_and(|editor| editor.on_host_key(event))
+            })
         })
     }
 
     pub(crate) fn gui_view_event_impl(&self, event: moose_core::HostViewEvent) -> bool {
-        run_extern_callback_with::<P, bool>("vst3", "gui_view_event", false, || {
-            let Some(mut gui) = self.gui.try_enter() else {
-                return false;
-            };
-            gui.editor
-                .as_mut()
-                .is_some_and(|editor| editor.on_host_view_event(event))
+        let diag = self.diagnostics.handle();
+        moose_core::diagnostics::with_active_session(&diag, || {
+            run_extern_callback_with::<P, bool>("vst3", "gui_view_event", false, || {
+                let Some(mut gui) = self.gui.try_enter() else {
+                    return false;
+                };
+                gui.editor
+                    .as_mut()
+                    .is_some_and(|editor| editor.on_host_view_event(event))
+            })
         })
     }
 

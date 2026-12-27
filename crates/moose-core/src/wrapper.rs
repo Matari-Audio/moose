@@ -1143,7 +1143,7 @@ pub(crate) mod quiet_panic_hook {
     }
 
     /// Install the hook once per process. Host thread only: it allocates.
-    pub(super) fn install() {
+    pub(crate) fn install() {
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             let previous = std::panic::take_hook();
@@ -1204,12 +1204,19 @@ pub(crate) mod quiet_panic_hook {
                 SILENCED.set(self.0);
             }
         }
+        // Clear any prior panic location on this thread before running `f` so a caught panic
+        // cannot inherit a stale location from an earlier silenced panic.
+        LOCATION.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                buf.len = 0;
+            }
+        });
         let _restore = Restore(SILENCED.replace(true));
         f()
     }
 
     /// The location of this thread's last silenced panic (empty if none).
-    pub(super) fn with_location<R>(f: impl FnOnce(&str) -> R) -> R {
+    pub(crate) fn with_location<R>(f: impl FnOnce(&str) -> R) -> R {
         LOCATION.with_borrow(|buf| f(buf.as_str()))
     }
 }
@@ -1241,12 +1248,15 @@ pub fn run_extern_callback_with<P, R>(
             #[cfg(not(miri))]
             {
                 let bt = format!("{}", std::backtrace::Backtrace::force_capture());
-                crate::diagnostics::record_caught_panic(
-                    action,
-                    &format!("{format}::{}", type_name::<P>()),
-                    msg,
-                    &bt,
-                );
+                let location = quiet_panic_hook::with_location(|loc| {
+                    let trimmed = loc.trim();
+                    if trimmed.is_empty() {
+                        format!("{format}::{}", type_name::<P>())
+                    } else {
+                        format!("{format}::{} ({trimmed})", type_name::<P>())
+                    }
+                });
+                crate::diagnostics::record_caught_panic(action, &location, msg, &bt);
             }
             eprintln!(
                 "[moose {format}] panic in {action} for {}: {msg}",

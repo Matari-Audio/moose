@@ -8,6 +8,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MOOSE_PLUGIN_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=MOOSE_MONOREPO_SHA");
+    println!("cargo:rerun-if-env-changed=MATARI_MONOREPO_SHA");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
     if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
@@ -16,6 +18,22 @@ fn main() {
 
     let sha = resolve_git_sha().unwrap_or_default();
     println!("cargo:rustc-env=MOOSE_BUILD_GIT_SHA={sha}");
+
+    let monorepo_sha = resolve_monorepo_sha().unwrap_or_default();
+    println!("cargo:rustc-env=MOOSE_BUILD_MONOREPO_SHA={monorepo_sha}");
+}
+
+fn resolve_monorepo_sha() -> Option<String> {
+    for key in ["MOOSE_MONOREPO_SHA", "MATARI_MONOREPO_SHA"] {
+        if let Ok(raw) = env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let bounded = trimmed.get(..40).unwrap_or(trimmed);
+                return Some(bounded.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn resolve_git_sha() -> Option<String> {
