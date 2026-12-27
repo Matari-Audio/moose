@@ -161,7 +161,10 @@ impl<P: PluginExport> Vst3Instance<P> {
                     pending_output_mutation: PendingOutputMutation::None,
                     param_changed_this_block: false,
                 }),
-                gui: PluginCell::new(Vst3Gui { editor: None }),
+                gui: PluginCell::new(Vst3Gui {
+                    editor: None,
+                    open: false,
+                }),
                 host_queue,
                 main_gate: crate::instance::MainGate::default(),
                 com_host: OnceLock::new(),
@@ -830,6 +833,14 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn gui_set_size(&self, w: u32, h: u32) {
         self.gui_set_size_impl(w, h);
+    }
+
+    fn gui_viewport(&self) -> Option<&moose_core::editor::EditorViewportCoordinator> {
+        Some(&self.scale)
+    }
+
+    fn gui_adopt_resize_if_unacked(&self, w: u32, h: u32, seq_before: u64) {
+        self.gui_adopt_resize_if_unacked_impl(w, h, seq_before);
     }
 
     fn gui_param_at(&self, x: i32, y: i32) -> Option<u32> {

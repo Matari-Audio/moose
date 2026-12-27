@@ -1583,6 +1583,9 @@ impl Host {
     }
 
     fn resize_view(&self, w: u32, h: u32) -> i32 {
+        if w == 0 || h == 0 {
+            return 0;
+        }
         let (view, frame) = {
             let slot = lock(&self.view);
             match (slot.current_ptr, slot.frame.clone()) {
@@ -1596,10 +1599,23 @@ impl Host {
             right: i32::try_from(w).unwrap_or(i32::MAX),
             bottom: i32::try_from(h).unwrap_or(i32::MAX),
         };
-        // SAFETY: `frame` is a retained `IPlugFrame`; `view` is the current view, which unregisters
-        // itself in `forget_view` (UI thread) before it is destroyed, and this also runs on the UI
-        // thread. `rect` is a local.
-        i32::from(unsafe { frame.resizeView(view, &raw mut rect) } == kResultOk)
+        let backend = self.backend();
+        let viewport = backend.gui_viewport();
+        let seq_before = viewport.map_or(
+            0,
+            moose_core::editor::EditorViewportCoordinator::set_size_seq,
+        );
+        let ok = {
+            let _in_flight = viewport.map(|vp| vp.begin_in_flight_request(w, h));
+            // SAFETY: `frame` is a retained `IPlugFrame`; `view` is the current view, which
+            // unregisters itself in `forget_view` (UI thread) before it is destroyed, and this
+            // also runs on the UI thread. `rect` is a local.
+            unsafe { frame.resizeView(view, &raw mut rect) == kResultOk }
+        };
+        if ok {
+            backend.gui_adopt_resize_if_unacked(w, h, seq_before);
+        }
+        i32::from(ok)
     }
 
     /// Timer / dispatch tick on the UI thread.
@@ -1984,6 +2000,14 @@ impl Host {
 
     pub(super) fn attach_view(&self, view: usize) {
         lock(&self.view).attached = view;
+    }
+
+    pub(super) fn is_attached_view(&self, view: usize) -> bool {
+        lock(&self.view).attached == view
+    }
+
+    pub(super) fn has_attached_view(&self) -> bool {
+        lock(&self.view).attached != 0
     }
 
     /// Clears the attachment if `view` holds it; true if it did.

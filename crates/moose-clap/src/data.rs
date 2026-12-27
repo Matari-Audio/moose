@@ -399,6 +399,10 @@ pub(crate) struct ClapGui {
     pub(crate) visible: bool,
     pub(crate) title: String,
     pub(crate) editor_timer: crate::timer::EditorTimer,
+    /// One-shot latch preventing ping-pong `request_resize` loops while a host
+    /// repeatedly sends sizes below `editor.min_size()`. Clears as soon as the
+    /// host sends a size at or above `min_size()` on both axes.
+    pub(crate) below_min_pushed_back: bool,
     #[cfg(all(target_os = "linux", feature = "clap-draft"))]
     pub(crate) nested: wayland_nested::Session,
 }

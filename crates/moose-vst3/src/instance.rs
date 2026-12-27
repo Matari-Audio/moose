@@ -265,6 +265,9 @@ pub(crate) struct Vst3Scratch<P: PluginExport> {
 /// Main/UI-thread-owned editor state (see [`Vst3Instance::gui`]).
 pub(crate) struct Vst3Gui {
     pub(crate) editor: Option<Box<dyn Editor>>,
+    /// Tracks whether `editor.open(...)` succeeded and has not yet been closed,
+    /// keeping `gui_close_impl` idempotent across re-entrant `removed()` paths.
+    pub(crate) open: bool,
 }
 
 pub(crate) const VST3_NOTE_ID_LOWER: i32 = -10_000;

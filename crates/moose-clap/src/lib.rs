@@ -2079,6 +2079,7 @@ unsafe fn create_gated<P: PluginExport>(
                 visible: false,
                 title: String::new(),
                 editor_timer: crate::timer::EditorTimer::new(),
+                below_min_pushed_back: false,
                 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
                 nested: wayland_nested::Session::default(),
             }),
