@@ -8,7 +8,10 @@ use std::fmt::Write as _;
 
 use super::{
     AudioPerfSummary, Breadcrumb, DiagnosticsReport, GpuErrorRecord, MAX_BREADCRUMBS,
-    NativeCrashDetail, PanicDetail, ReportKind, SCHEMA_VERSION, UiNeverVisibleRecord,
+    MAX_UI_HEALTH_SUPPRESSED_COUNT, Milestone, NativeCrashDetail, PanicDetail, ReportKind,
+    SCHEMA_VERSION, UI_HEALTH_STALL_BIN_COUNT, UiHealthDetector, UiHealthRecord,
+    UiNeverVisibleRecord, UiSurfaceRoute, UiWindowRole, sanitize_ui_health_backend,
+    sanitize_ui_health_mode, sanitize_ui_health_stage, sanitize_ui_health_token,
 };
 
 /// Maximum JSON document size accepted by the parser (256 KiB).
@@ -101,9 +104,17 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
     if !report.monorepo_sha.is_empty() {
         push_kv_str(&mut out, &mut first, "monorepo_sha", &report.monorepo_sha);
     }
+    let is_ui_health = report.kind == ReportKind::UiHealth;
     push_kv_str(&mut out, &mut first, "format", &report.format);
-    push_kv_str(&mut out, &mut first, "host_name", &report.host_name);
-    push_kv_str(&mut out, &mut first, "host_process", &report.host_process);
+    if is_ui_health {
+        let host_name = super::transport::redact_ui_health_metadata(&report.host_name);
+        let host_process = super::transport::redact_ui_health_metadata(&report.host_process);
+        push_kv_str(&mut out, &mut first, "host_name", &host_name);
+        push_kv_str(&mut out, &mut first, "host_process", &host_process);
+    } else {
+        push_kv_str(&mut out, &mut first, "host_name", &report.host_name);
+        push_kv_str(&mut out, &mut first, "host_process", &report.host_process);
+    }
     push_kv_u64(&mut out, &mut first, "pid", u64::from(report.pid));
     push_kv_u64(
         &mut out,
@@ -123,52 +134,7 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         u64::from(report.cpu_cores),
     );
     push_kv_u64(&mut out, &mut first, "ram_mb", report.ram_mb);
-    push_kv_str(&mut out, &mut first, "gpu_backend", &report.gpu_backend);
-    push_kv_str(&mut out, &mut first, "gpu_adapter", &report.gpu_adapter);
-    push_kv_str(
-        &mut out,
-        &mut first,
-        "gpu_driver_version",
-        &report.gpu_driver_version,
-    );
-    push_kv_u64(&mut out, &mut first, "gpu_vram_mb", report.gpu_vram_mb);
-    push_kv_u64(
-        &mut out,
-        &mut first,
-        "gpu_shared_mem_mb",
-        report.gpu_shared_mem_mb,
-    );
-    push_kv_u64(
-        &mut out,
-        &mut first,
-        "gpu_vendor_id",
-        u64::from(report.gpu_vendor_id),
-    );
-    push_kv_u64(
-        &mut out,
-        &mut first,
-        "gpu_device_id",
-        u64::from(report.gpu_device_id),
-    );
-    push_kv_str(
-        &mut out,
-        &mut first,
-        "swapchain_mode",
-        &report.swapchain_mode,
-    );
-    push_kv_u64(
-        &mut out,
-        &mut first,
-        "display_hz",
-        u64::from(report.display_hz),
-    );
-    push_kv_u64(
-        &mut out,
-        &mut first,
-        "display_scale_pct",
-        u64::from(report.display_scale_pct),
-    );
-    push_kv_str(&mut out, &mut first, "pacer_mode", &report.pacer_mode);
+    push_gpu_and_display_fields(&mut out, &mut first, report);
     push_kv_u64(&mut out, &mut first, "started_at_ms", report.started_at_ms);
     push_kv_u64(
         &mut out,
@@ -176,12 +142,17 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
         "detected_at_ms",
         report.detected_at_ms,
     );
-    push_kv_str(
-        &mut out,
-        &mut first,
-        "last_milestone",
-        &report.last_milestone,
-    );
+    if is_ui_health {
+        let last_milestone = sanitize_ui_health_stage(&report.last_milestone);
+        push_kv_str(&mut out, &mut first, "last_milestone", &last_milestone);
+    } else {
+        push_kv_str(
+            &mut out,
+            &mut first,
+            "last_milestone",
+            &report.last_milestone,
+        );
+    }
     push_kv_u64(
         &mut out,
         &mut first,
@@ -199,6 +170,45 @@ pub(crate) fn serialize_report(report: &DiagnosticsReport) -> String {
     push_v2_detail_sections(&mut out, report);
     out.push('}');
     out
+}
+
+fn push_gpu_and_display_fields(out: &mut String, first: &mut bool, report: &DiagnosticsReport) {
+    let is_ui_health = report.kind == ReportKind::UiHealth;
+    if is_ui_health {
+        let gpu_backend = sanitize_ui_health_backend(&report.gpu_backend);
+        let gpu_adapter = super::transport::redact_ui_health_metadata(&report.gpu_adapter);
+        let gpu_driver = super::transport::redact_ui_health_metadata(&report.gpu_driver_version);
+        push_kv_str(out, first, "gpu_backend", &gpu_backend);
+        push_kv_str(out, first, "gpu_adapter", &gpu_adapter);
+        push_kv_str(out, first, "gpu_driver_version", &gpu_driver);
+    } else {
+        push_kv_str(out, first, "gpu_backend", &report.gpu_backend);
+        push_kv_str(out, first, "gpu_adapter", &report.gpu_adapter);
+        push_kv_str(out, first, "gpu_driver_version", &report.gpu_driver_version);
+    }
+    push_kv_u64(out, first, "gpu_vram_mb", report.gpu_vram_mb);
+    push_kv_u64(out, first, "gpu_shared_mem_mb", report.gpu_shared_mem_mb);
+    push_kv_u64(out, first, "gpu_vendor_id", u64::from(report.gpu_vendor_id));
+    push_kv_u64(out, first, "gpu_device_id", u64::from(report.gpu_device_id));
+    if is_ui_health {
+        let swapchain_mode = sanitize_ui_health_mode(&report.swapchain_mode);
+        push_kv_str(out, first, "swapchain_mode", &swapchain_mode);
+    } else {
+        push_kv_str(out, first, "swapchain_mode", &report.swapchain_mode);
+    }
+    push_kv_u64(out, first, "display_hz", u64::from(report.display_hz));
+    push_kv_u64(
+        out,
+        first,
+        "display_scale_pct",
+        u64::from(report.display_scale_pct),
+    );
+    if is_ui_health {
+        let pacer_mode = sanitize_ui_health_mode(&report.pacer_mode);
+        push_kv_str(out, first, "pacer_mode", &pacer_mode);
+    } else {
+        push_kv_str(out, first, "pacer_mode", &report.pacer_mode);
+    }
 }
 
 fn push_v2_scalar_fields(out: &mut String, first: &mut bool, report: &DiagnosticsReport) {
@@ -228,19 +238,30 @@ fn push_v2_scalar_fields(out: &mut String, first: &mut bool, report: &Diagnostic
 }
 
 fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
+    let is_ui_health = report.kind == ReportKind::UiHealth;
     out.push_str(",\"breadcrumbs\":[");
-    for (idx, crumb) in report.breadcrumbs.iter().take(MAX_BREADCRUMBS).enumerate() {
-        if idx > 0 {
+    let mut emitted = 0usize;
+    for crumb in report.breadcrumbs.iter().take(MAX_BREADCRUMBS) {
+        if is_ui_health && Milestone::from_str(&crumb.milestone).is_none() {
+            continue;
+        }
+        if emitted > 0 {
             out.push(',');
         }
+        emitted += 1;
         out.push('{');
         let mut cf = true;
         push_kv_u64(out, &mut cf, "ts_ms", crumb.ts_ms);
         push_kv_str(out, &mut cf, "milestone", &crumb.milestone);
-        push_kv_str(out, &mut cf, "detail", &crumb.detail);
+        let detail = if is_ui_health { "" } else { &crumb.detail };
+        push_kv_str(out, &mut cf, "detail", detail);
         out.push('}');
     }
     out.push(']');
+
+    if is_ui_health {
+        return;
+    }
 
     if let Some(panic) = &report.panic {
         out.push_str(",\"panic\":{");
@@ -322,7 +343,8 @@ fn push_detail_sections(out: &mut String, report: &DiagnosticsReport) {
 }
 
 fn push_v2_detail_sections(out: &mut String, report: &DiagnosticsReport) {
-    if let Some(uv) = &report.ui_never_visible {
+    let is_ui_health = report.kind == ReportKind::UiHealth;
+    if !is_ui_health && let Some(uv) = &report.ui_never_visible {
         out.push_str(",\"ui_never_visible\":{");
         let mut uf = true;
         push_kv_u64(out, &mut uf, "open_ms", uv.open_ms);
@@ -345,7 +367,7 @@ fn push_v2_detail_sections(out: &mut String, report: &DiagnosticsReport) {
         out.push('}');
     }
 
-    if let Some(ge) = &report.gpu_error {
+    if !is_ui_health && let Some(ge) = &report.gpu_error {
         out.push_str(",\"gpu_error\":{");
         let mut gf = true;
         push_kv_str(out, &mut gf, "stage", &ge.stage);
@@ -369,7 +391,72 @@ fn push_v2_detail_sections(out: &mut String, report: &DiagnosticsReport) {
         out.push('}');
     }
 
-    if !report.recent_frame_ms.is_empty() {
+    if let Some(uh) = &report.ui_health {
+        let reason = sanitize_ui_health_token(&uh.reason);
+        let stage = sanitize_ui_health_stage(&uh.stage);
+        let evidence_class = sanitize_ui_health_token(&uh.evidence_class);
+        let suppressed_count = uh.suppressed_count.min(MAX_UI_HEALTH_SUPPRESSED_COUNT);
+        out.push_str(",\"ui_health_v1\":{");
+        let mut hf = true;
+        push_kv_str(out, &mut hf, "detector", uh.detector.as_str());
+        push_kv_str(out, &mut hf, "reason", &reason);
+        push_kv_str(out, &mut hf, "stage", &stage);
+        push_kv_str(out, &mut hf, "evidence_class", &evidence_class);
+        push_kv_str(out, &mut hf, "window_role", uh.window_role.as_str());
+        push_kv_str(out, &mut hf, "route", uh.route.as_str());
+        push_kv_u64(out, &mut hf, "window_ordinal", u64::from(uh.window_ordinal));
+        push_kv_u64(out, &mut hf, "surface_epoch", u64::from(uh.surface_epoch));
+        push_kv_u64(out, &mut hf, "eligible_elapsed_ms", uh.eligible_elapsed_ms);
+        push_kv_bool(out, &mut hf, "recovered", uh.recovered);
+        push_kv_u64(
+            out,
+            &mut hf,
+            "suppressed_count",
+            u64::from(suppressed_count),
+        );
+        push_kv_u64(
+            out,
+            &mut hf,
+            "attempt_occlusion_bits",
+            u64::from(uh.attempt_occlusion_bits),
+        );
+        push_kv_u64(
+            out,
+            &mut hf,
+            "snapshot_occlusion_bits",
+            u64::from(uh.snapshot_occlusion_bits),
+        );
+        let _ = write!(
+            out,
+            ",\"expected_size\":[{},{}]",
+            uh.expected_size[0], uh.expected_size[1]
+        );
+        let _ = write!(
+            out,
+            ",\"actual_size\":[{},{}]",
+            uh.actual_size[0], uh.actual_size[1]
+        );
+        push_kv_u64(out, &mut hf, "primary_downs", u64::from(uh.primary_downs));
+        push_kv_u64(out, &mut hf, "primary_hits", u64::from(uh.primary_hits));
+        push_kv_u64(out, &mut hf, "action_acks", u64::from(uh.action_acks));
+        push_kv_u64(out, &mut hf, "frame_submits", u64::from(uh.frame_submits));
+        push_kv_u64(
+            out,
+            &mut hf,
+            "frame_completions",
+            u64::from(uh.frame_completions),
+        );
+        out.push_str(",\"stall_bins\":[");
+        for (idx, count) in uh.stall_bins.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{count}");
+        }
+        out.push_str("]}");
+    }
+
+    if !is_ui_health && !report.recent_frame_ms.is_empty() {
         out.push_str(",\"recent_frame_ms\":[");
         for (idx, ms) in report
             .recent_frame_ms
@@ -385,7 +472,7 @@ fn push_v2_detail_sections(out: &mut String, report: &DiagnosticsReport) {
         out.push(']');
     }
 
-    if !report.hang_frames.is_empty() {
+    if !is_ui_health && !report.hang_frames.is_empty() {
         out.push_str(",\"hang_frames\":[");
         for (idx, frame) in report
             .hang_frames
@@ -476,6 +563,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
         audio_perf: None,
         ui_never_visible: None,
         gpu_error: None,
+        ui_health: None,
         recent_frame_ms: Vec::new(),
         hang_frames: Vec::new(),
         recovered_after_ms: None,
@@ -551,7 +639,8 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "audio_perf" if !matches!(value, JsonValue::Null) => {
                 report.audio_perf = Some(parse_audio_perf(value)?);
             }
-            "ui_never_visible" | "gpu_error" | "recent_frame_ms" | "hang_frames" => {
+            "ui_never_visible" | "gpu_error" | "ui_health_v1" | "recent_frame_ms"
+            | "hang_frames" => {
                 apply_v2_field(&mut report, key.as_str(), value)?;
             }
             _ => {}
@@ -571,6 +660,9 @@ fn apply_v2_field(report: &mut DiagnosticsReport, key: &str, value: JsonValue) -
         }
         "gpu_error" if !matches!(value, JsonValue::Null) => {
             report.gpu_error = Some(parse_gpu_error(value)?);
+        }
+        "ui_health_v1" if !matches!(value, JsonValue::Null) => {
+            report.ui_health = Some(parse_ui_health(value)?);
         }
         "recent_frame_ms" => {
             let JsonValue::Array(items) = value else {
@@ -767,6 +859,75 @@ fn parse_gpu_error(value: JsonValue) -> Option<GpuErrorRecord> {
             _ => {}
         }
     }
+    Some(rec)
+}
+
+fn parse_u32_pair(value: JsonValue) -> Option<[u32; 2]> {
+    let JsonValue::Array(items) = value else {
+        return None;
+    };
+    if items.len() != 2 {
+        return None;
+    }
+    Some([
+        u32::try_from(items[0].as_u64()?).ok()?,
+        u32::try_from(items[1].as_u64()?).ok()?,
+    ])
+}
+
+fn parse_ui_health(value: JsonValue) -> Option<UiHealthRecord> {
+    let JsonValue::Object(fields) = value else {
+        return None;
+    };
+    let mut detector: Option<UiHealthDetector> = None;
+    let mut rec = UiHealthRecord::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "detector" => {
+                detector = Some(UiHealthDetector::from_str(v.as_str()?)?);
+            }
+            "reason" => rec.reason = sanitize_ui_health_token(v.as_str()?),
+            "stage" => rec.stage = sanitize_ui_health_stage(v.as_str()?),
+            "evidence_class" => rec.evidence_class = sanitize_ui_health_token(v.as_str()?),
+            "window_role" => rec.window_role = UiWindowRole::from_str(v.as_str()?)?,
+            "route" => rec.route = UiSurfaceRoute::from_str(v.as_str()?)?,
+            "window_ordinal" => rec.window_ordinal = u16::try_from(v.as_u64()?).ok()?,
+            "surface_epoch" => rec.surface_epoch = u32::try_from(v.as_u64()?).ok()?,
+            "eligible_elapsed_ms" => rec.eligible_elapsed_ms = v.as_u64()?,
+            "recovered" => rec.recovered = v.as_bool()?,
+            "suppressed_count" => {
+                rec.suppressed_count = u32::try_from(v.as_u64()?)
+                    .ok()?
+                    .min(MAX_UI_HEALTH_SUPPRESSED_COUNT);
+            }
+            "attempt_occlusion_bits" => {
+                rec.attempt_occlusion_bits = u32::try_from(v.as_u64()?).ok()?;
+            }
+            "snapshot_occlusion_bits" => {
+                rec.snapshot_occlusion_bits = u32::try_from(v.as_u64()?).ok()?;
+            }
+            "expected_size" => rec.expected_size = parse_u32_pair(v)?,
+            "actual_size" => rec.actual_size = parse_u32_pair(v)?,
+            "primary_downs" => rec.primary_downs = u32::try_from(v.as_u64()?).ok()?,
+            "primary_hits" => rec.primary_hits = u32::try_from(v.as_u64()?).ok()?,
+            "action_acks" => rec.action_acks = u32::try_from(v.as_u64()?).ok()?,
+            "frame_submits" => rec.frame_submits = u32::try_from(v.as_u64()?).ok()?,
+            "frame_completions" => rec.frame_completions = u32::try_from(v.as_u64()?).ok()?,
+            "stall_bins" => {
+                let JsonValue::Array(items) = v else {
+                    return None;
+                };
+                if items.len() != UI_HEALTH_STALL_BIN_COUNT {
+                    return None;
+                }
+                for (slot, item) in rec.stall_bins.iter_mut().zip(items) {
+                    *slot = u32::try_from(item.as_u64()?).ok()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    rec.detector = detector?;
     Some(rec)
 }
 
@@ -1010,6 +1171,10 @@ impl<'a> Parser<'a> {
         if self.pos == start {
             return None;
         }
+        // RFC 8259 §6: leading zeros (e.g. `01`, `00`) are invalid JSON numbers.
+        if self.pos - start > 1 && self.bytes[start] == b'0' {
+            return None;
+        }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
         s.parse::<u64>().ok()
     }
@@ -1028,6 +1193,10 @@ impl<'a> Parser<'a> {
             }
         }
         if self.pos == digits_start {
+            return None;
+        }
+        // RFC 8259 §6: leading zeros (e.g. `-01`, `-00`) are invalid JSON numbers.
+        if self.pos - digits_start > 1 && self.bytes[digits_start] == b'0' {
             return None;
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
