@@ -4,6 +4,13 @@ Notable changes per release.
 
 ## Unreleased
 
+## 7.2.3 (2026-12-28)
+
+- feat: Diagnostics v2: fix AU/AAX/standalone audio sentinel disarm, add structured GPU error reporting, UI never-visible diagnostics, Unix SIGABRT capture, exit classification, and watchdog frame timings and Windows stack traces.
+- improvement: Expose LiveDiagnosticsSnapshot and live_snapshot() in moose_core::diagnostics with cached report counts, live DSP performance metrics, and redacted plain-text summary formatting for framework-wide diagnostics UIs.
+- fix: Prevent macOS 14/15 Audio Unit and detached plugin views from stalling on inactive CADisplayLink timers or clipping outside bounds.
+- fix: Fix AUv3 editor open failure latching, AU/macOS pacer multi-instance diagnostics session binding, and Windows AAX DPI resize rejection handling.
+
 ## 7.2.2 (2026-12-27)
 
 - feat: Support cross-host macOS unsigned CLAP, VST3, and AU v2 bundle builds in cargo-moose using standard target CC/AR/LIPO environment variables.
