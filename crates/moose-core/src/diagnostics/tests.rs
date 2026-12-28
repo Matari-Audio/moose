@@ -81,6 +81,62 @@ fn sample_info(plugin_id: &str) -> SessionInfo {
     }
 }
 
+fn sample_report(plugin_id: &str) -> DiagnosticsReport {
+    DiagnosticsReport {
+        schema_version: SCHEMA_VERSION,
+        kind: ReportKind::FreezeOrCrash,
+        report_id: "active-1-1".to_owned(),
+        plugin_id: plugin_id.to_owned(),
+        plugin_name: "DemoSynth".to_owned(),
+        plugin_version: "1.2.3".to_owned(),
+        git_sha: "abc1234def".to_owned(),
+        monorepo_sha: String::new(),
+        format: "CLAP".to_owned(),
+        host_name: "Bitwig Studio".to_owned(),
+        host_process: "bitwig".to_owned(),
+        pid: 1,
+        process_start_id: 0,
+        instance_id: 1,
+        os: "linux".to_owned(),
+        os_version: "6.12".to_owned(),
+        cpu_arch: "x86_64".to_owned(),
+        cpu_model: "Test CPU".to_owned(),
+        cpu_cores: 8,
+        ram_mb: 16_384,
+        gpu_backend: String::new(),
+        gpu_adapter: String::new(),
+        gpu_driver_version: String::new(),
+        gpu_vram_mb: 0,
+        gpu_shared_mem_mb: 0,
+        gpu_vendor_id: 0,
+        gpu_device_id: 0,
+        swapchain_mode: String::new(),
+        display_hz: 60,
+        display_scale_pct: 100,
+        pacer_mode: String::new(),
+        started_at_ms: 1_700_000_000_000,
+        detected_at_ms: 0,
+        last_milestone: Milestone::PluginCreate.as_str().to_owned(),
+        last_milestone_at_ms: 1_700_000_000_000,
+        elapsed_since_milestone_ms: 0,
+        exit_class: String::new(),
+        process_uptime_ms: 0,
+        blocks_done: 0,
+        set_processing_count: 0,
+        native_report_id: String::new(),
+        breadcrumbs: Vec::new(),
+        panic: None,
+        native_crash: None,
+        audio_perf: None,
+        ui_never_visible: None,
+        gpu_error: None,
+        ui_health: None,
+        recent_frame_ms: Vec::new(),
+        hang_frames: Vec::new(),
+        recovered_after_ms: None,
+    }
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn clean_lifecycle_clears_sentinel_and_produces_zero_pending_reports() {
@@ -2618,6 +2674,7 @@ fn offline_audio_block_skips_rt_overruns_and_still_disarms_first_block_sentinel(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn disarm_audio_process_clears_idle_sentinel_and_preserves_rearm_and_editor_open() {
     let tmp = TempDir::new("disarm-audio-process");
 
@@ -3652,9 +3709,7 @@ fn ui_health_v1_json_round_trip_and_none_omission() {
     }
     assert_eq!(UiSurfaceRoute::from_str("bogus"), None);
 
-    let tmp = TempDir::new("ui-health-rt");
-    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.uihealth.rt"));
-    let mut base = guard.handle().snapshot();
+    let mut base = sample_report("com.example.uihealth.rt");
 
     // When `ui_health` is None, `"ui_health_v1"` must be omitted from serialized JSON.
     let none_json = base.to_json();
