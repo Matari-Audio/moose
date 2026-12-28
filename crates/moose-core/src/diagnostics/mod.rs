@@ -53,7 +53,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::info::{HostFormat, HostIdentity, PluginInfo};
 
 pub use platform::default_diagnostics_root;
-pub use ring::{AudioPerfSummary, AudioPerfTracker, DspPerfSnapshot, block_budget_us};
+pub use ring::{
+    AudioPerfSummary, AudioPerfTracker, DspPerfSnapshot, LiveAudioPerf, block_budget_us,
+};
 pub use transport::{
     auto_upload_enabled, is_auto_upload_enabled, set_auto_upload_enabled,
     try_set_auto_upload_enabled,
@@ -522,6 +524,300 @@ pub struct DiagnosticsReport {
     pub recovered_after_ms: Option<u64>,
 }
 
+/// TTL for caching on-disk pending/submitted report counts inside [`SessionInner`] so
+/// UI views polling [`live_snapshot`] at frame rate never hit `read_dir` every frame.
+#[cfg(not(miri))]
+const REPORT_COUNT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Point-in-time snapshot of a running plugin session's live diagnostics state for
+/// framework-wide Diagnostics UIs and support clipboard export.
+///
+/// Cold UI/host-thread path only; never construct or read on audio threads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveDiagnosticsSnapshot {
+    // Identity & system
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+    pub git_sha: String,
+    pub monorepo_sha: String,
+    pub format: String,
+    pub host_name: String,
+    pub host_process: String,
+    pub os: String,
+    pub os_version: String,
+    pub cpu_arch: String,
+    pub cpu_model: String,
+    pub cpu_cores: u32,
+    pub ram_mb: u64,
+    // Graphics & display
+    pub gpu_backend: String,
+    pub gpu_adapter: String,
+    pub gpu_driver_version: String,
+    pub gpu_vram_mb: u64,
+    pub swapchain_mode: String,
+    pub display_hz: u32,
+    pub display_scale_pct: u32,
+    pub pacer_mode: String,
+    pub last_milestone: String,
+    pub gpu_error: Option<GpuErrorRecord>,
+    pub ui_never_visible: Option<UiNeverVisibleRecord>,
+    // Audio & perf
+    pub blocks_done: u64,
+    pub set_processing_count: u64,
+    pub audio_perf: Option<LiveAudioPerf>,
+    // Storage & upload health
+    pub auto_upload_enabled: bool,
+    pub endpoint_configured: bool,
+    pub log_dir: PathBuf,
+    pub pending_reports: usize,
+    pub submitted_reports: usize,
+    // Recent milestones in chronological order (oldest first, newest last, capped at MAX_BREADCRUMBS)
+    pub breadcrumbs: Vec<Breadcrumb>,
+}
+
+impl LiveDiagnosticsSnapshot {
+    /// Formats a concise, human-readable, PII-redacted plain-text diagnostics report
+    /// suitable for clipboard export ("Copy Diagnostics").
+    ///
+    /// Home-directory usernames and email-like tokens are redacted via
+    /// `transport::redact_text` across host, GPU, log directory, error, and breadcrumb
+    /// fields so pasted support summaries do not leak local usernames.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        self.write_identity_and_audio_summary(&mut out);
+        self.write_graphics_summary(&mut out);
+        self.write_warnings_and_storage_summary(&mut out);
+        out
+    }
+
+    fn write_identity_and_audio_summary(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        let _ = write!(
+            out,
+            "Plugin: {} {} ({})",
+            non_empty_or(&self.plugin_name, "unknown"),
+            non_empty_or(&self.plugin_version, "0.0.0"),
+            non_empty_or(&self.plugin_id, "unknown"),
+        );
+        if !self.git_sha.is_empty() || !self.monorepo_sha.is_empty() {
+            let _ = write!(out, " [");
+            if !self.git_sha.is_empty() {
+                let _ = write!(out, "sha {}", self.git_sha);
+            }
+            if !self.monorepo_sha.is_empty() {
+                if !self.git_sha.is_empty() {
+                    let _ = write!(out, " / ");
+                }
+                let _ = write!(out, "mono {}", self.monorepo_sha);
+            }
+            let _ = write!(out, "]");
+        }
+        let _ = writeln!(out);
+
+        let host_name = transport::redact_text(&self.host_name);
+        let host_process = transport::redact_text(&self.host_process);
+        let host_label = non_empty_or(&host_name, "unknown");
+        let format_label = non_empty_or(&self.format, "unknown");
+        let _ = write!(out, "Host: {host_label} ({format_label})");
+        if !host_process.is_empty() {
+            let _ = write!(out, " · {host_process}");
+        }
+        let _ = writeln!(out);
+
+        let os_label = non_empty_or(&self.os, "unknown");
+        let _ = write!(out, "System: {os_label}");
+        if !self.os_version.is_empty() {
+            let _ = write!(out, " {}", self.os_version);
+        }
+        if !self.cpu_arch.is_empty() {
+            let _ = write!(out, " · {}", self.cpu_arch);
+        }
+        if !self.cpu_model.is_empty() {
+            let _ = write!(out, " · {}", self.cpu_model);
+        }
+        if self.cpu_cores > 0 {
+            let _ = write!(out, " ({} cores)", self.cpu_cores);
+        }
+        if self.ram_mb > 0 {
+            let _ = write!(out, " · {} MB RAM", self.ram_mb);
+        }
+        let _ = writeln!(out);
+
+        let _ = write!(
+            out,
+            "Audio: blocks={}, activations={}",
+            self.blocks_done, self.set_processing_count
+        );
+        if let Some(perf) = &self.audio_perf {
+            if perf.sample_rate_hz > 0 {
+                let _ = write!(out, ", {} Hz", perf.sample_rate_hz);
+            }
+            if perf.max_block_size > 0 {
+                let _ = write!(out, ", max_block={}", perf.max_block_size);
+            }
+            let _ = write!(
+                out,
+                ", cpu={:.1}%, peak={:.1}%, xruns={}, overruns={}",
+                perf.cpu_pct, perf.peak_pct, perf.xruns, perf.summary.deadline_overruns
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    fn write_graphics_summary(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        let gpu_adapter = transport::redact_text(&self.gpu_adapter);
+        let gpu_driver = transport::redact_text(&self.gpu_driver_version);
+        if self.gpu_backend.is_empty()
+            && gpu_adapter.is_empty()
+            && gpu_driver.is_empty()
+            && self.gpu_vram_mb == 0
+        {
+            let _ = writeln!(out, "Graphics: unavailable");
+        } else {
+            let _ = write!(
+                out,
+                "Graphics: {}",
+                non_empty_or(&self.gpu_backend, "unknown")
+            );
+            if !gpu_adapter.is_empty() {
+                let _ = write!(out, " · {gpu_adapter}");
+            }
+            if !gpu_driver.is_empty() || self.gpu_vram_mb > 0 {
+                let _ = write!(out, " (");
+                if !gpu_driver.is_empty() {
+                    let _ = write!(out, "driver {gpu_driver}");
+                }
+                if self.gpu_vram_mb > 0 {
+                    if !gpu_driver.is_empty() {
+                        let _ = write!(out, ", ");
+                    }
+                    let _ = write!(out, "{} MB VRAM", self.gpu_vram_mb);
+                }
+                let _ = write!(out, ")");
+            }
+            let _ = writeln!(out);
+        }
+
+        let mut display_parts: Vec<String> = Vec::with_capacity(4);
+        if !self.swapchain_mode.is_empty() {
+            display_parts.push(self.swapchain_mode.clone());
+        }
+        if self.display_hz > 0 {
+            display_parts.push(format!("{} Hz", self.display_hz));
+        }
+        if self.display_scale_pct > 0 {
+            display_parts.push(format!("{}%", self.display_scale_pct));
+        }
+        if !self.pacer_mode.is_empty() {
+            display_parts.push(format!("pacer={}", self.pacer_mode));
+        }
+        if display_parts.is_empty() {
+            let _ = writeln!(out, "Display: unknown");
+        } else {
+            let _ = writeln!(out, "Display: {}", display_parts.join(" · "));
+        }
+
+        let _ = writeln!(
+            out,
+            "Last Milestone: {}",
+            non_empty_or(&self.last_milestone, "none")
+        );
+    }
+
+    fn write_warnings_and_storage_summary(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        if let Some(err) = &self.gpu_error {
+            let stage = transport::redact_text(&err.stage);
+            let api_call = transport::redact_text(&err.api_call);
+            let domain = transport::redact_text(&err.domain);
+            let action = transport::redact_text(&err.action);
+            let message = transport::redact_text(&err.message);
+            let _ = write!(out, "GPU Error: stage={}", non_empty_or(&stage, "unknown"));
+            if !api_call.is_empty() {
+                let _ = write!(out, " api={api_call}");
+            }
+            if !domain.is_empty() {
+                let _ = write!(out, " domain={domain}");
+            }
+            if err.code != 0 {
+                let _ = write!(out, " code={}", err.code);
+            }
+            if !action.is_empty() {
+                let _ = write!(out, " action={action}");
+            }
+            if !message.is_empty() {
+                let _ = write!(out, " msg={message}");
+            }
+            let _ = writeln!(out);
+        }
+
+        if let Some(uv) = &self.ui_never_visible {
+            let backend = transport::redact_text(&uv.backend);
+            let reason = transport::redact_text(&uv.reason);
+            let _ = writeln!(
+                out,
+                "UI Visibility Warning: backend={} reason={} open_ms={} shown={} busy={} hidden={} retry={} view={}x{} drawable={}x{} scale={}%",
+                non_empty_or(&backend, "unknown"),
+                non_empty_or(&reason, "unknown"),
+                uv.open_ms,
+                uv.shown_frames,
+                uv.busy_frames,
+                uv.hidden_frames,
+                uv.retry_frames,
+                uv.view_w,
+                uv.view_h,
+                uv.drawable_w,
+                uv.drawable_h,
+                uv.scale_pct,
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "Diagnostics: auto_upload={}, endpoint={}, pending={}, submitted={}",
+            if self.auto_upload_enabled {
+                "on"
+            } else {
+                "off"
+            },
+            if self.endpoint_configured {
+                "configured"
+            } else {
+                "unconfigured"
+            },
+            self.pending_reports,
+            self.submitted_reports,
+        );
+        let log_dir_redacted = transport::redact_text(&self.log_dir.to_string_lossy());
+        let _ = writeln!(out, "Log Dir: {log_dir_redacted}");
+
+        if self.breadcrumbs.is_empty() {
+            let _ = writeln!(out, "Breadcrumbs: none");
+        } else {
+            let _ = writeln!(out, "Breadcrumbs ({}):", self.breadcrumbs.len());
+            for bc in &self.breadcrumbs {
+                if bc.detail.is_empty() {
+                    let _ = writeln!(out, "  - {}", bc.milestone);
+                } else {
+                    let detail = transport::redact_text(&bc.detail);
+                    let _ = writeln!(out, "  - {} ({detail})", bc.milestone);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if value.is_empty() { fallback } else { value }
+}
+
 /// Alias for [`DiagnosticsReport`] for callers using bundle terminology.
 pub type CrashBundle = DiagnosticsReport;
 
@@ -720,6 +1016,23 @@ struct SessionState {
     incident_window_count: u32,
     emitted_panics: HashSet<(String, String)>,
     ui_never_visible_emitted: bool,
+    last_gpu_error: Option<GpuErrorRecord>,
+    last_ui_never_visible: Option<UiNeverVisibleRecord>,
+}
+
+#[derive(Default)]
+struct ReportCountCache {
+    #[cfg(not(miri))]
+    refreshed_at: Option<std::time::Instant>,
+    pref_initialized: bool,
+    auto_upload_gen: u64,
+    auto_upload_enabled: bool,
+    pending: usize,
+    submitted: usize,
+    #[cfg(test)]
+    scan_count: u64,
+    #[cfg(test)]
+    pref_reads: u64,
 }
 
 impl SessionState {
@@ -770,6 +1083,7 @@ struct SessionInner {
     set_processing_count: AtomicU64,
     host_callback_probe: OnceLock<HangProbe>,
     audio_perf: Mutex<Option<Arc<AudioPerfTracker>>>,
+    report_counts: Mutex<ReportCountCache>,
     state: Mutex<SessionState>,
 }
 
@@ -966,6 +1280,33 @@ impl SessionHandle {
     pub fn snapshot(&self) -> DiagnosticsReport {
         self.0.snapshot()
     }
+
+    /// Captures a point-in-time [`LiveDiagnosticsSnapshot`] of this session's runtime state,
+    /// using a 2-second TTL cache for on-disk pending/submitted report counts.
+    ///
+    /// Cold UI/host-thread path only; never call on audio threads.
+    #[must_use]
+    pub fn live_snapshot(&self) -> LiveDiagnosticsSnapshot {
+        self.0.live_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_count_scans(&self) -> u64 {
+        self.0
+            .report_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scan_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_upload_pref_reads(&self) -> u64 {
+        self.0
+            .report_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pref_reads
+    }
 }
 
 impl SessionInner {
@@ -975,6 +1316,159 @@ impl SessionInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|t| t.summary())
+    }
+
+    fn current_live_audio_perf(&self) -> Option<LiveAudioPerf> {
+        self.audio_perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|t| t.live_audio_perf())
+    }
+
+    /// Returns `(auto_upload_enabled, pending_reports, submitted_reports)` using a 2-second
+    /// TTL cache (plus atomic generation invalidation on in-process `set_auto_upload_enabled`)
+    /// so frame-rate UI snapshots perform zero `read_dir` and zero `stat("config.json")`
+    /// syscalls. Cold UI/host-thread path only; never call on audio threads.
+    fn cached_fs_state(&self) -> (bool, usize, usize) {
+        let pref_gen = transport::auto_upload_generation();
+        #[cfg(miri)]
+        {
+            let mut cache = self
+                .report_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cache.pref_initialized || cache.auto_upload_gen != pref_gen {
+                cache.auto_upload_enabled = transport::is_auto_upload_enabled_in(&self.base_dir);
+                cache.auto_upload_gen = pref_gen;
+                cache.pref_initialized = true;
+                #[cfg(test)]
+                {
+                    cache.pref_reads = cache.pref_reads.saturating_add(1);
+                }
+            }
+            (cache.auto_upload_enabled, cache.pending, cache.submitted)
+        }
+        #[cfg(not(miri))]
+        {
+            let now = std::time::Instant::now();
+            let (need_counts, need_pref, cached_pref, cached_counts) = {
+                let cache = self
+                    .report_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let counts_fresh = cache
+                    .refreshed_at
+                    .is_some_and(|ts| now.saturating_duration_since(ts) < REPORT_COUNT_CACHE_TTL);
+                let pref_fresh =
+                    counts_fresh && cache.pref_initialized && cache.auto_upload_gen == pref_gen;
+                if counts_fresh && pref_fresh {
+                    return (cache.auto_upload_enabled, cache.pending, cache.submitted);
+                }
+                (
+                    !counts_fresh,
+                    !pref_fresh,
+                    cache.auto_upload_enabled,
+                    (cache.pending, cache.submitted),
+                )
+            };
+
+            let auto_upload = if need_pref {
+                transport::is_auto_upload_enabled_in(&self.base_dir)
+            } else {
+                cached_pref
+            };
+            let (pending, submitted) = if need_counts {
+                count_reports_in_dir(&self.dir)
+            } else {
+                cached_counts
+            };
+
+            let mut cache = self
+                .report_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if need_counts {
+                cache.refreshed_at = Some(std::time::Instant::now());
+                cache.pending = pending;
+                cache.submitted = submitted;
+                #[cfg(test)]
+                {
+                    cache.scan_count = cache.scan_count.saturating_add(1);
+                }
+            }
+            if need_pref {
+                cache.pref_initialized = true;
+                cache.auto_upload_gen = pref_gen;
+                cache.auto_upload_enabled = auto_upload;
+                #[cfg(test)]
+                {
+                    cache.pref_reads = cache.pref_reads.saturating_add(1);
+                }
+            }
+            (auto_upload, pending, submitted)
+        }
+    }
+
+    /// Cold UI/host-thread path only; never call on audio threads.
+    fn live_snapshot(&self) -> LiveDiagnosticsSnapshot {
+        let audio_perf = self.current_live_audio_perf();
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
+        let (auto_upload_enabled, pending_reports, submitted_reports) = self.cached_fs_state();
+        let endpoint_configured = transport::endpoint_configured();
+        let log_dir = self.dir.clone();
+
+        let (report, breadcrumbs, gpu_error, ui_never_visible) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::refresh_git_sha_if_default(&mut st.report);
+            (
+                st.report.clone(),
+                st.breadcrumbs.iter().cloned().collect(),
+                st.last_gpu_error.clone(),
+                st.last_ui_never_visible.clone(),
+            )
+        };
+
+        LiveDiagnosticsSnapshot {
+            plugin_id: report.plugin_id,
+            plugin_name: report.plugin_name,
+            plugin_version: report.plugin_version,
+            git_sha: report.git_sha,
+            monorepo_sha: report.monorepo_sha,
+            format: report.format,
+            host_name: report.host_name,
+            host_process: report.host_process,
+            os: report.os,
+            os_version: report.os_version,
+            cpu_arch: report.cpu_arch,
+            cpu_model: report.cpu_model,
+            cpu_cores: report.cpu_cores,
+            ram_mb: report.ram_mb,
+            gpu_backend: report.gpu_backend,
+            gpu_adapter: report.gpu_adapter,
+            gpu_driver_version: report.gpu_driver_version,
+            gpu_vram_mb: report.gpu_vram_mb,
+            swapchain_mode: report.swapchain_mode,
+            display_hz: report.display_hz,
+            display_scale_pct: report.display_scale_pct,
+            pacer_mode: report.pacer_mode,
+            last_milestone: report.last_milestone,
+            gpu_error,
+            ui_never_visible,
+            blocks_done,
+            set_processing_count,
+            audio_perf,
+            auto_upload_enabled,
+            endpoint_configured,
+            log_dir,
+            pending_reports,
+            submitted_reports,
+            breadcrumbs,
+        }
     }
 
     fn completed_blocks(&self) -> u64 {
@@ -1571,9 +2065,7 @@ impl SessionInner {
     }
 
     fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
-        if !self.capture_allowed_fast() {
-            return;
-        }
+        let capture = self.capture_allowed_fast();
         let now_ms = platform::now_unix_ms();
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
         let backend_clean = truncate_str(&transport::redact_text(detail.backend), 64);
@@ -1628,7 +2120,10 @@ impl SessionInner {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.ui_never_visible_emitted {
+            if st.last_ui_never_visible.is_none() {
+                st.last_ui_never_visible = Some(record.clone());
+            }
+            if !capture || st.ui_never_visible_emitted {
                 return;
             }
             st.ui_never_visible_emitted = true;
@@ -1678,9 +2173,7 @@ impl SessionInner {
     }
 
     fn record_gpu_error_impl(&self, detail: &GpuErrorDetail<'_>, include_structured: bool) {
-        if !self.capture_allowed_fast() {
-            return;
-        }
+        let capture = self.capture_allowed_fast();
         let stage_clean = truncate_str(detail.stage, 64);
         let msg_clean = truncate_str(&transport::redact_text(detail.message), MAX_DETAIL_CHARS);
         let crumb_detail = if include_structured
@@ -1737,7 +2230,12 @@ impl SessionInner {
             staging_capacity: detail.staging_capacity,
             attempt: detail.attempt,
             action: truncate_str(&transport::redact_text(detail.action), 64),
+            message: msg_clean.clone(),
+        });
+        let minimal_record = (!include_structured).then(|| GpuErrorRecord {
+            stage: stage_clean.clone(),
             message: msg_clean,
+            ..Default::default()
         });
         let now_ms = platform::now_unix_ms();
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1748,6 +2246,24 @@ impl SessionInner {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref rec) = structured_record {
+                st.last_gpu_error = Some(rec.clone());
+            } else if let Some(ref min_rec) = minimal_record {
+                // Keep non-structured failures (`record_gpu_failure`) visible in live
+                // diagnostics without clobbering a richer structured error (domain/code/api).
+                let has_rich = st.last_gpu_error.as_ref().is_some_and(|existing| {
+                    !existing.api_call.is_empty()
+                        || !existing.domain.is_empty()
+                        || existing.code != 0
+                        || !existing.action.is_empty()
+                });
+                if !has_rich {
+                    st.last_gpu_error = Some(min_rec.clone());
+                }
+            }
+            if !capture {
+                return;
+            }
             Self::refresh_git_sha_if_default(&mut st.report);
             if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
                 st.breadcrumbs.pop_front();
@@ -2174,6 +2690,7 @@ impl SessionGuard {
             set_processing_count: AtomicU64::new(0),
             host_callback_probe: OnceLock::new(),
             audio_perf: Mutex::new(None),
+            report_counts: Mutex::new(ReportCountCache::default()),
             state: Mutex::new(SessionState {
                 report: report.clone(),
                 breadcrumbs,
@@ -2184,6 +2701,8 @@ impl SessionGuard {
                 incident_window_count: 0,
                 emitted_panics: HashSet::new(),
                 ui_never_visible_emitted: false,
+                last_gpu_error: None,
+                last_ui_never_visible: None,
             }),
         });
 
@@ -2383,6 +2902,14 @@ pub fn current_session() -> Option<SessionHandle> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .upgrade()
         .map(SessionHandle)
+}
+
+/// Captures a [`LiveDiagnosticsSnapshot`] for the currently active session, if any.
+///
+/// Cold UI/host-thread path only; never call on audio threads.
+#[must_use]
+pub fn live_snapshot() -> Option<LiveDiagnosticsSnapshot> {
+    current_session().map(|session| session.live_snapshot())
 }
 
 /// Records a lifecycle milestone against the currently active session (no-op if none).
@@ -2746,6 +3273,33 @@ fn has_json_extension(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+#[cfg(not(miri))]
+fn count_reports_in_dir(dir: &Path) -> (usize, usize) {
+    let pending = fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| {
+                let is_file = entry.file_type().map_or(true, |ft| !ft.is_dir());
+                is_file
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(is_pending_report_filename)
+            })
+            .count()
+    });
+    let submitted = fs::read_dir(dir.join("submitted")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| {
+                let is_file = entry.file_type().map_or(true, |ft| !ft.is_dir());
+                is_file && entry.file_name().to_str().is_some_and(has_json_extension)
+            })
+            .count()
+    });
+    (pending, submitted)
 }
 
 fn promote_stale_sentinels(dir: &Path) {

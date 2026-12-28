@@ -3109,3 +3109,450 @@ fn format_stalled_thread_frames_uses_cached_own_module_without_loader_lookup() {
         ]
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn live_snapshot_returns_none_without_session_and_some_with_active_session() {
+    let _global = write_global_state();
+    // Ensure no lingering process fallback session exists before testing unbound state.
+    *super::PROCESS_ACTIVE_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Weak::new();
+
+    assert!(
+        super::live_snapshot().is_none(),
+        "live_snapshot() must return None when no session is bound"
+    );
+
+    let tmp = TempDir::new("live-snap-bound");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.livesnap"));
+    let handle = guard.handle();
+
+    let snap = with_active_session(&handle, || {
+        super::live_snapshot().expect("live_snapshot() must return Some inside active session")
+    });
+    assert_eq!(snap.plugin_id, "com.example.livesnap");
+    assert_eq!(snap.plugin_name, "DemoSynth");
+    assert_eq!(snap.plugin_version, "1.2.3");
+    assert_eq!(snap.git_sha, "abc1234def");
+    assert_eq!(snap.format, "CLAP");
+    assert_eq!(snap.host_name, "Bitwig Studio");
+    assert_eq!(snap.os, std::env::consts::OS);
+    assert_eq!(snap.cpu_arch, std::env::consts::ARCH);
+    assert_eq!(snap.log_dir, tmp.0.join("com.example.livesnap"));
+    assert_eq!(snap.last_milestone, Milestone::PluginCreate.as_str());
+    assert_eq!(snap.breadcrumbs.len(), 1);
+
+    drop(handle);
+    drop(guard);
+    assert!(
+        super::live_snapshot().is_none(),
+        "live_snapshot() must return None again after all session handles drop"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn live_snapshot_reflects_gpu_display_pacer_errors_audio_and_report_counts() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("live-snap-full");
+    let id = "com.example.livesnap.full";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let handle = guard.handle();
+    let latch = crate::wrapper::PanicLatch::new();
+    latch.bind_session(&handle);
+
+    let plugin_dir = tmp.0.join(id);
+    let submitted_dir = plugin_dir.join("submitted");
+    fs::create_dir_all(&submitted_dir).expect("create submitted dir");
+    // Countable pending reports (2)
+    fs::write(plugin_dir.join("panic-100.json"), b"{}").expect("write pending 1");
+    fs::write(plugin_dir.join("hang-200.json"), b"{}").expect("write pending 2");
+    // Non-report files (including stray `.json`) that MUST be excluded from pending_reports
+    fs::write(plugin_dir.join("config.json"), b"{}").expect("write config.json");
+    fs::write(plugin_dir.join("sentinel-1.json"), b"{}").expect("write sentinel");
+    fs::write(plugin_dir.join("active-999-1.json"), b"{}").expect("write active sentinel");
+    fs::write(plugin_dir.join("stray-notes.json"), b"{}").expect("write stray json");
+    fs::write(plugin_dir.join("upload.log"), b"ok\n").expect("write upload.log");
+    // Submitted reports (3)
+    fs::write(submitted_dir.join("panic-1.json"), b"{}").expect("write sub 1");
+    fs::write(submitted_dir.join("gpu-failure-2.json"), b"{}").expect("write sub 2");
+    fs::write(submitted_dir.join("freeze-or-crash-3.json"), b"{}").expect("write sub 3");
+    fs::write(submitted_dir.join("notes.txt"), b"ignore").expect("write sub non-json");
+
+    let gpu_err = super::GpuErrorDetail {
+        stage: "present",
+        api_call: "IDXGISwapChain::Present",
+        domain: "DXGI",
+        code: -2_005_270_523,
+        pipeline_id: "quad.msdf",
+        pixel_format: "Bgra8UnormSrgb",
+        prims: 420,
+        draws: 9,
+        atlas_size: [2048, 2048],
+        upload_bytes: 32_768,
+        staging_capacity: 131_072,
+        attempt: 1,
+        action: "recreate_swapchain",
+        message: "device removed on /Users/alice/project",
+    };
+
+    with_active_session(&handle, || {
+        record_milestone(Milestone::AudioProcessEnter, "clap");
+        record_gpu_info("Vulkan", "Test Radeon RX", "24.8.1");
+        record_gpu_details(16_384, 8_192, 0x1002, 0x744C);
+        record_display_info("Mailbox", 144, 150);
+        record_pacer_mode("WaitableSwapChain");
+        record_milestone(Milestone::FirstFramePresentOk, "present");
+        super::record_gpu_error(&gpu_err);
+    });
+    assert!(super::flush_diagnostics());
+
+    latch.record_audio_block_timing(std::time::Duration::from_micros(500), 128, 48_000.0);
+    latch.record_audio_block_timing(std::time::Duration::from_micros(1_200), 256, 48_000.0);
+    latch.record_host_xrun();
+
+    let snap = handle.live_snapshot();
+    assert_eq!(snap.gpu_backend, "Vulkan");
+    assert_eq!(snap.gpu_adapter, "Test Radeon RX");
+    assert_eq!(snap.gpu_driver_version, "24.8.1");
+    assert_eq!(snap.gpu_vram_mb, 16_384);
+    assert_eq!(snap.swapchain_mode, "Mailbox");
+    assert_eq!(snap.display_hz, 144);
+    assert_eq!(snap.display_scale_pct, 150);
+    assert_eq!(snap.pacer_mode, "WaitableSwapChain");
+    assert_eq!(snap.last_milestone, Milestone::FirstFramePresentOk.as_str());
+
+    let err = snap.gpu_error.as_ref().expect("gpu_error present");
+    assert_eq!(err.stage, "present");
+    assert_eq!(err.api_call, "IDXGISwapChain::Present");
+    assert_eq!(err.domain, "DXGI");
+    assert_eq!(err.code, -2_005_270_523);
+    assert_eq!(err.action, "recreate_swapchain");
+    assert!(!err.message.contains("alice"));
+    assert!(err.message.contains("<user>"));
+
+    assert_eq!(snap.blocks_done, 2);
+    assert_eq!(snap.set_processing_count, 1);
+    let perf = snap.audio_perf.expect("audio_perf present");
+    assert_eq!(perf.summary.blocks, 2);
+    assert_eq!(perf.xruns, 1);
+    assert_eq!(perf.sample_rate_hz, 48_000);
+    assert_eq!(perf.last_block_size, 256);
+    assert_eq!(perf.max_block_size, 256);
+    assert!(perf.cpu_pct > 0.0);
+    assert!(perf.peak_pct >= perf.cpu_pct);
+
+    // 2 seeded (`panic-100.json`, `hang-200.json`) + 1 flushed `gpu-failure-*.json`;
+    // `stray-notes.json`, `config.json`, `sentinel-*`, `active-*`, and `upload.log` are excluded.
+    assert_eq!(snap.pending_reports, 3);
+    assert_eq!(snap.submitted_reports, 3);
+    assert!(
+        snap.breadcrumbs
+            .iter()
+            .any(|b| b.milestone == Milestone::FirstFramePresentOk.as_str())
+    );
+    assert!(
+        snap.breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "gpu_failure:present")
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn live_snapshot_caches_report_counts_within_ttl() {
+    let _global = write_global_state();
+    let tmp = TempDir::new("live-snap-ttl");
+    let id = "com.example.livesnap.ttl";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let handle = guard.handle();
+
+    let plugin_dir = tmp.0.join(id);
+    let submitted_dir = plugin_dir.join("submitted");
+    fs::create_dir_all(&submitted_dir).expect("create submitted dir");
+    fs::write(plugin_dir.join("panic-1.json"), b"{}").expect("write pending 1");
+    fs::write(submitted_dir.join("panic-0.json"), b"{}").expect("write submitted 1");
+
+    let first = handle.live_snapshot();
+    assert_eq!(first.pending_reports, 1);
+    assert_eq!(first.submitted_reports, 1);
+    assert!(first.auto_upload_enabled);
+    assert_eq!(handle.report_count_scans(), 1);
+    assert_eq!(handle.auto_upload_pref_reads(), 1);
+
+    // Mutate disk immediately within the 2-second TTL; repeated calls must reuse cache
+    // with zero `read_dir` and zero `stat("config.json")` syscalls.
+    fs::write(plugin_dir.join("panic-2.json"), b"{}").expect("write pending 2");
+    fs::write(submitted_dir.join("panic-3.json"), b"{}").expect("write submitted 2");
+
+    for _ in 0..20 {
+        let cached = handle.live_snapshot();
+        assert_eq!(cached.pending_reports, 1);
+        assert_eq!(cached.submitted_reports, 1);
+        assert!(cached.auto_upload_enabled);
+    }
+    assert_eq!(
+        handle.report_count_scans(),
+        1,
+        "repeated live_snapshot() calls within 2s TTL must not re-scan the filesystem"
+    );
+    assert_eq!(
+        handle.auto_upload_pref_reads(),
+        1,
+        "repeated live_snapshot() calls within 2s TTL must not re-stat config.json"
+    );
+
+    // In-process auto-upload toggle immediately invalidates only the pref cache via the
+    // monotonic generation counter without waiting for the 2s TTL or re-scanning dirs.
+    super::transport::set_auto_upload_enabled_in(&tmp.0, false);
+    let toggled = handle.live_snapshot();
+    assert!(!toggled.auto_upload_enabled);
+    assert_eq!(handle.auto_upload_pref_reads(), 2);
+    assert_eq!(handle.report_count_scans(), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn live_snapshot_reflects_non_structured_gpu_failure_without_clobbering_structured_error() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("live-snap-gpu-failure");
+    let id = "com.example.livesnap.gpufail";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+    let handle = guard.handle();
+
+    with_active_session(&handle, || {
+        record_gpu_failure("gpu.probe_failed", "adapter enumeration failed");
+    });
+
+    let snap1 = handle.live_snapshot();
+    let err1 = snap1
+        .gpu_error
+        .as_ref()
+        .expect("record_gpu_failure must populate live_snapshot().gpu_error");
+    assert_eq!(err1.stage, "gpu.probe_failed");
+    assert_eq!(err1.message, "adapter enumeration failed");
+
+    // Recording a richer structured error upgrades `gpu_error`, and a subsequent plain
+    // `record_gpu_failure` must not clobber the structured error.
+    let structured = super::GpuErrorDetail {
+        stage: "present",
+        api_call: "IDXGISwapChain::Present",
+        domain: "DXGI",
+        code: -2_005_270_523,
+        action: "recreate_swapchain",
+        message: "device removed",
+        ..Default::default()
+    };
+    with_active_session(&handle, || {
+        super::record_gpu_error(&structured);
+        record_gpu_failure("gpu.submit_not_dispatched", "secondary fallback note");
+    });
+
+    let snap2 = handle.live_snapshot();
+    let err2 = snap2
+        .gpu_error
+        .as_ref()
+        .expect("structured gpu_error preserved");
+    assert_eq!(err2.stage, "present");
+    assert_eq!(err2.domain, "DXGI");
+    assert_eq!(err2.code, -2_005_270_523);
+}
+
+#[test]
+fn format_summary_redacts_windows_spaced_username_in_log_dir_and_messages() {
+    let snap = super::LiveDiagnosticsSnapshot {
+        plugin_id: "com.example.demo".to_owned(),
+        plugin_name: "DemoPlugin".to_owned(),
+        plugin_version: "1.0.0".to_owned(),
+        git_sha: String::new(),
+        monorepo_sha: String::new(),
+        format: "VST3".to_owned(),
+        host_name: "Studio Host".to_owned(),
+        host_process: "host.exe".to_owned(),
+        os: "windows".to_owned(),
+        os_version: "11".to_owned(),
+        cpu_arch: "x86_64".to_owned(),
+        cpu_model: "Test CPU".to_owned(),
+        cpu_cores: 8,
+        ram_mb: 16_384,
+        gpu_backend: "D3D11".to_owned(),
+        gpu_adapter: "Test Adapter".to_owned(),
+        gpu_driver_version: "31.0".to_owned(),
+        gpu_vram_mb: 8_192,
+        swapchain_mode: "FlipDiscard".to_owned(),
+        display_hz: 60,
+        display_scale_pct: 100,
+        pacer_mode: "DwmVBlank".to_owned(),
+        last_milestone: "first_frame_present_ok".to_owned(),
+        gpu_error: Some(super::GpuErrorRecord {
+            stage: "shader".to_owned(),
+            message:
+                r"compile failed at C:\Users\John Smith\AppData\Local\MatariAudio\cache\a.hlsl"
+                    .to_owned(),
+            ..Default::default()
+        }),
+        ui_never_visible: None,
+        blocks_done: 0,
+        set_processing_count: 0,
+        audio_perf: None,
+        auto_upload_enabled: true,
+        endpoint_configured: false,
+        log_dir: PathBuf::from(r"C:\Users\John Smith\AppData\Local\MatariAudio\com.example.demo"),
+        pending_reports: 0,
+        submitted_reports: 0,
+        breadcrumbs: vec![Breadcrumb {
+            ts_ms: 1,
+            milestone: "plugin_create".to_owned(),
+            detail: "in /home/alice failed at /tmp/foo and /Users/Jane Doe/Library/Logs/p.log"
+                .to_owned(),
+        }],
+    };
+
+    let summary = snap.format_summary();
+    assert!(
+        summary.contains(r"Log Dir: C:\Users\<user>\AppData\Local\MatariAudio\com.example.demo"),
+        "expected full Windows spaced username redacted: {summary}"
+    );
+    assert!(
+        summary.contains(r"C:\Users\<user>\AppData\Local\MatariAudio\cache\a.hlsl"),
+        "expected Windows spaced username redacted in GPU error: {summary}"
+    );
+    assert!(
+        summary.contains("in /home/<user> failed at /tmp/foo and /Users/<user>/Library/Logs/p.log"),
+        "expected bare prose path and macOS spaced username redacted cleanly: {summary}"
+    );
+    assert!(!summary.contains("John"), "first name leaked: {summary}");
+    assert!(!summary.contains("Smith"), "last name leaked: {summary}");
+    assert!(
+        !summary.contains("Jane"),
+        "macOS first name leaked: {summary}"
+    );
+    assert!(
+        !summary.contains("Doe"),
+        "macOS last name leaked: {summary}"
+    );
+    assert!(!summary.contains("alice"), "linux user leaked: {summary}");
+}
+
+#[test]
+fn live_snapshot_format_summary_redacts_and_includes_key_sections() {
+    let snap = super::LiveDiagnosticsSnapshot {
+        plugin_id: "com.example.synth".to_owned(),
+        plugin_name: "DemoSynth".to_owned(),
+        plugin_version: "2.4.1".to_owned(),
+        git_sha: "deadbeef".to_owned(),
+        monorepo_sha: "cafebabe".to_owned(),
+        format: "VST3".to_owned(),
+        host_name: "Reaper".to_owned(),
+        host_process: "reaper.exe".to_owned(),
+        os: "linux".to_owned(),
+        os_version: "6.12".to_owned(),
+        cpu_arch: "x86_64".to_owned(),
+        cpu_model: "Test CPU 8-Core".to_owned(),
+        cpu_cores: 8,
+        ram_mb: 32_768,
+        gpu_backend: "Vulkan".to_owned(),
+        gpu_adapter: "Test GPU".to_owned(),
+        gpu_driver_version: "560.35".to_owned(),
+        gpu_vram_mb: 12_288,
+        swapchain_mode: "Fifo".to_owned(),
+        display_hz: 120,
+        display_scale_pct: 125,
+        pacer_mode: "DisplayLink".to_owned(),
+        last_milestone: "first_frame_present_ok".to_owned(),
+        gpu_error: Some(super::GpuErrorRecord {
+            stage: "submit".to_owned(),
+            api_call: "vkQueueSubmit".to_owned(),
+            domain: "Vulkan".to_owned(),
+            code: -4,
+            action: "fallback_cpu".to_owned(),
+            message: "VK_ERROR_DEVICE_LOST for /home/bob/session".to_owned(),
+            ..Default::default()
+        }),
+        ui_never_visible: Some(super::UiNeverVisibleRecord {
+            open_ms: 3_500,
+            shown_frames: 0,
+            busy_frames: 4,
+            hidden_frames: 10,
+            retry_frames: 2,
+            view_w: 1024,
+            view_h: 640,
+            drawable_w: 0,
+            drawable_h: 0,
+            scale_pct: 200,
+            backend: "Metal".to_owned(),
+            reason: "layer_zero_drawable".to_owned(),
+            ..Default::default()
+        }),
+        blocks_done: 1_024,
+        set_processing_count: 2,
+        audio_perf: Some(super::LiveAudioPerf {
+            summary: super::AudioPerfSummary {
+                blocks: 1_024,
+                deadline_overruns: 1,
+                host_xrun_count: 3,
+                worst_block_us: 3_100,
+                last_budget_us: 2_667,
+                worst_overrun_ratio_pct: 116,
+                max_overrun_streak: 1,
+            },
+            cpu_pct: 14.5,
+            peak_pct: 116.2,
+            avg_block_us: 386.0,
+            xruns: 3,
+            sample_rate_hz: 48_000,
+            last_block_size: 128,
+            max_block_size: 256,
+        }),
+        auto_upload_enabled: true,
+        endpoint_configured: true,
+        log_dir: PathBuf::from("/home/bob/.local/share/moose/com.example.synth"),
+        pending_reports: 2,
+        submitted_reports: 5,
+        breadcrumbs: vec![
+            Breadcrumb {
+                ts_ms: 1,
+                milestone: "plugin_create".to_owned(),
+                detail: String::new(),
+            },
+            Breadcrumb {
+                ts_ms: 2,
+                milestone: "first_frame_present_ok".to_owned(),
+                detail: "user bob@example.com".to_owned(),
+            },
+        ],
+    };
+
+    let summary = snap.format_summary();
+    assert!(
+        summary
+            .contains("Plugin: DemoSynth 2.4.1 (com.example.synth) [sha deadbeef / mono cafebabe]")
+    );
+    assert!(summary.contains("Host: Reaper (VST3) · reaper.exe"));
+    assert!(
+        summary.contains("System: linux 6.12 · x86_64 · Test CPU 8-Core (8 cores) · 32768 MB RAM")
+    );
+    assert!(summary.contains("Audio: blocks=1024, activations=2, 48000 Hz, max_block=256, cpu=14.5%, peak=116.2%, xruns=3, overruns=1"));
+    assert!(summary.contains("Graphics: Vulkan · Test GPU (driver 560.35, 12288 MB VRAM)"));
+    assert!(summary.contains("Display: Fifo · 120 Hz · 125% · pacer=DisplayLink"));
+    assert!(summary.contains("Last Milestone: first_frame_present_ok"));
+    assert!(summary.contains("GPU Error: stage=submit api=vkQueueSubmit domain=Vulkan code=-4 action=fallback_cpu msg=VK_ERROR_DEVICE_LOST for /home/<user>/session"));
+    assert!(
+        summary.contains(
+            "UI Visibility Warning: backend=Metal reason=layer_zero_drawable open_ms=3500"
+        )
+    );
+    assert!(
+        summary
+            .contains("Diagnostics: auto_upload=on, endpoint=configured, pending=2, submitted=5")
+    );
+    assert!(summary.contains("Log Dir: /home/<user>/.local/share/moose/com.example.synth"));
+    assert!(summary.contains("Breadcrumbs (2):"));
+    assert!(summary.contains("  - plugin_create"));
+    assert!(summary.contains("  - first_frame_present_ok (user <email>)"));
+    assert!(
+        !summary.contains("bob"),
+        "usernames and emails must be redacted: {summary}"
+    );
+}

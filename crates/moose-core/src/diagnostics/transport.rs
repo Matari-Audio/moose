@@ -14,6 +14,7 @@ use std::path::Path;
 #[cfg(not(miri))]
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(miri))]
 use std::time::{Duration, SystemTime};
 
@@ -114,6 +115,7 @@ impl AutoUploadPrefCache {
             #[cfg(not(miri))]
             in_memory_override: true,
         });
+        AUTO_UPLOAD_GENERATION.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn is_enabled_in(&self, base_dir: &Path) -> bool {
@@ -201,6 +203,7 @@ impl AutoUploadPrefCache {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            AUTO_UPLOAD_GENERATION.fetch_add(1, Ordering::Release);
             Ok(())
         }
     }
@@ -213,6 +216,15 @@ impl AutoUploadPrefCache {
 }
 
 static AUTO_UPLOAD_CACHE: AutoUploadPrefCache = AutoUploadPrefCache::new();
+static AUTO_UPLOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation bumped whenever `auto_upload_enabled` is updated in-process so
+/// frame-rate callers (`LiveDiagnosticsSnapshot`) can cache the preference with zero
+/// `stat("config.json")` syscalls while reflecting UI toggles immediately.
+#[must_use]
+pub(crate) fn auto_upload_generation() -> u64 {
+    AUTO_UPLOAD_GENERATION.load(Ordering::Acquire)
+}
 
 #[cfg(any(not(miri), test))]
 fn parse_auto_upload_flag(bytes: &[u8]) -> Option<bool> {
@@ -326,6 +338,22 @@ pub(crate) fn resolved_endpoint() -> Option<String> {
     is_valid_https_endpoint(compiled).then(|| compiled.to_owned())
 }
 
+/// Returns `true` when an effective diagnostics upload endpoint is configured and valid.
+#[must_use]
+pub(crate) fn endpoint_configured() -> bool {
+    #[cfg(not(miri))]
+    if let Ok(override_url) = std::env::var("MOOSE_DIAGNOSTICS_ENDPOINT") {
+        let trimmed = override_url.trim();
+        if !trimmed.is_empty() {
+            return is_valid_https_endpoint(trimmed);
+        }
+    }
+    option_env!("MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(is_valid_https_endpoint)
+}
+
 /// Returns `true` when background network upload is permitted in the current process.
 #[must_use]
 pub(crate) fn auto_upload_allowed() -> bool {
@@ -437,28 +465,13 @@ fn redact_home_paths(input: &str) -> String {
     while i < bytes.len() {
         if let Some(prefix_len) = match_home_prefix(&input[i..]) {
             let prefix = &input[i..i + prefix_len];
-            let sep = if prefix.contains('\\') { '\\' } else { '/' };
+            let sep = if prefix.contains('\\') { b'\\' } else { b'/' };
             out.push_str(prefix);
             i += prefix_len;
             let user_start = i;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'/'
-                    || b == b'\\'
-                    || b.is_ascii_whitespace()
-                    || b == b':'
-                    || b == b'"'
-                    || b == b'\''
-                    || b == b')'
-                {
-                    break;
-                }
-                i += 1;
-            }
+            i = scan_home_user_end(bytes, user_start, sep);
             if i > user_start {
                 out.push_str("<user>");
-            } else {
-                let _ = sep;
             }
             continue;
         }
@@ -469,6 +482,53 @@ fn redact_home_paths(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Finds the end of the username segment following a home-directory prefix (`/Users/`,
+/// `/home/`, `C:\Users\`, `C:/Users/`). When a path separator follows within the segment
+/// (e.g. `C:\Users\John Smith\AppData\...` or `/Users/Jane Doe/Library/...`), internal
+/// spaces are consumed up to that separator so multi-word usernames are fully redacted.
+/// Otherwise (bare home path embedded in prose), scanning stops at whitespace/delimiters.
+fn scan_home_user_end(bytes: &[u8], user_start: usize, sep: u8) -> usize {
+    const MAX_SPACED_USER_LEN: usize = 64;
+
+    let limit = bytes
+        .len()
+        .min(user_start.saturating_add(MAX_SPACED_USER_LEN));
+    let mut scan = user_start;
+    while scan < limit {
+        let b = bytes[scan];
+        if b == sep || b == b'/' || b == b'\\' {
+            if scan > user_start && !bytes[scan - 1].is_ascii_whitespace() {
+                return scan;
+            }
+            break;
+        }
+        if matches!(
+            b,
+            b'\n' | b'\r' | b'\t' | b':' | b'"' | b'\'' | b'(' | b')' | b';' | b',' | b'<' | b'>'
+        ) {
+            break;
+        }
+        scan += 1;
+    }
+
+    let mut i = user_start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/'
+            || b == b'\\'
+            || b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b':' | b'"' | b'\'' | b'(' | b')' | b';' | b',' | b'<' | b'>'
+            )
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn match_home_prefix(s: &str) -> Option<usize> {
