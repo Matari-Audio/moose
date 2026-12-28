@@ -777,6 +777,8 @@ impl Drop for AudioBlockTimingGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.offline {
+            self.tracker
+                .record_audio_format(self.frames, self.sample_rate);
             self.tracker.record_offline_block();
             return;
         }

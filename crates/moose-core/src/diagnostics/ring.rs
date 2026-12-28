@@ -171,6 +171,28 @@ pub struct AudioPerfSummary {
     pub max_overrun_streak: u32,
 }
 
+/// Live audio callback format and DSP load metrics captured from [`AudioPerfTracker`]
+/// for [`super::LiveDiagnosticsSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveAudioPerf {
+    /// Compact integer callback summary matching [`super::DiagnosticsReport::audio_perf`].
+    pub summary: AudioPerfSummary,
+    /// Rolling average DSP CPU load in percent across the active 64-block window.
+    pub cpu_pct: f32,
+    /// Peak DSP CPU load in percent observed for this session.
+    pub peak_pct: f32,
+    /// Smoothed average audio callback duration in microseconds.
+    pub avg_block_us: f32,
+    /// Cumulative host-reported audio xrun/dropout count.
+    pub xruns: u64,
+    /// Most recently observed audio sample rate in Hz (`0` if no block has run yet).
+    pub sample_rate_hz: u32,
+    /// Most recently observed audio block size in frames (`0` if unset).
+    pub last_block_size: u32,
+    /// Largest audio block size observed in frames (`0` if unset).
+    pub max_block_size: u32,
+}
+
 /// Zero-allocation audio-thread DSP performance snapshot with a 64-block rolling CPU % ring.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DspPerfSnapshot {
@@ -479,6 +501,9 @@ pub struct AudioPerfTracker {
     worst_overrun_ratio_bits: AtomicU32,
     history_cpu_pct_bits: [AtomicU32; DSP_HISTORY_LEN],
     history_cursor: AtomicU64,
+    sample_rate_hz: AtomicU32,
+    last_block_size: AtomicU32,
+    max_block_size: AtomicU32,
     /// `0` = no clean audio block completed yet, `1` = first clean block completed
     /// (pending cold sentinel disarm), `2` = already consumed by the cold diagnostics layer.
     first_block_ok: std::sync::atomic::AtomicU8,
@@ -507,6 +532,9 @@ impl AudioPerfTracker {
             worst_overrun_ratio_bits: AtomicU32::new(0),
             history_cpu_pct_bits: [const { AtomicU32::new(0) }; DSP_HISTORY_LEN],
             history_cursor: AtomicU64::new(0),
+            sample_rate_hz: AtomicU32::new(0),
+            last_block_size: AtomicU32::new(0),
+            max_block_size: AtomicU32::new(0),
             first_block_ok: std::sync::atomic::AtomicU8::new(0),
         }
     }
@@ -627,10 +655,55 @@ impl AudioPerfTracker {
         self.history_cpu_pct_bits[idx].store(cpu_pct.to_bits(), Ordering::Release);
     }
 
+    /// Audio thread: records observed audio stream format (`frames` and `sample_rate`) using
+    /// strictly wait-free relaxed atomics (zero allocations, zero locks).
+    #[inline]
+    pub fn record_audio_format(&self, frames: usize, sample_rate: f64) {
+        if sample_rate.is_finite() && sample_rate > 0.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "sample_rate is verified finite, positive, and clamped to u32::MAX"
+            )]
+            let hz = sample_rate.round().min(f64::from(u32::MAX)) as u32;
+            if hz > 0 {
+                self.sample_rate_hz.store(hz, Ordering::Relaxed);
+            }
+        }
+        if frames > 0 {
+            let block_frames = u32::try_from(frames).unwrap_or(u32::MAX);
+            self.last_block_size.store(block_frames, Ordering::Relaxed);
+            self.max_block_size
+                .fetch_max(block_frames, Ordering::Relaxed);
+        }
+    }
+
+    /// Most recently observed sample rate in Hz (`0` if unset). Wait-free.
+    #[inline]
+    #[must_use]
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz.load(Ordering::Relaxed)
+    }
+
+    /// Most recently observed audio block size in frames (`0` if unset). Wait-free.
+    #[inline]
+    #[must_use]
+    pub fn last_block_size(&self) -> u32 {
+        self.last_block_size.load(Ordering::Relaxed)
+    }
+
+    /// Largest observed audio block size in frames (`0` if unset). Wait-free.
+    #[inline]
+    #[must_use]
+    pub fn max_block_size(&self) -> u32 {
+        self.max_block_size.load(Ordering::Relaxed)
+    }
+
     /// Audio thread: records a measured [`Duration`] against the deadline budget for
     /// `frames` at `sample_rate` Hz. Strictly wait-free atomics; zero allocations, zero locks.
     #[inline]
     pub fn record_block_duration(&self, elapsed: Duration, frames: usize, sample_rate: f64) {
+        self.record_audio_format(frames, sample_rate);
         #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -717,6 +790,39 @@ impl AudioPerfTracker {
             return None;
         }
         Some(self.snapshot().summary())
+    }
+
+    /// Captures live audio format and DSP load metrics for [`super::LiveDiagnosticsSnapshot`].
+    ///
+    /// Returns `None` until at least one audio block, host xrun, or audio format has been
+    /// observed on this tracker.
+    #[must_use]
+    pub fn live_audio_perf(&self) -> Option<LiveAudioPerf> {
+        let blocks = self.blocks.load(Ordering::Acquire);
+        let offline_blocks = self.offline_blocks.load(Ordering::Relaxed);
+        let host_xrun_count = self.host_xrun_count.load(Ordering::Relaxed);
+        let sample_rate_hz = self.sample_rate_hz.load(Ordering::Relaxed);
+        let last_block_size = self.last_block_size.load(Ordering::Relaxed);
+        let max_block_size = self.max_block_size.load(Ordering::Relaxed);
+        if blocks == 0
+            && offline_blocks == 0
+            && host_xrun_count == 0
+            && sample_rate_hz == 0
+            && max_block_size == 0
+        {
+            return None;
+        }
+        let snap = self.snapshot();
+        Some(LiveAudioPerf {
+            summary: snap.summary(),
+            cpu_pct: snap.total_cpu_pct,
+            peak_pct: snap.peak_cpu_pct,
+            avg_block_us: snap.total_avg_us,
+            xruns: snap.host_xrun_count,
+            sample_rate_hz,
+            last_block_size,
+            max_block_size,
+        })
     }
 }
 
