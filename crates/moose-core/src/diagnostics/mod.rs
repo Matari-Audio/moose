@@ -4741,7 +4741,6 @@ fn diagnostics_disabled() -> bool {
         && !trimmed.eq_ignore_ascii_case("off")
 }
 
-#[cfg(not(miri))]
 fn extract_panic_payload(payload: &Box<dyn std::any::Any + Send>) -> &str {
     if let Some(s) = payload.downcast_ref::<&'static str>() {
         s

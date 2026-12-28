@@ -10,12 +10,16 @@
 //!   permitted), CI/harness environments, and whenever `MOOSE_DIAGNOSTICS_DISABLE` or
 //!   `MOOSE_DIAGNOSTICS_UPLOAD_DISABLE` is truthy.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(not(miri))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 #[cfg(not(miri))]
 use std::path::PathBuf;
+use std::sync::Mutex;
+#[cfg(not(miri))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 #[cfg(not(miri))]
 use std::time::{Duration, SystemTime};
 
