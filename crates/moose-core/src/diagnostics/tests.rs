@@ -222,6 +222,7 @@ fn stale_dead_pid_sentinel_promotes_to_freeze_or_crash_report_with_exact_milesto
         recovered_after_ms: None,
         ui_never_visible: None,
         gpu_error: None,
+        ui_health: None,
         recent_frame_ms: Vec::new(),
         hang_frames: Vec::new(),
     };
@@ -1081,7 +1082,7 @@ fn validator_exclusion_gate_blocks_persistence_handlers_and_discards_legacy_file
         fs::write(&sentinel_path, sentinel.to_json()).expect("write legacy sentinel");
 
         super::auto_dispatch_pending_reports_impl(&tmp.0, &plugin_id, host, true, false);
-        super::dispatch_live_report_inner(&tmp.0, &legacy_path, &legacy, true, true);
+        super::dispatch_live_report_inner(&tmp.0, &legacy_path, &legacy, true, true, 0);
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
@@ -2098,6 +2099,7 @@ fn async_writer_bounds_queue_and_drops_excess_reports_without_blocking() {
         body: b"{}".to_vec(),
         report: Box::new(base_report.clone()),
         allow_test_harness: true,
+        consent_epoch: 0,
     };
 
     assert_eq!(writer.submit(make_report_job(0)), SubmitOutcome::Enqueued);
@@ -2257,6 +2259,7 @@ fn remove_sentinel_is_never_dropped_when_queue_is_full_of_reports() {
         body: b"{}".to_vec(),
         report: Box::new(base_report.clone()),
         allow_test_harness: true,
+        consent_epoch: 0,
     };
 
     assert_eq!(writer.submit(make_report_job(0)), SubmitOutcome::Enqueued);
@@ -2343,6 +2346,7 @@ fn flush_wakes_promptly_under_continuous_submits_and_never_returns_early_on_evic
         body: b"{}".to_vec(),
         report: Box::new(base_report.clone()),
         allow_test_harness: true,
+        consent_epoch: 0,
     };
 
     assert_eq!(writer.submit(make_report(0)), SubmitOutcome::Enqueued);
@@ -3555,4 +3559,1413 @@ fn live_snapshot_format_summary_redacts_and_includes_key_sections() {
         !summary.contains("bob"),
         "usernames and emails must be redacted: {summary}"
     );
+}
+
+#[test]
+fn ui_health_v1_json_round_trip_and_none_omission() {
+    use super::{
+        UI_HEALTH_STALL_BIN_COUNT, UiHealthDetector, UiHealthRecord, UiSurfaceRoute, UiWindowRole,
+    };
+
+    assert_eq!(ReportKind::UiHealth.as_str(), "ui_health");
+    assert_eq!(
+        ReportKind::from_str("ui_health"),
+        Some(ReportKind::UiHealth)
+    );
+
+    let all_detectors = [
+        (UiHealthDetector::DeadClick, "dead_click"),
+        (
+            UiHealthDetector::HoverWithoutActivation,
+            "hover_without_activation",
+        ),
+        (
+            UiHealthDetector::FocusRequestRejectedLoop,
+            "focus_request_rejected_loop",
+        ),
+        (UiHealthDetector::TextEditLost, "text_edit_lost"),
+        (
+            UiHealthDetector::ClipboardOrDialogSilentFailure,
+            "clipboard_or_dialog_silent_failure",
+        ),
+        (
+            UiHealthDetector::PopupOrModalUnreachable,
+            "popup_or_modal_unreachable",
+        ),
+        (
+            UiHealthDetector::InputEventStarvation,
+            "input_event_starvation",
+        ),
+        (
+            UiHealthDetector::TouchOrPointerCancelStuck,
+            "touch_or_pointer_cancel_stuck",
+        ),
+        (
+            UiHealthDetector::StuckZeroOrTinyViewport,
+            "stuck_zero_or_tiny_viewport",
+        ),
+        (
+            UiHealthDetector::SilentBlankOrMonochromeFrame,
+            "silent_blank_or_monochrome_frame",
+        ),
+        (
+            UiHealthDetector::GlyphAtlasEmptyWhileTextPresent,
+            "glyph_atlas_empty_while_text_present",
+        ),
+        (
+            UiHealthDetector::PipelineOrReplayFailure,
+            "pipeline_or_replay_failure",
+        ),
+        (
+            UiHealthDetector::MainThreadFrameStall,
+            "main_thread_frame_stall",
+        ),
+    ];
+    for (det, wire) in all_detectors {
+        assert_eq!(det.as_str(), wire);
+        assert_eq!(UiHealthDetector::from_str(wire), Some(det));
+    }
+    assert_eq!(UiHealthDetector::from_str("unknown_detector"), None);
+
+    for (role, wire) in [
+        (UiWindowRole::Main, "main"),
+        (UiWindowRole::Settings, "settings"),
+        (UiWindowRole::About, "about"),
+        (UiWindowRole::Diagnostics, "diagnostics"),
+        (UiWindowRole::License, "license"),
+        (UiWindowRole::Popup, "popup"),
+        (UiWindowRole::Unknown, "unknown"),
+    ] {
+        assert_eq!(role.as_str(), wire);
+        assert_eq!(UiWindowRole::from_str(wire), Some(role));
+    }
+    assert_eq!(UiWindowRole::from_str("bogus"), None);
+
+    for (route, wire) in [
+        (UiSurfaceRoute::Embedded, "embedded"),
+        (UiSurfaceRoute::NativeChild, "native_child"),
+        (UiSurfaceRoute::Standalone, "standalone"),
+        (UiSurfaceRoute::Unknown, "unknown"),
+    ] {
+        assert_eq!(route.as_str(), wire);
+        assert_eq!(UiSurfaceRoute::from_str(wire), Some(route));
+    }
+    assert_eq!(UiSurfaceRoute::from_str("bogus"), None);
+
+    let tmp = TempDir::new("ui-health-rt");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.uihealth.rt"));
+    let mut base = guard.handle().snapshot();
+
+    // When `ui_health` is None, `"ui_health_v1"` must be omitted from serialized JSON.
+    let none_json = base.to_json();
+    assert!(
+        !none_json.contains("\"ui_health_v1\""),
+        "ui_health_v1 must be omitted when None: {none_json}"
+    );
+    let parsed_none = DiagnosticsReport::from_json(none_json.as_bytes()).expect("parse none");
+    assert_eq!(parsed_none.ui_health, None);
+
+    let record = UiHealthRecord {
+        detector: UiHealthDetector::MainThreadFrameStall,
+        reason: "frame_budget_exceeded".to_owned(),
+        stage: "ui.health.delivery".to_owned(),
+        evidence_class: "stall_histogram_gt_500ms".to_owned(),
+        window_role: UiWindowRole::Settings,
+        route: UiSurfaceRoute::NativeChild,
+        window_ordinal: 2,
+        surface_epoch: 17,
+        eligible_elapsed_ms: 42_500,
+        recovered: true,
+        suppressed_count: 5,
+        attempt_occlusion_bits: 0b101,
+        snapshot_occlusion_bits: 0b011,
+        expected_size: [1200, 800],
+        actual_size: [1200, 800],
+        primary_downs: 12,
+        primary_hits: 11,
+        action_acks: 10,
+        frame_submits: 240,
+        frame_completions: 238,
+        stall_bins: [100, 80, 30, 15, 8, 4, 2, 1, 0, 0, 1],
+    };
+    assert_eq!(record.stall_bins.len(), UI_HEALTH_STALL_BIN_COUNT);
+
+    base.kind = ReportKind::UiHealth;
+    base.report_id = "ui-health-1700000000000-1-1-1".to_owned();
+    base.gpu_backend = "vulkan".to_owned();
+    base.swapchain_mode = "fifo".to_owned();
+    base.pacer_mode = "displaylink".to_owned();
+    base.last_milestone = "ui.health.main_thread_frame_stall".to_owned();
+    base.breadcrumbs = vec![Breadcrumb {
+        ts_ms: base.started_at_ms,
+        milestone: Milestone::PluginCreate.as_str().to_owned(),
+        detail: String::new(),
+    }];
+    base.ui_health = Some(record.clone());
+
+    let json = base.to_json();
+    assert!(json.contains("\"kind\":\"ui_health\""));
+    assert!(json.contains("\"ui_health_v1\":{"));
+    let parsed = DiagnosticsReport::from_json(json.as_bytes()).expect("parse ui_health report");
+    assert_eq!(parsed, base);
+    assert_eq!(parsed.ui_health, Some(record));
+
+    // Malformed `ui_health_v1` (unknown detector or wrong stall_bins length) fails closed.
+    let bad_detector = json.replace("main_thread_frame_stall", "not_a_real_detector");
+    assert!(
+        DiagnosticsReport::from_json(bad_detector.as_bytes()).is_none(),
+        "unknown detector must fail closed"
+    );
+    let bad_bins = json.replace("[100,80,30,15,8,4,2,1,0,0,1]", "[1,2,3]");
+    assert!(
+        DiagnosticsReport::from_json(bad_bins.as_bytes()).is_none(),
+        "wrong stall_bins length must fail closed"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_canary_privacy_blocks_all_sensitive_leaks() {
+    use super::{
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiSurfaceRoute,
+        UiWindowRole,
+    };
+
+    let _global = read_global_state();
+    let tmp = TempDir::new("ui-health-canary");
+    let mut info = sample_info("com.example.uihealth.canary");
+    info.host_name = "Studio /home/alice/secret.wav alice@secret.example".to_owned();
+
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(&tmp.0, info, None, limiter);
+    let handle = guard.handle();
+
+    let canaries = [
+        "MTR-9F3A-8C21-7D4E-1B02",
+        "mtr-1234-5678-abcd",
+        "alice@secret.example",
+        "/home/alice/secret.wav",
+        "https://secret.example/token",
+        "secret.wav",
+        "secret.example",
+        "9F3A",
+        "alice",
+    ];
+
+    // Inject canaries into lifecycle breadcrumbs, non-closed breadcrumbs, and GPU info.
+    handle.record_milestone(
+        Milestone::EditorOpenEnter,
+        "MTR-9F3A-8C21-7D4E-1B02 alice@secret.example /home/alice/secret.wav",
+    );
+    handle.record_milestone(
+        Milestone::WindowCreateOk,
+        "https://secret.example/token mtr-1234-5678-abcd",
+    );
+    handle.record_software_render(
+        "https://secret.example/token",
+        "MTR-9F3A-8C21-7D4E-1B02 /home/alice/secret.wav",
+    );
+    handle.record_gpu_info(
+        "Vulkan",
+        "GPU /home/alice/secret.wav",
+        "driver alice@secret.example",
+    );
+
+    // Inject canaries directly into UiHealthRecord string fields as well.
+    let dirty = UiHealthRecord {
+        detector: UiHealthDetector::DeadClick,
+        reason: "alice@secret.example /home/alice/secret.wav".to_owned(),
+        stage: "https://secret.example/token".to_owned(),
+        evidence_class: "MTR-9F3A-8C21-7D4E-1B02".to_owned(),
+        window_role: UiWindowRole::Main,
+        route: UiSurfaceRoute::Embedded,
+        primary_downs: 5,
+        primary_hits: 5,
+        action_acks: 0,
+        ..UiHealthRecord::default()
+    };
+
+    assert_eq!(
+        handle.record_ui_health_at(dirty, 10_000_000),
+        UiHealthOutcome::Reported
+    );
+    // Also verify lowercase license-key canary is rejected on a second distinct detector.
+    let dirty_lower = UiHealthRecord {
+        detector: UiHealthDetector::TextEditLost,
+        reason: "mtr-1234-5678-abcd".to_owned(),
+        stage: "deadbeef1234".to_owned(),
+        evidence_class: "a".repeat(65),
+        window_role: UiWindowRole::License,
+        route: UiSurfaceRoute::NativeChild,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(dirty_lower, 10_001_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+
+    let plugin_dir = tmp.0.join("com.example.uihealth.canary");
+    let health_files: Vec<PathBuf> = fs::read_dir(&plugin_dir)
+        .expect("read plugin dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("ui-health-") && super::has_json_extension(n))
+        })
+        .collect();
+    assert_eq!(health_files.len(), 2, "expected 2 written ui-health files");
+
+    for path in &health_files {
+        let raw = fs::read_to_string(path).expect("read written ui-health file");
+        for canary in canaries {
+            assert!(
+                !raw.contains(canary),
+                "canary {canary:?} leaked into on-disk ui-health JSON: {raw}"
+            );
+        }
+        let parsed = DiagnosticsReport::from_json(raw.as_bytes()).expect("parse written report");
+        assert_eq!(parsed.kind, ReportKind::UiHealth);
+        assert!(parsed.panic.is_none());
+        assert!(parsed.native_crash.is_none());
+        assert!(parsed.gpu_error.is_none());
+        assert!(parsed.ui_never_visible.is_none());
+        assert_eq!(parsed.hang_frames, Vec::<String>::new());
+        assert!(
+            parsed
+                .breadcrumbs
+                .iter()
+                .all(|bc| bc.detail.is_empty() && Milestone::from_str(&bc.milestone).is_some()),
+            "ui_health breadcrumbs must contain only closed milestones with empty details: {:?}",
+            parsed.breadcrumbs
+        );
+        let uh = parsed.ui_health.as_ref().expect("ui_health_v1 present");
+        assert_eq!(uh.reason, "unspecified");
+        assert_eq!(uh.stage, "ui.health.unspecified");
+        assert_eq!(uh.evidence_class, "unspecified");
+
+        // Also check the v2 upload envelope carries zero canaries.
+        let (_id, envelope) =
+            super::transport::build_v2_envelope(&parsed).expect("build v2 envelope");
+        for canary in canaries {
+            assert!(
+                !envelope.contains(canary),
+                "canary {canary:?} leaked into upload envelope: {envelope}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_strict_consent_fail_closed_and_immediate_opt_out_purge() {
+    use super::{
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiWindowRole,
+        transport,
+    };
+
+    let _global = write_global_state();
+    let tmp = TempDir::new("ui-health-consent");
+    let plugin_id = "com.example.uihealth.consent";
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(&tmp.0, sample_info(plugin_id), None, limiter);
+    let handle = guard.handle();
+
+    // 1. Missing config.json defaults to allowed (opt-out model).
+    assert!(transport::load_auto_upload_strict_in(&tmp.0));
+    let rec = UiHealthRecord {
+        detector: UiHealthDetector::DeadClick,
+        reason: "no_action_ack".to_owned(),
+        stage: "ui.health.input".to_owned(),
+        evidence_class: "click_without_ack".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(rec.clone(), 20_000_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+    assert_eq!(take_pending_crash_reports_in(&tmp.0, plugin_id).len(), 1);
+
+    // 2. Flipping auto_upload_enabled to false immediately purges pending ui-health files
+    // and suppresses new emissions without consuming cooldown latches.
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, false, 20_000_500)
+        .expect("disable auto upload");
+    assert!(!transport::load_auto_upload_strict_in(&tmp.0));
+    assert!(!transport::is_ui_health_consent_allowed_in(&tmp.0));
+
+    let plugin_dir = tmp.0.join(plugin_id);
+    let remaining_health: Vec<_> = fs::read_dir(&plugin_dir)
+        .expect("read plugin dir")
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("ui-health-"))
+        })
+        .collect();
+    assert!(
+        remaining_health.is_empty(),
+        "opting out must immediately remove pending ui-health files on disk"
+    );
+
+    let rec2 = UiHealthRecord {
+        detector: UiHealthDetector::StuckZeroOrTinyViewport,
+        reason: "zero_drawable".to_owned(),
+        stage: "ui.health.surface".to_owned(),
+        evidence_class: "viewport_0x0".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(rec2.clone(), 20_001_000),
+        UiHealthOutcome::SuppressedOptOut
+    );
+    assert!(super::flush_diagnostics());
+
+    // Re-enabling auto_upload must NOT send the stale pre-opt-out report, AND `rec2` must
+    // succeed immediately because SuppressedOptOut did NOT consume cooldown or caps.
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, true, 20_001_500)
+        .expect("re-enable auto upload");
+    assert!(
+        take_pending_crash_reports_in(&tmp.0, plugin_id).is_empty(),
+        "stale pre-opt-out ui-health reports must never be sent after re-opt-in"
+    );
+    assert_eq!(
+        handle.record_ui_health_at(rec2, 20_002_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+    assert_eq!(take_pending_crash_reports_in(&tmp.0, plugin_id).len(), 1);
+
+    // 3. Corrupt / malformed config.json fails closed for UiHealth while keeping legacy
+    // load_auto_upload_enabled_in fail-open for crash reports.
+    let cfg_path = tmp.0.join("config.json");
+    let rec3 = UiHealthRecord {
+        detector: UiHealthDetector::SilentBlankOrMonochromeFrame,
+        reason: "monochrome_5s".to_owned(),
+        stage: "ui.health.present".to_owned(),
+        evidence_class: "blank_surface".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    for bad_payload in [
+        b"{not valid json".as_slice(),
+        b"".as_slice(),
+        b"{}".as_slice(),
+        br#"{"auto_upload_enabled":"true"}"#.as_slice(),
+        br#"{"auto_upload_enabled":1}"#.as_slice(),
+        br#"{"auto_upload_enabled":true,"x":01}"#.as_slice(),
+        br#"{"auto_upload_enabled":true,"x":-01}"#.as_slice(),
+        br#"{"auto_upload_enabled":true,}"#.as_slice(),
+        br#"{"auto_upload_enabled":true} trailing"#.as_slice(),
+        br#"{"auto_upload_enabled":true,"auto_upload_enabled":true}"#.as_slice(),
+    ] {
+        fs::write(&cfg_path, bad_payload).expect("write corrupt config.json");
+        assert!(
+            transport::load_auto_upload_enabled_in(&tmp.0),
+            "legacy crash consent must remain fail-open for {:?}",
+            std::str::from_utf8(bad_payload)
+        );
+        assert!(
+            !transport::load_auto_upload_strict_in(&tmp.0),
+            "strict ui_health consent must fail closed for {:?}",
+            std::str::from_utf8(bad_payload)
+        );
+        assert_eq!(
+            handle.record_ui_health_at(rec3.clone(), 20_003_000),
+            UiHealthOutcome::SuppressedOptOut
+        );
+    }
+
+    // Pending ui-health files are also purged when strict consent is denied on pickup.
+    assert!(
+        take_pending_crash_reports_in(&tmp.0, plugin_id).is_empty(),
+        "corrupt config must suppress and purge pending ui-health reports"
+    );
+
+    // Restoring valid config.json lets rec3 succeed immediately (no latches consumed).
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, true, 20_003_500)
+        .expect("restore valid config");
+    assert_eq!(
+        handle.record_ui_health_at(rec3, 20_004_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+    assert_eq!(take_pending_crash_reports_in(&tmp.0, plugin_id).len(), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_cooldown_and_rolling_caps_deterministic() {
+    use super::{
+        UI_HEALTH_COOLDOWN_MS, UI_HEALTH_PROCESS_WINDOW_MS, UI_HEALTH_SESSION_WINDOW_MS,
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiWindowRole,
+    };
+
+    let _global = read_global_state();
+    let tmp = TempDir::new("ui-health-limits");
+    let plugin_id = "com.example.uihealth.limits";
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+
+    let g1 =
+        SessionGuard::begin_in_isolated(&tmp.0, sample_info(plugin_id), None, Arc::clone(&limiter));
+    let h1 = g1.handle();
+
+    let make = |detector: UiHealthDetector, reason: &str, role: UiWindowRole| UiHealthRecord {
+        detector,
+        reason: reason.to_owned(),
+        stage: "ui.health.delivery".to_owned(),
+        evidence_class: "deterministic_test".to_owned(),
+        window_role: role,
+        ..UiHealthRecord::default()
+    };
+
+    let t0 = 50_000_000u64;
+
+    // 1. 10-minute cooldown suppresses duplicates and accumulates suppressed_count.
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(UiHealthDetector::DeadClick, "no_ack", UiWindowRole::Main),
+            t0
+        ),
+        UiHealthOutcome::Reported
+    );
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(UiHealthDetector::DeadClick, "no_ack", UiWindowRole::Main),
+            t0 + 1_000
+        ),
+        UiHealthOutcome::SuppressedCooldown
+    );
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(UiHealthDetector::DeadClick, "no_ack", UiWindowRole::Main),
+            t0 + UI_HEALTH_COOLDOWN_MS - 1
+        ),
+        UiHealthOutcome::SuppressedCooldown
+    );
+
+    // Different window_role has its own cooldown key (session emission #2).
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(
+                UiHealthDetector::DeadClick,
+                "no_ack",
+                UiWindowRole::Settings
+            ),
+            t0 + 2_000
+        ),
+        UiHealthOutcome::Reported
+    );
+
+    // At t0 + 10 min, the Main DeadClick cooldown expires and carries suppressed_count == 2
+    // (session emission #3).
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(UiHealthDetector::DeadClick, "no_ack", UiWindowRole::Main),
+            t0 + UI_HEALTH_COOLDOWN_MS
+        ),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+
+    let reports = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    let refreshed = reports
+        .iter()
+        .find(|p| {
+            p.report.detected_at_ms == t0 + UI_HEALTH_COOLDOWN_MS
+                && p.report
+                    .ui_health
+                    .as_ref()
+                    .is_some_and(|u| u.window_role == UiWindowRole::Main)
+        })
+        .expect("post-cooldown ui-health report written");
+    assert_eq!(
+        refreshed
+            .report
+            .ui_health
+            .as_ref()
+            .expect("ui_health")
+            .suppressed_count,
+        2,
+        "next allowed emission must report accumulated cooldown suppressed_count"
+    );
+
+    // 2. Per-session cap: 3 emitted in 30 min -> 4th distinct detector is SuppressedCap.
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(
+                UiHealthDetector::TextEditLost,
+                "commit_dropped",
+                UiWindowRole::Main
+            ),
+            t0 + UI_HEALTH_COOLDOWN_MS + 1_000
+        ),
+        UiHealthOutcome::SuppressedCap
+    );
+
+    // 3. Per-process cap: second session can still emit 3 more (total 6/hr across process).
+    let g2 =
+        SessionGuard::begin_in_isolated(&tmp.0, sample_info(plugin_id), None, Arc::clone(&limiter));
+    let h2 = g2.handle();
+    for (idx, det) in [
+        UiHealthDetector::HoverWithoutActivation,
+        UiHealthDetector::FocusRequestRejectedLoop,
+        UiHealthDetector::InputEventStarvation,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            h2.record_ui_health_at(
+                make(det, "proc_fill", UiWindowRole::Main),
+                t0 + UI_HEALTH_COOLDOWN_MS + 2_000 + idx as u64 * 1_000
+            ),
+            UiHealthOutcome::Reported
+        );
+    }
+
+    // 7th emission within 1 hour on a fresh third session hits the per-process cap (6/hr).
+    let g3 =
+        SessionGuard::begin_in_isolated(&tmp.0, sample_info(plugin_id), None, Arc::clone(&limiter));
+    let h3 = g3.handle();
+    assert_eq!(
+        h3.record_ui_health_at(
+            make(
+                UiHealthDetector::PopupOrModalUnreachable,
+                "offscreen",
+                UiWindowRole::Popup
+            ),
+            t0 + UI_HEALTH_SESSION_WINDOW_MS
+        ),
+        UiHealthOutcome::SuppressedCap,
+        "process cap (6/hr) must block even a brand-new session"
+    );
+
+    // Even though h1's 30-minute session window has expired at t0 + 30 min, the 6/hr process
+    // cap still blocks h1 until t0 + 1 hr.
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(
+                UiHealthDetector::PipelineOrReplayFailure,
+                "replay_err",
+                UiWindowRole::Main
+            ),
+            t0 + UI_HEALTH_SESSION_WINDOW_MS + 5_000
+        ),
+        UiHealthOutcome::SuppressedCap
+    );
+
+    // At t0 + 1 hr, the earliest process emission expires -> h1 can report again.
+    assert_eq!(
+        h1.record_ui_health_at(
+            make(
+                UiHealthDetector::PipelineOrReplayFailure,
+                "replay_err",
+                UiWindowRole::Main
+            ),
+            t0 + UI_HEALTH_PROCESS_WINDOW_MS
+        ),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_queue_rejected_preserves_latches_and_reserves_crash_capacity() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob, SubmitOutcome};
+    use super::{
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiWindowRole,
+    };
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    let _global = read_global_state();
+    let tmp = TempDir::new("ui-health-queue");
+    let plugin_id = "com.example.uihealth.queue";
+
+    // Deterministic blocking gate inside a 4-slot writer:
+    // 75% threshold = 3 queued slots, reserving the 4th slot (25%) for crash/hang reports.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let executed_kinds = Arc::new(Mutex::new(Vec::<ReportKind>::new()));
+
+    let gate_worker = Arc::clone(&gate);
+    let kinds_worker = Arc::clone(&executed_kinds);
+    let writer = Arc::new(AsyncDiagWriter::new_with_executor(4, move |job| {
+        if let DiagIoJob::WriteReport { report, .. } = job {
+            kinds_worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(report.kind);
+        } else if let DiagIoJob::WriteSentinel { .. } = job {
+            let (lock, cv) = &*gate_worker;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }));
+
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(
+        &tmp.0,
+        sample_info(plugin_id),
+        Some(Arc::clone(&writer)),
+        limiter,
+    );
+    let handle = guard.handle();
+
+    // 1. Submit one sentinel job to park the worker thread deterministically (zero sleep).
+    assert_eq!(
+        writer.submit(DiagIoJob::WriteSentinel {
+            base_dir: tmp.0.clone(),
+            path: tmp.0.join("block-0.json"),
+            body: b"{}".to_vec(),
+            host_process: "Reaper".to_owned(),
+            allow_test_harness: true,
+        }),
+        SubmitOutcome::Enqueued
+    );
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.0 {
+            state = cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    // 2. Fill 3 of 4 queued slots (75% full) with distinct sentinel writes.
+    for idx in 1..=3 {
+        assert_eq!(
+            writer.submit(DiagIoJob::WriteSentinel {
+                base_dir: tmp.0.clone(),
+                path: tmp.0.join(format!("queued-{idx}.json")),
+                body: b"{}".to_vec(),
+                host_process: "Reaper".to_owned(),
+                allow_test_harness: true,
+            }),
+            SubmitOutcome::Enqueued
+        );
+    }
+
+    // 3. Queue is at 75% (3/4): UiHealth MUST be rejected without consuming cooldown/caps.
+    let rec = UiHealthRecord {
+        detector: UiHealthDetector::GlyphAtlasEmptyWhileTextPresent,
+        reason: "empty_atlas".to_owned(),
+        stage: "ui.health.text".to_owned(),
+        evidence_class: "glyph_missing".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    let t0 = 60_000_000u64;
+    assert_eq!(
+        handle.record_ui_health_at(rec.clone(), t0),
+        UiHealthOutcome::QueueRejected
+    );
+
+    // 4. Crash/hang report MUST still enqueue cleanly into the reserved 4th slot (25%).
+    let mut hang_report = handle.snapshot();
+    hang_report.kind = ReportKind::Hang;
+    hang_report.report_id = "hang-60000000-1-1-1".to_owned();
+    assert_eq!(
+        writer.submit(DiagIoJob::WriteReport {
+            base_dir: tmp.0.clone(),
+            dir: tmp.0.join(plugin_id),
+            path: tmp.0.join(plugin_id).join("hang-60000000-1-1-1.json"),
+            body: hang_report.to_json().into_bytes(),
+            report: Box::new(hang_report),
+            allow_test_harness: true,
+            consent_epoch: 0,
+        }),
+        SubmitOutcome::Enqueued,
+        "hang/crash reports must still enqueue into reserved capacity when UiHealth is rejected"
+    );
+
+    // 5. Release worker gate and flush: hang report ran, rejected UiHealth never ran.
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.1 = true;
+        cv.notify_all();
+    }
+    assert!(writer.flush(Duration::from_secs(2)));
+    {
+        let ran = executed_kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(*ran, vec![ReportKind::Hang]);
+    }
+
+    // 6. Now that the queue is drained, submitting the exact same UiHealthRecord succeeds
+    // immediately (proving QueueRejected did NOT consume cooldown or session/process caps).
+    assert_eq!(
+        handle.record_ui_health_at(rec, t0 + 1),
+        UiHealthOutcome::Reported
+    );
+    assert!(writer.flush(Duration::from_secs(2)));
+    {
+        let ran = executed_kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(*ran, vec![ReportKind::Hang, ReportKind::UiHealth]);
+    }
+
+    assert!(writer.shutdown(Duration::from_secs(2)));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_strict_token_stage_clamp_and_metadata_projection() {
+    use super::{
+        MAX_UI_HEALTH_SUPPRESSED_COUNT, UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter,
+        UiHealthRecord, UiSurfaceRoute, UiWindowRole, sanitize_ui_health_stage,
+        sanitize_ui_health_token,
+    };
+
+    let _global = read_global_state();
+
+    // Direct unit checks on closed token & stage validators.
+    for bad_token in [
+        "secret.wav",
+        "secret.example",
+        "9bad",
+        "bad-token",
+        "",
+        "Upper",
+    ] {
+        assert_eq!(
+            sanitize_ui_health_token(bad_token),
+            "unspecified",
+            "token {bad_token:?} must be rejected"
+        );
+    }
+    assert_eq!(
+        sanitize_ui_health_token("dead_click_no_ack"),
+        "dead_click_no_ack"
+    );
+
+    for bad_stage in [
+        "delivery",
+        "ui.health.",
+        "ui.health..bad",
+        "ui.health.secret/path",
+        "ui.health.alice@secret.example",
+        "",
+    ] {
+        assert_eq!(
+            sanitize_ui_health_stage(bad_stage),
+            "ui.health.unspecified",
+            "stage {bad_stage:?} must be rejected"
+        );
+    }
+    assert_eq!(
+        sanitize_ui_health_stage("ui.health.input.hit-test"),
+        "ui.health.input.hit-test"
+    );
+
+    let tmp = TempDir::new("ui-health-j01-j03");
+    let plugin_id = "com.example.uihealth.strict";
+    let mut info = sample_info(plugin_id);
+    info.host_name = "Host relative/secret.wav ftp://secret.example/file".to_owned();
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(&tmp.0, info, None, limiter);
+    let handle = guard.handle();
+
+    // Inject arbitrary/canary values into GPU backend, adapter, swapchain_mode, pacer_mode.
+    handle.record_gpu_info(
+        "WeirdPrivateBackend/alice",
+        "GPU relative/secret.wav ftp://secret.example/file MTR-1111-2222-3333",
+        "driver 1.0",
+    );
+    handle.record_display_info("alice@secret.example", 60, 100);
+    handle.record_pacer_mode("alice@secret.example");
+
+    let dirty = UiHealthRecord {
+        detector: UiHealthDetector::DeadClick,
+        reason: "secret.wav".to_owned(),
+        stage: "delivery".to_owned(),
+        evidence_class: "secret.example".to_owned(),
+        window_role: UiWindowRole::Main,
+        route: UiSurfaceRoute::Embedded,
+        suppressed_count: u32::MAX,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(dirty, 70_000_000),
+        UiHealthOutcome::Reported
+    );
+
+    let dirty2 = UiHealthRecord {
+        detector: UiHealthDetector::TextEditLost,
+        reason: "9bad".to_owned(),
+        stage: "ui.health..bad".to_owned(),
+        evidence_class: "bad-token".to_owned(),
+        window_role: UiWindowRole::Settings,
+        route: UiSurfaceRoute::NativeChild,
+        suppressed_count: MAX_UI_HEALTH_SUPPRESSED_COUNT + 42,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(dirty2, 70_001_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+
+    let pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert_eq!(pending.len(), 2);
+    for item in &pending {
+        let raw = fs::read_to_string(item.path()).expect("read written file");
+        let (_id, envelope) =
+            super::transport::build_v2_envelope(&item.report).expect("build envelope");
+        for forbidden in [
+            "relative/secret.wav",
+            "ftp://secret.example/file",
+            "ftp://",
+            "secret.wav",
+            "secret.example",
+            "alice",
+            "9bad",
+            "bad-token",
+            "MTR-1111",
+            "WeirdPrivateBackend",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "{forbidden:?} leaked in file: {raw}"
+            );
+            assert!(
+                !envelope.contains(forbidden),
+                "{forbidden:?} leaked in envelope: {envelope}"
+            );
+        }
+        assert_eq!(item.report.gpu_backend, "unknown");
+        assert_eq!(item.report.swapchain_mode, "unknown");
+        assert_eq!(item.report.pacer_mode, "unknown");
+        let uh = item.report.ui_health.as_ref().expect("ui_health_v1");
+        assert_eq!(uh.reason, "unspecified");
+        assert_eq!(uh.stage, "ui.health.unspecified");
+        assert_eq!(uh.evidence_class, "unspecified");
+        assert_eq!(uh.suppressed_count, MAX_UI_HEALTH_SUPPRESSED_COUNT);
+    }
+
+    // Deserializing JSON with an out-of-range suppressed_count also clamps to 1_000_000_000.
+    let oversized_json = pending[0]
+        .report
+        .to_json()
+        .replace("1000000000", "2000000000");
+    let reparsed = DiagnosticsReport::from_json(oversized_json.as_bytes()).expect("reparse");
+    assert_eq!(
+        reparsed
+            .ui_health
+            .as_ref()
+            .expect("ui_health")
+            .suppressed_count,
+        MAX_UI_HEALTH_SUPPRESSED_COUNT
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_in_flight_opt_out_and_rapid_re_opt_in_revokes_write_and_upload() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob};
+    use super::{
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiWindowRole,
+        transport,
+    };
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    let _global = write_global_state();
+    let _clear = ClearHandlerGuard;
+    let handler_hits = Arc::new(AtomicU64::new(0));
+    let hits_cb = Arc::clone(&handler_hits);
+    install_report_handler(move |_| {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let tmp = TempDir::new("ui-health-inflight-revoke");
+    let plugin_id = "com.example.uihealth.inflight";
+
+    // Gate parks the writer thread AFTER popping the UiHealth job (simulating in-flight work)
+    // and then runs the real default writer executor once unblocked.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_worker = Arc::clone(&gate);
+    let writer = Arc::new(AsyncDiagWriter::new_with_executor(4, move |job| {
+        if let DiagIoJob::WriteReport { ref report, .. } = job
+            && report.kind == ReportKind::UiHealth
+        {
+            let (lock, cv) = &*gate_worker;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        super::writer::execute_default_job(job);
+    }));
+
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(
+        &tmp.0,
+        sample_info(plugin_id),
+        Some(Arc::clone(&writer)),
+        limiter,
+    );
+    let handle = guard.handle();
+
+    let t0 = 80_000_000u64;
+    let rec = UiHealthRecord {
+        detector: UiHealthDetector::DeadClick,
+        reason: "in_flight_test".to_owned(),
+        stage: "ui.health.input".to_owned(),
+        evidence_class: "click_no_ack".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    let epoch_before = transport::ui_health_consent_epoch();
+    assert_eq!(
+        handle.record_ui_health_at(rec, t0),
+        UiHealthOutcome::Reported
+    );
+
+    // Wait deterministically until the worker thread has popped the UiHealth job in flight.
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.0 {
+            state = cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    // Perform rapid opt-out -> re-opt-in while the job is in flight on the writer thread.
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, false, t0 + 100).expect("opt out");
+    assert!(transport::ui_health_consent_epoch() > epoch_before);
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, true, t0 + 200).expect("re-opt-in");
+
+    // Release the worker thread; it must observe the revoked consent_epoch & watermark and
+    // refuse to persist or dispatch the pre-opt-out report.
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.1 = true;
+        cv.notify_all();
+    }
+    assert!(writer.flush(Duration::from_secs(2)));
+    assert!(writer.shutdown(Duration::from_secs(2)));
+
+    assert!(
+        take_pending_crash_reports_in(&tmp.0, plugin_id).is_empty(),
+        "in-flight pre-opt-out UiHealth job must never be written after rapid opt-out -> re-opt-in"
+    );
+
+    // Direct live-dispatch check: even if a pre-opt-out report reached dispatch_live_report_inner
+    // after re-opt-in with its old consent_epoch, it must be discarded and never invoke the handler.
+    let mut stale_report = handle.snapshot();
+    stale_report.kind = ReportKind::UiHealth;
+    stale_report.detected_at_ms = t0;
+    let stale_path = tmp.0.join(plugin_id).join("ui-health-stale-live.json");
+    fs::write(&stale_path, stale_report.to_json()).expect("write stale live report");
+    super::dispatch_live_report_inner(&tmp.0, &stale_path, &stale_report, true, true, epoch_before);
+    assert_eq!(
+        handler_hits.load(Ordering::SeqCst),
+        0,
+        "revoked consent_epoch must prevent live dispatch even after re-opt-in"
+    );
+    assert!(
+        !stale_path.exists(),
+        "revoked live UiHealth report file must be deleted"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_full_queue_evicts_ui_health_for_crash_report() {
+    use super::writer::{AsyncDiagWriter, DiagIoJob, SubmitOutcome};
+    use super::{UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord};
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    let _global = read_global_state();
+    let tmp = TempDir::new("ui-health-evict");
+    let plugin_id = "com.example.uihealth.evict";
+
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let executed_kinds = Arc::new(Mutex::new(Vec::<ReportKind>::new()));
+
+    let gate_worker = Arc::clone(&gate);
+    let kinds_worker = Arc::clone(&executed_kinds);
+    let writer = Arc::new(AsyncDiagWriter::new_with_executor(
+        4,
+        move |job| match job {
+            DiagIoJob::WriteSentinel { .. } => {
+                let (lock, cv) = &*gate_worker;
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            DiagIoJob::WriteReport { report, .. } => {
+                kinds_worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(report.kind);
+            }
+            DiagIoJob::RemoveSentinel { .. } => {}
+        },
+    ));
+
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(
+        &tmp.0,
+        sample_info(plugin_id),
+        Some(Arc::clone(&writer)),
+        limiter,
+    );
+    let handle = guard.handle();
+
+    // 1. Park worker thread deterministically.
+    assert_eq!(
+        writer.submit(DiagIoJob::WriteSentinel {
+            base_dir: tmp.0.clone(),
+            path: tmp.0.join("park.json"),
+            body: b"{}".to_vec(),
+            host_process: "Reaper".to_owned(),
+            allow_test_harness: true,
+        }),
+        SubmitOutcome::Enqueued
+    );
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.0 {
+            state = cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    // 2. Fill 3 slots (75%) with UiHealth reports and the 4th slot (100%) with an Error report.
+    let t0 = 90_000_000u64;
+    for (idx, det) in [
+        UiHealthDetector::DeadClick,
+        UiHealthDetector::TextEditLost,
+        UiHealthDetector::MainThreadFrameStall,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rec = UiHealthRecord {
+            detector: det,
+            reason: "queue_fill".to_owned(),
+            stage: "ui.health.delivery".to_owned(),
+            evidence_class: "evict_test".to_owned(),
+            ..UiHealthRecord::default()
+        };
+        assert_eq!(
+            handle.record_ui_health_at(rec, t0 + idx as u64 * 1_000),
+            UiHealthOutcome::Reported
+        );
+    }
+
+    let mut err_report = handle.snapshot();
+    err_report.kind = ReportKind::Error;
+    err_report.report_id = "error-90000000-1-1-1".to_owned();
+    assert_eq!(
+        writer.submit(DiagIoJob::WriteReport {
+            base_dir: tmp.0.clone(),
+            dir: tmp.0.join(plugin_id),
+            path: tmp.0.join(plugin_id).join("error-90000000-1-1-1.json"),
+            body: err_report.to_json().into_bytes(),
+            report: Box::new(err_report),
+            allow_test_harness: true,
+            consent_epoch: 0,
+        }),
+        SubmitOutcome::Enqueued
+    );
+
+    // 3. Queue is now 4/4 (100% full). Submitting a Hang report MUST evict the oldest UiHealth
+    // report rather than dropping the Hang report.
+    let mut hang_report = handle.snapshot();
+    hang_report.kind = ReportKind::Hang;
+    hang_report.report_id = "hang-90000000-1-1-2".to_owned();
+    assert_eq!(
+        writer.submit(DiagIoJob::WriteReport {
+            base_dir: tmp.0.clone(),
+            dir: tmp.0.join(plugin_id),
+            path: tmp.0.join(plugin_id).join("hang-90000000-1-1-2.json"),
+            body: hang_report.to_json().into_bytes(),
+            report: Box::new(hang_report),
+            allow_test_harness: true,
+            consent_epoch: 0,
+        }),
+        SubmitOutcome::Enqueued,
+        "full queue containing UiHealth must evict UiHealth to accept fatal/hang reports"
+    );
+    assert_eq!(writer.stats().dropped, 1);
+
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.1 = true;
+        cv.notify_all();
+    }
+    assert!(writer.flush(Duration::from_secs(2)));
+    assert!(writer.shutdown(Duration::from_secs(2)));
+
+    let ran = executed_kinds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        *ran,
+        vec![
+            ReportKind::UiHealth,
+            ReportKind::UiHealth,
+            ReportKind::Error,
+            ReportKind::Hang,
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_surviving_file_after_opt_out_never_dispatched_after_re_opt_in() {
+    use super::{
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiWindowRole,
+        transport,
+    };
+
+    let _global = write_global_state();
+    let _clear = ClearHandlerGuard;
+    let dispatched_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ids_cb = Arc::clone(&dispatched_ids);
+    install_report_handler(move |item| {
+        ids_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(item.report.report_id.clone());
+    });
+
+    let tmp = TempDir::new("ui-health-surviving");
+    let plugin_id = "com.example.uihealth.surviving";
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(&tmp.0, sample_info(plugin_id), None, limiter);
+    let handle = guard.handle();
+
+    let t0 = 95_000_000u64;
+    let rec = UiHealthRecord {
+        detector: UiHealthDetector::StuckZeroOrTinyViewport,
+        reason: "zero_size".to_owned(),
+        stage: "ui.health.surface".to_owned(),
+        evidence_class: "viewport_zero".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(rec, t0),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+
+    // Snapshot the written file on disk so we can simulate an unremovable surviving file
+    // (e.g. locked file on Windows or permission error during purge).
+    let plugin_dir = tmp.0.join(plugin_id);
+    let surviving_path = fs::read_dir(&plugin_dir)
+        .expect("read plugin dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("ui-health-"))
+        })
+        .expect("initial ui-health file on disk");
+    let surviving_bytes = fs::read(&surviving_path).expect("read initial ui-health file");
+
+    // 1. User opts out at t0 + 1_000 (watermark persisted in config.json).
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, false, t0 + 1_000).expect("opt out");
+
+    // 2. Simulate the pre-opt-out file surviving purge on disk (fs::remove_file failed).
+    fs::write(&surviving_path, &surviving_bytes).expect("restore surviving pre-opt-out file");
+
+    // 3. User re-opts in at t0 + 2_000, AND clear in-memory watermark to simulate process restart.
+    transport::try_set_auto_upload_enabled_at_in(&tmp.0, true, t0 + 2_000).expect("re-opt-in");
+    transport::clear_in_memory_opt_out_watermark_in(&tmp.0);
+
+    // 4. Pending pickup & dispatch MUST refuse to pick up or upload the surviving file.
+    assert_eq!(
+        dispatch_pending_crash_reports_in(&tmp.0, plugin_id),
+        0,
+        "surviving pre-opt-out ui-health file must never be dispatched after re-opt-in"
+    );
+    assert!(
+        dispatched_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    // 5. A genuinely new post-re-opt-in UiHealth report (> watermark) IS dispatched cleanly.
+    let rec_new = UiHealthRecord {
+        detector: UiHealthDetector::SilentBlankOrMonochromeFrame,
+        reason: "post_reopt_in".to_owned(),
+        stage: "ui.health.present".to_owned(),
+        evidence_class: "blank_frame".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    assert_eq!(
+        handle.record_ui_health_at(rec_new, t0 + 3_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+    assert_eq!(dispatch_pending_crash_reports_in(&tmp.0, plugin_id), 1);
+    assert_eq!(
+        dispatched_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/threads (miri isolation)")]
+fn ui_health_v1_post_envelope_opt_out_aborts_detached_upload() {
+    use super::{
+        UiHealthDetector, UiHealthOutcome, UiHealthProcessLimiter, UiHealthRecord, UiWindowRole,
+        transport,
+    };
+
+    let _global = write_global_state();
+    let tmp = TempDir::new("ui-health-post-env-revoke");
+    let plugin_id = "com.example.uihealth.postenv";
+    let limiter = Arc::new(Mutex::new(UiHealthProcessLimiter::default()));
+    let guard = SessionGuard::begin_in_isolated(&tmp.0, sample_info(plugin_id), None, limiter);
+    let handle = guard.handle();
+
+    let t0 = 98_000_000u64;
+    let rec = UiHealthRecord {
+        detector: UiHealthDetector::DeadClick,
+        reason: "post_env_check".to_owned(),
+        stage: "ui.health.input".to_owned(),
+        evidence_class: "click_no_ack".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    let epoch_before = transport::ui_health_consent_epoch();
+    assert_eq!(
+        handle.record_ui_health_at(rec, t0),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+
+    let mut pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert_eq!(pending.len(), 1);
+    let item = pending.pop().expect("pending ui-health report");
+    let report_path = item.path().to_path_buf();
+    assert!(report_path.exists());
+
+    // Opt out (and even rapidly re-opt-in) AFTER envelope build, immediately before
+    // transport dispatch: upload MUST be aborted with zero transport calls and file discarded.
+    let send_calls = AtomicU64::new(0);
+    let base_dir = tmp.0.clone();
+    let sent = super::upload_pending_report_item(
+        &tmp.0,
+        item,
+        true,
+        epoch_before,
+        || {
+            transport::try_set_auto_upload_enabled_at_in(&base_dir, false, t0 + 100)
+                .expect("opt out after envelope build");
+            transport::try_set_auto_upload_enabled_at_in(&base_dir, true, t0 + 200)
+                .expect("rapid re-opt-in before send");
+        },
+        |_body| {
+            send_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+    assert!(
+        !sent,
+        "opt-out after envelope construction must abort detached upload"
+    );
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        0,
+        "aborted detached upload must invoke transport zero times"
+    );
+    assert!(
+        !report_path.exists(),
+        "aborted pre-opt-out report must be discarded from disk"
+    );
+
+    // Positive control: a fresh post-re-opt-in report with matching epoch uploads cleanly.
+    let rec_fresh = UiHealthRecord {
+        detector: UiHealthDetector::MainThreadFrameStall,
+        reason: "post_reopt_upload".to_owned(),
+        stage: "ui.health.frame".to_owned(),
+        evidence_class: "stall_detected".to_owned(),
+        window_role: UiWindowRole::Main,
+        ..UiHealthRecord::default()
+    };
+    let epoch_after = transport::ui_health_consent_epoch();
+    assert_eq!(
+        handle.record_ui_health_at(rec_fresh, t0 + 1_000),
+        UiHealthOutcome::Reported
+    );
+    assert!(super::flush_diagnostics());
+    let fresh_item = take_pending_crash_reports_in(&tmp.0, plugin_id)
+        .pop()
+        .expect("fresh pending report");
+    let sent_fresh = super::upload_pending_report_item(
+        &tmp.0,
+        fresh_item,
+        true,
+        epoch_after,
+        || {},
+        |_body| {
+            send_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+    assert!(sent_fresh);
+    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
 }

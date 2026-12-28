@@ -75,6 +75,32 @@ pub const MAX_PENDING_REPORTS: usize = 10;
 /// Maximum number of archived submitted reports kept under `submitted/` per plugin.
 pub const MAX_SUBMITTED_REPORTS: usize = 10;
 
+/// Maximum length in bytes of closed `ui_health_v1` ASCII tokens (`reason`, `stage`,
+/// `evidence_class`).
+pub const UI_HEALTH_TOKEN_MAX_LEN: usize = 64;
+/// Upper bound enforced on [`UiHealthRecord::suppressed_count`] across construction,
+/// serialization, and deserialization.
+pub const MAX_UI_HEALTH_SUPPRESSED_COUNT: u32 = 1_000_000_000;
+/// Fixed number of frame-stall histogram bins carried by [`UiHealthRecord::stall_bins`]:
+/// `<=8, 16, 33, 50, 100, 250, 500, 1000, 2000, 5000, >5000 ms`.
+pub const UI_HEALTH_STALL_BIN_COUNT: usize = 11;
+/// Per-process cooldown window (10 minutes) per `(plugin_id, detector, reason, window_role)`.
+pub const UI_HEALTH_COOLDOWN_MS: u64 = 10 * 60 * 1_000;
+/// Rolling window (30 minutes) for the per-session `ui_health_v1` emission cap.
+pub const UI_HEALTH_SESSION_WINDOW_MS: u64 = 30 * 60 * 1_000;
+/// Maximum `ui_health_v1` reports emitted per session within [`UI_HEALTH_SESSION_WINDOW_MS`].
+pub const UI_HEALTH_SESSION_CAP: usize = 3;
+/// Rolling window (1 hour) for the per-process `ui_health_v1` emission cap.
+pub const UI_HEALTH_PROCESS_WINDOW_MS: u64 = 60 * 60 * 1_000;
+/// Maximum `ui_health_v1` reports emitted per process within [`UI_HEALTH_PROCESS_WINDOW_MS`].
+pub const UI_HEALTH_PROCESS_CAP: usize = 6;
+
+const UI_HEALTH_TOKEN_FALLBACK: &str = "unspecified";
+const UI_HEALTH_STAGE_PREFIX: &str = "ui.health.";
+const UI_HEALTH_STAGE_FALLBACK: &str = "ui.health.unspecified";
+/// Hard cap on distinct `ui_health_v1` cooldown keys remembered in process memory.
+const MAX_UI_HEALTH_COOLDOWN_KEYS: usize = 256;
+
 const MAX_BACKTRACE_CHARS: usize = 16_384;
 const MAX_DETAIL_CHARS: usize = 256;
 /// Hard cap on distinct `(kind, plugin, dedup)` keys remembered in memory.
@@ -118,6 +144,11 @@ static EMITTED_GPU_INCIDENTS: OnceLock<Mutex<GpuIncidentMap>> = OnceLock::new();
 static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// `(kind, plugin, stage)` keys already reported this process (hang / error).
 static EMITTED_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static UI_HEALTH_LIMITER: OnceLock<Arc<Mutex<UiHealthProcessLimiter>>> = OnceLock::new();
+
+fn global_ui_health_limiter() -> &'static Arc<Mutex<UiHealthProcessLimiter>> {
+    UI_HEALTH_LIMITER.get_or_init(|| Arc::new(Mutex::new(UiHealthProcessLimiter::default())))
+}
 
 /// An editor open at least this long with zero pointer events counts as "input never arrived".
 const DEAD_EDITOR_MIN_OPEN_MS: u64 = 4_000;
@@ -276,6 +307,27 @@ impl Milestone {
             Self::PluginDestroyOk => "plugin_destroy_ok",
         }
     }
+
+    pub(crate) fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "plugin_create" => Some(Self::PluginCreate),
+            "audio_process_enter" => Some(Self::AudioProcessEnter),
+            "audio_process_ok" => Some(Self::AudioProcessOk),
+            "editor_open_enter" => Some(Self::EditorOpenEnter),
+            "window_create_enter" => Some(Self::WindowCreateEnter),
+            "window_create_ok" => Some(Self::WindowCreateOk),
+            "gpu_probe_enter" => Some(Self::GpuProbeEnter),
+            "gpu_device_ok" => Some(Self::GpuDeviceOk),
+            "swapchain_attach_enter" => Some(Self::SwapchainAttachEnter),
+            "swapchain_attach_ok" => Some(Self::SwapchainAttachOk),
+            "first_frame_submitted" => Some(Self::FirstFrameSubmitted),
+            "first_frame_present_ok" => Some(Self::FirstFramePresentOk),
+            "repeated_idle_visit" => Some(Self::RepeatedIdleVisit),
+            "editor_close_ok" => Some(Self::EditorCloseOk),
+            "plugin_destroy_ok" => Some(Self::PluginDestroyOk),
+            _ => None,
+        }
+    }
 }
 
 /// Failure category carried by a [`DiagnosticsReport`].
@@ -300,6 +352,8 @@ pub enum ReportKind {
     /// Stale dead-PID sentinel without a corroborating native crash, panic, or watchdog hang
     /// (e.g. short-lived host scanner or abrupt host exit).
     UncleanExit,
+    /// Allow-listed, privacy-minimized UI health telemetry (`ui_health_v1`).
+    UiHealth,
 }
 
 impl ReportKind {
@@ -315,6 +369,7 @@ impl ReportKind {
             Self::Error => "error",
             Self::UiNeverVisible => "ui_never_visible",
             Self::UncleanExit => "unclean_exit",
+            Self::UiHealth => "ui_health",
         }
     }
 
@@ -328,9 +383,447 @@ impl ReportKind {
             "error" => Some(Self::Error),
             "ui_never_visible" => Some(Self::UiNeverVisible),
             "unclean_exit" => Some(Self::UncleanExit),
+            "ui_health" => Some(Self::UiHealth),
             _ => None,
         }
     }
+}
+
+/// Closed detector taxonomy carried by [`UiHealthRecord::detector`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UiHealthDetector {
+    /// Primary pointer clicks hit UI chrome without producing any action acknowledgment.
+    DeadClick,
+    /// Pointer hover events arrive without window activation or clickable focus transition.
+    HoverWithoutActivation,
+    /// Repeated focus requests are rejected by the host or windowing system.
+    FocusRequestRejectedLoop,
+    /// Committed text edit state failed to persist across editor updates.
+    TextEditLost,
+    /// Clipboard or native file dialog operation failed silently without completion.
+    ClipboardOrDialogSilentFailure,
+    /// Popup or modal surface opened outside reachable bounds or could not receive input.
+    PopupOrModalUnreachable,
+    /// Visible editor stopped receiving host input events while frames continued.
+    InputEventStarvation,
+    /// Pointer or touch cancel state remained stuck across subsequent input attempts.
+    TouchOrPointerCancelStuck,
+    /// Active editor surface remained stuck at a zero or unusable tiny viewport size.
+    StuckZeroOrTinyViewport,
+    /// Presented frames remained blank or monochrome while UI content was expected.
+    SilentBlankOrMonochromeFrame,
+    /// Glyph atlas remained empty while text primitives were queued for rendering.
+    GlyphAtlasEmptyWhileTextPresent,
+    /// Graphics pipeline compilation or command replay failed during UI rendering.
+    PipelineOrReplayFailure,
+    /// Main/UI thread frame pacing experienced sustained stalls.
+    MainThreadFrameStall,
+}
+
+impl UiHealthDetector {
+    /// Stable `snake_case` wire identifier for this detector.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeadClick => "dead_click",
+            Self::HoverWithoutActivation => "hover_without_activation",
+            Self::FocusRequestRejectedLoop => "focus_request_rejected_loop",
+            Self::TextEditLost => "text_edit_lost",
+            Self::ClipboardOrDialogSilentFailure => "clipboard_or_dialog_silent_failure",
+            Self::PopupOrModalUnreachable => "popup_or_modal_unreachable",
+            Self::InputEventStarvation => "input_event_starvation",
+            Self::TouchOrPointerCancelStuck => "touch_or_pointer_cancel_stuck",
+            Self::StuckZeroOrTinyViewport => "stuck_zero_or_tiny_viewport",
+            Self::SilentBlankOrMonochromeFrame => "silent_blank_or_monochrome_frame",
+            Self::GlyphAtlasEmptyWhileTextPresent => "glyph_atlas_empty_while_text_present",
+            Self::PipelineOrReplayFailure => "pipeline_or_replay_failure",
+            Self::MainThreadFrameStall => "main_thread_frame_stall",
+        }
+    }
+
+    /// Parses a `snake_case` wire identifier back into a [`UiHealthDetector`].
+    #[must_use]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "matches ReportKind::from_str Option API"
+    )]
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "dead_click" => Some(Self::DeadClick),
+            "hover_without_activation" => Some(Self::HoverWithoutActivation),
+            "focus_request_rejected_loop" => Some(Self::FocusRequestRejectedLoop),
+            "text_edit_lost" => Some(Self::TextEditLost),
+            "clipboard_or_dialog_silent_failure" => Some(Self::ClipboardOrDialogSilentFailure),
+            "popup_or_modal_unreachable" => Some(Self::PopupOrModalUnreachable),
+            "input_event_starvation" => Some(Self::InputEventStarvation),
+            "touch_or_pointer_cancel_stuck" => Some(Self::TouchOrPointerCancelStuck),
+            "stuck_zero_or_tiny_viewport" => Some(Self::StuckZeroOrTinyViewport),
+            "silent_blank_or_monochrome_frame" => Some(Self::SilentBlankOrMonochromeFrame),
+            "glyph_atlas_empty_while_text_present" => Some(Self::GlyphAtlasEmptyWhileTextPresent),
+            "pipeline_or_replay_failure" => Some(Self::PipelineOrReplayFailure),
+            "main_thread_frame_stall" => Some(Self::MainThreadFrameStall),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UiHealthDetector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed window-role taxonomy carried by [`UiHealthRecord::window_role`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UiWindowRole {
+    /// Primary plugin editor window.
+    Main,
+    /// Settings or preferences window/panel.
+    Settings,
+    /// About or version information window.
+    About,
+    /// Diagnostics inspection window.
+    Diagnostics,
+    /// License or activation window.
+    License,
+    /// Floating popup, menu, or modal window.
+    Popup,
+    /// Unclassified or unknown window role.
+    #[default]
+    Unknown,
+}
+
+impl UiWindowRole {
+    /// Stable `snake_case` wire identifier for this window role.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Settings => "settings",
+            Self::About => "about",
+            Self::Diagnostics => "diagnostics",
+            Self::License => "license",
+            Self::Popup => "popup",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a `snake_case` wire identifier back into a [`UiWindowRole`].
+    #[must_use]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "matches ReportKind::from_str Option API"
+    )]
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "main" => Some(Self::Main),
+            "settings" => Some(Self::Settings),
+            "about" => Some(Self::About),
+            "diagnostics" => Some(Self::Diagnostics),
+            "license" => Some(Self::License),
+            "popup" => Some(Self::Popup),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UiWindowRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed surface hosting route taxonomy carried by [`UiHealthRecord::route`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UiSurfaceRoute {
+    /// Directly embedded inside the host DAW view hierarchy.
+    Embedded,
+    /// Hosted in a plugin-owned native child or floating window.
+    NativeChild,
+    /// Standalone desktop application window.
+    Standalone,
+    /// Unclassified or unknown hosting route.
+    #[default]
+    Unknown,
+}
+
+impl UiSurfaceRoute {
+    /// Stable `snake_case` wire identifier for this surface route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::NativeChild => "native_child",
+            Self::Standalone => "standalone",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a `snake_case` wire identifier back into a [`UiSurfaceRoute`].
+    #[must_use]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "matches ReportKind::from_str Option API"
+    )]
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "embedded" => Some(Self::Embedded),
+            "native_child" => Some(Self::NativeChild),
+            "standalone" => Some(Self::Standalone),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UiSurfaceRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome returned by [`SessionHandle::record_ui_health`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UiHealthOutcome {
+    /// Report was accepted and enqueued for persistence and delivery.
+    Reported,
+    /// Suppressed because auto-upload is opted out, `config.json` is corrupt/unreadable,
+    /// diagnostics are disabled, or the host is a dev-tool/test harness.
+    SuppressedOptOut,
+    /// Suppressed by the per-process 10-minute cooldown for
+    /// `(plugin_id, detector, reason, window_role)`.
+    SuppressedCooldown,
+    /// Suppressed by the per-session (3 / 30 min) or per-process (6 / hour) cap.
+    SuppressedCap,
+    /// Rejected by the background writer queue (e.g., queue at or above 75% capacity,
+    /// reserving slots for crash/hang reports). Cooldown and cap latches are not consumed.
+    QueueRejected,
+}
+
+/// Allow-listed, privacy-minimized `ui_health_v1` payload persisted inside
+/// [`DiagnosticsReport::ui_health`].
+///
+/// Contains strictly closed enums, numeric counters, fixed-size arrays, and bounded
+/// sanitized ASCII tokens (`<= 64` bytes, `[a-z0-9._-]`) — never arbitrary user text,
+/// widget IDs, keystrokes, clipboard data, filesystem paths, or URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiHealthRecord {
+    pub detector: UiHealthDetector,
+    pub reason: String,
+    pub stage: String,
+    pub evidence_class: String,
+    pub window_role: UiWindowRole,
+    pub route: UiSurfaceRoute,
+    pub window_ordinal: u16,
+    pub surface_epoch: u32,
+    pub eligible_elapsed_ms: u64,
+    pub recovered: bool,
+    pub suppressed_count: u32,
+    pub attempt_occlusion_bits: u32,
+    pub snapshot_occlusion_bits: u32,
+    pub expected_size: [u32; 2],
+    pub actual_size: [u32; 2],
+    pub primary_downs: u32,
+    pub primary_hits: u32,
+    pub action_acks: u32,
+    pub frame_submits: u32,
+    pub frame_completions: u32,
+    /// Fixed frame-stall histogram bins:
+    /// `<=8, 16, 33, 50, 100, 250, 500, 1000, 2000, 5000, >5000 ms`.
+    pub stall_bins: [u32; UI_HEALTH_STALL_BIN_COUNT],
+}
+
+impl Default for UiHealthRecord {
+    fn default() -> Self {
+        Self::new(UiHealthDetector::DeadClick)
+    }
+}
+
+impl UiHealthRecord {
+    /// Creates a zero-initialized [`UiHealthRecord`] for `detector` with safe fallback tokens.
+    #[must_use]
+    pub fn new(detector: UiHealthDetector) -> Self {
+        Self {
+            detector,
+            reason: UI_HEALTH_TOKEN_FALLBACK.to_owned(),
+            stage: UI_HEALTH_STAGE_FALLBACK.to_owned(),
+            evidence_class: UI_HEALTH_TOKEN_FALLBACK.to_owned(),
+            window_role: UiWindowRole::Unknown,
+            route: UiSurfaceRoute::Unknown,
+            window_ordinal: 0,
+            surface_epoch: 0,
+            eligible_elapsed_ms: 0,
+            recovered: false,
+            suppressed_count: 0,
+            attempt_occlusion_bits: 0,
+            snapshot_occlusion_bits: 0,
+            expected_size: [0, 0],
+            actual_size: [0, 0],
+            primary_downs: 0,
+            primary_hits: 0,
+            action_acks: 0,
+            frame_submits: 0,
+            frame_completions: 0,
+            stall_bins: [0; UI_HEALTH_STALL_BIN_COUNT],
+        }
+    }
+
+    /// Returns a copy of this record with `reason` and `evidence_class` validated through
+    /// [`sanitize_ui_health_token`], `stage` validated through [`sanitize_ui_health_stage`],
+    /// and `suppressed_count` clamped to [`MAX_UI_HEALTH_SUPPRESSED_COUNT`].
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.reason = sanitize_ui_health_token(&copy.reason);
+        copy.stage = sanitize_ui_health_stage(&copy.stage);
+        copy.evidence_class = sanitize_ui_health_token(&copy.evidence_class);
+        copy.suppressed_count = copy.suppressed_count.min(MAX_UI_HEALTH_SUPPRESSED_COUNT);
+        copy
+    }
+}
+
+/// Validates a closed `ui_health_v1` lower `snake_case` token (`reason`, `evidence_class`):
+/// `^[a-z][a-z0-9_]{0,63}$` (no dots, hyphens, leading digits, uppercase, paths, URLs,
+/// emails, or opaque hex tokens). Invalid values fall back to `"unspecified"`.
+#[must_use]
+pub fn sanitize_ui_health_token(raw: &str) -> String {
+    if is_safe_ui_health_token(raw) {
+        raw.to_owned()
+    } else {
+        UI_HEALTH_TOKEN_FALLBACK.to_owned()
+    }
+}
+
+/// Validates a closed `ui_health_v1` stage identifier (`^ui\.health\.[a-z0-9_.-]{1,54}$`,
+/// no `".."`, total `<= 64` bytes). Invalid or unprefixed values fall back to
+/// `"ui.health.unspecified"`.
+#[must_use]
+pub fn sanitize_ui_health_stage(raw: &str) -> String {
+    if is_safe_ui_health_stage(raw) {
+        raw.to_owned()
+    } else {
+        UI_HEALTH_STAGE_FALLBACK.to_owned()
+    }
+}
+
+fn is_opaque_hex_run(seg: &str) -> bool {
+    seg.len() >= 8
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && seg.bytes().filter(u8::is_ascii_digit).count() >= 2
+}
+
+fn is_safe_ui_health_token(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > UI_HEALTH_TOKEN_MAX_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return false;
+    }
+    // Reject opaque hex tokens/hashes (e.g. `deadbeef1234`).
+    !raw.split('_').any(is_opaque_hex_run)
+}
+
+fn is_safe_ui_health_stage(raw: &str) -> bool {
+    if raw.len() > UI_HEALTH_TOKEN_MAX_LEN || raw.contains("..") {
+        return false;
+    }
+    let Some(suffix) = raw.strip_prefix(UI_HEALTH_STAGE_PREFIX) else {
+        return false;
+    };
+    let bytes = suffix.as_bytes();
+    if bytes.is_empty() || bytes.len() > UI_HEALTH_TOKEN_MAX_LEN - UI_HEALTH_STAGE_PREFIX.len() {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let is_punct = |b: u8| matches!(b, b'.' | b'_' | b'-');
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    let mut prev_punct = false;
+    for &b in bytes {
+        if is_alnum(b) {
+            prev_punct = false;
+        } else if is_punct(b) {
+            if prev_punct {
+                return false;
+            }
+            prev_punct = true;
+        } else {
+            return false;
+        }
+    }
+    // Reject hyphenated serial/UUID shapes (e.g. `ui.health.mtr-1234-5678-abcd`).
+    let mut hyphen_segments = 0usize;
+    let mut numeric_hyphen_segments = 0usize;
+    for seg in suffix.split('-') {
+        hyphen_segments += 1;
+        if seg.bytes().any(|b| b.is_ascii_digit()) {
+            numeric_hyphen_segments += 1;
+        }
+    }
+    if hyphen_segments >= 3 && numeric_hyphen_segments >= 2 {
+        return false;
+    }
+    !suffix.split(['.', '_', '-']).any(is_opaque_hex_run)
+}
+
+/// Projects `gpu_backend` onto the closed `ui_health_v1` backend vocabulary:
+/// `{metal, vulkan, d3d11, cpu, software, headless, unknown}`.
+pub(crate) fn sanitize_ui_health_backend(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "metal" => "metal",
+        "vulkan" => "vulkan",
+        "d3d11" | "dx11" | "direct3d11" => "d3d11",
+        "cpu" => "cpu",
+        "software" | "sw" => "software",
+        "headless" => "headless",
+        _ => "unknown",
+    }
+    .to_owned()
+}
+
+/// Projects `swapchain_mode` / `pacer_mode` onto a strict lowercase `snake_case` token
+/// (empty preserved as `""`; arbitrary/sensitive strings collapse to `"unknown"`).
+pub(crate) fn sanitize_ui_health_mode(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_safe_ui_health_token(&lower) {
+        lower
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+pub(crate) fn project_ui_health_breadcrumbs(
+    breadcrumbs: impl IntoIterator<Item = Breadcrumb>,
+) -> Vec<Breadcrumb> {
+    breadcrumbs
+        .into_iter()
+        .filter(|bc| Milestone::from_str(&bc.milestone).is_some())
+        .map(|bc| Breadcrumb {
+            ts_ms: bc.ts_ms,
+            milestone: bc.milestone,
+            detail: String::new(),
+        })
+        .take(MAX_BREADCRUMBS)
+        .collect()
 }
 
 /// One timestamped lifecycle transition recorded in a session's bounded ring buffer.
@@ -516,6 +1009,8 @@ pub struct DiagnosticsReport {
     pub audio_perf: Option<AudioPerfSummary>,
     pub ui_never_visible: Option<UiNeverVisibleRecord>,
     pub gpu_error: Option<GpuErrorRecord>,
+    /// Allow-listed `ui_health_v1` payload (serialized as `"ui_health_v1"`, omitted when `None`).
+    pub ui_health: Option<UiHealthRecord>,
     /// Last up to 16 completed frame/scope durations (ms) preceding a hang report.
     pub recent_frame_ms: Vec<u32>,
     /// Best-effort stalled-thread stack frames (`module+0xRVA`) captured on hang.
@@ -1006,6 +1501,20 @@ impl AudioSentinel {
     }
 }
 
+type UiHealthCooldownKey = (String, UiHealthDetector, String, UiWindowRole);
+
+#[derive(Clone, Copy, Debug)]
+struct UiHealthCooldownEntry {
+    last_reported_ms: u64,
+    suppressed_count: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct UiHealthProcessLimiter {
+    cooldowns: HashMap<UiHealthCooldownKey, UiHealthCooldownEntry>,
+    process_emitted_ms: VecDeque<u64>,
+}
+
 struct SessionState {
     report: DiagnosticsReport,
     breadcrumbs: VecDeque<Breadcrumb>,
@@ -1018,6 +1527,7 @@ struct SessionState {
     ui_never_visible_emitted: bool,
     last_gpu_error: Option<GpuErrorRecord>,
     last_ui_never_visible: Option<UiNeverVisibleRecord>,
+    ui_health_emitted_ms: VecDeque<u64>,
 }
 
 #[derive(Default)]
@@ -1084,6 +1594,9 @@ struct SessionInner {
     host_callback_probe: OnceLock<HangProbe>,
     audio_perf: Mutex<Option<Arc<AudioPerfTracker>>>,
     report_counts: Mutex<ReportCountCache>,
+    ui_health_limiter: Arc<Mutex<UiHealthProcessLimiter>>,
+    #[cfg(test)]
+    test_writer: Option<Arc<writer::AsyncDiagWriter>>,
     state: Mutex<SessionState>,
 }
 
@@ -1222,6 +1735,33 @@ impl SessionHandle {
     pub fn record_error(&self, stage: &str, detail: &str) {
         self.0
             .record_incident(ReportKind::Error, "error", stage, detail, stage, None, None);
+    }
+
+    /// Records a privacy-minimized, allow-listed `ui_health_v1` diagnostic report owned by
+    /// this session.
+    ///
+    /// Enforces fail-closed consent (`config.json` opt-out or corrupt config suppresses
+    /// without consuming rate limits), a 10-minute per-process cooldown per
+    /// `(plugin_id, detector, reason, window_role)`, a 3-per-30-minute per-session cap, a
+    /// 6-per-hour per-process cap, and crash-reserved writer queue acknowledgment (cooldown
+    /// and cap latches are committed only after confirmed enqueue).
+    ///
+    /// Cold UI/host-thread path only; never call on audio threads.
+    #[must_use]
+    pub fn record_ui_health(&self, record: UiHealthRecord) -> UiHealthOutcome {
+        let watermark = transport::ui_health_opt_out_watermark_in(&self.0.base_dir);
+        let now_ms = platform::now_unix_ms().max(watermark.saturating_add(1));
+        self.0.record_ui_health_at(record, now_ms)
+    }
+
+    /// Deterministic-clock entry point for testing `ui_health_v1` cooldowns and rolling caps.
+    #[cfg(test)]
+    pub(crate) fn record_ui_health_at(
+        &self,
+        record: UiHealthRecord,
+        now_ms: u64,
+    ) -> UiHealthOutcome {
+        self.0.record_ui_health_at(record, now_ms)
     }
 
     /// Records how one editor visit went. Call once when the editor closes, with how long it
@@ -1517,8 +2057,23 @@ impl SessionInner {
             )
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "uses SessionInner::test_writer under cfg(test)"
+        )
+    )]
+    fn submit_io_job(&self, job: writer::DiagIoJob) -> writer::SubmitOutcome {
+        #[cfg(test)]
+        if let Some(ref custom_writer) = self.test_writer {
+            return custom_writer.submit(job);
+        }
+        writer::submit(job)
+    }
+
     fn enqueue_sentinel_write(&self, body: String) {
-        let _ = writer::submit(writer::DiagIoJob::WriteSentinel {
+        let _ = self.submit_io_job(writer::DiagIoJob::WriteSentinel {
             base_dir: self.base_dir.clone(),
             path: self.sentinel_path.clone(),
             body: body.into_bytes(),
@@ -1528,20 +2083,190 @@ impl SessionInner {
     }
 
     fn enqueue_sentinel_remove(&self) {
-        let _ = writer::submit(writer::DiagIoJob::RemoveSentinel {
+        let _ = self.submit_io_job(writer::DiagIoJob::RemoveSentinel {
             path: self.sentinel_path.clone(),
         });
     }
 
-    fn enqueue_report_write(&self, dst: PathBuf, report: DiagnosticsReport, body: String) {
-        let _ = writer::submit(writer::DiagIoJob::WriteReport {
+    fn enqueue_report_write(
+        &self,
+        dst: PathBuf,
+        report: DiagnosticsReport,
+        body: String,
+    ) -> writer::SubmitOutcome {
+        self.enqueue_report_write_with_epoch(dst, report, body, 0)
+    }
+
+    fn enqueue_report_write_with_epoch(
+        &self,
+        dst: PathBuf,
+        report: DiagnosticsReport,
+        body: String,
+        consent_epoch: u64,
+    ) -> writer::SubmitOutcome {
+        self.submit_io_job(writer::DiagIoJob::WriteReport {
             base_dir: self.base_dir.clone(),
             dir: self.dir.clone(),
             path: dst,
             body: body.into_bytes(),
             report: Box::new(report),
             allow_test_harness: self.allow_test_harness,
-        });
+            consent_epoch,
+        })
+    }
+
+    fn record_ui_health_at(&self, mut record: UiHealthRecord, now_ms: u64) -> UiHealthOutcome {
+        let consent_epoch = transport::ui_health_consent_epoch();
+        if !self.enabled
+            || !ui_health_allowed_for_host_in(
+                &self.base_dir,
+                &self.host_process,
+                self.allow_test_harness,
+            )
+            || transport::is_ui_health_stale_for_watermark(&self.base_dir, now_ms)
+        {
+            return UiHealthOutcome::SuppressedOptOut;
+        }
+
+        record.reason = sanitize_ui_health_token(&record.reason);
+        record.stage = sanitize_ui_health_stage(&record.stage);
+        record.evidence_class = sanitize_ui_health_token(&record.evidence_class);
+        record.suppressed_count = record.suppressed_count.min(MAX_UI_HEALTH_SUPPRESSED_COUNT);
+        let mut clean_record = record;
+        let blocks_done = self.completed_blocks();
+        let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
+        let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut limiter = self
+            .ui_health_limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let key: UiHealthCooldownKey = (
+            st.report.plugin_id.clone(),
+            clean_record.detector,
+            clean_record.reason.clone(),
+            clean_record.window_role,
+        );
+
+        let pending_suppressed = if let Some(entry) = limiter.cooldowns.get_mut(&key) {
+            if now_ms.saturating_sub(entry.last_reported_ms) < UI_HEALTH_COOLDOWN_MS {
+                entry.suppressed_count = entry
+                    .suppressed_count
+                    .saturating_add(1)
+                    .min(MAX_UI_HEALTH_SUPPRESSED_COUNT);
+                return UiHealthOutcome::SuppressedCooldown;
+            }
+            entry.suppressed_count
+        } else {
+            0
+        };
+
+        while st
+            .ui_health_emitted_ms
+            .front()
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) >= UI_HEALTH_SESSION_WINDOW_MS)
+        {
+            st.ui_health_emitted_ms.pop_front();
+        }
+        if st.ui_health_emitted_ms.len() >= UI_HEALTH_SESSION_CAP {
+            return UiHealthOutcome::SuppressedCap;
+        }
+
+        while limiter
+            .process_emitted_ms
+            .front()
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) >= UI_HEALTH_PROCESS_WINDOW_MS)
+        {
+            limiter.process_emitted_ms.pop_front();
+        }
+        if limiter.process_emitted_ms.len() >= UI_HEALTH_PROCESS_CAP {
+            return UiHealthOutcome::SuppressedCap;
+        }
+
+        clean_record.suppressed_count = clean_record
+            .suppressed_count
+            .saturating_add(pending_suppressed)
+            .min(MAX_UI_HEALTH_SUPPRESSED_COUNT);
+
+        // Revalidate consent epoch before enqueueing so a concurrent opt-out cannot slip through.
+        if transport::ui_health_consent_epoch() != consent_epoch {
+            return UiHealthOutcome::SuppressedOptOut;
+        }
+
+        Self::refresh_git_sha_if_default(&mut st.report);
+        let mut report = st.report.clone();
+        report.kind = ReportKind::UiHealth;
+        report.report_id = format!(
+            "ui-health-{now_ms}-{}-{}-{seq}",
+            report.pid, report.instance_id
+        );
+        report.host_name = transport::redact_ui_health_metadata(&report.host_name);
+        report.host_process = transport::redact_ui_health_metadata(&report.host_process);
+        report.gpu_backend = sanitize_ui_health_backend(&report.gpu_backend);
+        report.gpu_adapter = transport::redact_ui_health_metadata(&report.gpu_adapter);
+        report.gpu_driver_version =
+            transport::redact_ui_health_metadata(&report.gpu_driver_version);
+        report.swapchain_mode = sanitize_ui_health_mode(&report.swapchain_mode);
+        report.pacer_mode = sanitize_ui_health_mode(&report.pacer_mode);
+        report.detected_at_ms = now_ms;
+        report.process_uptime_ms = now_ms.saturating_sub(report.started_at_ms);
+        report.blocks_done = blocks_done;
+        report.set_processing_count = set_processing_count;
+        report.last_milestone = format!("ui.health.{}", clean_record.detector.as_str());
+        report.last_milestone_at_ms = now_ms;
+        report.elapsed_since_milestone_ms = 0;
+        report.exit_class.clear();
+        report.native_report_id.clear();
+        report.breadcrumbs = project_ui_health_breadcrumbs(st.breadcrumbs.iter().cloned());
+        report.panic = None;
+        report.native_crash = None;
+        report.audio_perf = None;
+        report.ui_never_visible = None;
+        report.gpu_error = None;
+        report.ui_health = Some(clean_record);
+        report.recent_frame_ms.clear();
+        report.hang_frames.clear();
+        report.recovered_after_ms = None;
+
+        let dst = self.dir.join(format!("{}.json", report.report_id));
+        let body = json::serialize_report(&report);
+        let outcome = self.enqueue_report_write_with_epoch(dst, report, body, consent_epoch);
+        if !outcome.is_accepted() {
+            return UiHealthOutcome::QueueRejected;
+        }
+
+        // Commit cooldown and rolling cap latches strictly after confirmed enqueue.
+        if !limiter.cooldowns.contains_key(&key)
+            && limiter.cooldowns.len() >= MAX_UI_HEALTH_COOLDOWN_KEYS
+        {
+            limiter
+                .cooldowns
+                .retain(|_, e| now_ms.saturating_sub(e.last_reported_ms) < UI_HEALTH_COOLDOWN_MS);
+            if limiter.cooldowns.len() >= MAX_UI_HEALTH_COOLDOWN_KEYS
+                && let Some(oldest_key) = limiter
+                    .cooldowns
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_reported_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                limiter.cooldowns.remove(&oldest_key);
+            }
+        }
+        limiter.cooldowns.insert(
+            key,
+            UiHealthCooldownEntry {
+                last_reported_ms: now_ms,
+                suppressed_count: 0,
+            },
+        );
+        limiter.process_emitted_ms.push_back(now_ms);
+        st.ui_health_emitted_ms.push_back(now_ms);
+        UiHealthOutcome::Reported
     }
 
     /// Checks dedup membership, global key cap, and per-session burst limit *before*
@@ -2156,7 +2881,7 @@ impl SessionInner {
         };
         let dst = self.dir.join(format!("{}.json", report.report_id));
         let body = json::serialize_report(&report);
-        self.enqueue_report_write(dst, report, body);
+        let _ = self.enqueue_report_write(dst, report, body);
     }
 
     fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
@@ -2295,7 +3020,7 @@ impl SessionInner {
         };
         let dst = self.dir.join(format!("{}.json", report.report_id));
         let body = json::serialize_report(&report);
-        self.enqueue_report_write(dst, report, body);
+        let _ = self.enqueue_report_write(dst, report, body);
     }
 
     /// Drawing without a GPU is a state, not a fault: it only adds context to a later report.
@@ -2424,7 +3149,7 @@ impl SessionInner {
         if let Some(report) = report {
             let dst = self.dir.join(format!("{}.json", report.report_id));
             let body = json::serialize_report(&report);
-            self.enqueue_report_write(dst, report, body);
+            let _ = self.enqueue_report_write(dst, report, body);
         }
     }
 
@@ -2595,12 +3320,53 @@ impl SessionGuard {
         Self::begin_with_mode(base_dir, info, host_process.to_owned(), enabled, true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_in_isolated(
+        base_dir: &Path,
+        info: SessionInfo,
+        test_writer: Option<Arc<writer::AsyncDiagWriter>>,
+        ui_health_limiter: Arc<Mutex<UiHealthProcessLimiter>>,
+    ) -> Self {
+        let host_process = platform::host_process_name();
+        let enabled = report_allowed_for_host_in(base_dir, &host_process, true);
+        Self::begin_with_deps(
+            base_dir,
+            info,
+            host_process,
+            enabled,
+            true,
+            ui_health_limiter,
+            test_writer,
+        )
+    }
+
     fn begin_with_mode(
         base_dir: &Path,
         info: SessionInfo,
         host_process: String,
         enabled: bool,
         allow_test_harness: bool,
+    ) -> Self {
+        Self::begin_with_deps(
+            base_dir,
+            info,
+            host_process,
+            enabled,
+            allow_test_harness,
+            Arc::clone(global_ui_health_limiter()),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn begin_with_deps(
+        base_dir: &Path,
+        info: SessionInfo,
+        host_process: String,
+        enabled: bool,
+        allow_test_harness: bool,
+        ui_health_limiter: Arc<Mutex<UiHealthProcessLimiter>>,
+        #[cfg(test)] test_writer: Option<Arc<writer::AsyncDiagWriter>>,
     ) -> Self {
         let pid = platform::current_pid();
         let process_start_id = platform::current_process_start_id();
@@ -2667,6 +3433,7 @@ impl SessionGuard {
             audio_perf: None,
             ui_never_visible: None,
             gpu_error: None,
+            ui_health: None,
             recent_frame_ms: Vec::new(),
             hang_frames: Vec::new(),
             recovered_after_ms: None,
@@ -2691,6 +3458,9 @@ impl SessionGuard {
             host_callback_probe: OnceLock::new(),
             audio_perf: Mutex::new(None),
             report_counts: Mutex::new(ReportCountCache::default()),
+            ui_health_limiter,
+            #[cfg(test)]
+            test_writer,
             state: Mutex::new(SessionState {
                 report: report.clone(),
                 breadcrumbs,
@@ -2703,6 +3473,7 @@ impl SessionGuard {
                 ui_never_visible_emitted: false,
                 last_gpu_error: None,
                 last_ui_never_visible: None,
+                ui_health_emitted_ms: VecDeque::new(),
             }),
         });
 
@@ -3205,12 +3976,15 @@ pub fn flush_diagnostics() -> bool {
 pub fn take_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> Vec<PendingCrashReport> {
     let _ = flush_diagnostics();
     let dir = base_dir.join(platform::sanitize_plugin_id(plugin_id));
+    if !transport::is_ui_health_consent_allowed_in(base_dir) {
+        purge_pending_ui_health_in_dir(&dir);
+    }
     promote_stale_sentinels(&dir);
     // Purge corrupt and dev-tool/validator reports BEFORE retention pruning so they can
     // never evict older real user reports under MAX_PENDING_REPORTS.
     purge_invalid_or_dev_tool_reports(&dir);
     prune_pending_reports(&dir);
-    load_pending_reports(&dir)
+    load_pending_reports(base_dir, &dir)
 }
 
 /// Scans and passes every pending report for `plugin_id` to the callback installed via
@@ -3226,7 +4000,10 @@ pub fn dispatch_pending_crash_reports(plugin_id: &str) -> usize {
 /// Same as [`dispatch_pending_crash_reports`], operating inside `base_dir`.
 #[must_use]
 pub fn dispatch_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> usize {
-    if !report_allowed_for_host_in(base_dir, &platform::host_process_name(), true) {
+    let host_process = platform::host_process_name();
+    if !report_allowed_for_host_in(base_dir, &host_process, true) {
+        let dir = base_dir.join(platform::sanitize_plugin_id(plugin_id));
+        purge_pending_ui_health_in_dir(&dir);
         return 0;
     }
     let handler = REPORT_HANDLER
@@ -3236,12 +4013,88 @@ pub fn dispatch_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> us
     let Some(handler) = handler else {
         return 0;
     };
+    let batch_epoch = transport::ui_health_consent_epoch();
     let reports = take_pending_crash_reports_in(base_dir, plugin_id);
-    let count = reports.len();
+    let mut count = 0usize;
     for report in reports {
+        if report.report.kind == ReportKind::UiHealth
+            && (transport::ui_health_consent_epoch() != batch_epoch
+                || !ui_health_allowed_for_host_in(base_dir, &report.report.host_process, true)
+                || transport::is_ui_health_stale_for_watermark(
+                    base_dir,
+                    report.report.detected_at_ms,
+                ))
+        {
+            let _ = report.discard();
+            continue;
+        }
         handler(report);
+        count += 1;
     }
     count
+}
+
+fn max_pending_ui_health_detected_ms_in_dir(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_ms = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if has_json_extension(name)
+            && name.starts_with("ui-health-")
+            && let Ok(bytes) = fs::read(&path)
+            && let Some(report) = json::parse_report(&bytes)
+        {
+            max_ms = max_ms.max(report.detected_at_ms);
+        }
+    }
+    max_ms
+}
+
+pub(crate) fn max_pending_ui_health_detected_ms_in_root(base_dir: &Path) -> u64 {
+    let mut max_ms = max_pending_ui_health_detected_ms_in_dir(base_dir);
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return max_ms;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            max_ms = max_ms.max(max_pending_ui_health_detected_ms_in_dir(&path));
+        }
+    }
+    max_ms
+}
+
+pub(crate) fn purge_pending_ui_health_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if has_json_extension(name) && name.starts_with("ui-health-") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) fn purge_pending_ui_health_in_root(base_dir: &Path) {
+    purge_pending_ui_health_in_dir(base_dir);
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            purge_pending_ui_health_in_dir(&path);
+        }
+    }
 }
 
 fn purge_invalid_or_dev_tool_reports(dir: &Path) {
@@ -3487,6 +4340,20 @@ pub(crate) fn report_allowed_for_host_in(
     )
 }
 
+pub(crate) fn ui_health_allowed_for_host_in(
+    base_dir: &Path,
+    host_process: &str,
+    allow_test_harness: bool,
+) -> bool {
+    let under_test = !allow_test_harness && platform::running_under_test_harness();
+    report_allowed_eval(
+        host_process,
+        diagnostics_disabled(),
+        under_test,
+        transport::is_ui_health_consent_allowed_in(base_dir),
+    )
+}
+
 pub(crate) fn report_allowed_for_host(host_process: &str, allow_test_harness: bool) -> bool {
     report_allowed_for_host_in(
         &default_diagnostics_root(),
@@ -3526,6 +4393,8 @@ fn auto_dispatch_pending_reports_impl(
     dedupe_once: bool,
 ) {
     if !report_allowed_for_host_in(base_dir, host_process, allow_test_harness) {
+        let dir = base_dir.join(platform::sanitize_plugin_id(plugin_id));
+        purge_pending_ui_health_in_dir(&dir);
         return;
     }
 
@@ -3554,11 +4423,13 @@ fn auto_dispatch_pending_reports_impl(
     let Some(endpoint) = transport::resolved_endpoint() else {
         return;
     };
+    let batch_epoch = transport::ui_health_consent_epoch();
     let pending = take_pending_crash_reports_in(base_dir, plugin_id);
     if pending.is_empty() {
         return;
     }
 
+    let upload_base_dir = base_dir.to_path_buf();
     // Pin the loaded plugin DLL/SO before spawning a detached background uploader so a DAW
     // scanner calling FreeLibrary/dlclose cannot unmap code while the thread is in flight.
     crate::tasks::pin_module_for_shared_workers();
@@ -3566,18 +4437,54 @@ fn auto_dispatch_pending_reports_impl(
         .name("moose-diag-upload".into())
         .spawn(move || {
             for item in pending {
-                if transport::is_dev_tool_host(&item.report.host_process) {
-                    let _ = item.discard();
-                    continue;
-                }
-                let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
-                    continue;
-                };
-                if transport::post_json(&endpoint, envelope.as_bytes()) {
-                    let _ = item.mark_submitted();
-                }
+                let _ = upload_pending_report_item(
+                    &upload_base_dir,
+                    item,
+                    allow_test_harness,
+                    batch_epoch,
+                    || {},
+                    |body| transport::post_json(&endpoint, body),
+                );
             }
         });
+}
+
+fn upload_pending_report_item(
+    base_dir: &Path,
+    item: PendingCrashReport,
+    allow_test_harness: bool,
+    consent_epoch: u64,
+    after_envelope: impl FnOnce(),
+    send: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    if transport::is_dev_tool_host(&item.report.host_process) {
+        let _ = item.discard();
+        return false;
+    }
+    let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
+        return false;
+    };
+    after_envelope();
+    // Final consent/epoch/watermark gate immediately before transport dispatch so any
+    // opt-out racing with envelope construction cancels the upload and discards the file.
+    if item.report.kind == ReportKind::UiHealth
+        && (consent_epoch != transport::ui_health_consent_epoch()
+            || !ui_health_allowed_for_host_in(
+                base_dir,
+                &item.report.host_process,
+                allow_test_harness,
+            )
+            || transport::is_ui_health_stale_for_watermark(base_dir, item.report.detected_at_ms))
+    {
+        let _ = item.discard();
+        return false;
+    }
+    if send(envelope.as_bytes()) {
+        let _ = item.mark_submitted();
+        true
+    } else {
+        false
+    }
 }
 
 fn dispatch_live_report(
@@ -3585,8 +4492,16 @@ fn dispatch_live_report(
     path: &Path,
     report: &DiagnosticsReport,
     allow_test_harness: bool,
+    consent_epoch: u64,
 ) {
-    dispatch_live_report_inner(base_dir, path, report, allow_test_harness, false);
+    dispatch_live_report_inner(
+        base_dir,
+        path,
+        report,
+        allow_test_harness,
+        false,
+        consent_epoch,
+    );
 }
 
 fn dispatch_live_report_inner(
@@ -3595,10 +4510,19 @@ fn dispatch_live_report_inner(
     report: &DiagnosticsReport,
     allow_test_harness: bool,
     allow_handler_in_test: bool,
+    consent_epoch: u64,
 ) {
     // Enforce the centralized gate BEFORE reading REPORT_HANDLER so dev-tool hosts,
     // test harnesses, and opted-out users never fire custom handlers or uploads.
-    if !report_allowed_for_host_in(base_dir, &report.host_process, allow_test_harness) {
+    if report.kind == ReportKind::UiHealth {
+        if consent_epoch != transport::ui_health_consent_epoch()
+            || !ui_health_allowed_for_host_in(base_dir, &report.host_process, allow_test_harness)
+            || transport::is_ui_health_stale_for_watermark(base_dir, report.detected_at_ms)
+        {
+            let _ = fs::remove_file(path);
+            return;
+        }
+    } else if !report_allowed_for_host_in(base_dir, &report.host_process, allow_test_harness) {
         return;
     }
     if cfg!(miri) || (cfg!(test) && !allow_handler_in_test) {
@@ -3613,6 +4537,18 @@ fn dispatch_live_report_inner(
         let Some(lease) = InFlightLease::try_acquire(path) else {
             return;
         };
+        if report.kind == ReportKind::UiHealth
+            && (consent_epoch != transport::ui_health_consent_epoch()
+                || !ui_health_allowed_for_host_in(
+                    base_dir,
+                    &report.host_process,
+                    allow_test_harness,
+                )
+                || transport::is_ui_health_stale_for_watermark(base_dir, report.detected_at_ms))
+        {
+            let _ = fs::remove_file(path);
+            return;
+        }
         handler(PendingCrashReport {
             report: report.clone(),
             path: path.to_path_buf(),
@@ -3635,6 +4571,7 @@ fn dispatch_live_report_inner(
         path: path.to_path_buf(),
         _lease: lease,
     };
+    let upload_base_dir = base_dir.to_path_buf();
 
     // Pin the loaded plugin DLL/SO before spawning a detached background uploader so a DAW
     // scanner calling FreeLibrary/dlclose cannot unmap code while the thread is in flight.
@@ -3642,12 +4579,14 @@ fn dispatch_live_report_inner(
     let _ = std::thread::Builder::new()
         .name("moose-diag-live".into())
         .spawn(move || {
-            let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
-                return;
-            };
-            if transport::post_json(&endpoint, envelope.as_bytes()) {
-                let _ = item.mark_submitted();
-            }
+            let _ = upload_pending_report_item(
+                &upload_base_dir,
+                item,
+                allow_test_harness,
+                consent_epoch,
+                || {},
+                |body| transport::post_json(&endpoint, body),
+            );
         });
 }
 
@@ -3656,6 +4595,7 @@ fn is_pending_report_filename(name: &str) -> bool {
         && (name.starts_with("freeze-or-crash-")
             || name.starts_with("unclean-exit-")
             || name.starts_with("ui-never-visible-")
+            || name.starts_with("ui-health-")
             || name.starts_with("panic-")
             || name.starts_with("native-crash-")
             || name.starts_with("gpu-failure-")
@@ -3664,7 +4604,7 @@ fn is_pending_report_filename(name: &str) -> bool {
             || name.starts_with("error-"))
 }
 
-fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {
+fn load_pending_reports(base_dir: &Path, dir: &Path) -> Vec<PendingCrashReport> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -3688,6 +4628,13 @@ fn load_pending_reports(dir: &Path) -> Vec<PendingCrashReport> {
             continue;
         };
         if transport::is_dev_tool_host(&report.host_process) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if report.kind == ReportKind::UiHealth
+            && (!transport::is_ui_health_consent_allowed_in(base_dir)
+                || transport::is_ui_health_stale_for_watermark(base_dir, report.detected_at_ms))
+        {
             let _ = fs::remove_file(&path);
             continue;
         }
@@ -3740,8 +4687,16 @@ fn prune_json_files(dir: &Path, max_keep: usize, filter: Option<fn(&str) -> bool
     if files.len() <= max_keep {
         return;
     }
-    // Sort newest first; remove everything past `max_keep`.
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    // Keep non-`ui-health` crash/hang/error reports ahead of `ui-health-*` files during
+    // retention pruning so UI health telemetry never evicts crash evidence on disk.
+    files.sort_by(|a, b| {
+        let a_health = a.1.starts_with("ui-health-");
+        let b_health = b.1.starts_with("ui-health-");
+        a_health
+            .cmp(&b_health)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
+    });
     for (_, _, old_path) in files.into_iter().skip(max_keep) {
         let _ = fs::remove_file(old_path);
     }

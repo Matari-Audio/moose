@@ -9,17 +9,21 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 #[cfg(test)]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::DiagnosticsReport;
+use super::{DiagnosticsReport, ReportKind};
 
 /// Default maximum number of pending non-fatal jobs buffered in memory.
 pub(crate) const ASYNC_QUEUE_CAPACITY: usize = 64;
+/// Maximum fraction of queue capacity usable by non-fatal `ui_health` reports (75%).
+/// The remaining 25% of queue slots stay reserved for sentinels and crash/hang/error reports.
+pub(crate) const UI_HEALTH_QUEUE_LIMIT_NUM: usize = 3;
+pub(crate) const UI_HEALTH_QUEUE_LIMIT_DEN: usize = 4;
 /// Default timeout used when flushing queued non-fatal jobs for inspection or teardown.
 pub(crate) const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -29,6 +33,14 @@ pub(crate) enum SubmitOutcome {
     Enqueued,
     Coalesced,
     Dropped,
+}
+
+impl SubmitOutcome {
+    /// Returns `true` when the job was accepted into the writer queue.
+    #[must_use]
+    pub(crate) const fn is_accepted(self) -> bool {
+        matches!(self, Self::Enqueued | Self::Coalesced)
+    }
 }
 
 /// Point-in-time counters for observability and tests.
@@ -55,7 +67,7 @@ pub(crate) enum DiagIoJob {
     /// Removes a session's active freeze sentinel.
     /// Replaces any queued `WriteSentinel` for the same `path`.
     RemoveSentinel { path: PathBuf },
-    /// Writes a non-fatal incident report (`gpu_failure`, `hang`, `error`),
+    /// Writes a non-fatal incident report (`gpu_failure`, `hang`, `error`, `ui_health`),
     /// rotates pending files to `MAX_PENDING_REPORTS`, and triggers live dispatch.
     WriteReport {
         base_dir: PathBuf,
@@ -64,6 +76,7 @@ pub(crate) enum DiagIoJob {
         body: Vec<u8>,
         report: Box<DiagnosticsReport>,
         allow_test_harness: bool,
+        consent_epoch: u64,
     },
 }
 
@@ -102,6 +115,11 @@ struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(crate) fn run_default_job(job: DiagIoJob) {
+        Self::execute_default(job);
+    }
+
     fn execute_default(job: DiagIoJob) {
         match job {
             DiagIoJob::WriteSentinel {
@@ -130,17 +148,53 @@ impl Shared {
                 body,
                 report,
                 allow_test_harness,
+                consent_epoch,
             } => {
-                if !super::report_allowed_for_host_in(
-                    &base_dir,
-                    &report.host_process,
-                    allow_test_harness,
-                ) {
+                let allowed = if report.kind == ReportKind::UiHealth {
+                    consent_epoch == super::transport::ui_health_consent_epoch()
+                        && super::ui_health_allowed_for_host_in(
+                            &base_dir,
+                            &report.host_process,
+                            allow_test_harness,
+                        )
+                        && !super::transport::is_ui_health_stale_for_watermark(
+                            &base_dir,
+                            report.detected_at_ms,
+                        )
+                } else {
+                    super::report_allowed_for_host_in(
+                        &base_dir,
+                        &report.host_process,
+                        allow_test_harness,
+                    )
+                };
+                if !allowed {
                     return;
                 }
                 if super::write_unsynced(&path, &body).is_ok() {
+                    if report.kind == ReportKind::UiHealth
+                        && (consent_epoch != super::transport::ui_health_consent_epoch()
+                            || !super::ui_health_allowed_for_host_in(
+                                &base_dir,
+                                &report.host_process,
+                                allow_test_harness,
+                            )
+                            || super::transport::is_ui_health_stale_for_watermark(
+                                &base_dir,
+                                report.detected_at_ms,
+                            ))
+                    {
+                        let _ = fs::remove_file(&path);
+                        return;
+                    }
                     super::prune_pending_reports(&dir);
-                    super::dispatch_live_report(&base_dir, &path, &report, allow_test_harness);
+                    super::dispatch_live_report(
+                        &base_dir,
+                        &path,
+                        &report,
+                        allow_test_harness,
+                        consent_epoch,
+                    );
                 }
             }
         }
@@ -339,12 +393,24 @@ impl AsyncDiagWriter {
                     } else {
                         // Never drop `RemoveSentinel`: leaving an active sentinel on disk
                         // produces a false `freeze_or_crash` report on the next launch.
-                        // If full, evict the oldest `WriteReport` without advancing
-                        // completion of earlier jobs; if no report is queued, bypass cap.
+                        // If full, prefer evicting the oldest `UiHealth` job first, then
+                        // the oldest `WriteReport`; if no report is queued, bypass cap.
                         if st.queue.len() >= self.shared.capacity
-                            && let Some(evict_pos) = st.queue.iter().position(|(_, existing)| {
-                                matches!(existing, DiagIoJob::WriteReport { .. })
-                            })
+                            && let Some(evict_pos) = st
+                                .queue
+                                .iter()
+                                .position(|(_, existing)| {
+                                    matches!(
+                                        existing,
+                                        DiagIoJob::WriteReport { report, .. }
+                                            if report.kind == ReportKind::UiHealth
+                                    )
+                                })
+                                .or_else(|| {
+                                    st.queue.iter().position(|(_, existing)| {
+                                        matches!(existing, DiagIoJob::WriteReport { .. })
+                                    })
+                                })
                         {
                             let _ = st.queue.remove(evict_pos);
                             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -354,10 +420,31 @@ impl AsyncDiagWriter {
                         false
                     }
                 }
-                DiagIoJob::WriteReport { .. } => {
-                    if st.queue.len() >= self.shared.capacity {
-                        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                        return SubmitOutcome::Dropped;
+                DiagIoJob::WriteReport { report, .. } => {
+                    if report.kind == ReportKind::UiHealth {
+                        let ui_health_limit = (self.shared.capacity * UI_HEALTH_QUEUE_LIMIT_NUM)
+                            / UI_HEALTH_QUEUE_LIMIT_DEN;
+                        if st.queue.len() >= ui_health_limit {
+                            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                            return SubmitOutcome::Dropped;
+                        }
+                    } else if st.queue.len() >= self.shared.capacity {
+                        // Reserve capacity for crash/hang/error reports by evicting the
+                        // oldest queued `UiHealth` report before rejecting a higher-priority
+                        // report.
+                        if let Some(evict_pos) = st.queue.iter().position(|(_, existing)| {
+                            matches!(
+                                existing,
+                                DiagIoJob::WriteReport { report, .. }
+                                    if report.kind == ReportKind::UiHealth
+                            )
+                        }) {
+                            let _ = st.queue.remove(evict_pos);
+                            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                            return SubmitOutcome::Dropped;
+                        }
                     }
                     let seq = st.next_seq();
                     st.queue.push_back((seq, job));
@@ -467,6 +554,38 @@ impl AsyncDiagWriter {
             .flush_waiters
     }
 
+    /// Removes any queued `ReportKind::UiHealth` write jobs matching `base_dir` (or all
+    /// queued `UiHealth` jobs when `base_dir` is `None`). Returns the number dropped.
+    pub(crate) fn drop_queued_ui_health(&self, base_dir: Option<&Path>) -> usize {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = st.queue.len();
+        st.queue.retain(|(_, job)| {
+            !matches!(
+                job,
+                DiagIoJob::WriteReport {
+                    base_dir: job_base,
+                    report,
+                    ..
+                } if report.kind == ReportKind::UiHealth
+                    && base_dir.is_none_or(|target| job_base == target)
+            )
+        });
+        let removed = before.saturating_sub(st.queue.len());
+        if removed > 0 {
+            self.shared
+                .dropped
+                .fetch_add(removed as u64, Ordering::Relaxed);
+            if st.flush_waiters > 0 || st.queue.is_empty() {
+                self.shared.done_cv.notify_all();
+            }
+        }
+        removed
+    }
+
     /// Snapshot of queue counters and current pending depth.
     #[allow(dead_code)]
     pub(crate) fn stats(&self) -> AsyncWriterStats {
@@ -500,4 +619,14 @@ pub(crate) fn submit(job: DiagIoJob) -> SubmitOutcome {
 /// Flushes queued non-fatal diagnostic jobs on the process-wide writer up to `timeout`.
 pub(crate) fn flush(timeout: Duration) -> bool {
     global_writer().flush(timeout)
+}
+
+/// Drops queued `ReportKind::UiHealth` jobs on the process-wide writer for `base_dir`.
+pub(crate) fn drop_queued_ui_health(base_dir: Option<&Path>) -> usize {
+    global_writer().drop_queued_ui_health(base_dir)
+}
+
+#[cfg(test)]
+pub(crate) fn execute_default_job(job: DiagIoJob) {
+    Shared::run_default_job(job);
 }

@@ -10,15 +10,16 @@
 //!   permitted), CI/harness environments, and whenever `MOOSE_DIAGNOSTICS_DISABLE` or
 //!   `MOOSE_DIAGNOSTICS_UPLOAD_DISABLE` is truthy.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 #[cfg(not(miri))]
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 #[cfg(not(miri))]
 use std::time::{Duration, SystemTime};
 
-use super::DiagnosticsReport;
+use super::{DiagnosticsReport, ReportKind};
 
 /// Maximum serialized report JSON payload accepted by the server (64 KiB).
 pub(crate) const MAX_REPORT_JSON_BYTES: usize = 64 * 1024;
@@ -213,10 +214,37 @@ impl AutoUploadPrefCache {
             self.set_memory_only(base_dir, enabled);
         }
     }
+
+    /// Returns `Some(enabled)` only when an explicit in-memory override is currently
+    /// active for `base_dir` (and `config.json` on disk has not changed since).
+    #[cfg(not(miri))]
+    fn memory_override_in(&self, base_dir: &Path) -> Option<bool> {
+        let current_stamp = ConfigFileStamp::for_path(&base_dir.join(CONFIG_FILENAME));
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_ref()?;
+        if entry.in_memory_override && entry.base_dir == base_dir && entry.stamp == current_stamp {
+            Some(entry.enabled)
+        } else {
+            None
+        }
+    }
 }
 
 static AUTO_UPLOAD_CACHE: AutoUploadPrefCache = AutoUploadPrefCache::new();
 static AUTO_UPLOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
+static UI_HEALTH_CONSENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(miri))]
+static UI_HEALTH_OPT_OUT_WATERMARKS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+#[cfg(miri)]
+static UI_HEALTH_OPT_OUT_WATERMARK_MIRI: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(miri))]
+fn opt_out_watermarks() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    UI_HEALTH_OPT_OUT_WATERMARKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Monotonic generation bumped whenever `auto_upload_enabled` is updated in-process so
 /// frame-rate callers (`LiveDiagnosticsSnapshot`) can cache the preference with zero
@@ -224,6 +252,99 @@ static AUTO_UPLOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[must_use]
 pub(crate) fn auto_upload_generation() -> u64 {
     AUTO_UPLOAD_GENERATION.load(Ordering::Acquire)
+}
+
+/// Monotonic process-local epoch bumped on every `auto_upload_enabled -> false` opt-out
+/// so in-flight `UiHealth` writer jobs and detached uploaders are revoked even across a
+/// rapid `opt-out -> re-opt-in` sequence.
+#[must_use]
+pub(crate) fn ui_health_consent_epoch() -> u64 {
+    UI_HEALTH_CONSENT_EPOCH.load(Ordering::Acquire)
+}
+
+#[cfg(not(miri))]
+fn read_persisted_opt_out_watermark_in(base_dir: &Path) -> u64 {
+    let Ok(bytes) = std::fs::read(base_dir.join(CONFIG_FILENAME)) else {
+        return 0;
+    };
+    let Some(fields) = super::json::parse_fields(&bytes) else {
+        return 0;
+    };
+    fields
+        .into_iter()
+        .find_map(|(k, v)| {
+            (k == "ui_health_opt_out_at_ms")
+                .then(|| v.as_u64())
+                .flatten()
+        })
+        .unwrap_or(0)
+}
+
+/// Returns the latest opt-out timestamp watermark (ms) observed for `base_dir` (from
+/// process memory and `config.json`), or `0` if opt-out has never occurred.
+#[must_use]
+pub(crate) fn ui_health_opt_out_watermark_in(base_dir: &Path) -> u64 {
+    #[cfg(miri)]
+    {
+        let _ = base_dir;
+        UI_HEALTH_OPT_OUT_WATERMARK_MIRI.load(Ordering::Acquire)
+    }
+    #[cfg(not(miri))]
+    {
+        let mem = opt_out_watermarks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(base_dir)
+            .copied()
+            .unwrap_or(0);
+        mem.max(read_persisted_opt_out_watermark_in(base_dir))
+    }
+}
+
+/// Returns `true` if a `ui_health_v1` report timestamped at `detected_at_ms` predates or
+/// coincides with an opt-out watermark for `base_dir` and must never be persisted or sent.
+#[must_use]
+pub(crate) fn is_ui_health_stale_for_watermark(base_dir: &Path, detected_at_ms: u64) -> bool {
+    let watermark = ui_health_opt_out_watermark_in(base_dir);
+    watermark != 0 && detected_at_ms <= watermark
+}
+
+fn record_ui_health_opt_out_in(base_dir: &Path, now_ms: u64) -> u64 {
+    UI_HEALTH_CONSENT_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let pending_max = super::max_pending_ui_health_detected_ms_in_root(base_dir);
+    let watermark = ui_health_opt_out_watermark_in(base_dir)
+        .max(now_ms)
+        .max(pending_max);
+    #[cfg(miri)]
+    {
+        let _ = base_dir;
+        UI_HEALTH_OPT_OUT_WATERMARK_MIRI.fetch_max(watermark, Ordering::AcqRel);
+    }
+    #[cfg(not(miri))]
+    {
+        let mut map = opt_out_watermarks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(base_dir.to_path_buf()).or_insert(0);
+        *entry = (*entry).max(watermark);
+    }
+    watermark
+}
+
+#[cfg(test)]
+pub(crate) fn clear_in_memory_opt_out_watermark_in(base_dir: &Path) {
+    #[cfg(miri)]
+    {
+        let _ = base_dir;
+        UI_HEALTH_OPT_OUT_WATERMARK_MIRI.store(0, Ordering::Release);
+    }
+    #[cfg(not(miri))]
+    {
+        opt_out_watermarks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(base_dir);
+    }
 }
 
 #[cfg(any(not(miri), test))]
@@ -242,12 +363,18 @@ fn parse_auto_upload_flag(bytes: &[u8]) -> Option<bool> {
 
 #[cfg(not(miri))]
 fn write_auto_upload_config_in(base_dir: &Path, enabled: bool) -> std::io::Result<()> {
-    let payload = if enabled {
-        b"{\"auto_upload_enabled\":true}\n".as_slice()
-    } else {
-        b"{\"auto_upload_enabled\":false}\n".as_slice()
+    let watermark = ui_health_opt_out_watermark_in(base_dir);
+    let payload = match (enabled, watermark) {
+        (true, 0) => "{\"auto_upload_enabled\":true}\n".to_owned(),
+        (true, wm) => {
+            format!("{{\"auto_upload_enabled\":true,\"ui_health_opt_out_at_ms\":{wm}}}\n")
+        }
+        (false, 0) => "{\"auto_upload_enabled\":false}\n".to_owned(),
+        (false, wm) => {
+            format!("{{\"auto_upload_enabled\":false,\"ui_health_opt_out_at_ms\":{wm}}}\n")
+        }
     };
-    crate::file::write(&base_dir.join(CONFIG_FILENAME), payload)
+    crate::file::write(&base_dir.join(CONFIG_FILENAME), payload.as_bytes())
 }
 
 #[cfg(any(not(miri), test))]
@@ -259,8 +386,87 @@ pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
     parse_auto_upload_flag(&bytes).unwrap_or(true)
 }
 
+/// Fail-closed consent check used exclusively for `ui_health_v1` reports.
+///
+/// - Missing `config.json` -> `true` (matches existing opt-out default).
+/// - Existing `config.json` with valid RFC 8259 JSON object, unique keys, and
+///   `"auto_upload_enabled": true` -> `true`.
+/// - Existing `config.json` with `"auto_upload_enabled": false`, duplicate keys, missing
+///   key, non-bool value, malformed numbers (e.g. leading zeros `01`), trailing commas,
+///   trailing garbage, corrupt JSON, or unreadable file -> `false` (fail-closed).
+#[cfg(any(not(miri), test))]
+pub(crate) fn load_auto_upload_strict_in(base_dir: &Path) -> bool {
+    let bytes = match std::fs::read(base_dir.join(CONFIG_FILENAME)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Some(fields) = super::json::parse_fields(&bytes) else {
+        return false;
+    };
+    let mut seen_keys = HashSet::with_capacity(fields.len());
+    let mut saw_flag = false;
+    for (key, value) in fields {
+        if !seen_keys.insert(key.clone()) {
+            return false;
+        }
+        match key.as_str() {
+            "auto_upload_enabled" => match value.as_bool() {
+                Some(true) => saw_flag = true,
+                _ => return false,
+            },
+            "ui_health_opt_out_at_ms" if value.as_u64().is_none() => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    saw_flag
+}
+
+/// Returns whether `ui_health_v1` reporting is permitted by user consent under `base_dir`.
+///
+/// Unlike [`is_auto_upload_enabled_in`] (which stays fail-open for legacy crash reports),
+/// this fails closed whenever `config.json` exists and is unreadable, corrupt, or disables
+/// auto-upload.
+#[must_use]
+pub(crate) fn is_ui_health_consent_allowed_in(base_dir: &Path) -> bool {
+    #[cfg(miri)]
+    {
+        AUTO_UPLOAD_CACHE.is_enabled_in(base_dir)
+    }
+    #[cfg(not(miri))]
+    {
+        if let Some(override_enabled) = AUTO_UPLOAD_CACHE.memory_override_in(base_dir) {
+            return override_enabled;
+        }
+        load_auto_upload_strict_in(base_dir)
+    }
+}
+
 pub(crate) fn is_auto_upload_enabled_in(base_dir: &Path) -> bool {
     AUTO_UPLOAD_CACHE.is_enabled_in(base_dir)
+}
+
+fn purge_ui_health_on_opt_out(base_dir: &Path) {
+    let _ = super::writer::drop_queued_ui_health(Some(base_dir));
+    super::purge_pending_ui_health_in_root(base_dir);
+}
+
+#[cfg(test)]
+pub(crate) fn try_set_auto_upload_enabled_at_in(
+    base_dir: &Path,
+    enabled: bool,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    if !enabled {
+        let _ = record_ui_health_opt_out_in(base_dir, now_ms);
+    }
+    let res = AUTO_UPLOAD_CACHE.try_set_enabled_in(base_dir, enabled);
+    if !enabled {
+        purge_ui_health_on_opt_out(base_dir);
+    }
+    res
 }
 
 #[cfg(test)]
@@ -268,7 +474,7 @@ pub(crate) fn try_set_auto_upload_enabled_in(
     base_dir: &Path,
     enabled: bool,
 ) -> std::io::Result<()> {
-    AUTO_UPLOAD_CACHE.try_set_enabled_in(base_dir, enabled)
+    try_set_auto_upload_enabled_at_in(base_dir, enabled, super::platform::now_unix_ms())
 }
 
 #[cfg(test)]
@@ -279,32 +485,55 @@ pub(crate) fn set_auto_upload_enabled_in(base_dir: &Path, enabled: bool) {
 /// Enables or disables automatic diagnostics reporting/upload and atomically persists
 /// the choice under [`super::default_diagnostics_root`], returning any filesystem error.
 ///
-/// Defaults to `true` (opt-out) when `config.json` is absent.
+/// Defaults to `true` (opt-out) when `config.json` is absent. Disabling bumps the
+/// `ui_health_v1` consent epoch, records an opt-out watermark, and immediately drops
+/// queued and pending `ui_health_v1` reports so opt-out takes effect immediately.
 ///
 /// # Errors
 /// Returns an [`std::io::Error`] if creating the diagnostics directory or atomically
 /// writing `config.json` fails.
 pub fn try_set_auto_upload_enabled(enabled: bool) -> std::io::Result<()> {
     let root = super::default_diagnostics_root();
+    if !enabled {
+        let _ = record_ui_health_opt_out_in(&root, super::platform::now_unix_ms());
+    }
     if cfg!(miri) || super::diagnostics_disabled() {
         AUTO_UPLOAD_CACHE.set_memory_only(&root, enabled);
+        if !enabled {
+            purge_ui_health_on_opt_out(&root);
+        }
         return Ok(());
     }
-    AUTO_UPLOAD_CACHE.try_set_enabled_in(&root, enabled)
+    let res = AUTO_UPLOAD_CACHE.try_set_enabled_in(&root, enabled);
+    if !enabled {
+        purge_ui_health_on_opt_out(&root);
+    }
+    res
 }
 
 /// Enables or disables automatic diagnostics reporting/upload and persists the choice
 /// under [`super::default_diagnostics_root`]. Defaults to `true` (opt-out).
 ///
 /// Unlike [`try_set_auto_upload_enabled`], disk write errors fall back to an in-process
-/// override rather than returning `Err`.
+/// override rather than returning `Err`. Disabling bumps the `ui_health_v1` consent
+/// epoch, records an opt-out watermark, and immediately drops queued and pending
+/// `ui_health_v1` reports.
 pub fn set_auto_upload_enabled(enabled: bool) {
     let root = super::default_diagnostics_root();
+    if !enabled {
+        let _ = record_ui_health_opt_out_in(&root, super::platform::now_unix_ms());
+    }
     if cfg!(miri) || super::diagnostics_disabled() {
         AUTO_UPLOAD_CACHE.set_memory_only(&root, enabled);
+        if !enabled {
+            purge_ui_health_on_opt_out(&root);
+        }
         return;
     }
     AUTO_UPLOAD_CACHE.set_enabled_in_best_effort(&root, enabled);
+    if !enabled {
+        purge_ui_health_on_opt_out(&root);
+    }
 }
 
 /// Returns whether automatic diagnostics reporting/upload is enabled (defaults to `true`).
@@ -456,6 +685,62 @@ pub(crate) fn is_valid_https_endpoint(url: &str) -> bool {
 pub(crate) fn redact_text(input: &str) -> String {
     let s = redact_home_paths(input);
     redact_emails(&s)
+}
+
+/// Stricter redaction for metadata fields carried on `ui_health_v1` reports (`host_name`,
+/// `host_process`, `gpu_adapter`, `gpu_driver_version`): removes full URLs, filesystem
+/// path tokens (including filenames), home-directory usernames, and emails while keeping
+/// plain host/GPU names intact.
+#[must_use]
+pub(crate) fn redact_ui_health_metadata(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for part in input.split_inclusive(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | '"' | '\'')
+    }) {
+        let split_at = part
+            .rfind(|c: char| {
+                !c.is_whitespace() && !matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | '"' | '\'')
+            })
+            .map_or(0, |pos| {
+                pos + part[pos..].chars().next().map_or(0, char::len_utf8)
+            });
+        let token = &part[..split_at];
+        let trailing = &part[split_at..];
+        if token.contains("://") {
+            out.push_str("<url>");
+        } else if token.contains('@') {
+            out.push_str("<email>");
+        } else if token.contains('/')
+            || token.contains('\\')
+            || match_home_prefix(token).is_some()
+            || (token.len() >= 2
+                && token.as_bytes()[0].is_ascii_alphabetic()
+                && token.as_bytes()[1] == b':')
+        {
+            out.push_str("<path>");
+        } else if looks_like_serial_key(token) {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(token);
+        }
+        out.push_str(trailing);
+    }
+    redact_text(&out)
+}
+
+fn looks_like_serial_key(token: &str) -> bool {
+    let mut segments = 0usize;
+    let mut numeric_segments = 0usize;
+    for seg in token.split('-') {
+        if seg.is_empty() {
+            return false;
+        }
+        segments += 1;
+        if seg.bytes().any(|b| b.is_ascii_digit()) {
+            numeric_segments += 1;
+        }
+    }
+    segments >= 3 && numeric_segments >= 2
 }
 
 fn redact_home_paths(input: &str) -> String {
@@ -628,6 +913,27 @@ pub(crate) fn redact_report(report: &DiagnosticsReport) -> DiagnosticsReport {
     }
     for frame in &mut r.hang_frames {
         *frame = redact_text(frame);
+    }
+    if let Some(uh) = &mut r.ui_health {
+        *uh = uh.sanitized();
+    }
+    if r.kind == ReportKind::UiHealth {
+        r.host_name = redact_ui_health_metadata(&r.host_name);
+        r.host_process = redact_ui_health_metadata(&r.host_process);
+        r.gpu_backend = super::sanitize_ui_health_backend(&r.gpu_backend);
+        r.gpu_adapter = redact_ui_health_metadata(&r.gpu_adapter);
+        r.gpu_driver_version = redact_ui_health_metadata(&r.gpu_driver_version);
+        r.swapchain_mode = super::sanitize_ui_health_mode(&r.swapchain_mode);
+        r.pacer_mode = super::sanitize_ui_health_mode(&r.pacer_mode);
+        r.last_milestone = super::sanitize_ui_health_stage(&r.last_milestone);
+        r.panic = None;
+        r.native_crash = None;
+        r.gpu_error = None;
+        r.ui_never_visible = None;
+        r.hang_frames.clear();
+        r.recent_frame_ms.clear();
+        r.recovered_after_ms = None;
+        r.breadcrumbs = super::project_ui_health_breadcrumbs(r.breadcrumbs);
     }
     r
 }
