@@ -1,3 +1,6 @@
+#[cfg(target_vendor = "apple")]
+#[doc(hidden)]
+pub mod apple_dispatch;
 pub mod audio_tap;
 pub mod buffer;
 pub mod bus;

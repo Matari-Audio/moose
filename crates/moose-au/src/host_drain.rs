@@ -305,59 +305,13 @@ impl Drop for HostSink {
 mod apple {
     use super::{IMAGE_DIRTY, RenderSignals};
     use crate::instance::AuCtx;
+    use moose_core::apple_dispatch::{MainQueueTimer, MainQueueWake, WakeRef};
     use moose_core::export::PluginExport;
     use moose_core::host_queue::HostQueue;
     use moose_core::wrapper::run_extern_callback_with;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, PoisonError};
-
-    /// Owned `dispatch_source_t` handle safe to wake from any thread via
-    /// `dispatch_source_merge_data` until `Dispatcher::drop` cancels and
-    /// releases it after `HostQueue::close`.
-    #[derive(Clone, Copy)]
-    struct DispatchSource(*mut c_void);
-
-    // SAFETY: libdispatch `dispatch_source_t` objects are thread-safe for
-    // `dispatch_source_merge_data`, and cancellation/release is serialized by
-    // `HostQueue::close` before `Dispatcher::drop`.
-    unsafe impl Send for DispatchSource {}
-    // SAFETY: Same invariant as `Send`: shared access only reaches `dispatch_source_merge_data`,
-    // which libdispatch documents as thread-safe, and the pointer is never mutated.
-    unsafe impl Sync for DispatchSource {}
-
-    impl DispatchSource {
-        #[inline]
-        fn as_ptr(self) -> *mut c_void {
-            self.0
-        }
-    }
-
-    unsafe extern "C" {
-        static _dispatch_source_type_data_or: c_void;
-        static _dispatch_source_type_timer: c_void;
-        static _dispatch_main_q: c_void;
-        fn dispatch_source_create(
-            kind: *const c_void,
-            handle: usize,
-            mask: usize,
-            queue: *mut c_void,
-        ) -> *mut c_void;
-        fn dispatch_set_context(source: *mut c_void, context: *mut c_void);
-        fn dispatch_source_set_event_handler_f(
-            source: *mut c_void,
-            callback: unsafe extern "C" fn(*mut c_void),
-        );
-        fn dispatch_source_set_cancel_handler_f(
-            source: *mut c_void,
-            callback: unsafe extern "C" fn(*mut c_void),
-        );
-        fn dispatch_source_set_timer(source: *mut c_void, start: u64, interval: u64, leeway: u64);
-        fn dispatch_resume(source: *mut c_void);
-        fn dispatch_source_merge_data(source: *mut c_void, data: usize);
-        fn dispatch_source_cancel(source: *mut c_void);
-        fn dispatch_release(source: *mut c_void);
-    }
 
     static TIMER: Mutex<RenderTimer> = Mutex::new(RenderTimer {
         source: None,
@@ -366,9 +320,9 @@ mod apple {
     });
 
     struct RenderTimer {
-        source: Option<DispatchSource>,
+        source: Option<MainQueueTimer>,
         reservations: usize,
-        active: Vec<(DispatchSource, Arc<RenderSignals>)>,
+        active: Vec<(WakeRef, Arc<RenderSignals>)>,
     }
 
     // Reserve a working source during fallible instantiation; the v14
@@ -379,25 +333,7 @@ mod apple {
         fn new() -> Option<Self> {
             let mut timer = TIMER.lock().unwrap_or_else(PoisonError::into_inner);
             if timer.source.is_none() {
-                // SAFETY: both the source type and queue are libdispatch globals.
-                let raw = unsafe {
-                    dispatch_source_create(
-                        &raw const _dispatch_source_type_timer,
-                        0,
-                        0,
-                        (&raw const _dispatch_main_q).cast_mut(),
-                    )
-                };
-                if raw.is_null() {
-                    return None;
-                }
-                // SAFETY: initialize and resume the newly created timer once.
-                unsafe {
-                    dispatch_source_set_event_handler_f(raw, timer_tick);
-                    dispatch_source_set_timer(raw, u64::MAX, 0, 0);
-                    dispatch_resume(raw);
-                }
-                timer.source = Some(DispatchSource(raw));
+                timer.source = Some(MainQueueTimer::idle(timer_tick)?);
             }
             timer.reservations += 1;
             Some(Self)
@@ -408,23 +344,13 @@ mod apple {
         fn drop(&mut self) {
             let mut timer = TIMER.lock().unwrap_or_else(PoisonError::into_inner);
             timer.reservations -= 1;
-            if timer.reservations == 0
-                && let Some(source) = timer.source.take()
-            {
-                // The last dispatcher has already removed its registration.
-                // SAFETY: `reservations` reached zero under `TIMER`, so no `Dispatcher` is left to
-                // set or tick this timer; `active` is empty because each dispatcher unregisters in
-                // `Drop` before releasing its reservation. Cancel then release is the libdispatch
-                // teardown order for a resumed source.
-                unsafe {
-                    dispatch_source_cancel(source.0);
-                    dispatch_release(source.0);
-                }
+            if timer.reservations == 0 {
+                timer.source = None;
             }
         }
     }
 
-    unsafe extern "C" fn timer_tick(_: *mut c_void) {
+    extern "C" fn timer_tick(_: *mut c_void) {
         if !IMAGE_DIRTY.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -432,7 +358,7 @@ mod apple {
         for (source, signals) in &timer.active {
             if signals.dirty.swap(false, Ordering::SeqCst) {
                 // SAFETY: registrations keep the source live under TIMER.
-                unsafe { dispatch_source_merge_data(source.0, 1) };
+                unsafe { source.signal() };
             }
         }
     }
@@ -443,8 +369,7 @@ mod apple {
     }
 
     pub(crate) struct Dispatcher {
-        source: DispatchSource,
-        activated: AtomicBool,
+        source: MainQueueWake,
         _timer: TimerReservation,
     }
 
@@ -453,33 +378,17 @@ mod apple {
         /// `DATA_OR` source with a thread-safe, allocation-free wake closure.
         pub(crate) unsafe fn new() -> Option<(Self, impl Fn() + Send + Sync + 'static)> {
             let timer = TimerReservation::new()?;
-            // SAFETY: `_dispatch_source_type_data_or` and `_dispatch_main_q` are libdispatch
-            // globals valid for the process lifetime. A null result is handled, and the new source
-            // stays suspended until `activate`, so `wake` only merges data into a live source
-            // (`HostQueue` runs it only while open, and the source is released after `close`).
-            unsafe {
-                let raw = dispatch_source_create(
-                    &raw const _dispatch_source_type_data_or,
-                    0,
-                    0,
-                    (&raw const _dispatch_main_q).cast_mut(),
-                );
-                if raw.is_null() {
-                    return None;
-                }
-                let source = DispatchSource(raw);
-                let wake = move || {
-                    dispatch_source_merge_data(source.as_ptr(), 1);
-                };
-                Some((
-                    Self {
-                        source,
-                        activated: AtomicBool::new(false),
-                        _timer: timer,
-                    },
-                    wake,
-                ))
-            }
+            let source = MainQueueWake::suspended()?;
+            let registration = source.registration();
+            // SAFETY: HostQueue::close quiesces producers before Dispatcher drops.
+            let wake = move || unsafe { registration.signal() };
+            Some((
+                Self {
+                    source,
+                    _timer: timer,
+                },
+                wake,
+            ))
         }
 
         /// Bind the instance pointer and resume the main-queue source.
@@ -488,34 +397,28 @@ mod apple {
             queue: Arc<HostQueue>,
             ctx: *mut c_void,
         ) {
-            let raw = self.source.0;
             let drain_ctx = Box::into_raw(Box::new(DrainContext {
                 queue,
                 ctx: AuCtx(ctx),
             }));
-            // SAFETY: `raw` is this dispatcher's suspended source, configured once before
-            // `dispatch_resume`. `drain_ctx` is a leaked box that `release_context` frees exactly
-            // once when the source is cancelled in `Drop`.
+            // SAFETY: Bound once before publication. Cancellation frees the
+            // boxed context only after all drain callbacks have returned.
             unsafe {
-                dispatch_set_context(raw, drain_ctx.cast());
-                dispatch_source_set_event_handler_f(raw, drain::<P>);
-                dispatch_source_set_cancel_handler_f(raw, release_context);
-                dispatch_resume(raw);
+                self.source
+                    .activate(drain_ctx.cast(), drain::<P>, release_context);
             }
-            self.activated.store(true, Ordering::Release);
         }
 
         pub(crate) fn start_render_polling(&self, signals: &Arc<RenderSignals>) {
             let mut timer = TIMER.lock().unwrap_or_else(PoisonError::into_inner);
             if timer.active.is_empty()
-                && let Some(source) = timer.source
+                && let Some(source) = &timer.source
             {
-                // The dispatcher's reservation keeps the resumed timer live.
-                // SAFETY: `source` is the shared timer, kept alive by this dispatcher's
-                // `TimerReservation`, and `TIMER` is locked.
-                unsafe { dispatch_source_set_timer(source.0, 0, 33_333_333, 3_000_000) };
+                source.set(0, 33_333_333, 3_000_000);
             }
-            timer.active.push((self.source, Arc::clone(signals)));
+            timer
+                .active
+                .push((self.source.registration(), Arc::clone(signals)));
             if signals.dirty.load(Ordering::SeqCst) {
                 IMAGE_DIRTY.store(true, Ordering::SeqCst);
             }
@@ -523,27 +426,21 @@ mod apple {
 
         pub(crate) fn stop_render_polling(&self) {
             let mut timer = TIMER.lock().unwrap_or_else(PoisonError::into_inner);
-            timer.active.retain(|(source, _)| source.0 != self.source.0);
+            timer
+                .active
+                .retain(|(source, _)| *source != self.source.registration());
             if timer.active.is_empty()
-                && let Some(source) = timer.source
+                && let Some(source) = &timer.source
             {
-                // DISPATCH_TIME_FOREVER keeps the reserved source idle.
-                // SAFETY: `source` is the shared timer, kept alive by this dispatcher's
-                // `TimerReservation`, and `TIMER` is locked.
-                unsafe { dispatch_source_set_timer(source.0, u64::MAX, 0, 0) };
+                source.set(u64::MAX, 0, 0);
             }
         }
 
         /// Coalesced event-driven wake of the main-queue drain (safe from any
         /// thread, allocation-free).
         pub(crate) fn trigger_now(&self) {
-            if self.activated.load(Ordering::Acquire) {
-                // SAFETY: `self.source` stays live until `Drop`, and merging data is thread-safe in
-                // libdispatch; the `activated` check ensures the source has been resumed and has a
-                // context.
-                unsafe {
-                    dispatch_source_merge_data(self.source.0, 1);
-                }
+            if self.source.is_active() {
+                self.source.signal();
             }
         }
     }
@@ -551,18 +448,6 @@ mod apple {
     impl Drop for Dispatcher {
         fn drop(&mut self) {
             self.stop_render_polling();
-            let raw = self.source.0;
-            // SAFETY: Last use of this source: it was unregistered from the timer above. A source
-            // that was never resumed must be resumed before its final release (libdispatch traps on
-            // releasing a suspended source), and cancellation runs `release_context` for an
-            // activated one.
-            unsafe {
-                dispatch_source_cancel(raw);
-                if !self.activated.load(Ordering::Acquire) {
-                    dispatch_resume(raw);
-                }
-                dispatch_release(raw);
-            }
         }
     }
 

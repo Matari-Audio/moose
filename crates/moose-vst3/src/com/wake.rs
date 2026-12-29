@@ -466,100 +466,28 @@ pub(super) mod linux {
 
 #[cfg(target_os = "macos")]
 pub(super) mod macos {
-    use std::ffi::{c_int, c_void};
+    pub(in super::super) use apple_dispatch::on_main_thread;
+    use moose_core::apple_dispatch;
+    use std::ffi::c_void;
 
-    #[repr(C)]
-    struct Opaque([u8; 0]);
-
-    unsafe extern "C" {
-        static _dispatch_source_type_data_or: Opaque;
-        static _dispatch_main_q: Opaque;
-        fn dispatch_source_create(
-            kind: *const Opaque,
-            handle: usize,
-            mask: usize,
-            queue: *const Opaque,
-        ) -> *mut c_void;
-        fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
-        fn dispatch_source_set_event_handler_f(
-            source: *mut c_void,
-            handler: unsafe extern "C" fn(*mut c_void),
-        );
-        fn dispatch_source_set_cancel_handler_f(
-            source: *mut c_void,
-            handler: unsafe extern "C" fn(*mut c_void),
-        );
-        fn dispatch_resume(object: *mut c_void);
-        fn dispatch_source_merge_data(source: *mut c_void, value: usize);
-        fn dispatch_source_cancel(source: *mut c_void);
-        fn dispatch_release(object: *mut c_void);
-        fn pthread_main_np() -> c_int;
-    }
-
-    /// A main-queue `DATA_OR` source. `signal` is lock- and allocation-free,
-    /// so the audio thread may call it.
-    pub(in super::super) struct MainQueueWake(*mut c_void);
-
-    // SAFETY: libdispatch objects are thread-safe.
-    unsafe impl Send for MainQueueWake {}
-    // SAFETY: Every libdispatch entry point used on the source (`merge_data`, `cancel`, `release`)
-    // is documented thread-safe.
-    unsafe impl Sync for MainQueueWake {}
+    pub(in super::super) struct MainQueueWake(apple_dispatch::MainQueueWake);
 
     impl MainQueueWake {
-        /// `handler(context)` runs on the main queue after each `signal`;
-        /// `release(context)` runs once after the source is cancelled and
-        /// every `handler` run has returned.
         pub fn new(
             context: *mut c_void,
             handler: unsafe extern "C" fn(*mut c_void),
             release: unsafe extern "C" fn(*mut c_void),
         ) -> Option<Self> {
-            // SAFETY: The source is created on the main queue from the exported `DATA_OR` type and
-            // checked for null. `context` is stored as an opaque word and only handed back to
-            // `handler`, which the caller chose for it. The source is resumed before it is wrapped,
-            // so `Drop` may release it.
-            unsafe {
-                let source = dispatch_source_create(
-                    &raw const _dispatch_source_type_data_or,
-                    0,
-                    0,
-                    &raw const _dispatch_main_q,
-                );
-                if source.is_null() {
-                    return None;
-                }
-                dispatch_set_context(source, context);
-                dispatch_source_set_event_handler_f(source, handler);
-                dispatch_source_set_cancel_handler_f(source, release);
-                dispatch_resume(source);
-                Some(Self(source))
-            }
+            let source = apple_dispatch::MainQueueWake::suspended()?;
+            // SAFETY: Host::new supplies the boxed weak host and its matching
+            // callbacks. Cancellation releases it after the last event returns.
+            unsafe { source.activate(context, handler, release) };
+            Some(Self(source))
         }
 
         pub fn signal(&self) {
-            // SAFETY: `self.0` is the live source created in `new` and released only in `Drop`;
-            // `merge_data` is thread-safe and allocation-free.
-            unsafe { dispatch_source_merge_data(self.0, 1) };
+            self.0.signal();
         }
-    }
-
-    impl Drop for MainQueueWake {
-        fn drop(&mut self) {
-            // A handler already running keeps the source alive; the cancel
-            // handler releases the context only after it returns.
-            // SAFETY: `self.0` is the resumed source from `new`. It is cancelled, so no new handler
-            // runs, then our only reference is released exactly once.
-            unsafe {
-                dispatch_source_cancel(self.0);
-                dispatch_release(self.0);
-            }
-        }
-    }
-
-    pub(in super::super) fn on_main_thread() -> bool {
-        // SAFETY: `pthread_main_np` takes no arguments and only reads thread state.
-        unsafe { pthread_main_np() != 0 }
     }
 
     /// macOS 3-tier native `VSync` editor pacer (`CADisplayLink` / `CVDisplayLink` / `10 ms` `CFRunLoopTimer`).
