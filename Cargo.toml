@@ -119,6 +119,18 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [profile.shell]
 inherits = "release"
 
+# Optimize dependencies and the DSP crates in dev and test builds, where tests
+# render audio. The other workspace crates keep the fast default compile.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.moose-dsp]
+opt-level = 2
+
+[profile.dev.package.moose-simd]
+opt-level = 2
+
 # Fast diff-scoped mutation testing profile (`cargo mutants --in-diff --profile mutants`).
 # Inherits test settings while disabling debuginfo so mutant rebuilds link fast with mold.
 [profile.mutants]

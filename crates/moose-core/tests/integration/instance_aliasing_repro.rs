@@ -1,8 +1,8 @@
 //! Two-thread model of the wrapper instance-access contract, sized to run
 //! under Miri. Run the aliasing check with
-//! `cargo +nightly miri test -p moose-core --test instance_aliasing_repro
-//! -- -Zmiri-tree-borrows` (the default data-race detector also runs, and
-//! `-Zmiri-many-seeds` varies the schedule).
+//! `MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p moose-core
+//! --test integration instance_aliasing_repro` (the default data-race
+//! detector also runs, and `-Zmiri-many-seeds` varies the schedule).
 //!
 //! Every format wrapper reaches its instance through a shared `&Instance`
 //! cast from the host's `*ctx` - never a whole-struct `&mut *ctx`. Two live
