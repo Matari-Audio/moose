@@ -1052,7 +1052,7 @@ pub fn save_user_preset<P: PluginExport>(
     )
 }
 
-/// Bring a decoded preset up to the current plugin: run
+/// Decode legacy values in their original schema, then run
 /// [`migrate_to_current`] (schema migrations + `#[persist]` validation),
 /// then resolve v2 string-keyed entries against `params`' catalog so a
 /// renumbered parameter still receives its saved value. The returned state
@@ -1065,12 +1065,44 @@ pub fn prepare_preset<P: PluginExport>(
     params: &P::Params,
     mut state: DeserializedState,
 ) -> Result<DeserializedState, StateLoadError> {
+    if state.schema_version == 0 && state.named_params.is_empty() {
+        params
+            .prepare_preset_values(&mut state.params, &state.persist)
+            .map_err(StateLoadError::Malformed)?;
+    }
+    finish_preset::<P>(params, state)
+}
+
+fn finish_preset<P: PluginExport>(
+    params: &P::Params,
+    mut state: DeserializedState,
+) -> Result<DeserializedState, StateLoadError> {
     migrate_to_current::<P>(&mut state)?;
     if !state.named_params.is_empty() {
         resolve_named_params(&mut state, &params.param_catalog());
-        state.named_params.clear();
     }
     Ok(state)
+}
+
+/// Parse a file preset with the same foreign-format support as [`parse_or_migrate`].
+/// Native legacy values must be decoded before the schema chain advances.
+#[must_use]
+pub fn parse_preset<P: PluginExport>(
+    params: &P::Params,
+    data: &[u8],
+    plugin_id_hash: u64,
+    format: PluginFormat,
+) -> Option<DeserializedState> {
+    match parse_state(data, plugin_id_hash) {
+        StateParse::Ok(state) => prepare_preset::<P>(params, state),
+        parsed => {
+            // Foreign migrations already return plain parameter values.
+            let state = route_parsed_state(parsed, data, format, None, P::migrate_state)?;
+            finish_preset::<P>(params, state)
+        }
+    }
+    .inspect_err(|err| crate::diagnostics::record_error("preset.load", &err.to_string()))
+    .ok()
 }
 
 /// Read a preset file for this plugin and [`prepare_preset`] it. `None` for
@@ -1551,7 +1583,7 @@ impl StateLoadQueue {
         let state = std::sync::Arc::new(state);
         let id = self
             .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let mut owners = self
             .owners
             .lock()
@@ -1615,6 +1647,20 @@ impl StateLoadQueue {
             .iter()
             .find(|(s, _, _)| std::sync::Arc::ptr_eq(s, state))
             .map(|&(_, _, id)| id)
+    }
+
+    /// Generation of the latest load intent, including an in-flight enqueue.
+    /// Audio-thread flushes can stamp deferred edits without locking the owners.
+    #[must_use]
+    pub fn load_generation(&self) -> u64 {
+        self.next_id.load(std::sync::atomic::Ordering::Acquire) - 1
+    }
+
+    /// Generation completed by the single audio consumer. Read on that same
+    /// thread after a successful apply to discard only superseded edits.
+    #[must_use]
+    pub fn applied_generation(&self) -> u64 {
+        self.applied.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Audio thread: record that load `id` was applied. Atomics only.

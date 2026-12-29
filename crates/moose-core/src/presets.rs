@@ -30,6 +30,49 @@ pub use moose_utils::preset::{
     write_preset_file,
 };
 
+/// Canonical install path for a binary, whether or not the bank exists yet.
+/// Bundled binaries sit in `Contents/<platform>/`. A bare library or executable
+/// has a sibling directory named after its file stem. Pass a binary path,
+/// not the directory containing the bundle.
+#[must_use]
+pub fn factory_path(binary: &Path) -> Option<PathBuf> {
+    if let Some(contents) = binary.parent()?.parent()
+        && contents.file_name().is_some_and(|s| s == "Contents")
+    {
+        return Some(contents.join("Resources/Presets"));
+    }
+    let dir = binary.parent()?;
+    if dir.extension().is_some_and(|ext| ext == "framework") {
+        return Some(dir.join("Presets"));
+    }
+    if dir
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|s| s == "Versions")
+        && dir
+            .parent()?
+            .parent()?
+            .extension()
+            .is_some_and(|s| s == "framework")
+    {
+        return Some(dir.join("Resources/Presets"));
+    }
+    let mut name = binary.file_stem()?.to_owned();
+    name.push(".presets");
+    Some(binary.with_file_name(name))
+}
+
+/// Locate the installed bank beside this executable. A standalone can also
+/// share a plugin's bank when both are staged in the same directory.
+#[must_use]
+pub fn standalone_factory_root(exe: &Path, plugin_name: &str) -> Option<PathBuf> {
+    factory_path(exe).filter(|p| p.is_dir()).or_else(|| {
+        let name = format!("{}.presets", safe_filename(plugin_name));
+        let shared = exe.parent()?.join(name);
+        shared.is_dir().then_some(shared)
+    })
+}
+
 /// Where a preset lives. `Factory` presets sit inside the plugin
 /// bundle, written at install time; `User` presets live in the
 /// per-OS user directory; `Pack` presets came from a third-party
@@ -469,7 +512,7 @@ struct WalkScope<'a> {
 /// are at most `packs/<pack>/<category>/` deep; anything deeper is a
 /// mis-drop or a filesystem cycle via symlinks, and bailing beats
 /// hanging the host's scan.
-const MAX_WALK_DEPTH: usize = 6;
+pub const MAX_WALK_DEPTH: usize = 6;
 
 fn walk(
     root: &Path,

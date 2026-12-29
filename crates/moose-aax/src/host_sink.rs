@@ -1,7 +1,8 @@
 //! Owned `MooseAaxHostSink` vtable wrapper and main-thread `HostQueue` drain.
 //!
-//! Pro Tools / AAX drives `TimerWakeup()` on the host UI/main thread (~30 ms).
-//! That callback invokes `cbs->drain_host_queue(ctx)`, which drains the
+//! Only the GUI `TimerWakeup()` runs on the main thread. The parameter timer
+//! handles non-editor signals separately and never takes ownership of the GUI.
+//! The GUI invokes `cbs->drain_host_queue(ctx)`, which drains the
 //! instance's [`HostQueue`] signals, off-UI-thread [`EditorGesture`] queue,
 //! pending resize requests, and `ReportedDelay` changes through [`AaxHostSink`].
 
@@ -184,11 +185,15 @@ pub(crate) struct AaxHost<P: PluginExport> {
 impl<P: PluginExport> AaxHost<P> {
     fn push_gesture(&self, gesture: EditorGesture) {
         self.inst.with(|inst| {
+            // Host automation may synchronously close the view. Queue the
+            // gesture while an editor method borrows the GUI cell and drop
+            // the probe before calling into the host.
+            let deliver_now = inst.is_ui_thread() && inst.gui.try_enter().is_some();
             inst.editor_gestures.post(
                 gesture,
                 &*inst.params_arc,
                 &inst.host_queue,
-                inst.is_ui_thread(),
+                deliver_now,
                 |gesture| deliver_gesture(inst, gesture),
             )
         });
@@ -418,11 +423,8 @@ impl<P: PluginExport> HostSink for AaxSink<'_, P> {
         if self.inst.host_queue.is_closed() {
             return;
         }
-        // Any #[persist] field mutation dirties the AAX chunk and optionally
-        // touches a mirror parameter if the plugin bound one.
-        // SAFETY: UI-thread drain with the queue open (checked above), so `user_data` has not been
-        // released.
-        unsafe { self.inst.host_sink.state_dirty() };
+        // MARK_DIRTY is signalled alongside PERSIST. Only mirror automation
+        // needs the GUI thread and may wait until it is available.
         if let Some((id, value)) = self.inst.params_arc.take_persist_change()
             && value.is_finite()
             && (0.0..=1.0).contains(&value)
@@ -485,27 +487,20 @@ impl<P: PluginExport> HostSink for AaxSink<'_, P> {
 /// # Safety
 /// `ctx` must be a live `AaxInstance<P>` pointer and this must run on the
 /// host UI/main thread.
-pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
-    let queue = {
-        // SAFETY: The caller guarantees `ctx` is live; the queue `Arc` is cloned out so the drain
-        // can gate on it.
-        let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-        Arc::clone(&inst.host_queue)
-    };
-    let _ = queue.with_open(|| {
-        // SAFETY: Inside `with_open`, so `cb_destroy` has not freed the instance.
-        let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-        inst.record_ui_thread();
+pub(crate) unsafe fn run_host_drain<P: PluginExport>(inst: &AaxInstance<P>, ctx: *mut c_void) {
+    inst.record_ui_thread();
+    // A busy parameter timer may postpone shared signals, never the editor.
+    if let Some(_timer) = inst.timer.try_enter() {
         inst.render_catalog.reclaim_retired();
         // A queued load the audio thread rejected is rolled back here.
-        inst.pending_state.rollback_failed(&*inst.params_arc);
-        // SAFETY: AAX invokes `TimerWakeup` strictly on the host UI/main thread.
+        let rollback = inst.pending_state.rollback_failed(&*inst.params_arc);
+        // SAFETY: AAX invokes the GUI `TimerWakeup` strictly on the host UI/main thread.
         let main = unsafe { MainThread::assume() };
         let mut sink = AaxSink {
             ctx,
             inst,
             sync_catalog: false,
-            param_values: false,
+            param_values: rollback,
             presentation: false,
         };
         let drain = inst.host_queue.drain(&main);
@@ -530,24 +525,24 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(ctx: *mut c_void) {
             // SAFETY: UI-thread drain with the queue still open (checked just above).
             unsafe { inst.host_sink.param_values_changed() };
         }
-        inst.editor_gestures
-            .drain(&inst.host_queue, |gesture| deliver_gesture(inst, gesture));
-        apply_pending_resize(inst);
-        crate::callbacks::apply_pending_host_scale(inst);
-        if let Some(mut gui) = inst.gui.try_enter() {
-            let gui_open = gui.open;
-            if let Some(editor) = gui.editor.as_mut() {
-                if let Some((pw, ph)) = inst.scale.take_pending_resize()
-                    && editor.can_resize()
-                {
-                    let (lw, lh) = inst.view_to_logical(pw, ph);
-                    let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
-                    let _ = editor.set_size(cw, ch);
-                }
-                if gui_open {
-                    editor.idle();
-                }
+    }
+    inst.editor_gestures
+        .drain(&inst.host_queue, |gesture| deliver_gesture(inst, gesture));
+    apply_pending_resize(inst);
+    crate::callbacks::apply_pending_host_scale(inst);
+    if let Some(mut gui) = inst.gui.try_enter() {
+        let gui_open = gui.open;
+        if let Some(editor) = gui.editor.as_mut() {
+            if let Some((pw, ph)) = inst.scale.take_pending_resize()
+                && editor.can_resize()
+            {
+                let (lw, lh) = inst.view_to_logical(pw, ph);
+                let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
+                let _ = editor.set_size(cw, ch);
+            }
+            if gui_open {
+                editor.idle();
             }
         }
-    });
+    }
 }

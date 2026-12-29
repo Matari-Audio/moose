@@ -259,17 +259,43 @@ pub fn callbacks<P: PluginExport>() -> &'static MooseAaxCallbacks {
 
 #[doc(hidden)]
 pub mod __macro_deps {
+    pub use crate::callbacks::{drain_parameters, reset_checked};
     pub use moose_core::wrapper::run_extern_callback_with;
 }
 
-/// Export the static-linked AAX entry points (`moose_aax_abi_version`,
-/// `moose_aax_descriptor`, `moose_aax_callbacks`) for `$plugin_type`.
+/// Export the static-linked entry points declared in `aax_shim_types.h`.
 #[macro_export]
 macro_rules! export_aax {
     ($plugin_type:ty) => {
         #[doc(hidden)]
         pub mod __moose_aax_exports {
             use super::*;
+
+            /// # Safety
+            /// Pass the live context created by this plugin with processing stopped.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn moose_aax_reset_checked(
+                ctx: *mut ::std::ffi::c_void,
+                sr: f64,
+                frames: u32,
+            ) -> i32 {
+                // SAFETY: The static bridge owns the instance and serializes preparation.
+                unsafe { $crate::__macro_deps::reset_checked::<$plugin_type>(ctx, sr, frames) }
+            }
+
+            /// # Safety
+            /// The context, callback and its user data must remain live for this call.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn moose_aax_drain_host_queue_parameters(
+                ctx: *mut ::std::ffi::c_void,
+                user_data: *mut ::std::ffi::c_void,
+                update: Option<$crate::ffi::MooseAaxParameterUpdate>,
+            ) {
+                // SAFETY: The static bridge owns these arguments for the timer call.
+                unsafe {
+                    $crate::__macro_deps::drain_parameters::<$plugin_type>(ctx, user_data, update)
+                }
+            }
 
             #[unsafe(no_mangle)]
             pub extern "C" fn moose_aax_abi_version() -> u32 {

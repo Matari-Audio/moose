@@ -681,4 +681,10 @@ unsafe extern "C" {
         callbacks: *const AuCallbacks,
     );
 
+    /// Register the additive checked prepare/reset entry point without altering
+    /// the published `AuCallbacks` v15 layout.
+    pub fn moose_au_register_reset_checked(
+        reset: unsafe extern "C" fn(ctx: *mut c_void, sample_rate: f64, max_frames: u32) -> i32,
+    );
+
 }

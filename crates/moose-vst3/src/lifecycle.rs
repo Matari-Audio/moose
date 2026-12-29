@@ -91,7 +91,8 @@ impl<P: PluginExport> Vst3Instance<P> {
             let editor_builder = plugin.editor_builder();
             let delay = moose_core::delay::ReportedDelay::new(plugin.latency(), plugin.tail());
             let midi_proxy_ids = allocate_midi_proxy_ids(&param_infos, midi_proxy_len::<P>());
-            let event_capacity = EVENT_LIST_PREALLOC + 2 * param_infos.len();
+            let event_capacity =
+                EVENT_LIST_PREALLOC.saturating_add(param_infos.len().saturating_mul(2));
             let in_pool = if info.accepts_midi_in {
                 SYSEX_POOL_PREALLOC
             } else {
@@ -149,6 +150,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                     // A plugin with no MIDI/SysEx port skips the SysEx pool.
                     event_list: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     input_num_frames: 0,
+                    midi_input_ports: info.midi_input_ports,
                     output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
                     sub_event_scratch: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     sample_rate: 44100.0,
@@ -180,7 +182,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 return Default::default();
             };
             // A queued load the audio thread rejected is rolled back here.
-            self.pending_state.rollback_failed(&*self.params_arc);
+            let rolled_back = self.pending_state.rollback_failed(&*self.params_arc);
             let drain = self.host_queue.drain(&main);
             let mut sink = Vst3Sink {
                 host: self.com_host(),
@@ -190,6 +192,11 @@ impl<P: PluginExport> Vst3Instance<P> {
                 presentation: false,
             };
             dispatch(drain, &mut sink);
+            if (rolled_back || sink.restart & K_PARAM_VALUES_CHANGED != 0)
+                && let Some(host) = self.com_host().upgrade()
+            {
+                host.sync_processor_params();
+            }
         });
     }
 
@@ -219,6 +226,11 @@ impl<P: PluginExport> Vst3Instance<P> {
             }
             audio.sample_rate = sample_rate;
             audio.max_block_size = max_frames;
+            let params = self.param_infos.len();
+            audio.event_list.reserve_automation(max_frames, params);
+            audio
+                .sub_event_scratch
+                .reserve_automation(max_frames, params);
             let (num_in, num_out) = max_layout_channels(&P::bus_layouts());
             audio
                 .scratch
@@ -716,6 +728,29 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
         self.audio_block_impl(num_frames, |b| block(b)).is_some()
     }
 
+    fn process_latch(&self) -> Option<&moose_core::wrapper::PanicLatch> {
+        Some(&self.panic_latch)
+    }
+
+    fn sampled_range(&self, id: u32) -> Option<(ParamRange, i32)> {
+        let info = self.param_infos.by_index(self.param_index_of(id)?)?;
+        let range = self.params_arc.live_param_range(id).unwrap_or(info.range);
+        if range.step_count().is_some() {
+            return None;
+        }
+        let stride = match self.automation {
+            moose_core::Automation::BlockSplit { min }
+                if info.flags.contains(moose_params::ParamFlags::CHUNKED) =>
+            {
+                i32::try_from(min.max(1)).unwrap_or(i32::MAX)
+            }
+            // A plain-domain ParamRamp can represent only a linear mapping.
+            moose_core::Automation::PerSample if !matches!(range, ParamRange::Linear { .. }) => 1,
+            _ => return None,
+        };
+        Some((range, stride))
+    }
+
     fn param_get_value(&self, id: u32) -> f64 {
         self.param_get_value_impl(id)
     }
@@ -753,9 +788,7 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
     }
 
     fn param_affects_presentation(&self, id: u32) -> bool {
-        run_extern_callback_with::<P, bool>("vst3", "parameter_affects_presentation", false, || {
-            self.params_arc.parameter_affects_presentation(id)
-        })
+        self.params_arc.parameter_affects_presentation(id)
     }
 
     fn param_function_name(&self, id: u32) -> Option<&'static CStr> {

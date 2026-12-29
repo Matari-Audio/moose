@@ -35,6 +35,32 @@ cargo moose screenshot                         # render every plugin's GUI to ta
 cargo moose status                             # show installed plugin versions
 ```
 
+## Inspect controls before scripting
+
+Run this only on a trusted native Moose library for the current platform.
+Loading executes its initializers. Pass the library file inside a CLAP or VST3
+bundle. For an AAX product inspect the corresponding CLAP or VST3 build.
+The signed AAX wrapper has its own export surface.
+
+```sh
+cargo moose controls ./Gain.clap > controls.json
+jq '.controls[] | select(.available and .automatable and (.hidden or .read_only | not)) | {id,key,name,description,min,max,unit,taper,choices}' controls.json
+```
+
+Schema 1 reports the plugin ID, version, automation mode, presentation revision
+and a fresh parameter store. No processor starts. For a running instance,
+query `moose_core::controls::controls_json` on the main thread with edits
+paused and refresh after a presentation change. Resolve numeric IDs within
+the plugin. Prefer a stable string key when supplied. Missing descriptions
+mean the author provided no hint.
+
+Values, bounds, defaults, detents and `step` use plain units. `normalized`
+uses the active range, including any reversal. `steps` counts intervals.
+Follow the reported taper when converting between domains. Use
+`Script::set_param_plain` for plain values or `Script::set_param` for
+normalized values. A block-split minimum above one sample limits timing
+resolution.
+
 ## Supported formats
 
 CLAP, VST3, and standalone on macOS, Windows, and Linux, plus Audio
@@ -50,3 +76,11 @@ tooling is supported but mostly intended for internal use - most
 plugin authors only need the `cargo moose` CLI.
 
 Part of [moose](https://github.com/Matari-Audio/moose).
+
+## Pack factory presets
+
+Run `cargo moose pack-presets MySynth.presets MySynth.zip` on an installed
+or staged factory folder. Extract the ZIP beside the single-file plugin to
+restore `MySynth.presets/` with the original files and product extensions.
+Use portable ASCII paths and one product per bank. The command rejects
+symlinks, unrelated files, case collisions and existing output files.

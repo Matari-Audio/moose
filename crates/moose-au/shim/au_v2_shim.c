@@ -71,6 +71,9 @@ typedef struct {
 
     AudioStreamBasicDescription inputFormat;
     AudioStreamBasicDescription outputFormat;
+    bool inputFormatSet;
+    bool outputFormatSet;
+    bool sidechainFormatSet;
     double sampleRate;
     UInt32 maxFramesPerSlice;
     Boolean initialized;
@@ -297,6 +300,35 @@ static void build_asbd(AudioStreamBasicDescription *asbd, double sampleRate, uin
     asbd->mFramesPerPacket = 1;
     asbd->mBytesPerFrame = 4;
     asbd->mBytesPerPacket = 4;
+}
+
+/* Validate that `asbd` matches the shim's native non-interleaved Float32 PCM
+ * buffer layout (4-byte tightly-packed native-endian floats, 1 frame/packet)
+ * and carries a positive finite sample rate. */
+static bool asbd_is_native_f32_noninterleaved(const AudioStreamBasicDescription *asbd) {
+    if (!(asbd->mSampleRate > 0.0) || !isfinite(asbd->mSampleRate)) return false;
+    if (asbd->mFormatID != kAudioFormatLinearPCM) return false;
+    const UInt32 required = kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved;
+    if ((asbd->mFormatFlags & required) != required) return false;
+    if ((asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) != kAudioFormatFlagsNativeEndian)
+        return false;
+    if (asbd->mFormatFlags & ~(required | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian))
+        return false;
+    if (asbd->mBitsPerChannel != 32 ||
+        asbd->mFramesPerPacket != 1 ||
+        asbd->mBytesPerFrame != sizeof(float) ||
+        asbd->mBytesPerPacket != sizeof(float))
+        return false;
+    return true;
+}
+
+/* Clear audio-thread per-render staged MIDI and parameter queues while
+ * preserving independently queued off-thread events in `midiAsyncRing`. */
+static void au_v2_clear_render_staging(MooseAUv2 *inst) {
+    inst->midiCount = 0;
+    inst->midiOverflow = 0;
+    inst->paramEventCount = 0;
+    inst->paramOverflow = 0;
 }
 
 // Is `channels` an acceptable count for `scope`'s stream format? A
@@ -715,7 +747,7 @@ static OSStatus au_v2_open(void *self_, AudioComponentInstance instance) {
         build_asbd(&inst->outputFormat, inst->sampleRate, g_descriptor->num_outputs);
     if (g_descriptor->num_inputs > 0)
         build_asbd(&inst->inputFormat, inst->sampleRate, g_descriptor->num_inputs);
-    if (g_descriptor->sidechain_in_channels > 0)
+    if (g_descriptor->num_inputs > 0 && g_descriptor->sidechain_in_channels > 0)
         build_asbd(&inst->sidechainFormat, inst->sampleRate,
                    g_descriptor->sidechain_in_channels);
 
@@ -774,8 +806,38 @@ static OSStatus au_v2_initialize(void *self_) {
     if (!layout_pair_supported(numIn, numOut))
         return kAudioUnitErr_FormatNotSupported;
 
-    if (g_callbacks && inst->rustCtx)
-        g_callbacks->reset(inst->rustCtx, inst->sampleRate, inst->maxFramesPerSlice);
+    // Reject mismatched bus sample rates (effects do not resample) and verify
+    // every active bus carries a supported native Float32 layout.
+    double rate = g_descriptor->num_outputs > 0
+        ? inst->outputFormat.mSampleRate
+        : (g_descriptor->num_inputs > 0 ? inst->inputFormat.mSampleRate : inst->sampleRate);
+    if (!(rate > 0.0) || !isfinite(rate))
+        return kAudioUnitErr_FormatNotSupported;
+    if (g_descriptor->num_outputs > 0 &&
+        !asbd_is_native_f32_noninterleaved(&inst->outputFormat))
+        return kAudioUnitErr_FormatNotSupported;
+    if (g_descriptor->num_inputs > 0 &&
+        (!asbd_is_native_f32_noninterleaved(&inst->inputFormat) ||
+         inst->inputFormat.mSampleRate != rate))
+        return kAudioUnitErr_FormatNotSupported;
+    if (g_descriptor->num_inputs > 0 && g_descriptor->sidechain_in_channels > 0) {
+        if (!asbd_is_native_f32_noninterleaved(&inst->sidechainFormat))
+            return kAudioUnitErr_FormatNotSupported;
+        const bool sidechainConnected =
+            inst->sidechainInputCallback != NULL || inst->sidechainSourceUnit != NULL;
+        if (sidechainConnected) {
+            if (inst->sidechainFormat.mSampleRate != rate)
+                return kAudioUnitErr_FormatNotSupported;
+        } else {
+            inst->sidechainFormat.mSampleRate = rate;
+        }
+    }
+    inst->sampleRate = rate;
+
+    if (g_callbacks && inst->rustCtx) {
+        if (!moose_au_reset_checked(inst->rustCtx, inst->sampleRate, inst->maxFramesPerSlice))
+            return kAudioUnitErr_FailedInitialization;
+    }
 
     // Allocate internal buffers for the negotiated channel count (a
     // multi-layout plugin may run at any declared width, not just the
@@ -787,7 +849,8 @@ static OSStatus au_v2_initialize(void *self_) {
     // buffer and get clobbered mid-block. Stage it past BOTH directions,
     // at [base, base + scCh), and size the allocation to match.
     uint32_t base = numIn > numOut ? numIn : numOut;
-    uint32_t numBuf = base + g_descriptor->sidechain_in_channels;
+    uint32_t scCh = g_descriptor->num_inputs > 0 ? g_descriptor->sidechain_in_channels : 0;
+    uint32_t numBuf = base + scCh;
     if (numBuf > 32) numBuf = 32;
     // Render reads these two to bound every buffer access.
     inst->outputBufferSize = 0;
@@ -798,15 +861,22 @@ static OSStatus au_v2_initialize(void *self_) {
     for (uint32_t c = 0; c < numBuf; c++) {
         free(inst->outputBuffers[c]);
         inst->outputBuffers[c] = (float *)calloc(frames, sizeof(float));
-        if (!inst->outputBuffers[c]) return kAudio_MemFullError;
+        if (!inst->outputBuffers[c]) {
+            for (uint32_t j = 0; j < 32; j++) {
+                free(inst->outputBuffers[j]);
+                inst->outputBuffers[j] = NULL;
+            }
+            return kAudio_MemFullError;
+        }
     }
     inst->outputBufferSize = inst->maxFramesPerSlice;
     inst->outputBufferChannels = numBuf;
+    au_v2_clear_render_staging(inst);
     __atomic_store_n(&inst->lastRenderError, noErr, __ATOMIC_RELAXED);
 
-    inst->initialized = true;
     if (g_callbacks && g_callbacks->set_active && inst->rustCtx)
         g_callbacks->set_active(inst->rustCtx, 1);
+    inst->initialized = true;
     return noErr;
 }
 
@@ -814,6 +884,9 @@ static OSStatus au_v2_uninitialize(void *self_) {
     MooseAUv2 *inst = (MooseAUv2 *)self_;
     const bool wasInitialized = inst->initialized;
     inst->initialized = false;
+    inst->inputFormatSet = false;
+    inst->outputFormatSet = false;
+    inst->sidechainFormatSet = false;
     __atomic_store_n(&inst->audioThreadId, 0, __ATOMIC_RELAXED);
     if (wasInitialized && g_callbacks && g_callbacks->set_active && inst->rustCtx)
         g_callbacks->set_active(inst->rustCtx, 0);
@@ -826,10 +899,7 @@ static OSStatus au_v2_uninitialize(void *self_) {
  * the first reserved-but-unpublished slot: the read index must never pass a
  * slot a producer is still writing. */
 static void au_v2_drain_for_reset(MooseAUv2 *inst, uint32_t watermark) {
-    inst->midiCount = 0;
-    inst->midiOverflow = 0;
-    inst->paramEventCount = 0;
-    inst->paramOverflow = 0;
+    au_v2_clear_render_staging(inst);
     uint32_t r = __atomic_load_n(&inst->midiAsyncRead, __ATOMIC_RELAXED);
     // A watermark the reader already passed (a drain already ran past it)
     // leaves nothing to drop.
@@ -853,8 +923,10 @@ static int au_on_audio_thread(const MooseAUv2 *inst);
 static OSStatus au_v2_reset(void *self_, AudioUnitScope scope, AudioUnitElement elem) {
     (void)scope; (void)elem;
     MooseAUv2 *inst = (MooseAUv2 *)self_;
-    if (g_callbacks && inst->rustCtx)
-        g_callbacks->reset(inst->rustCtx, inst->sampleRate, inst->maxFramesPerSlice);
+    if (g_callbacks && inst->rustCtx) {
+        if (!moose_au_reset_checked(inst->rustCtx, inst->sampleRate, inst->maxFramesPerSlice))
+            return kAudioUnitErr_FailedInitialization;
+    }
     // The staging buffers and the ring's read side belong to the render
     // thread. On that thread, drain now; anywhere else, hand the drain to
     // the next render block instead of racing the consumer.
@@ -1852,11 +1924,14 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
             // elements compare: element 5 must not alias element 0.
             if (inst->initialized) {
                 const AudioStreamBasicDescription *cur = NULL;
-                if (scope == kAudioUnitScope_Output && elem == 0)
+                if (scope == kAudioUnitScope_Output && elem == 0 &&
+                    g_descriptor->num_outputs > 0)
                     cur = &inst->outputFormat;
-                else if (scope == kAudioUnitScope_Input && elem == 0)
+                else if (scope == kAudioUnitScope_Input && elem == 0 &&
+                         g_descriptor->num_inputs > 0)
                     cur = &inst->inputFormat;
                 else if (scope == kAudioUnitScope_Input && elem == 1 &&
+                         g_descriptor->num_inputs > 0 &&
                          g_descriptor->sidechain_in_channels > 0)
                     cur = &inst->sidechainFormat;
                 else if (scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output)
@@ -1866,10 +1941,10 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                 if (memcmp(cur, asbd, sizeof(*asbd)) == 0) return noErr;
                 return kAudioUnitErr_Initialized;
             }
-            // Validate: must be non-interleaved float32 PCM
-            if (asbd->mFormatID != kAudioFormatLinearPCM) return kAudioUnitErr_FormatNotSupported;
-            if (!(asbd->mFormatFlags & kAudioFormatFlagIsFloat)) return kAudioUnitErr_FormatNotSupported;
-            if (!(asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved)) return kAudioUnitErr_FormatNotSupported;
+            // Validate: must be native-endian non-interleaved 32-bit float PCM
+            // with 4-byte frame/packet stride and 1 frame per packet.
+            if (!asbd_is_native_f32_noninterleaved(asbd))
+                return kAudioUnitErr_FormatNotSupported;
 
             // Validate channel count matches our bus configuration
             if (scope == kAudioUnitScope_Output) {
@@ -1880,7 +1955,13 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                 if (asbd->mChannelsPerFrame != inst->outputFormat.mChannelsPerFrame)
                     inst->outputLayoutTag = 0;
                 inst->outputFormat = *asbd;
+                inst->outputFormatSet = true;
                 inst->sampleRate = asbd->mSampleRate;
+                if (g_descriptor->num_inputs > 0 && !inst->inputFormatSet)
+                    inst->inputFormat.mSampleRate = asbd->mSampleRate;
+                if (g_descriptor->num_inputs > 0 &&
+                    g_descriptor->sidechain_in_channels > 0 && !inst->sidechainFormatSet)
+                    inst->sidechainFormat.mSampleRate = asbd->mSampleRate;
             } else if (scope == kAudioUnitScope_Input) {
                 if (g_descriptor->num_inputs == 0)
                     return kAudioUnitErr_InvalidElement;
@@ -1891,12 +1972,22 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
                     if (asbd->mChannelsPerFrame != g_descriptor->sidechain_in_channels)
                         return kAudioUnitErr_FormatNotSupported;
                     inst->sidechainFormat = *asbd;
+                    inst->sidechainFormatSet = true;
                 } else if (elem == 0) {
                     if (!channel_count_supported(asbd->mChannelsPerFrame, scope))
                         return kAudioUnitErr_FormatNotSupported;
                     if (asbd->mChannelsPerFrame != inst->inputFormat.mChannelsPerFrame)
                         inst->inputLayoutTag = 0;
                     inst->inputFormat = *asbd;
+                    inst->inputFormatSet = true;
+                    if (!inst->outputFormatSet) {
+                        inst->sampleRate = asbd->mSampleRate;
+                        if (g_descriptor->num_outputs > 0)
+                            inst->outputFormat.mSampleRate = asbd->mSampleRate;
+                    }
+                    if (g_descriptor->num_inputs > 0 &&
+                        g_descriptor->sidechain_in_channels > 0 && !inst->sidechainFormatSet)
+                        inst->sidechainFormat.mSampleRate = asbd->mSampleRate;
                 } else {
                     return kAudioUnitErr_InvalidElement;
                 }
@@ -1917,6 +2008,9 @@ static OSStatus au_v2_set_property(void *self_, AudioUnitPropertyID prop,
             inst->outputFormat.mSampleRate = inst->sampleRate;
             inst->inputFormat.mSampleRate = inst->sampleRate;
             inst->sidechainFormat.mSampleRate = inst->sampleRate;
+            inst->inputFormatSet = false;
+            inst->outputFormatSet = false;
+            inst->sidechainFormatSet = false;
             return noErr;
         }
 
@@ -2485,25 +2579,35 @@ static OSStatus au_v2_render_impl(void *self_,
     MooseAUv2 *inst = (MooseAUv2 *)self_;
     if (!inst->initialized || !g_callbacks || !inst->rustCtx)
         return au_v2_render_failed(inst, kAudioUnitErr_Uninitialized);
-    if (!ioData || !inTimeStamp) return au_v2_render_failed(inst, kAudio_ParamError);
 
     // Record the audio thread so au_v2_set_parameter can tell whether a
     // host param call is audio-thread automation (safe to queue) or a
     // main-thread set (must not touch paramEvents).
     __atomic_store_n(&inst->audioThreadId, au_current_tid(), __ATOMIC_RELAXED);
 
+    if (!ioData || !inTimeStamp) {
+        au_v2_clear_render_staging(inst);
+        return au_v2_render_failed(inst, kAudio_ParamError);
+    }
+
     // Bound by what Initialize allocated, not the live properties: the
     // buffers hold `outputBufferSize` frames x `outputBufferChannels`.
-    if (inFrameCount > inst->outputBufferSize)
+    if (inFrameCount > inst->outputBufferSize) {
+        au_v2_clear_render_staging(inst);
         return au_v2_render_failed(inst, kAudioUnitErr_TooManyFramesToProcess);
+    }
     uint32_t numIn = g_descriptor->num_inputs > 0 ? inst->inputFormat.mChannelsPerFrame : 0;
     uint32_t numOut = inst->outputFormat.mChannelsPerFrame;
-    if (numIn > inst->outputBufferChannels || numOut > inst->outputBufferChannels)
+    if (numIn > inst->outputBufferChannels || numOut > inst->outputBufferChannels) {
+        au_v2_clear_render_staging(inst);
         return au_v2_render_failed(inst, kAudioUnitErr_FormatNotSupported);
+    }
     for (uint32_t c = 0; c < numOut && c < ioData->mNumberBuffers; c++) {
         if (ioData->mBuffers[c].mData &&
-            ioData->mBuffers[c].mDataByteSize < inFrameCount * sizeof(float))
+            ioData->mBuffers[c].mDataByteSize < inFrameCount * sizeof(float)) {
+            au_v2_clear_render_staging(inst);
             return au_v2_render_failed(inst, kAudio_ParamError);
+        }
     }
 
     // An off-thread AudioUnitReset asked for a drain; this thread is the
@@ -2554,7 +2658,7 @@ static OSStatus au_v2_render_body(MooseAUv2 *inst,
     // regions (which share [0, base)), so a wider output never clobbers
     // sidechain data mid-block. Clamp so base + scCh fits the buffer array.
     uint32_t base = numIn > numOut ? numIn : numOut;
-    uint32_t scCh = g_descriptor->sidechain_in_channels;
+    uint32_t scCh = g_descriptor->num_inputs > 0 ? g_descriptor->sidechain_in_channels : 0;
     // Only stage the sidechain into buffers Initialize allocated.
     if (base + scCh > inst->outputBufferChannels)
         scCh = base < inst->outputBufferChannels ? inst->outputBufferChannels - base : 0;
@@ -2585,7 +2689,10 @@ static OSStatus au_v2_render_body(MooseAUv2 *inst,
             AudioUnitRenderActionFlags pullFlags = 0;
             OSStatus err = inst->inputCallback(inst->inputCallbackRefCon,
                 &pullFlags, inTimeStamp, 0, inFrameCount, pullABL);
-            if (err != noErr) return err;
+            if (err != noErr) {
+                au_v2_clear_render_staging(inst);
+                return err;
+            }
             // Copy back any pointer changes the callback may have made
             for (UInt32 c = 0; c < pullBufCount; c++)
                 au_take_pulled(inst->outputBuffers[c], &pullABL->mBuffers[c], inFrameCount);
@@ -2593,7 +2700,10 @@ static OSStatus au_v2_render_body(MooseAUv2 *inst,
             AudioUnitRenderActionFlags pullFlags = 0;
             OSStatus err = AudioUnitRender(inst->sourceUnit, &pullFlags,
                 inTimeStamp, inst->sourceOutputBus, inFrameCount, pullABL);
-            if (err != noErr) return err;
+            if (err != noErr) {
+                au_v2_clear_render_staging(inst);
+                return err;
+            }
             for (UInt32 c = 0; c < pullBufCount; c++)
                 au_take_pulled(inst->outputBuffers[c], &pullABL->mBuffers[c], inFrameCount);
         } else {
@@ -2680,18 +2790,12 @@ static OSStatus au_v2_render_body(MooseAUv2 *inst,
             invalidEventTime = 1;
     }
     if (invalidEventTime) {
-        inst->midiCount = 0;
-        inst->midiOverflow = 0;
-        inst->paramEventCount = 0;
-        inst->paramOverflow = 0;
+        au_v2_clear_render_staging(inst);
         return kAudioUnitErr_InvalidParameter;
     }
 
     if (inst->midiOverflow || inst->paramOverflow) {
-        inst->midiCount = 0;
-        inst->midiOverflow = 0;
-        inst->paramEventCount = 0;
-        inst->paramOverflow = 0;
+        au_v2_clear_render_staging(inst);
         return kAudioUnitErr_MIDIOutputBufferFull;
     }
 
@@ -2727,10 +2831,7 @@ static OSStatus au_v2_render_body(MooseAUv2 *inst,
         inst->midiBuffer, inst->midiCount, inst->midiOverflow,
         inst->paramEvents, inst->paramEventCount, inst->paramOverflow,
         &transport);
-    inst->midiCount = 0;
-    inst->midiOverflow = 0;
-    inst->paramEventCount = 0;
-    inst->paramOverflow = 0;
+    au_v2_clear_render_staging(inst);
     if (processStatus != AU_PROCESS_OK && g_callbacks->finish_output_events)
         g_callbacks->finish_output_events(inst->rustCtx, AU_OUTPUT_INVALID);
     if (processStatus == AU_PROCESS_QUEUE_FULL)

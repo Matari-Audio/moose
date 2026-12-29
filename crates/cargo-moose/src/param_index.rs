@@ -6,7 +6,8 @@
 //! and writes `<target>/param-index/<params crate>/param_index.toml`.
 //! No proc macro writes this file.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::util::fs_ctx;
@@ -36,31 +37,61 @@ extern "C" fn collect(ctx: *mut c_void, text: *const u8, len: usize) {
 /// symbol has the [`ParamIndexFn`] signature. Loading it runs its
 /// static initializers.
 pub(crate) unsafe fn read_param_index(lib: &Path) -> Result<String, crate::CargoMooseError> {
-    // SAFETY: Per this function's contract. `library` stays loaded for
-    // the call, and `out` outlives it.
+    // SAFETY: same trusted plugin and callback contract as the caller.
+    unsafe { read_export(lib, c"__moose_param_index") }
+}
+
+/// # Safety
+/// The library must be a trusted native Moose plugin whose named export
+/// has the `ParamIndexFn` callback ABI.
+unsafe fn read_export(lib: &Path, symbol: &CStr) -> Result<String, crate::CargoMooseError> {
+    let name = symbol.to_string_lossy();
+    // SAFETY: the caller guarantees the ABI and origin. The library stays
+    // live until the callback has copied all bytes to the local vector.
     unsafe {
         let library = libloading::Library::new(lib)
             .map_err(|e| format!("failed to load {}: {e}", lib.display()))?;
         let export: libloading::Symbol<ParamIndexFn> =
-            library.get(b"__moose_param_index\0").map_err(|e| {
+            library.get(symbol.to_bytes_with_nul()).map_err(|e| {
                 format!(
-                    "{}: __moose_param_index not found ({e}). \
-                     Was this plugin built with `moose::plugin!{{ ... }}`?",
+                    "{}: {name} unavailable ({e}). Rebuild with the current Moose SDK.",
                     lib.display()
                 )
             })?;
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = Vec::new();
         let rc = export(collect, (&raw mut out).cast::<c_void>());
         if rc != 0 {
-            return Err(format!(
-                "{}: __moose_param_index failed ({rc}: a panic was caught)",
-                lib.display()
-            )
-            .into());
+            let reason = match rc {
+                1 => String::from_utf8_lossy(&out),
+                2 => "plugin panicked".into(),
+                _ => "unknown plugin error".into(),
+            };
+            return Err(format!("{}: {name} failed (status {rc}): {reason}", lib.display()).into());
         }
         String::from_utf8(out)
-            .map_err(|e| format!("{}: param index is not UTF-8: {e}", lib.display()).into())
+            .map_err(|e| format!("{}: {name} returned invalid UTF-8: {e}", lib.display()).into())
     }
+}
+
+pub(crate) fn controls(args: &[String]) -> Res {
+    const HELP: &str = "Usage: cargo moose controls <trusted-native-plugin-binary>
+Print a fresh parameter store as JSON. Loading the binary runs its initializers.";
+    let [path] = args else {
+        return Err(HELP.into());
+    };
+    if matches!(path.as_str(), "--help" | "-h") {
+        eprintln!("{HELP}");
+        return Ok(());
+    }
+    let binary = std::fs::canonicalize(path)?;
+    if !binary.is_file() {
+        return Err("Pass the native library inside the bundle, not the bundle directory.".into());
+    }
+    // SAFETY: this command explicitly loads a user-selected Moose binary.
+    // The macro defines the named export with the ParamIndexFn callback ABI.
+    let json = unsafe { read_export(&binary, c"__moose_controls") }?;
+    writeln!(std::io::stdout().lock(), "{json}")?;
+    Ok(())
 }
 
 /// Where the preset tooling reads `p`'s param index.

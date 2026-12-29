@@ -7,6 +7,23 @@ import Darwin
 
 private typealias MooseAuParamSnapshotBeginFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
 private typealias MooseAuParamSnapshotEndFn = @convention(c) () -> Void
+private typealias MooseAuResetCheckedFn = @convention(c) (UnsafeMutableRawPointer?, Double, UInt32) -> Int32
+
+/// Execute `body` with a non-retaining handle to the framework image that
+/// supplies `anchor` (a function pointer in `AuCallbacks`).
+private func withPluginImageHandle<T>(
+    _ anchor: UnsafeRawPointer,
+    _ body: (UnsafeMutableRawPointer) -> T?
+) -> T? {
+    var image = Dl_info()
+    guard dladdr(anchor, &image) != 0,
+          let path = image.dli_fname,
+          let handle = dlopen(path, RTLD_LAZY | RTLD_NOLOAD | RTLD_FIRST) else {
+        return nil
+    }
+    defer { dlclose(handle) }
+    return body(handle)
+}
 
 /// Resolve the optional v14 pair from the image that supplies the catalog
 /// callbacks. The table itself is heap allocated, so use a function address.
@@ -14,23 +31,30 @@ private func mooseAuParamSnapshotFunctions(
     _ callbacks: UnsafePointer<AuCallbacks>
 ) -> (MooseAuParamSnapshotBeginFn, MooseAuParamSnapshotEndFn)? {
     guard let paramCount = callbacks.pointee.param_count else { return nil }
-    var image = Dl_info()
-    guard dladdr(unsafeBitCast(paramCount, to: UnsafeRawPointer.self), &image) != 0,
-          let path = image.dli_fname,
-          let handle = dlopen(path, RTLD_LAZY | RTLD_NOLOAD | RTLD_FIRST) else {
-        return nil
+    return withPluginImageHandle(unsafeBitCast(paramCount, to: UnsafeRawPointer.self)) { handle in
+        // The framework is already linked by the extension. Allow older v14
+        // frameworks that do not export the snapshot pair.
+        guard let begin = dlsym(handle, "moose_au_param_snapshot_begin"),
+              let end = dlsym(handle, "moose_au_param_snapshot_end") else {
+            return nil
+        }
+        return (
+            unsafeBitCast(begin, to: MooseAuParamSnapshotBeginFn.self),
+            unsafeBitCast(end, to: MooseAuParamSnapshotEndFn.self)
+        )
     }
-    defer { dlclose(handle) }
-    // The framework is already linked by the extension. Drop only the extra
-    // reference used for lookup, and allow older v14 frameworks without the pair.
-    guard let begin = dlsym(handle, "moose_au_param_snapshot_begin"),
-          let end = dlsym(handle, "moose_au_param_snapshot_end") else {
-        return nil
+}
+
+/// Resolve the optional additive checked prepare/reset helper from the
+/// framework image, preserving binary compatibility with older v15 frameworks.
+private func mooseAuResetCheckedFunction(
+    _ callbacks: UnsafePointer<AuCallbacks>
+) -> MooseAuResetCheckedFn? {
+    guard let resetFn = callbacks.pointee.reset else { return nil }
+    return withPluginImageHandle(unsafeBitCast(resetFn, to: UnsafeRawPointer.self)) { handle in
+        guard let sym = dlsym(handle, "moose_au_reset_checked") else { return nil }
+        return unsafeBitCast(sym, to: MooseAuResetCheckedFn.self)
     }
-    return (
-        unsafeBitCast(begin, to: MooseAuParamSnapshotBeginFn.self),
-        unsafeBitCast(end, to: MooseAuParamSnapshotEndFn.self)
-    )
 }
 
 private let logger = Logger(subsystem: "com.moose.au3", category: "AUExt")
@@ -94,6 +118,11 @@ func mooseAbiTailVersion(_ cb: UnsafePointer<AuCallbacks>) -> UInt32 {
     }
 }
 
+/// Convert an `AURenderEvent` timestamp into a slice-relative frame offset.
+/// Per `AudioToolbox/AUAudioUnit.h`, the base `AUAudioUnit` implementation
+/// translates `AUEventSampleTimeImmediate` to a true `AUEventSampleTime`
+/// before calling `internalRenderBlock`, so subclasses never observe the
+/// immediate sentinel and invalid negative timestamps are rejected strictly.
 @inline(__always) func sampleOffset(
     _ eventTime: AUEventSampleTime, _ bufferStart: Int64, _ frameCount: UInt32
 ) -> UInt32? {
@@ -195,6 +224,125 @@ func mooseAudioFormat(sampleRate: Double, channels: AVAudioChannelCount) -> AVAu
 private final class MooseAuSinkBox {
     weak var au: MooseAUAudioUnit?
     init(_ au: MooseAUAudioUnit) { self.au = au }
+}
+
+/// Lock-free boolean shared between main-thread property setters and the
+/// realtime render block.
+private final class MooseAuAtomicFlag {
+    private let storage: UnsafeMutablePointer<UInt32>
+
+    init(_ initial: Bool = false) {
+        storage = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
+        storage.initialize(to: initial ? 1 : 0)
+    }
+
+    deinit {
+        storage.deinitialize(count: 1)
+        storage.deallocate()
+    }
+
+    var value: Bool {
+        get { au_atomic_load_u32(UnsafePointer(storage)) != 0 }
+        set { au_atomic_store_u32(storage, newValue ? 1 : 0) }
+    }
+}
+
+/// Owns unmanaged render-block scratch allocations for the lifetime of a
+/// retained `AUInternalRenderBlock`. Releasing the render block deterministically
+/// frees every buffer via `deinit`, and reallocating render resources while an
+/// older render block is still retained keeps the old block's scratch alive.
+private final class MooseAuRenderScratch {
+    let inPtrs: UnsafeMutablePointer<UnsafePointer<Float>?>
+    let outPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>
+    let nativeBuf: UnsafeMutablePointer<AuNativeEvent>
+    let paramBuf: UnsafeMutablePointer<AuParamEventV2>
+    let transportBuf: UnsafeMutablePointer<AuTransportSnapshot>
+    let sysexOutScratch: UnsafeMutablePointer<UInt8>
+    let sysexOutScratchCap: Int
+    let scMaxFrames: Int
+    let scCap: Int
+    let scScratch: UnsafeMutablePointer<Float>?
+    private let scABLRaw: UnsafeMutableRawPointer?
+    let scABL: UnsafeMutableAudioBufferListPointer?
+    let mainInCap: Int
+    let mainInScratch: UnsafeMutablePointer<Float>?
+    private let mainInABLRaw: UnsafeMutableRawPointer?
+    let mainInABL: UnsafeMutableAudioBufferListPointer?
+    let outFallbackScratch: UnsafeMutablePointer<Float>?
+
+    private static func allocateABL(
+        maximumBuffers: Int
+    ) -> (UnsafeMutableRawPointer, UnsafeMutableAudioBufferListPointer) {
+        let byteCount = AudioBufferList.sizeInBytes(maximumBuffers: maximumBuffers)
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount,
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+        memset(raw, 0, byteCount)
+        let listPtr = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        listPtr.pointee.mNumberBuffers = UInt32(maximumBuffers)
+        return (raw, UnsafeMutableAudioBufferListPointer(listPtr))
+    }
+
+    init(numIn: Int, numOut: Int, hasAudioOutput: Bool, scCh: Int, scMaxFrames: Int) {
+        self.inPtrs = UnsafeMutablePointer<UnsafePointer<Float>?>.allocate(capacity: 32)
+        self.inPtrs.initialize(repeating: nil, count: 32)
+        self.outPtrs = UnsafeMutablePointer<UnsafeMutablePointer<Float>?>.allocate(capacity: 32)
+        self.outPtrs.initialize(repeating: nil, count: 32)
+        self.nativeBuf = UnsafeMutablePointer<AuNativeEvent>.allocate(capacity: 256)
+        self.paramBuf = UnsafeMutablePointer<AuParamEventV2>.allocate(capacity: 256)
+        self.transportBuf = UnsafeMutablePointer<AuTransportSnapshot>.allocate(capacity: 1)
+        self.sysexOutScratchCap = Int(MOOSE_SYSEX_POOL_PREALLOC) + 2
+        self.sysexOutScratch =
+            UnsafeMutablePointer<UInt8>.allocate(capacity: self.sysexOutScratchCap)
+        self.scMaxFrames = scMaxFrames
+
+        if scCh > 0 {
+            self.scCap = scCh
+            self.scScratch = UnsafeMutablePointer<Float>.allocate(capacity: scCh * scMaxFrames)
+            let (raw, abl) = Self.allocateABL(maximumBuffers: scCh)
+            self.scABLRaw = raw
+            self.scABL = abl
+        } else {
+            self.scCap = 0
+            self.scScratch = nil
+            self.scABLRaw = nil
+            self.scABL = nil
+        }
+
+        if numIn > 0 {
+            self.mainInCap = numIn
+            self.mainInScratch = UnsafeMutablePointer<Float>.allocate(capacity: numIn * scMaxFrames)
+            let (raw, abl) = Self.allocateABL(maximumBuffers: numIn)
+            self.mainInABLRaw = raw
+            self.mainInABL = abl
+        } else {
+            self.mainInCap = 0
+            self.mainInScratch = nil
+            self.mainInABLRaw = nil
+            self.mainInABL = nil
+        }
+
+        if hasAudioOutput && numOut > 0 {
+            self.outFallbackScratch =
+                UnsafeMutablePointer<Float>.allocate(capacity: numOut * scMaxFrames)
+        } else {
+            self.outFallbackScratch = nil
+        }
+    }
+
+    deinit {
+        outFallbackScratch?.deallocate()
+        mainInABLRaw?.deallocate()
+        mainInScratch?.deallocate()
+        scABLRaw?.deallocate()
+        scScratch?.deallocate()
+        sysexOutScratch.deallocate()
+        transportBuf.deallocate()
+        paramBuf.deallocate()
+        nativeBuf.deallocate()
+        outPtrs.deallocate()
+        inPtrs.deallocate()
+    }
 }
 
 private func mooseCString<T>(_ field: T) -> String {
@@ -322,10 +470,12 @@ class MooseAUAudioUnit: AUAudioUnit {
     private var _parameterTree: ParameterTreeState?
     private var _sampleRate: Double = 44100.0
     private var _maxFrames: UInt32 = 1024
+    private let _shimBypass = MooseAuAtomicFlag()
 
     override init(componentDescription: AudioComponentDescription,
                   options: AudioComponentInstantiationOptions = []) throws {
         try super.init(componentDescription: componentDescription, options: options)
+        _maxFrames = maximumFramesToRender
 
         guard let callbacks = g_callbacks, let descriptor = g_descriptor,
               callbacks.pointee.abi_version == MOOSE_AU_ABI_VERSION else {
@@ -754,16 +904,122 @@ class MooseAUAudioUnit: AUAudioUnit {
 
     // MARK: Render
 
+    private func layoutSupported(
+        inChannels: UInt32,
+        outChannels: UInt32,
+        descriptor d: AuPluginDescriptor
+    ) -> Bool {
+        if d.num_layouts > 0, let ins = d.layout_in_channels, let outs = d.layout_out_channels {
+            for i in 0..<Int(d.num_layouts) {
+                let inMatch = d.num_inputs == 0 ? (ins[i] == 0) : (Int(ins[i]) == Int(inChannels))
+                let outMatch = d.num_outputs == 0 ? true : (Int(outs[i]) == Int(outChannels))
+                if inMatch && outMatch { return true }
+            }
+            return false
+        }
+        if d.num_inputs == 0 && d.num_outputs == 0 {
+            return true
+        }
+        if d.num_inputs == 0 {
+            return outChannels == d.num_outputs
+        }
+        if d.num_outputs == 0 {
+            return inChannels == d.num_inputs
+        }
+        return inChannels == d.num_inputs && outChannels == d.num_outputs
+    }
+
     override func allocateRenderResources() throws {
+        guard let d = g_descriptor?.pointee else {
+            throw NSError(domain: NSOSStatusErrorDomain,
+                          code: Int(kAudioUnitErr_FailedInitialization))
+        }
+        // Derive the active sample rate the same way AUv2 does:
+        // - Audio-producing plugins (effects, instruments): output bus 0.
+        // - Input-only plugins (analyzers/meters, num_outputs == 0): input bus 0,
+        //   since output bus 0 is a transport-only dummy bus kept at 44.1 kHz
+        //   unless a host explicitly reconfigures it.
+        // - MIDI-only plugins (aumi, num_inputs == 0 && num_outputs == 0): the
+        //   dummy output bus carries the host's negotiated MIDI timing clock.
+        let rate: Double
+        var inChannels: UInt32 = 0
+        let outChannels: UInt32
+        if d.num_outputs > 0 {
+            guard _outputBusArray.count > 0 else {
+                throw NSError(domain: NSOSStatusErrorDomain,
+                              code: Int(kAudioUnitErr_FormatNotSupported))
+            }
+            let outFmt = _outputBusArray[0].format
+            guard outFmt.isStandard, outFmt.sampleRate.isFinite, outFmt.sampleRate > 0 else {
+                throw NSError(domain: NSOSStatusErrorDomain,
+                              code: Int(kAudioUnitErr_FormatNotSupported))
+            }
+            rate = outFmt.sampleRate
+            outChannels = UInt32(outFmt.channelCount)
+            if _inputBusArray.count > 0 {
+                let inFmt = _inputBusArray[0].format
+                guard inFmt.isStandard,
+                      inFmt.sampleRate.isFinite,
+                      inFmt.sampleRate == rate else {
+                    throw NSError(domain: NSOSStatusErrorDomain,
+                                  code: Int(kAudioUnitErr_FormatNotSupported))
+                }
+                inChannels = UInt32(inFmt.channelCount)
+            }
+        } else if _inputBusArray.count > 0 {
+            let inFmt = _inputBusArray[0].format
+            guard inFmt.isStandard, inFmt.sampleRate.isFinite, inFmt.sampleRate > 0 else {
+                throw NSError(domain: NSOSStatusErrorDomain,
+                              code: Int(kAudioUnitErr_FormatNotSupported))
+            }
+            rate = inFmt.sampleRate
+            inChannels = UInt32(inFmt.channelCount)
+            outChannels = 0
+        } else {
+            guard _outputBusArray.count > 0 else {
+                throw NSError(domain: NSOSStatusErrorDomain,
+                              code: Int(kAudioUnitErr_FormatNotSupported))
+            }
+            let outFmt = _outputBusArray[0].format
+            guard outFmt.isStandard, outFmt.sampleRate.isFinite, outFmt.sampleRate > 0 else {
+                throw NSError(domain: NSOSStatusErrorDomain,
+                              code: Int(kAudioUnitErr_FormatNotSupported))
+            }
+            rate = outFmt.sampleRate
+            outChannels = 0
+        }
+        guard layoutSupported(inChannels: inChannels, outChannels: outChannels, descriptor: d) else {
+            throw NSError(domain: NSOSStatusErrorDomain,
+                          code: Int(kAudioUnitErr_FormatNotSupported))
+        }
+        if _inputBusArray.count > 1, _inputBusArray[1].isEnabled {
+            let scFmt = _inputBusArray[1].format
+            guard scFmt.isStandard,
+                  scFmt.sampleRate.isFinite,
+                  scFmt.sampleRate == rate,
+                  UInt32(scFmt.channelCount) == d.sidechain_in_channels else {
+                throw NSError(domain: NSOSStatusErrorDomain,
+                              code: Int(kAudioUnitErr_FormatNotSupported))
+            }
+        }
+
         try super.allocateRenderResources()
-        if _outputBusArray.count > 0 { _sampleRate = _outputBusArray[0].format.sampleRate }
+        _sampleRate = rate
         _maxFrames = maximumFramesToRender
         if let ctx = rustCtx, let cb = g_callbacks {
             if mooseAbiTailVersion(cb) >= 4 {
                 let mode: UInt32 = isRenderingOffline ? 2 : 0
                 cb.pointee.set_render_mode(ctx, mode)
             }
-            cb.pointee.reset(ctx, _sampleRate, _maxFrames)
+            if let resetChecked = mooseAuResetCheckedFunction(cb) {
+                if resetChecked(ctx, _sampleRate, _maxFrames) == 0 {
+                    super.deallocateRenderResources()
+                    throw NSError(domain: NSOSStatusErrorDomain,
+                                  code: Int(kAudioUnitErr_FailedInitialization))
+                }
+            } else {
+                cb.pointee.reset(ctx, _sampleRate, _maxFrames)
+            }
             if mooseAbiTailVersion(cb) >= 13, let setActive = cb.pointee.set_active {
                 setActive(ctx, 1)
                 _isActive = true
@@ -785,24 +1041,16 @@ class MooseAUAudioUnit: AUAudioUnit {
         numIn: UInt32, numOut: UInt32,
         hasAudioOutput: Bool,
         timestamp: UnsafePointer<AudioTimeStamp>, frameCount: UInt32,
+        maxFrames: UInt32,
         outputData: UnsafeMutablePointer<AudioBufferList>,
         events: UnsafePointer<AURenderEvent>?, pull: AURenderPullInputBlock?,
-        inPtrs: UnsafeMutablePointer<UnsafePointer<Float>?>,
-        outPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>,
-        nativeBuf: UnsafeMutablePointer<AuNativeEvent>,
+        scratch: MooseAuRenderScratch,
         scCh: Int,
         mainInputEnabled: Bool,
         sidechainEnabled: Bool,
         mainOutputEnabled: Bool,
-        scScratch: UnsafeMutablePointer<Float>?,
-        scABL: UnsafeMutableAudioBufferListPointer?,
-        scMaxFrames: Int,
-        mainInScratch: UnsafeMutablePointer<Float>?,
-        mainInABL: UnsafeMutableAudioBufferListPointer?,
-        paramBuf: UnsafeMutablePointer<AuParamEventV2>,
-        transportBuf: UnsafeMutablePointer<AuTransportSnapshot>,
-        sysexOutScratch: UnsafeMutablePointer<UInt8>,
-        sysexOutScratchCap: Int,
+        bypassParamID: UInt32,
+        shimBypass: MooseAuAtomicFlag,
         musicalContext: AUHostMusicalContextBlock?,
         transportState: AUHostTransportStateBlock?,
         midiOutputBlock: AUMIDIOutputEventBlock?,
@@ -812,13 +1060,25 @@ class MooseAUAudioUnit: AUAudioUnit {
         midiOutputListBlock: Any?,
         midiOutputProtocol: UInt32
     ) -> AUAudioUnitStatus {
-        // Reject a block larger than the scratch was sized for: writing
-        // frameCount frames at the scMaxFrames stride would overrun the
-        // main-input / sidechain scratch. Mirrors the v2 shim's
+        let scMaxFrames = scratch.scMaxFrames
+        // Reject a block larger than the allocated maximum (or scratch stride):
+        // passing frameCount > maxFrames into Rust would either overrun scratch
+        // or fail pre-allocated RT block bounds. Mirrors the v2 shim's
         // kAudioUnitErr_TooManyFramesToProcess guard (au_v2_shim.c).
-        if frameCount > UInt32(scMaxFrames) {
+        if frameCount > maxFrames || frameCount > UInt32(scMaxFrames) {
             return kAudioUnitErr_TooManyFramesToProcess
         }
+        let byteCount = Int(frameCount) * MemoryLayout<Float>.size
+        guard let byteCountU32 = UInt32(exactly: byteCount) else {
+            return kAudioUnitErr_TooManyFramesToProcess
+        }
+        let inPtrs = scratch.inPtrs
+        let outPtrs = scratch.outPtrs
+        let nativeBuf = scratch.nativeBuf
+        let paramBuf = scratch.paramBuf
+        let transportBuf = scratch.transportBuf
+        let sysexOutScratch = scratch.sysexOutScratch
+        let sysexOutScratchCap = scratch.sysexOutScratchCap
         let abl = UnsafeMutableAudioBufferListPointer(outputData)
         if !hasAudioOutput {
             // AUv3 requires a dummy output bus for input-only and MIDI-only
@@ -835,25 +1095,25 @@ class MooseAUAudioUnit: AUAudioUnit {
                 }
             }
         }
-        if numIn > 0, let pull = pull {
-            var f = AudioUnitRenderActionFlags()
-            if let mainInScratch = mainInScratch, let mainInABL = mainInABL {
-                // numIn > numOut: pull all input channels into the dedicated
-                // scratch, not the too-narrow output ABL (which would drop
-                // the channels past numOut).
-                for c in 0..<Int(numIn) {
-                    mainInABL[c] = AudioBuffer(
-                        mNumberChannels: 1,
-                        mDataByteSize: frameCount * UInt32(MemoryLayout<Float>.size),
-                        mData: UnsafeMutableRawPointer(
-                            mainInScratch.advanced(by: c * scMaxFrames)))
-                }
+        var mainInputPulled = false
+        if numIn > 0, let mainInScratch = scratch.mainInScratch, let mainInABL = scratch.mainInABL {
+            // Pull bus 0 into dedicated scratch rather than outputData so we
+            // never hand null output storage to `pull` or allow `pull` to
+            // replace host-owned output pointers. Restore mNumberBuffers each
+            // block in case an earlier upstream pull mutated it downward.
+            mainInABL.unsafeMutablePointer.pointee.mNumberBuffers = UInt32(scratch.mainInCap)
+            for c in 0..<scratch.mainInCap {
+                mainInABL[c] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: byteCountU32,
+                    mData: UnsafeMutableRawPointer(
+                        mainInScratch.advanced(by: c * scMaxFrames)))
+            }
+            if mainInputEnabled, let pull = pull {
+                var f = AudioUnitRenderActionFlags()
                 let s = pull(&f, timestamp, frameCount, 0, mainInABL.unsafeMutablePointer)
                 if s != noErr { return s }
-            } else {
-                // numIn <= numOut: zero-copy in-place pull into the output ABL.
-                let s = pull(&f, timestamp, frameCount, 0, outputData)
-                if s != noErr { return s }
+                mainInputPulled = true
             }
         }
         var numNative: UInt32 = 0
@@ -932,7 +1192,7 @@ class MooseAUAudioUnit: AUAudioUnit {
                         start_offset: Int32(offset),
                         duration_frames: 0,
                         param_id: paramID,
-                        flags: 0,
+                        flags: UInt32(AU_PARAM_EVENT_EXACT_OFFSET),
                         start_value: p.value,
                         end_value: p.value)
                     numParam += 1
@@ -973,40 +1233,99 @@ class MooseAUAudioUnit: AUAudioUnit {
         // the negotiated bus - reflected in the buffer count - is the
         // authority. Clamp to it and hand the plugin the real widths, not
         // the descriptor's, so it never sees nil channel pointers.
-        let actualOut = hasAudioOutput ? UInt32(min(Int(numOut), bufCount)) : 0
+        let actualOut = hasAudioOutput ? UInt32(min(Int(numOut), min(bufCount, 32))) : 0
         for i in 0..<32 { inPtrs[i] = nil; outPtrs[i] = nil }
-        let actualIn: UInt32
-        if let mainInScratch = mainInScratch {
-            // Input staged separately (numIn > numOut): hand the plugin all
-            // numIn channels from the scratch, not the narrower output ABL.
-            actualIn = min(numIn, 32)
-            for c in 0..<Int(actualIn) {
-                inPtrs[c] = UnsafePointer(mainInScratch.advanced(by: c * scMaxFrames))
-            }
-        } else {
-            // In-place: input aliases the output ABL. The negotiated bus
-            // width (bufCount) is the authority for a multi-layout plugin
-            // running narrower than its first declared layout.
-            actualIn = numIn > 0 ? UInt32(min(Int(numIn), bufCount)) : 0
-            for c in 0..<Int(actualIn) {
-                let p: UnsafeMutablePointer<Float>? =
-                    abl[c].mData?.assumingMemoryBound(to: Float.self)
-                inPtrs[c] = UnsafePointer(p)
+        let actualIn: UInt32 = numIn > 0 ? min(numIn, 32) : 0
+        if actualIn > 0, let mainInScratch = scratch.mainInScratch, let mainInABL = scratch.mainInABL {
+            if mainInputPulled {
+                let pulledCount = min(mainInABL.count, scratch.mainInCap)
+                for c in 0..<Int(actualIn) {
+                    let dst = mainInScratch.advanced(by: c * scMaxFrames)
+                    if c < pulledCount,
+                       let pulledData = mainInABL[c].mData,
+                       Int(mainInABL[c].mDataByteSize) >= byteCount {
+                        inPtrs[c] = UnsafePointer(pulledData.assumingMemoryBound(to: Float.self))
+                    } else if c < pulledCount {
+                        let have = mainInABL[c].mData != nil
+                            ? min(Int(mainInABL[c].mDataByteSize), byteCount) : 0
+                        if have > 0, let pulledData = mainInABL[c].mData,
+                           pulledData != UnsafeMutableRawPointer(dst) {
+                            memcpy(dst, pulledData, have)
+                        }
+                        if have < byteCount {
+                            memset(UnsafeMutableRawPointer(dst).advanced(by: have), 0, byteCount - have)
+                        }
+                        inPtrs[c] = UnsafePointer(dst)
+                    } else {
+                        if byteCount > 0 {
+                            memset(dst, 0, byteCount)
+                        }
+                        inPtrs[c] = UnsafePointer(dst)
+                    }
+                }
+            } else {
+                for c in 0..<Int(actualIn) {
+                    let dst = mainInScratch.advanced(by: c * scMaxFrames)
+                    if byteCount > 0 {
+                        memset(dst, 0, byteCount)
+                    }
+                    inPtrs[c] = UnsafePointer(dst)
+                }
             }
         }
         for c in 0..<Int(actualOut) {
-            outPtrs[c] = abl[c].mData?.assumingMemoryBound(to: Float.self)
+            if let hostOut = abl[c].mData {
+                if Int(abl[c].mDataByteSize) < byteCount {
+                    return kAudio_ParamError
+                }
+                abl[c].mDataByteSize = byteCountU32
+                outPtrs[c] = hostOut.assumingMemoryBound(to: Float.self)
+            } else if let fallback = scratch.outFallbackScratch {
+                let dst = fallback.advanced(by: c * scMaxFrames)
+                abl[c].mData = UnsafeMutableRawPointer(dst)
+                abl[c].mDataByteSize = byteCountU32
+                outPtrs[c] = dst
+            } else {
+                return kAudio_ParamError
+            }
+        }
+
+        // Shim-level bypass (no IS_BYPASS param, effect with audio input):
+        // route main input directly to output without invoking DSP, zeroing
+        // outputs past the input width. Parameter automation still lands so
+        // the plugin resumes from the host's latest values; MIDI is dropped.
+        if bypassParamID == UInt32.max && actualIn > 0 && shimBypass.value {
+            if paramOverflow != 0 {
+                return kAudioUnitErr_MIDIOutputBufferFull
+            }
+            for i in 0..<Int(numParam) {
+                cb.pointee.param_set_value(ctx, paramBuf[i].param_id, Double(paramBuf[i].end_value))
+            }
+            let copyCount = min(Int(actualIn), Int(actualOut))
+            for c in 0..<copyCount {
+                if byteCount > 0, let src = inPtrs[c], let dst = outPtrs[c] {
+                    memmove(dst, src, byteCount)
+                }
+            }
+            for c in copyCount..<Int(actualOut) {
+                if byteCount > 0, let dst = outPtrs[c] {
+                    memset(dst, 0, byteCount)
+                }
+            }
+            return noErr
         }
 
         // Pull the sidechain input (bus 1) only after the host enables it,
         // then append its fixed-width channels so the flat array stays
-        // [main..., sidechain...]. A disabled or failed pull reads silence.
+        // [main..., sidechain...]. A disabled or failed pull reads zeroed
+        // scratch (never potentially replaced pointers from a failed pull).
         var scActual = 0
-        if scCh > 0, let scScratch = scScratch, let scABL = scABL {
-            for c in 0..<scCh {
+        if scCh > 0, let scScratch = scratch.scScratch, let scABL = scratch.scABL {
+            scABL.unsafeMutablePointer.pointee.mNumberBuffers = UInt32(scratch.scCap)
+            for c in 0..<scratch.scCap {
                 scABL[c] = AudioBuffer(
                     mNumberChannels: 1,
-                    mDataByteSize: frameCount * UInt32(MemoryLayout<Float>.size),
+                    mDataByteSize: byteCountU32,
                     mData: UnsafeMutableRawPointer(scScratch.advanced(by: c * scMaxFrames)))
             }
             var pulled = false
@@ -1014,16 +1333,42 @@ class MooseAUAudioUnit: AUAudioUnit {
                 var f = AudioUnitRenderActionFlags()
                 pulled = pull(&f, timestamp, frameCount, 1, scABL.unsafeMutablePointer) == noErr
             }
-            if !pulled {
-                for c in 0..<scCh {
-                    memset(scScratch.advanced(by: c * scMaxFrames), 0,
-                           Int(frameCount) * MemoryLayout<Float>.size)
-                }
-            }
             let n = min(scCh, max(0, 32 - Int(actualIn)))
-            for c in 0..<n {
-                inPtrs[Int(actualIn) + c] =
-                    UnsafePointer(scABL[c].mData?.assumingMemoryBound(to: Float.self))
+            if pulled {
+                let pulledCount = min(scABL.count, scratch.scCap)
+                for c in 0..<n {
+                    let dst = scScratch.advanced(by: c * scMaxFrames)
+                    if c < pulledCount,
+                       let pulledData = scABL[c].mData,
+                       Int(scABL[c].mDataByteSize) >= byteCount {
+                        inPtrs[Int(actualIn) + c] =
+                            UnsafePointer(pulledData.assumingMemoryBound(to: Float.self))
+                    } else if c < pulledCount {
+                        let have = scABL[c].mData != nil
+                            ? min(Int(scABL[c].mDataByteSize), byteCount) : 0
+                        if have > 0, let pulledData = scABL[c].mData,
+                           pulledData != UnsafeMutableRawPointer(dst) {
+                            memcpy(dst, pulledData, have)
+                        }
+                        if have < byteCount {
+                            memset(UnsafeMutableRawPointer(dst).advanced(by: have), 0, byteCount - have)
+                        }
+                        inPtrs[Int(actualIn) + c] = UnsafePointer(dst)
+                    } else {
+                        if byteCount > 0 {
+                            memset(dst, 0, byteCount)
+                        }
+                        inPtrs[Int(actualIn) + c] = UnsafePointer(dst)
+                    }
+                }
+            } else {
+                for c in 0..<n {
+                    let dst = scScratch.advanced(by: c * scMaxFrames)
+                    if byteCount > 0 {
+                        memset(dst, 0, byteCount)
+                    }
+                    inPtrs[Int(actualIn) + c] = UnsafePointer(dst)
+                }
             }
             scActual = n
         }
@@ -1269,53 +1614,32 @@ class MooseAUAudioUnit: AUAudioUnit {
             ? UInt32(_outputBusArray[0].format.channelCount)
             : (g_descriptor?.pointee.num_outputs ?? 2)
         let hasAudioOutput = (g_descriptor?.pointee.num_outputs ?? 0) > 0
-        let inPtrs = UnsafeMutablePointer<UnsafePointer<Float>?>.allocate(capacity: 32)
-        let outPtrs = UnsafeMutablePointer<UnsafeMutablePointer<Float>?>.allocate(capacity: 32)
-        let nativeBuf = UnsafeMutablePointer<AuNativeEvent>.allocate(capacity: 256)
-        // Per-block scratch for host-side parameter automation
-        // events. AURenderEvent's `.parameter` / `.parameterRamp`
-        // entries land here with a within-block `sample_offset` so
-        // the Rust chunker splits the audio block at each
-        // automation point. This capacity is independent of the native
-        // event lane, so filling one never truncates the other.
-        let paramBuf = UnsafeMutablePointer<AuParamEventV2>.allocate(capacity: 256)
-        let transportBuf = UnsafeMutablePointer<AuTransportSnapshot>.allocate(capacity: 1)
-        let sysexOutScratchCap = Int(MOOSE_SYSEX_POOL_PREALLOC) + 2
-        let sysexOutScratch =
-            UnsafeMutablePointer<UInt8>.allocate(capacity: sysexOutScratchCap)
-        // Sidechain input (bus 1) staging. The main input is pulled in
-        // place into the output ABL, so the sidechain needs its own
-        // scratch to pull into and append after the main channels. Sized
-        // once to the render-graph's max frame count.
-        let scCh = Int(g_descriptor?.pointee.sidechain_in_channels ?? 0)
+        let scCh = _inputBusArray.count > 1
+            ? Int(g_descriptor?.pointee.sidechain_in_channels ?? 0) : 0
+        let bypassParamID = g_descriptor?.pointee.bypass_param_id ?? UInt32.max
+        let shimBypass = _shimBypass
         // AUAudioUnitBus.isEnabled is the format's connection/activation
         // contract. Snapshot it while the host builds the render graph; the
         // realtime block must not query Objective-C state.
         let mainInputEnabled = _inputBusArray.count > 0 && _inputBusArray[0].isEnabled
         let sidechainEnabled = _inputBusArray.count > 1 && _inputBusArray[1].isEnabled
         let mainOutputEnabled = _outputBusArray.count > 0 && _outputBusArray[0].isEnabled
-        // Size to the authoritative max captured in allocateRenderResources
-        // (`_maxFrames`), not `maximumFramesToRender` sampled now: the host
-        // may have finalized the max after a smaller default, and this
-        // getter can run before that. Never below 4096. The render block
-        // rejects a frameCount past this, so an over-declared render can't
-        // overrun the scratch.
-        let scMaxFrames = max(Int(_maxFrames), Int(self.maximumFramesToRender), 4096)
-        let scScratch: UnsafeMutablePointer<Float>? =
-            scCh > 0 ? UnsafeMutablePointer<Float>.allocate(capacity: scCh * scMaxFrames) : nil
-        let scABL: UnsafeMutableAudioBufferListPointer? =
-            scCh > 0 ? AudioBufferList.allocate(maximumBuffers: scCh) : nil
-
-        // Main-input staging for N-in/M-out layouts with N>M (a 2->1 sum, a
-        // 4->2 downmix), and for input-only units whose AUv3 output is only
-        // a transport dummy. Never pull real input into a dummy buffer that
-        // must be silenced before returning it to the host.
-        let mainInSeparate = numIn > 0 && (!hasAudioOutput || numIn > numOut)
-        let mainInScratch: UnsafeMutablePointer<Float>? =
-            mainInSeparate
-                ? UnsafeMutablePointer<Float>.allocate(capacity: Int(numIn) * scMaxFrames) : nil
-        let mainInABL: UnsafeMutableAudioBufferListPointer? =
-            mainInSeparate ? AudioBufferList.allocate(maximumBuffers: Int(numIn)) : nil
+        // Bind scratch and frame-count rejection to the authoritative max
+        // captured in allocateRenderResources (`_maxFrames`) once allocated,
+        // or `maximumFramesToRender` if fetched earlier. Rejecting frameCount
+        // past `maxFrames` keeps Swift and Rust's pre-allocated block cap in
+        // lockstep instead of letting oversized blocks reach Rust.
+        let maxFrames = renderResourcesAllocated ? _maxFrames : self.maximumFramesToRender
+        let scMaxFrames = max(Int(maxFrames), 1)
+        // Tie all unmanaged scratch allocations to this returned block's
+        // lifetime so releasing the block frees them and reallocating render
+        // resources never invalidates an earlier retained block.
+        let scratch = MooseAuRenderScratch(
+            numIn: Int(numIn),
+            numOut: Int(numOut),
+            hasAudioOutput: hasAudioOutput,
+            scCh: scCh,
+            scMaxFrames: scMaxFrames)
 
         // Snapshot the host blocks at render-graph compile time. AU v3
         // guarantees these are realtime-safe to call from the render
@@ -1341,17 +1665,14 @@ class MooseAUAudioUnit: AUAudioUnit {
                 ctx: ctx, cb: cb, numIn: numIn, numOut: numOut,
                 hasAudioOutput: hasAudioOutput,
                 timestamp: timestamp, frameCount: frameCount,
+                maxFrames: maxFrames,
                 outputData: outputData, events: events, pull: pull,
-                inPtrs: inPtrs, outPtrs: outPtrs, nativeBuf: nativeBuf,
+                scratch: scratch,
                 scCh: scCh, mainInputEnabled: mainInputEnabled,
                 sidechainEnabled: sidechainEnabled,
                 mainOutputEnabled: mainOutputEnabled,
-                scScratch: scScratch, scABL: scABL, scMaxFrames: scMaxFrames,
-                mainInScratch: mainInScratch, mainInABL: mainInABL,
-                paramBuf: paramBuf,
-                transportBuf: transportBuf,
-                sysexOutScratch: sysexOutScratch,
-                sysexOutScratchCap: sysexOutScratchCap,
+                bypassParamID: bypassParamID,
+                shimBypass: shimBypass,
                 musicalContext: musicalContext,
                 transportState: transportState,
                 midiOutputBlock: midiOutputBlock,
@@ -1526,7 +1847,33 @@ class MooseAUAudioUnit: AUAudioUnit {
         // (Logic) render ~25 h of tail on bounce. Same 10 s bound as the v2 shim.
         return tail == UInt32.max ? 10 : TimeInterval(tail) / _sampleRate
     }
-    override var shouldBypassEffect: Bool { get { false } set { } }
+    override var shouldBypassEffect: Bool {
+        get {
+            guard let d = g_descriptor?.pointee else { return false }
+            if d.bypass_param_id != UInt32.max {
+                guard let ctx = rustCtx, let cb = g_callbacks else { return false }
+                return cb.pointee.param_get_value(ctx, d.bypass_param_id) >= 0.5
+            }
+            if d.num_inputs > 0 {
+                return _shimBypass.value
+            }
+            return false
+        }
+        set {
+            guard let d = g_descriptor?.pointee else { return }
+            if d.bypass_param_id != UInt32.max {
+                guard let ctx = rustCtx, let cb = g_callbacks else { return }
+                let value: Double = newValue ? 1.0 : 0.0
+                cb.pointee.param_set_value(ctx, d.bypass_param_id, value)
+                if let state = currentParameterTree(),
+                   let param = state.tree.parameter(withAddress: AUParameterAddress(d.bypass_param_id)) {
+                    setParameterFromRust(param, value: AUValue(value), originator: state.token, eventType: .value)
+                }
+            } else if d.num_inputs > 0 {
+                _shimBypass.value = newValue
+            }
+        }
+    }
 }
 
 // MARK: - Factory

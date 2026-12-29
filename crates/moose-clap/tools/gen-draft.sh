@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Regenerate src/draft.rs: Rust bindings for the CLAP draft extensions and
 # draft factories, from the pinned free-audio/clap tag. Stable types come
-# from clap-sys (identical ABI through 1.2.10), so only draft headers are
+# from clap-sys (identical ABI through 1.2.11), so only draft headers are
 # generated. Needs `bindgen` and libclang.
 set -euo pipefail
-TAG=1.2.10
+TAG=1.2.11
 here=$(cd "$(dirname "$0")/.." && pwd)
 src=$(mktemp -d "${TMPDIR:-/tmp}/clap-XXXXXX")
 trap 'rm -rf "$src"' EXIT

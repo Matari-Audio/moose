@@ -213,21 +213,41 @@ struct ParamCursor {
     from: (i32, f64),
     /// The read-but-not-yet-delivered point (offset, normalized value).
     pending: (i32, f64),
+    /// Fixed normalized endpoints. Interpolating from the last rounded
+    /// plain sample instead would accumulate error across long segments.
+    sampled: Option<(moose_params::ParamRange, i32)>,
+    origin: (i32, f64),
+    endpoint: (i32, f64),
+    frames: i32,
     /// The last delivered plain value.
     last: Option<f64>,
+    /// The last delivered normalized value.
+    last_norm: Option<f64>,
     /// Every point so far reached the plugin's event list.
     pushed_all: bool,
 }
 
 impl ParamCursor {
     /// A cursor over `queue`, or `None` when the host gave a null queue.
-    unsafe fn new(host: &Host, queue: *mut IParamValueQueue, will_process: bool) -> Option<Self> {
+    unsafe fn new(host: &Host, queue: *mut IParamValueQueue, frames: i32) -> Option<Self> {
         // SAFETY: The caller passes `queue` from the host's `IParameterChanges` for this `process`
         // call: null (handled by `from_raw`) or a live queue for the call's duration.
         let q = unsafe { ComRef::from_raw(queue) }?;
         // SAFETY: `q` is the live host queue checked just above.
         let id = unsafe { q.getParameterId() };
-        let prev = host.backend().param_get_value(id);
+        let backend = host.backend();
+        let sampled = (frames > 0).then(|| backend.sampled_range(id)).flatten();
+        let (prev, prev_norm) = if let Some(norm) = host.processor_param_norm(id) {
+            let prev = sampled.map_or_else(
+                || backend.param_denormalize(id, norm),
+                |(range, _)| range.denormalize(norm),
+            );
+            (prev, norm)
+        } else {
+            let prev = backend.param_get_value(id);
+            let norm = sampled.map_or(0.0, |(range, _)| range.normalize(prev));
+            (prev, norm)
+        };
         Some(Self {
             queue,
             id,
@@ -238,13 +258,25 @@ impl ParamCursor {
             from: (0, prev),
             pending: (0, 0.0),
             last: None,
-            pushed_all: will_process,
+            last_norm: None,
+            sampled,
+            origin: (-1, prev_norm),
+            endpoint: (-1, 0.0),
+            frames,
+            pushed_all: frames > 0,
         })
     }
 
     /// Read the next valid point into `pending`; false when exhausted.
     /// Points the host refuses to return are skipped.
     unsafe fn advance(&mut self) -> bool {
+        if self.pending.0 < self.endpoint.0 {
+            self.schedule(self.pending.0);
+            return true;
+        }
+        if self.endpoint.0 >= 0 {
+            self.origin = self.endpoint;
+        }
         // SAFETY: `self.queue` was non-null at construction and the host keeps it alive for the
         // rest of this `process` call, which is the cursor's whole lifetime.
         let Some(q) = (unsafe { ComRef::from_raw(self.queue) }) else {
@@ -258,11 +290,36 @@ impl ParamCursor {
             if unsafe { q.getPoint(j, &raw mut offset, &raw mut value) } == kResultOk {
                 // A hostile negative offset would divide by zero in `emit`'s
                 // first-point ramp; it means "block start".
-                self.pending = (offset.max(0), value);
+                if !value.is_finite() || (self.frames > 0 && offset >= self.frames) {
+                    continue;
+                }
+                self.endpoint = (offset.max(0), value.clamp(0.0, 1.0));
+                self.schedule(self.origin.0);
                 return true;
             }
         }
         false
+    }
+
+    /// VST3 omits sample zero on a continuing slope. Start at -1, then
+    /// walk each open interval before delivering the exact host endpoint.
+    /// Adjacent points (jumps) and flat segments need no extra events.
+    fn schedule(&mut self, previous: i32) {
+        // Never synthesize points more often than the configured split
+        // resolution. Keep every real endpoint, including adjacent jumps.
+        let sample = previous.saturating_add(self.sampled.map_or(1, |(_, stride)| stride));
+        let (end, value) = self.endpoint;
+        let (start, prev) = self.origin;
+        self.pending = if self.pushed_all
+            && self.sampled.is_some()
+            && sample < end
+            && prev.to_bits() != value.to_bits()
+        {
+            let t = f64::from(sample - start) / f64::from(end - start);
+            (sample, prev + t * (value - prev))
+        } else {
+            self.endpoint
+        };
     }
 
     /// Deliver `pending` to the plugin. Returns true when the event list
@@ -270,13 +327,24 @@ impl ParamCursor {
     fn emit(&mut self, host: &Host, block: &mut dyn Vst3Block) -> bool {
         let backend = host.backend();
         let (offset, value) = self.pending;
-        let plain = backend.param_denormalize(self.id, value);
+        let plain = self.sampled.map_or_else(
+            || backend.param_denormalize(self.id, value),
+            |(range, _)| range.denormalize(value),
+        );
         // The first point ramps from an implicit point at sample -1 holding
         // the last value (VST3 SDK), so sample 0 is already one step along.
         if self.last.is_none() {
+            if self.frames > 0
+                && offset > 0
+                && backend.param_is_chunked(self.id)
+                && backend.param_get_value(self.id).to_bits() != self.prev.to_bits()
+            {
+                backend.param_set_value(self.id, self.prev);
+            }
             self.from.1 = self.prev + (plain - self.prev) / (f64::from(offset) + 1.0);
         }
         self.last = Some(plain);
+        self.last_norm = Some(value);
         let mut dropped = false;
         if self.pushed_all
             && !block.push_param_change(self.id, offset, plain, self.from.0, self.from.1)
@@ -292,6 +360,9 @@ impl ParamCursor {
     /// edit controller the parameter moved.
     fn finish(&self, host: &Host) {
         let backend = host.backend();
+        if let Some(norm) = self.last_norm {
+            host.record_processor_param(self.id, norm);
+        }
         if let Some(plain) = self.last
             && !(self.pushed_all && backend.param_is_chunked(self.id))
         {
@@ -749,6 +820,11 @@ pub(crate) struct Host {
     selected_program: AtomicI32,
     /// Suppresses the host's `setParamNormalized` echo of our own edit.
     in_perform_edit: AtomicBool,
+    /// Processor-side last-known normalized parameter values (`(id, f64 bits)`),
+    /// sorted by `id` and sized once at construction. Independent of
+    /// `IEditController::setParamNormalized` so controller echo cannot collapse
+    /// in-block automation slopes.
+    processor_params: Box<[(u32, AtomicU64)]>,
     persist_wanted: bool,
     persist_bound: AtomicBool,
     /// A `MARK_DIRTY` raised before `setComponentHandler` installed a handler.
@@ -1003,6 +1079,24 @@ impl Host {
         refresh_bus_channels(reg, &mut config);
         let presentation_revision = backend.param_presentation_revision();
         let persist_wanted = backend.wants_persist_notifications();
+        let mut processor_params: Vec<(u32, AtomicU64)> = reg
+            .params
+            .iter()
+            .map(|p| {
+                let plain = backend.param_get_value(p.id);
+                let norm = backend.param_normalize(p.id, plain);
+                let initial = if norm.is_finite() {
+                    norm
+                } else {
+                    p.default_normalized
+                }
+                .clamp(0.0, 1.0);
+                (p.id, AtomicU64::new(initial.to_bits()))
+            })
+            .collect();
+        processor_params.sort_by_key(|(id, _)| *id);
+        processor_params.dedup_by_key(|(id, _)| *id);
+        let processor_params = processor_params.into_boxed_slice();
         let host = Arc::new_cyclic(|this: &Weak<Self>| {
             let wakes = HostWakes::new();
             backend.bind_host(this.clone(), Arc::downgrade(&wakes));
@@ -1033,6 +1127,7 @@ impl Host {
                 program_change_id: allocate_program_change_id(reg),
                 selected_program: AtomicI32::new(0),
                 in_perform_edit: AtomicBool::new(false),
+                processor_params,
                 persist_wanted,
                 persist_bound: AtomicBool::new(false),
                 dirty_pending: AtomicBool::new(false),
@@ -1145,6 +1240,43 @@ impl Host {
     fn note_param_change(&self, id: u32) {
         if self.backend().param_affects_presentation(id) {
             self.check_presentation();
+        }
+    }
+
+    /// Last processor-side normalized value for `id` (audio-safe, lock-free).
+    fn processor_param_norm(&self, id: u32) -> Option<f64> {
+        let idx = self
+            .processor_params
+            .binary_search_by_key(&id, |(pid, _)| *pid)
+            .ok()?;
+        Some(f64::from_bits(
+            self.processor_params[idx].1.load(Ordering::Acquire),
+        ))
+    }
+
+    /// Record a processor-side normalized value for `id` (audio-safe, lock-free).
+    fn record_processor_param(&self, id: u32, normalized: f64) {
+        if normalized.is_finite()
+            && let Ok(idx) = self
+                .processor_params
+                .binary_search_by_key(&id, |(pid, _)| *pid)
+        {
+            self.processor_params[idx]
+                .1
+                .store(normalized.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    /// Seed processor-side parameter history from the backend's current values
+    /// after activation (`prepare`) or state recall (`setState`).
+    pub(crate) fn sync_processor_params(&self) {
+        let backend = self.backend();
+        for (id, slot) in &self.processor_params {
+            let plain = backend.param_get_value(*id);
+            let norm = backend.param_normalize(*id, plain);
+            if norm.is_finite() {
+                slot.store(norm.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+            }
         }
     }
 
@@ -1359,6 +1491,11 @@ impl Host {
     /// queue it for that thread. Returns the resize result (1 = made or
     /// queued; the host's `onSize` is what commits a size either way).
     pub(crate) fn submit(&self, op: EditOp) -> i32 {
+        // The editor has already changed the processor. The host may never
+        // echo this edit back in a process queue, or may echo it much later.
+        if let EditOp::Perform(id, normalized) = op {
+            self.record_processor_param(id, normalized);
+        }
         if self.try_queue(op) || self.queue_behind_remaining(op) {
             return 1;
         }
@@ -1941,21 +2078,24 @@ impl Host {
 
     // --- Views ----------------------------------------------------------------
 
-    pub(super) fn set_current_view(&self, view: usize, ptr: *mut IPlugView) {
+    pub(super) fn set_current_view(&self, ptr: *mut IPlugView, frame: Option<ComPtr<IPlugFrame>>) {
         let mut slot = lock(&self.view);
-        slot.current = view;
+        slot.current = ptr.addr();
         slot.current_ptr = Some(ptr);
-        slot.frame = None;
+        // COM release can reenter the host. Never drop a frame under the lock.
+        let previous = std::mem::replace(&mut slot.frame, frame);
+        drop(slot);
+        drop(previous);
     }
 
     pub(super) fn is_current_view(&self, view: usize) -> bool {
         lock(&self.view).current == view
     }
 
-    pub(super) fn set_current_frame(&self, view: usize, frame: Option<ComPtr<IPlugFrame>>) {
+    pub(super) fn set_current_frame(&self, view: usize, mut frame: Option<ComPtr<IPlugFrame>>) {
         let mut slot = lock(&self.view);
         if slot.current == view {
-            slot.frame = frame;
+            std::mem::swap(&mut slot.frame, &mut frame);
         }
     }
 
@@ -1964,7 +2104,9 @@ impl Host {
         if slot.current == view {
             slot.current = 0;
             slot.current_ptr = None;
-            slot.frame = None;
+            let previous = slot.frame.take();
+            drop(slot);
+            drop(previous);
         }
     }
 
@@ -2027,7 +2169,7 @@ impl Host {
     /// on its already-sorted fast path. A k-way merge over the note list and
     /// one cursor per queue; ties go to notes first, then queues in host
     /// order. All merge state lives in preallocated `scratch`, so this never
-    /// allocates. Merge keys are the host's point offsets: a `PerSample`
+    /// allocates. Merge keys include interpolated samples: a `PerSample`
     /// plugin's linear `ParamRamp` starts at the previous point instead and
     /// may still need the list's sort pass.
     ///
@@ -2043,6 +2185,7 @@ impl Host {
         heap: &mut BinaryHeap<Reverse<(i32, u32)>>,
         events: *mut IEventList,
         changes: *mut IParameterChanges,
+        frames: i32,
     ) -> bool {
         // SAFETY: The caller passes the host's `IParameterChanges` for this `process` call: null
         // (handled by `from_raw`) or live for the call's duration.
@@ -2061,7 +2204,7 @@ impl Host {
                 break;
             }
             // SAFETY: `queue` comes from the live change list for this `process` call.
-            let Some(mut cursor) = (unsafe { ParamCursor::new(self, queue, true) }) else {
+            let Some(mut cursor) = (unsafe { ParamCursor::new(self, queue, frames) }) else {
                 continue;
             };
             // A queue without a readable point changes nothing.
@@ -2093,6 +2236,10 @@ impl Host {
                 // drops the whole pair but continues to later exact-only events.
                 // Parameter points continue using their reserved headroom.
                 let status = block.push_input_event(&event, data);
+                dropped |= matches!(
+                    status,
+                    OUTPUT_QUEUE_FULL | crate::input_events::VST3_EVENT_RESERVED
+                );
                 if status != OUTPUT_QUEUE_FULL {
                     // SAFETY: The event list outlives this `process` call.
                     unsafe { notes.advance() };
@@ -2112,7 +2259,7 @@ impl Host {
             // SAFETY: `c` is the live host change list and `i` is below its count.
             let queue = changes.map_or(std::ptr::null_mut(), |c| unsafe { c.getParameterData(i) });
             // SAFETY: `queue` comes from the live change list for this `process` call.
-            if let Some(mut cursor) = unsafe { ParamCursor::new(self, queue, true) } {
+            if let Some(mut cursor) = unsafe { ParamCursor::new(self, queue, frames) } {
                 // SAFETY: The queue outlives this `process` call.
                 dropped |= unsafe { cursor.drain(self, block) };
             }
@@ -2133,7 +2280,7 @@ impl Host {
             // SAFETY: `changes` is the live host change list and `i` is below its count.
             let queue = unsafe { changes.getParameterData(i) };
             // SAFETY: `queue` comes from the live change list for this `process` call.
-            if let Some(mut cursor) = unsafe { ParamCursor::new(self, queue, false) } {
+            if let Some(mut cursor) = unsafe { ParamCursor::new(self, queue, 0) } {
                 // SAFETY: The queue outlives this `process` call; `pushed_all` is false, so
                 // nothing reaches the (absent) block.
                 unsafe { cursor.drain(self, &mut ()) };
@@ -2142,7 +2289,7 @@ impl Host {
     }
 
     /// The last point of every queue, committed after an overflowed block.
-    unsafe fn commit_final_values(&self, changes: *mut IParameterChanges) {
+    unsafe fn commit_final_values(&self, changes: *mut IParameterChanges, frames: i32) {
         // SAFETY: The caller passes the host's `IParameterChanges` for this `process` call (null or
         // live for its duration).
         let Some(changes) = (unsafe { ComRef::from_raw(changes) }) else {
@@ -2158,16 +2305,21 @@ impl Host {
             // SAFETY: `queue` is the live host queue.
             let count = unsafe { queue.getPointCount() };
             let (mut offset, mut value) = (0, 0.0);
-            if count > 0
-                // SAFETY: `queue` is live, `count - 1` is in range (`count > 0`), and both
-                // out-pointers are locals.
-                && unsafe { queue.getPoint(count - 1, &raw mut offset, &raw mut value) }
-                    == kResultOk
-            {
-                // SAFETY: `queue` is the live host queue.
-                let id = unsafe { queue.getParameterId() };
-                let plain = backend.param_denormalize(id, value);
-                backend.param_set_value(id, plain);
+            // Mirror ingestion if the last point was unreadable or invalid.
+            for index in (0..count).rev() {
+                // SAFETY: `queue` is live, the index is in range and both outputs are locals.
+                if unsafe { queue.getPoint(index, &raw mut offset, &raw mut value) } == kResultOk
+                    && value.is_finite()
+                    && offset < frames
+                {
+                    // SAFETY: `queue` is the live host queue.
+                    let id = unsafe { queue.getParameterId() };
+                    let norm = value.clamp(0.0, 1.0);
+                    self.record_processor_param(id, norm);
+                    let plain = backend.param_denormalize(id, norm);
+                    backend.param_set_value(id, plain);
+                    break;
+                }
             }
         }
     }
@@ -2342,6 +2494,7 @@ impl Host {
 
     #[allow(clippy::too_many_lines)]
     unsafe fn process(&self, data: &mut ProcessData) -> tresult {
+        let realtime = !crate::lifecycle::vst3_process_mode(data.processMode).is_offline();
         let desc = &self.reg.desc;
         let suspended_flush = (desc.num_inputs > 0 || desc.num_outputs > 0)
             && data.numInputs == 0
@@ -2361,6 +2514,7 @@ impl Host {
         // A flush touches no buffer, so its (often zero-initialized)
         // `symbolicSampleSize` is irrelevant, even in a `kSample64` session.
         if is_flush {
+            let _rt = realtime.then(moose_core::rt::RtSection::enter);
             // SAFETY: `inputParameterChanges` is the host's for this `process` call.
             unsafe { self.flush_inputs(data.inputParameterChanges) };
             return kResultOk;
@@ -2469,18 +2623,29 @@ impl Host {
         let processing = ProcessingGuard::enter(self);
         // The whole block - ingest, render, emit - runs under one audio-state
         // guard; if it is busy the block is skipped as a unit.
+        let mut refused_offline = false;
         let entered = backend.audio_block(frames, &mut |block| {
-            // SAFETY: `data`'s event and parameter pointers are the host's for this `process`
-            // call, which is `ingest_inputs`'s contract.
-            let dropped = unsafe {
-                self.ingest_inputs(
-                    block,
-                    param_cursors,
-                    param_heap,
-                    data.inputEvents,
-                    data.inputParameterChanges,
-                )
+            // DSP has its own guard after legacy state restoration.
+            let dropped = {
+                let _rt = realtime.then(moose_core::rt::RtSection::enter);
+                // SAFETY: `data`'s event and parameter pointers are the host's for this `process`
+                // call, which is `ingest_inputs`'s contract.
+                unsafe {
+                    self.ingest_inputs(
+                        block,
+                        param_cursors,
+                        param_heap,
+                        data.inputEvents,
+                        data.inputParameterChanges,
+                        data.numSamples,
+                    )
+                }
             };
+            if dropped && !realtime {
+                refused_offline = true;
+                block.finish_output_events(OUTPUT_INVALID);
+                return;
+            }
             let ok = if use64 {
                 // SAFETY: `args` holds `num_in`/`num_out` channel pointers, each null or
                 // `frames` 64-bit samples long, which is `process_f64`'s contract.
@@ -2490,9 +2655,10 @@ impl Host {
                 // `frames` 32-bit samples long, which is `process_f32`'s contract.
                 unsafe { block.process_f32(&mut args) }
             };
+            let _output_guard = realtime.then(moose_core::rt::RtSection::enter);
             if dropped {
                 // SAFETY: Same live host parameter list, still within this `process` call.
-                unsafe { self.commit_final_values(data.inputParameterChanges) };
+                unsafe { self.commit_final_values(data.inputParameterChanges, data.numSamples) };
             }
             if !ok {
                 block.finish_output_events(OUTPUT_INVALID);
@@ -2509,8 +2675,9 @@ impl Host {
             }
             block.finish_output_events(result);
         });
+        let _exit_guard = realtime.then(moose_core::rt::RtSection::enter);
         drop(processing);
-        if !entered {
+        if !entered || refused_offline {
             // Skipped block: silence, and keep the host's final parameter values.
             for &out in args.outputs.iter() {
                 if !out.is_null() {
@@ -2519,8 +2686,11 @@ impl Host {
                 }
             }
             // SAFETY: Same live host parameter list, still within this `process` call.
-            unsafe { self.commit_final_values(data.inputParameterChanges) };
+            unsafe { self.commit_final_values(data.inputParameterChanges, data.numSamples) };
             self.clear_silence_flags(data, out_active);
+            if !realtime {
+                return kResultFalse;
+            }
         }
         kResultOk
     }
@@ -3074,6 +3244,7 @@ impl IComponentTrait for Component {
                 if !backend.prepare(cfg.sample_rate, cfg.max_frames, cfg.process_mode) {
                     return kResultFalse;
                 }
+                h.sync_processor_params();
                 backend.set_active(true);
                 h.set_active_bit(true);
             } else {
@@ -3101,6 +3272,7 @@ impl IComponentTrait for Component {
                     super::read_state_chunk(stream, dst)
                 })
             {
+                self.host.sync_processor_params();
                 kResultOk
             } else {
                 kResultFalse
@@ -3407,7 +3579,10 @@ impl IAudioProcessorTrait for Component {
     }
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
-        com_guard(&self.host.com_latch, "process", kInternalError, || {
+        if self.host.com_latch.is_failed() {
+            return kInternalError;
+        }
+        let process = || {
             // SAFETY: `data` is null (handled) or the host's `ProcessData`, exclusively ours for this
             // call.
             match unsafe { data.as_mut() } {
@@ -3416,6 +3591,18 @@ impl IAudioProcessorTrait for Component {
                 Some(data) => unsafe { self.host.process(data) },
                 None => kResultOk,
             }
+        };
+        // Cover ingestion, flushes and output delivery as well as rendering.
+        // The cold COM boundary captures a backtrace and writes to stderr.
+        let Some(latch) = self.host.backend().process_latch() else {
+            return com_guard(&self.host.com_latch, "process", kInternalError, process);
+        };
+        moose_core::wrapper::run_extern_callback_latched::<Self, _>(
+            latch, "VST3", "process", process,
+        )
+        .unwrap_or_else(|| {
+            self.host.com_latch.trip();
+            kInternalError
         })
     }
 
@@ -3698,6 +3885,7 @@ impl IEditControllerTrait for Component {
                         }) {
                             return kResultFalse;
                         }
+                        h.sync_processor_params();
                     }
                     h.selected_program.store(idx as i32, Ordering::Release);
                     return kResultOk;
@@ -3769,12 +3957,18 @@ impl IEditControllerTrait for Component {
         )
     }
 
-    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+    unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
         com_guard(
             &self.host.com_latch,
             "createView",
             std::ptr::null_mut(),
-            || View::create(&self.host),
+            || {
+                // SAFETY: the host supplies a null or NUL-terminated view name.
+                if unsafe { cstr(name) } != "editor" {
+                    return std::ptr::null_mut();
+                }
+                View::create(&self.host)
+            },
         )
     }
 }

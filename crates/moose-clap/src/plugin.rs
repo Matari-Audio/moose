@@ -285,6 +285,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_activate<P: PluginExport>(
                 audio.sample_rate = sample_rate;
                 let max_block = max_frames_count as usize;
                 audio.max_block_size = max_block;
+                let params = audio.deferred_params.capacity();
+                audio.event_list.reserve_automation(max_block, params);
+                audio
+                    .sub_event_scratch
+                    .reserve_automation(max_block, params);
                 let layouts = P::bus_layouts();
                 let selected = (data.selected_config.load(Ordering::Relaxed) as usize)
                     .min(layouts.len().saturating_sub(1));
@@ -451,7 +456,20 @@ pub(crate) unsafe extern "C" fn clap_plugin_deactivate<P: PluginExport>(
         // deactivate.
         {
             let mut instance = enter_plugin(&data.plugin);
-            if apply_queued_state(&mut *instance, &data.pending_state).is_some() {
+            if let Some(result) = apply_queued_state(&mut *instance, &data.pending_state) {
+                if result.is_ok() {
+                    let load = data.pending_state.applied_generation();
+                    let mut audio = data.audio.enter();
+                    audio
+                        .deferred_params
+                        .retain(|&(_, _, generation)| generation >= load);
+                    // Applying the queued recall restored older values.
+                    // Keep host reads and saves consistent with the edits
+                    // still due at offset zero after reactivation.
+                    for &(id, value, _) in &audio.deferred_params {
+                        data.params_arc.set_plain(id, value);
+                    }
+                }
                 instance.republish_snapshot();
             }
         }
@@ -765,6 +783,13 @@ fn main_thread_pass<P: PluginExport>(plugin: *const clap_plugin, data: &ClapPlug
         // SAFETY: `clap_plugin.on_main_thread` is [main-thread] (plugin.h).
         let main = unsafe { MainThread::assume() };
         let host = data.host.on_main_thread(&main);
+        if data.input_overflow.swap(false, Ordering::AcqRel) {
+            let message = "CLAP input event capacity exceeded. Some events were refused.";
+            // SAFETY: host and its optional log extension are live on the main thread.
+            if !unsafe { data.host.log(data.host_log, CLAP_LOG_ERROR, message) } {
+                eprintln!("{message}");
+            }
+        }
         // A queued load the audio thread rejected is rolled back here.
         data.pending_state.rollback_failed(&*data.params_arc);
         // Everything raised from here on wakes the host again.

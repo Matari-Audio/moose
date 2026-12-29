@@ -277,7 +277,17 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
         true
     }
 
+    /// The real instance shares its RT panic recorder with the outer COM boundary.
+    fn process_latch(&self) -> Option<&moose_core::wrapper::PanicLatch> {
+        None
+    }
+
     // --- Parameters ---
+
+    /// Range and sample stride for queues requiring explicit interpolation.
+    fn sampled_range(&self, _id: u32) -> Option<(moose_params::ParamRange, i32)> {
+        None
+    }
 
     fn param_get_value(&self, _id: u32) -> f64 {
         0.0

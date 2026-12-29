@@ -550,13 +550,7 @@ pub(crate) fn stage_aax(
     archs: &[crate::MacArch],
 ) -> Res {
     let slices: Vec<_> = archs.iter().map(|arch| arch.cmake_arch()).collect();
-    if !crate::commands::install::aax::emit_aax_bundle(root, p, config, staging, None, &slices)? {
-        return Err(
-            "AAX packaging requested, but AAX_SDK_PATH is not set to a valid Avid AAX SDK directory."
-                .into(),
-        );
-    }
-    Ok(())
+    crate::commands::install::aax::emit_aax_bundle(root, p, config, staging, None, &slices)
 }
 
 /// Stage the standalone host as a `.app` bundle inside the packaging

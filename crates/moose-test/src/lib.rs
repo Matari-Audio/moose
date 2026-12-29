@@ -1830,7 +1830,7 @@ mod render_consistency_tests {
                     .set_param(GAIN_PARAM_ID, 0.75)
                     .script(|s| {
                         s.wait_ms(50);
-                        s.set_param(GAIN_PARAM_ID, 0.25);
+                        s.set_param_plain(GAIN_PARAM_ID, 0.25);
                     })
             },
             -120.0,

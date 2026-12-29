@@ -418,9 +418,11 @@ impl<P: PluginExport> HostSink for AuSink<'_, P> {
                 self.inst.render_catalog.publish(catalog);
                 if self.inst.is_known_inactive() {
                     let mut audio = self.inst.audio.enter();
-                    self.inst.render_catalog.reclaim();
-                    self.inst.render_catalog.install(&mut audio.catalog);
-                    self.inst.render_catalog.reclaim();
+                    let _ = self.inst.render_catalog.reclaim_retired();
+                    self.inst
+                        .render_catalog
+                        .adopt_if_updated(&mut audio.catalog);
+                    let _ = self.inst.render_catalog.reclaim_retired();
                 }
             }
             if presentation_changed && !self.inst.host_queue.is_closed() {
@@ -452,7 +454,7 @@ pub(crate) unsafe fn drain_host_queue<P: PluginExport>(
 
     // A queued load the render thread rejected is rolled back here.
     inst.pending_state.rollback_failed(&*inst.params_arc);
-    inst.render_catalog.reclaim();
+    let _ = inst.render_catalog.reclaim_retired();
     if let Some(mut hooks) = inst.main_thread.try_borrow_mut(main) {
         let info = inst
             .pending_context_name
@@ -744,15 +746,25 @@ pub(crate) unsafe extern "C" fn cb_gui_set_visible<P: PluginExport>(
                     .is_some_and(|editor| editor.set_visible(show))
             });
             if show
-                && gui.editor_timer.is_none()
                 && gui.editor.as_ref().is_some_and(|e| e.is_open())
                 && let Some(view) = gui.view.as_ref().filter(|v| v.open)
             {
                 let view_ptr = view.addr() as *mut c_void;
-                // SAFETY: `ctx` is live and gated by `inst.host_queue`; `view_ptr`
-                // is retained by `gui.view` on the main thread.
-                gui.editor_timer =
-                    EditorTimer::start::<P>(Arc::clone(&inst.host_queue), ctx, view_ptr, diag);
+                // SAFETY: The host queue gates ctx and gui.view retains the main-thread view.
+                match &mut gui.editor_timer {
+                    None => {
+                        gui.editor_timer = EditorTimer::start::<P>(
+                            Arc::clone(&inst.host_queue),
+                            ctx,
+                            view_ptr,
+                            diag,
+                        );
+                    }
+                    #[cfg(all(target_os = "macos", not(test)))]
+                    Some(timer) => timer.0.screen_attached(view_ptr),
+                    #[cfg(not(all(target_os = "macos", not(test))))]
+                    Some(_) => {}
+                }
             }
             i32::from(handled)
         })
@@ -919,7 +931,7 @@ mod apple_timer {
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    pub(crate) struct EditorTimer(#[allow(dead_code)] MacOsEditorPacer);
+    pub(crate) struct EditorTimer(#[allow(dead_code)] pub(super) MacOsEditorPacer);
 
     impl EditorTimer {
         /// # Safety

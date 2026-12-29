@@ -71,10 +71,7 @@ fn factory_preset_root() -> Option<PathBuf> {
     let root = if plugin_path.is_dir() {
         plugin_path.join("Contents/Resources/Presets")
     } else {
-        let stem = plugin_path.file_stem()?;
-        plugin_path
-            .parent()?
-            .join(format!("{}.presets", stem.to_string_lossy()))
+        moose_core::presets::factory_path(plugin_path)?
     };
     root.is_dir().then_some(root)
 }
@@ -449,28 +446,20 @@ unsafe extern "C" fn provider_get_metadata<P: PluginExport>(
         let path = Path::new(location);
         // SAFETY: `metadata_receiver` is non-null (checked above) and live for this call.
         let receiver = unsafe { &*metadata_receiver };
+        if receiver.begin_preset.is_none() {
+            return false;
+        }
         let info = P::info();
 
-        // Hosts crawl declared directories and call per-file, but the
-        // spec also allows handing back the directory itself - walk it
-        // ourselves in that case.
+        // A directory is a multi-preset location. Its load keys must
+        // round-trip through from_location, even after files are renamed.
         if path.is_dir() {
-            let scope = if factory_preset_root().is_some_and(|f| path.starts_with(f)) {
-                PresetScope::Factory
-            } else {
-                PresetScope::User
-            };
-            let hash = shared_plugin_state_hash(&info);
-            let extensions = discovery_extensions(info.preset_extension);
-            let mut seen_uuids = std::collections::HashSet::new();
-            for preset in
-                enumerate_scope_extensions(path, scope, info.vendor, info.name, hash, &extensions)
-            {
-                if !preset.uuid.is_empty() && !seen_uuids.insert(preset.uuid.clone()) {
+            for preset in directory_presets::<P>(path) {
+                let Ok(key) = CString::new(preset.uuid.as_str()) else {
                     continue;
-                }
-                if !report_preset::<P>(receiver, metadata_receiver, &preset) {
-                    return false;
+                };
+                if !report_preset::<P>(receiver, metadata_receiver, &preset, Some(&key)) {
+                    break;
                 }
             }
             return true;
@@ -491,14 +480,37 @@ unsafe extern "C" fn provider_get_metadata<P: PluginExport>(
         ) else {
             return true;
         };
-        report_preset::<P>(receiver, metadata_receiver, &preset)
+        report_preset::<P>(receiver, metadata_receiver, &preset, None);
+        true
     })
 }
 
+pub(crate) fn directory_presets<P: PluginExport>(path: &Path) -> impl Iterator<Item = PresetRef> {
+    let info = P::info();
+    let scope = if factory_preset_root().is_some_and(|f| path.starts_with(f)) {
+        PresetScope::Factory
+    } else {
+        PresetScope::User
+    };
+    let mut seen = std::collections::HashSet::new();
+    enumerate_scope_extensions(
+        path,
+        scope,
+        info.vendor,
+        info.name,
+        shared_plugin_state_hash(&info),
+        &discovery_extensions(info.preset_extension),
+    )
+    .into_iter()
+    .filter(move |p| !p.uuid.is_empty() && seen.insert(p.uuid.clone()))
+}
+
+/// False means the receiver requested an immediate stop.
 fn report_preset<P: PluginExport>(
     receiver: &clap_preset_discovery_metadata_receiver,
     receiver_ptr: *const clap_preset_discovery_metadata_receiver,
     preset: &PresetRef,
+    key: Option<&CStr>,
 ) -> bool {
     let Some(begin_preset) = receiver.begin_preset else {
         return false;
@@ -506,12 +518,11 @@ fn report_preset<P: PluginExport>(
     let Ok(name) = CString::new(preset.name.as_str()) else {
         return true; // skip this preset, keep scanning
     };
-    let load_key = CString::new(preset.uuid.as_str()).unwrap_or_default();
-    // SAFETY: `receiver_ptr` is the live receiver, and both C strings are locals that outlive the
-    // call.
-    if !unsafe { begin_preset(receiver_ptr, name.as_ptr(), load_key.as_ptr()) } {
-        // Host not interested in this preset; keep going.
-        return true;
+    let load_key = key.map_or(ptr::null(), CStr::as_ptr);
+    // SAFETY: the receiver and strings live across this call. A standalone
+    // file contains exactly one preset, so its key is null.
+    if !unsafe { begin_preset(receiver_ptr, name.as_ptr(), load_key) } {
+        return false;
     }
 
     if let Some(add_plugin_id) = receiver.add_plugin_id {

@@ -105,6 +105,31 @@ macro_rules! __plugin_impl {
         mod __moose_param_index_export {
             use super::*;
 
+            /// Same callback ABI as the parameter index. This explicit query
+            /// constructs a fresh parameter store, without starting a processor.
+            #[doc(hidden)]
+            #[unsafe(no_mangle)]
+            pub extern "C" fn __moose_controls(
+                write: extern "C" fn(*mut ::std::ffi::c_void, *const u8, usize),
+                ctx: *mut ::std::ffi::c_void,
+            ) -> u32 {
+                match ::std::panic::catch_unwind(|| {
+                    let info = <super::PluginShell as $crate::core::plugin::PluginRuntime>::info();
+                    let store = <$params as $crate::params::Params>::new_arc();
+                    $crate::core::controls::controls_json(&info, store.as_ref())
+                }) {
+                    Ok(Ok(text)) => {
+                        write(ctx, text.as_ptr(), text.len());
+                        0
+                    }
+                    Ok(Err(reason)) => {
+                        write(ctx, reason.as_ptr(), reason.len());
+                        1
+                    },
+                    Err(_) => 2,
+                }
+            }
+
             /// FFI export driven by `cargo moose`. Renders the plugin's
             /// flattened param index as `param_index.toml` text and passes
             /// it to `write`. Returns 0 on success, 2 when a panic was

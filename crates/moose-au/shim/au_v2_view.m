@@ -22,6 +22,7 @@
 @import AudioToolbox;
 @import QuartzCore;
 #import <AudioUnit/AUCocoaUIView.h>
+#import <os/log.h>
 
 #include <dlfcn.h>
 #include <math.h>
@@ -68,9 +69,7 @@ static void moose_au_v2_view_init(void) {
 #endif
 
 /// Container NSView the host parents the editor into.
-/// Supports both resizable editors (forwarding host-initiated frame resizes and
-/// `preferredSize` through `gui_set_size` / `gui_get_size`) and fixed-size
-/// editors (pinned to their natural size from `gui_get_size`).
+/// Host frame changes resize flexible editors. Fixed editors stay at their natural size.
 @interface MOOSE_AU_FIXED_CONTAINER_NAME : NSView
 @property(nonatomic, assign) void *rustCtx;
 @property(nonatomic, assign) const AuCallbacks *callbacks;
@@ -91,6 +90,8 @@ static void moose_au_v2_view_init(void) {
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self != nil) {
+        // fitEditorSubviews owns the direct child frames, including during attach.
+        self.autoresizesSubviews = NO;
         // macOS 14 Sonoma / 15 Sequoia flipped `NSView.clipsToBounds` default
         // from `YES` to `NO`, allowing subviews/layers to bleed outside the
         // AUv2 container bounds. Re-enable clipping when supported at runtime.
@@ -123,77 +124,69 @@ static void moose_au_v2_view_init(void) {
     atomic_store_explicit(&_detached, true, memory_order_release);
 }
 
+// AppKit can apply an autoresizing delta against a provisional parent
+// frame. Reconcile the content view to the actual bounds without invalidating
+// layer contents or sending another resize request to the editor.
+- (void)fitEditorSubviews {
+    NSRect bounds = self.bounds;
+    for (NSView *subview in self.subviews) {
+        if (!NSEqualRects(subview.frame, bounds)) {
+            [subview setFrame:bounds];
+        }
+    }
+}
+
 - (void)setFrameSizeFromPlugin:(NSSize)size {
+    BOOL previous = _inSetFrameSize;
     _inSetFrameSize = YES;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [super setFrameSize:size];
+    [self fitEditorSubviews];
     [CATransaction commit];
-    _inSetFrameSize = NO;
+    _inSetFrameSize = previous;
 }
 
 - (void)setFrameSize:(NSSize)newSize {
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    NSSize target = newSize;
-    BOOL locked = NO;
-    if (!_inSetFrameSize && [self isAttached]) {
+    if (_inSetFrameSize) return;
+    _inSetFrameSize = YES;
+    if ([self isAttached]) {
         if (self.callbacks->gui_can_resize != NULL &&
-            self.callbacks->gui_can_resize(self.rustCtx) != 0) {
-            uint32_t reqW = (newSize.width >= 1.0 && newSize.width <= 16384.0)
-                                ? (uint32_t)llround(newSize.width)
-                                : 0;
-            uint32_t reqH = (newSize.height >= 1.0 && newSize.height <= 16384.0)
-                                ? (uint32_t)llround(newSize.height)
-                                : 0;
-            _inSetFrameSize = YES;
-            locked = YES;
-            if (reqW > 0 && reqH > 0 && self.callbacks->gui_set_size != NULL) {
-                self.callbacks->gui_set_size(self.rustCtx, reqW, reqH);
-            }
-            uint32_t fitW = 0, fitH = 0;
-            self.callbacks->gui_get_size(self.rustCtx, &fitW, &fitH);
-            if (fitW > 0 && fitH > 0) {
-                target = NSMakeSize((CGFloat)fitW, (CGFloat)fitH);
-            }
-        } else {
-            // Non-resizable editors stay pinned to their natural size.
-            uint32_t natW = 0, natH = 0;
-            self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
-            if (natW > 0 && natH > 0) {
-                target = NSMakeSize((CGFloat)natW, (CGFloat)natH);
-            }
+            self.callbacks->gui_can_resize(self.rustCtx) != 0 && [self isAttached] &&
+            self.callbacks->gui_set_size != NULL &&
+            newSize.width >= 1.0 && newSize.width <= 16384.0 &&
+            newSize.height >= 1.0 && newSize.height <= 16384.0) {
+            self.callbacks->gui_set_size(self.rustCtx, (uint32_t)llround(newSize.width),
+                                         (uint32_t)llround(newSize.height));
         }
+        // Both fixed and flexible editors own their final, fitted dimensions.
+        uint32_t w = 0, h = 0;
+        if ([self isAttached]) self.callbacks->gui_get_size(self.rustCtx, &w, &h);
+        if (w > 0 && h > 0) newSize = NSMakeSize(w, h);
     }
-    [super setFrameSize:target];
-    if (locked) {
-        _inSetFrameSize = NO;
-    }
-    [CATransaction commit];
+    [self setFrameSizeFromPlugin:newSize];
+    _inSetFrameSize = NO;
 }
 
-/// Hide-vs-close separation: removing the container from its window
-/// (`viewWillMoveToWindow:nil`) happens during transient host hides, tab
-/// switches, and view reparenting. Pause timers and notify `gui_set_visible(0)`
-/// without calling `gui_close`, preserving editor state for reattachment.
+// A visible-to-visible notification is intentional on first screen attachment.
+- (void)notifyEditorVisible:(BOOL)visible {
+    if (![self isAttached] || !self.editorOpen) return;
+    self.editorHidden = !visible;
+    if (self.callbacks->abi_version >= 0x4D41750Fu &&
+        self.callbacks->gui_set_visible != NULL) {
+        self.callbacks->gui_set_visible(self.rustCtx, visible ? 1 : 0);
+    }
+}
+
+// A temporary removal pauses the editor while preserving its state.
 - (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:NSWindowDidChangeScreenNotification object:self.window];
     [super viewWillMoveToWindow:newWindow];
-    if (![self isAttached]) return;
-    if (newWindow == nil && self.editorOpen && !self.editorHidden) {
-        self.editorHidden = YES;
-        if (self.callbacks->abi_version >= 0x4D41750Fu &&
-            self.callbacks->gui_set_visible != NULL) {
-            self.callbacks->gui_set_visible(self.rustCtx, 0);
-        }
-    }
+    if (newWindow == nil && !self.editorHidden) [self notifyEditorVisible:NO];
 }
 
-/// Synchronizes container size, direct subview frames, layout/display flags,
-/// and (when `notifyVisible` is set) editor visibility once attached to a live
-/// `NSWindow`. Guarded by `_inWindowSync` and `_inSetFrameSize` so AUv2 hosts
-/// attaching the view after `uiViewForAudioUnit:` get an immediate bounds/scale
-/// sync without re-entrancy loops.
-- (void)syncBoundsAndVisibilityForWindow:(BOOL)notifyVisible {
+- (void)showEditorInWindow {
     if (_inWindowSync || ![self isAttached] || self.window == nil) return;
     _inWindowSync = YES;
     BOOL prevInSetFrameSize = _inSetFrameSize;
@@ -203,101 +196,65 @@ static void moose_au_v2_view_init(void) {
     [CATransaction setDisableActions:YES];
 
     NSSize currentSize = self.frame.size;
-    NSSize target = currentSize;
-    if (self.callbacks->gui_can_resize != NULL &&
-        self.callbacks->gui_can_resize(self.rustCtx) != 0) {
-        uint32_t reqW = (currentSize.width >= 1.0 && currentSize.width <= 16384.0)
-                            ? (uint32_t)llround(currentSize.width)
-                            : 0;
-        uint32_t reqH = (currentSize.height >= 1.0 && currentSize.height <= 16384.0)
-                            ? (uint32_t)llround(currentSize.height)
-                            : 0;
-        if (reqW > 0 && reqH > 0 && self.callbacks->gui_set_size != NULL) {
-            self.callbacks->gui_set_size(self.rustCtx, reqW, reqH);
-        }
-        if ([self isAttached]) {
-            uint32_t fitW = 0, fitH = 0;
-            self.callbacks->gui_get_size(self.rustCtx, &fitW, &fitH);
-            if (fitW > 0 && fitH > 0) {
-                target = NSMakeSize((CGFloat)fitW, (CGFloat)fitH);
-            }
-        }
-    } else {
-        uint32_t natW = 0, natH = 0;
-        self.callbacks->gui_get_size(self.rustCtx, &natW, &natH);
-        if (natW > 0 && natH > 0) {
-            target = NSMakeSize((CGFloat)natW, (CGFloat)natH);
-        }
+    // Attachment is not a host resize. Replaying the frame here can persist
+    // a transient size and cancel a pending editor resize.
+    uint32_t w = 0, h = 0;
+    self.callbacks->gui_get_size(self.rustCtx, &w, &h);
+    if (w > 0 && h > 0 &&
+        (fabs(currentSize.width - w) >= 0.5 || fabs(currentSize.height - h) >= 0.5)) {
+        [super setFrameSize:NSMakeSize(w, h)];
     }
 
-    if (fabs(currentSize.width - target.width) >= 0.5 ||
-        fabs(currentSize.height - target.height) >= 0.5) {
-        [super setFrameSize:target];
-    }
-
-    NSRect bounds = self.bounds;
-    for (NSView *subview in self.subviews) {
-        if (!NSEqualRects(subview.frame, bounds)) {
-            [subview setFrame:bounds];
-        }
-        [subview setNeedsLayout:YES];
-        [subview setNeedsDisplay:YES];
-    }
+    [self fitEditorSubviews];
     [self setNeedsLayout:YES];
-    [self setNeedsDisplay:YES];
+    os_log_debug(OS_LOG_DEFAULT, "Moose AU attach window=1 fitted=%u×%u returned=%.1f×%.1f",
+                 w, h, self.bounds.size.width, self.bounds.size.height);
 
     [CATransaction commit];
     _inSetFrameSize = prevInSetFrameSize;
 
-    if (notifyVisible && [self isAttached] &&
-        self.callbacks->abi_version >= 0x4D41750Fu &&
-        self.callbacks->gui_set_visible != NULL) {
-        self.callbacks->gui_set_visible(self.rustCtx, 1);
-    }
+    [self notifyEditorVisible:self.window != nil && ![self isHidden]];
     _inWindowSync = NO;
 }
 
-/// Reattaching to a window restores visibility without tearing down or
-/// recreating editor state; only if the editor was never opened (or was
-/// explicitly closed) do we call `gui_open`. When already open and not hidden
-/// (including initial host attach right after `uiViewForAudioUnit:`), sync
-/// bounds, subview frames, display/layout, and visibility immediately.
+// Some hosts attach the container before the window has a screen.
+- (void)windowGainedScreen:(NSNotification *)note {
+    if (note.object != self.window || self.window.screen == nil) return;
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:NSWindowDidChangeScreenNotification object:note.object];
+    if (!self.editorHidden && ![self isHidden]) [self notifyEditorVisible:YES];
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    if (![self isAttached]) return;
-    if (self.window != nil) {
-        BOOL notifyVisible = NO;
-        if (self.editorOpen && self.editorHidden && ![self isHidden]) {
-            self.editorHidden = NO;
-            notifyVisible = YES;
-        } else if (self.editorOpen && !self.editorHidden && ![self isHidden]) {
-            notifyVisible = YES;
-        } else if (!self.editorOpen) {
-            self.editorOpen = self.callbacks->gui_open(self.rustCtx, (__bridge void *)self) != 0;
-            self.editorHidden = NO;
+    if (![self isAttached] || self.window == nil || _inWindowSync) return;
+    if (!self.editorOpen) {
+        self.editorOpen = self.callbacks->gui_open(self.rustCtx, (__bridge void *)self) != 0;
+        if (!self.editorOpen) {
+            os_log_error(OS_LOG_DEFAULT, "Moose AU reopen failed window=1");
+            return;
         }
-        if (self.editorOpen && !self.editorHidden) {
-            [self syncBoundsAndVisibilityForWindow:notifyVisible];
-        }
+    }
+    if ([self isHidden]) {
+        [self notifyEditorVisible:NO];
+    } else {
+        [self showEditorInWindow];
+    }
+    if ([self isAttached] && self.window != nil && self.window.screen == nil) {
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center removeObserver:self name:NSWindowDidChangeScreenNotification object:self.window];
+        [center addObserver:self selector:@selector(windowGainedScreen:)
+            name:NSWindowDidChangeScreenNotification object:self.window];
     }
 }
 
-/// Forward explicit `[NSView setHidden:]` transitions while in a window.
 - (void)setHidden:(BOOL)hidden {
     [super setHidden:hidden];
-    if (![self isAttached] || !self.editorOpen || self.window == nil) return;
-    if (hidden && !self.editorHidden) {
-        self.editorHidden = YES;
-        if (self.callbacks->abi_version >= 0x4D41750Fu &&
-            self.callbacks->gui_set_visible != NULL) {
-            self.callbacks->gui_set_visible(self.rustCtx, 0);
-        }
-    } else if (!hidden && self.editorHidden) {
-        self.editorHidden = NO;
-        if (self.callbacks->abi_version >= 0x4D41750Fu &&
-            self.callbacks->gui_set_visible != NULL) {
-            self.callbacks->gui_set_visible(self.rustCtx, 1);
-        }
+    if (self.window == nil || !self.editorOpen || hidden == self.editorHidden || _inWindowSync) return;
+    if (hidden) {
+        [self notifyEditorVisible:NO];
+    } else {
+        [self showEditorInWindow];
     }
 }
 
@@ -386,43 +343,54 @@ void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
     return 0;
 }
 
+// Some factory failures precede a usable Rust instance. Keep this local
+// diagnostic limited to the stage and geometry, with no document metadata.
+static NSView *viewFailure(const char *stage, NSSize preferred, uint32_t w, uint32_t h) {
+    os_log_error(OS_LOG_DEFAULT,
+                 "Moose AU open failed stage=%{public}s preferred=%.1f×%.1f fitted=%u×%u returned=nil",
+                 stage, preferred.width, preferred.height, w, h);
+    return nil;
+}
+
 - (NSView *)uiViewForAudioUnit:(AudioUnit)au withSize:(NSSize)preferredSize {
     void *ctx = NULL;
     UInt32 ctxSize = sizeof(ctx);
     if (AudioUnitGetProperty(au, kMoosePrivateProperty_RustContext,
             kAudioUnitScope_Global, 0, &ctx, &ctxSize) != noErr || !ctx) {
-        return nil;
+        return viewFailure("context", preferredSize, 0, 0);
     }
 
     const AuCallbacks *cb = NULL;
     UInt32 cbSize = sizeof(cb);
     if (AudioUnitGetProperty(au, kMoosePrivateProperty_AuCallbacks,
             kAudioUnitScope_Global, 0, &cb, &cbSize) != noErr || !cb) {
-        return nil;
+        return viewFailure("callbacks", preferredSize, 0, 0);
     }
 
-    if (!cb->gui_has_editor(ctx)) return nil;
+    if (!cb->gui_has_editor(ctx)) return viewFailure("no-editor", preferredSize, 0, 0);
 
     BOOL canResize = (cb->gui_can_resize != NULL && cb->gui_can_resize(ctx) != 0);
-    if (canResize && cb->gui_set_size != NULL &&
-        preferredSize.width >= 1.0 && preferredSize.height >= 1.0 &&
-        preferredSize.width <= 16384.0 && preferredSize.height <= 16384.0) {
-        cb->gui_set_size(ctx,
-                         (uint32_t)llround(preferredSize.width),
-                         (uint32_t)llround(preferredSize.height));
-    }
+    // AUCocoaUIBase supplies a preference. Start at the editor's restored
+    // size and accept actual host resizes through setFrameSize:.
     uint32_t w = 0, h = 0;
     cb->gui_get_size(ctx, &w, &h);
-    if (w == 0 || h == 0) return nil;
+    if (w == 0 || h == 0) return viewFailure("size", preferredSize, w, h);
 
     NSRect frame = NSMakeRect(0, 0, w, h);
     MOOSE_AU_FIXED_CONTAINER_NAME *container =
         [[MOOSE_AU_FIXED_CONTAINER_NAME alloc] initWithFrame:frame];
+    if (!container) return viewFailure("container", preferredSize, w, h);
     container.autoresizingMask =
         canResize ? (NSViewWidthSizable | NSViewHeightSizable) : NSViewNotSizable;
     container.rustCtx = ctx;
     container.callbacks = cb;
-    if (!cb->gui_open(ctx, (__bridge void *)container)) return nil;
+    if (!cb->gui_open(ctx, (__bridge void *)container)) {
+        return viewFailure("gui-open", preferredSize, w, h);
+    }
+    os_log_debug(OS_LOG_DEFAULT,
+                 "Moose AU open preferred=%.1f×%.1f fitted=%u×%u returned=%.1f×%.1f window=%d",
+                 preferredSize.width, preferredSize.height, w, h, container.frame.size.width,
+                 container.frame.size.height, container.window != nil);
     container.editorOpen = YES;
     container.editorHidden = NO;
     return container;

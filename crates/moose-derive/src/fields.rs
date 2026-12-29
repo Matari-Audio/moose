@@ -730,6 +730,7 @@ pub(crate) struct ParamsStructAttrs {
     /// Inherent `fn(&self, &[(u32, f64)], &[u8])` behind
     /// `Params::restore_state`.
     pub(crate) restore_state: Option<syn::Ident>,
+    pub(crate) prepare_preset_values: Option<syn::Ident>,
     pub(crate) prepare_persist_stream: Option<syn::Ident>,
     /// Inherent `fn(&self, u32) -> Option<ParameterPresentation>`.
     pub(crate) presentation: Option<syn::Ident>,
@@ -762,6 +763,7 @@ pub(crate) fn parse_params_struct_attrs(
         validate_persist: None,
         validate_persist_detail: None,
         restore_state: None,
+        prepare_preset_values: None,
         prepare_persist_stream: None,
         presentation: None,
         presentation_revision: None,
@@ -810,6 +812,7 @@ pub(crate) fn parse_params_struct_attrs(
                 "validate_persist" => &mut parsed.validate_persist,
                 "validate_persist_detail" => &mut parsed.validate_persist_detail,
                 "restore_state" => &mut parsed.restore_state,
+                "prepare_preset_values" => &mut parsed.prepare_preset_values,
                 "prepare_persist_stream" => &mut parsed.prepare_persist_stream,
                 "presentation" => &mut parsed.presentation,
                 "presentation_revision" => &mut parsed.presentation_revision,
@@ -820,7 +823,7 @@ pub(crate) fn parse_params_struct_attrs(
                 _ => {
                     return Err(meta.error(
                         "unknown `#[params]` key (expected `id_scheme`, `post_load`, `pre_save`, \
-                         `validate_persist`, `validate_persist_detail`, `restore_state`, \
+                         `validate_persist`, `validate_persist_detail`, `restore_state`, `prepare_preset_values`, \
                          `persist_changed`, `presentation`, `presentation_revision`, \
                          `presentation_change`, `function`, `projection`, `value_format`, or `value_parse`)",
                     ));

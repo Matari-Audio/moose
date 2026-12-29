@@ -18,6 +18,25 @@ __attribute__((visibility("default"))) const AuCallbacks *g_callbacks = NULL;
 
 static int g_registered = 0;
 
+typedef int32_t (*MooseAuResetCheckedFn)(void *ctx, double sample_rate, uint32_t max_frames);
+static MooseAuResetCheckedFn g_reset_checked = NULL;
+
+void moose_au_register_reset_checked(MooseAuResetCheckedFn fn) {
+    if (!g_reset_checked && fn)
+        g_reset_checked = fn;
+}
+
+__attribute__((visibility("default")))
+int32_t moose_au_reset_checked(void *ctx, double sample_rate, uint32_t max_frames) {
+    if (g_reset_checked)
+        return g_reset_checked(ctx, sample_rate, max_frames);
+    if (g_callbacks && g_callbacks->reset) {
+        g_callbacks->reset(ctx, sample_rate, max_frames);
+        return 1;
+    }
+    return 0;
+}
+
 /* `_v3` so a pre-v14 Rust staticlib (which calls `moose_au_register_v2` with
  * the removed static parameter table) fails to link against a v14 framework
  * build instead of registering an old-layout AuCallbacks. */
@@ -50,6 +69,7 @@ void moose_au_test_reset_registration(void) {
     g_descriptor = NULL;
     g_callbacks = NULL;
     g_registered = 0;
+    g_reset_checked = NULL;
 }
 #endif
 

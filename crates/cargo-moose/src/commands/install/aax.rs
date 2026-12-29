@@ -51,8 +51,7 @@ fn write_aax_template_sources(src_dir: &Path) -> Res {
 
 /// Build and stage one plugin's `.aaxplugin` bundle into `stage_dir`.
 ///
-/// Returns `Ok(true)` when the bundle was staged, or `Ok(false)` when AAX was
-/// skipped cleanly (unsupported OS or missing `AAX_SDK_PATH`).
+/// Missing prerequisites are errors. Install may otherwise reuse a prior build.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn emit_aax_bundle(
     root: &Path,
@@ -61,22 +60,33 @@ pub(crate) fn emit_aax_bundle(
     stage_dir: &Path,
     target: Option<&str>,
     mac_slices: &[&str],
-) -> Result<bool, crate::CargoMooseError> {
+) -> Res {
     use crate::templates::aax;
     use crate::util::fs_ctx;
     use std::process::Command;
 
-    let Some(sdk_path) = resolve_aax_sdk_path() else {
-        crate::log_skip(format!(
-            "AAX ({}): skipped - set AAX_SDK_PATH to the Avid AAX SDK directory to build .aaxplugin bundles.",
+    let sdk_path = resolve_aax_sdk_path().ok_or_else(|| {
+        format!(
+            "AAX ({}): set AAX_SDK_PATH to the Avid AAX SDK directory",
             p.name
-        ));
-        return Ok(false);
-    };
+        )
+    })?;
+    for required in [
+        "Interfaces/AAX_Exports.cpp",
+        "Extensions/Topology/AAX_CMonolithicParameters.cpp",
+    ] {
+        if !sdk_path.join(required).is_file() {
+            return Err(format!(
+                "Incomplete AAX SDK at {}: missing {required}",
+                sdk_path.display()
+            )
+            .into());
+        }
+    }
 
     let staticlib =
         crate::release_static_for_target(root, &format!("{}_aax", p.dylib_stem()), target);
-    if !staticlib.exists() {
+    if !staticlib.is_file() {
         return Err(format!(
             "AAX static link needs a Rust staticlib at {}\n\
              Ensure the plugin crate's Cargo.toml includes \"staticlib\" in crate-type:\n\
@@ -185,18 +195,21 @@ pub(crate) fn emit_aax_bundle(
 
     let bundle_name = format!("{file_stem}.aaxplugin");
     let dst_bundle = stage_dir.join(&bundle_name);
-    let _ = std::fs::remove_dir_all(&dst_bundle);
+    let artifact = build_dir.join("artifacts").join(&bundle_name);
+    #[cfg(target_os = "macos")]
+    let binary = artifact.join("Contents/MacOS").join(&file_stem);
+    #[cfg(target_os = "windows")]
+    let binary = &artifact;
+    if !binary.is_file() {
+        return Err(format!("AAX build did not produce {}", binary.display()).into());
+    }
+    if dst_bundle.try_exists()? {
+        std::fs::remove_dir_all(&dst_bundle)?;
+    }
 
     #[cfg(target_os = "macos")]
     {
-        let built_bundle = [
-            build_dir.join("Release").join(&bundle_name),
-            build_dir.join(&bundle_name),
-        ]
-        .into_iter()
-        .find(|candidate| candidate.is_dir())
-        .ok_or_else(|| format!("AAX build did not produce {bundle_name}"))?;
-        crate::util::copy_dir_recursive(&built_bundle, &dst_bundle)?;
+        crate::util::copy_dir_recursive(&artifact, &dst_bundle)?;
         crate::codesign_bundle(
             dst_bundle.to_str().unwrap_or_default(),
             &crate::application_identity(),
@@ -206,19 +219,12 @@ pub(crate) fn emit_aax_bundle(
 
     #[cfg(target_os = "windows")]
     {
-        let built_dll = [
-            build_dir.join("Release").join(&bundle_name),
-            build_dir.join(&bundle_name),
-        ]
-        .into_iter()
-        .find(|cand| cand.exists())
-        .ok_or_else(|| format!("AAX build did not produce {bundle_name}"))?;
         let arch_dir = dst_bundle.join("Contents").join(arch);
         fs_ctx::create_dir_all(&arch_dir)?;
-        fs_ctx::copy(&built_dll, arch_dir.join(&bundle_name))?;
+        fs_ctx::copy(&artifact, arch_dir.join(&bundle_name))?;
     }
 
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -248,10 +254,19 @@ pub(crate) fn install_aax(root: &Path, p: &PluginDef, _config: &Config) -> Res {
     let built = moose_build::target_dir(root)
         .join("bundles")
         .join(&bundle_name);
-    if !built.exists() {
-        if resolve_aax_sdk_path().is_none() {
-            return Ok(());
-        }
+    // Explicit --no-build may install a prebuilt bundle without an SDK.
+    #[cfg(target_os = "macos")]
+    let executable = built.join("Contents/MacOS").join(p.file_stem());
+    #[cfg(target_os = "windows")]
+    let executable = built
+        .join("Contents")
+        .join(if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        })
+        .join(&bundle_name);
+    if !executable.is_file() {
         return Err(format!(
             "AAX: bundle missing for {} at {}. Run `cargo moose build --aax -p {}` to produce it.",
             p.name,
@@ -283,7 +298,9 @@ pub(crate) fn install_aax(root: &Path, p: &PluginDef, _config: &Config) -> Res {
     #[cfg(target_os = "windows")]
     {
         crate::util::fs_ctx::create_dir_all(&aax_dir)?;
-        let _ = std::fs::remove_dir_all(&dst);
+        if dst.try_exists()? {
+            std::fs::remove_dir_all(&dst)?;
+        }
         crate::util::copy_dir_recursive(&built, &dst)?;
     }
 

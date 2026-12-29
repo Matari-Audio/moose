@@ -25,8 +25,9 @@ Three consumers in-tree:
   transport state, and the capture spec.
 - **`InputSource`** - `Silence` / `Constant` / `Buffer(Vec<Vec<f32>>)` /
   `Generator(Box<dyn FnMut(usize, f64) -> f32>)`.
-- **`Script`** - sample-accurate sequence of `EventBody`s with a
-  cursor (`note_on`, `note_off`, `set_param`, `wait_ms`, ...).
+- **`Script`** - sample-accurate sequence of events with a
+  cursor (`note_on`, `note_off`, `sysex`, `set_param` normalized,
+  `set_param_plain` plain units, `wait_ms`, ...).
 - **`CaptureSpec`** - what to capture per block (audio, output
   events, meters, param snapshots).
 - **`DriverResult`** - the post-run capture, indexable by channel.

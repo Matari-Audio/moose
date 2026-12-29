@@ -249,7 +249,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 #[cfg(any(not(target_vendor = "apple"), test))]
                 owner_thread: std::thread::current().id(),
                 lifecycle_lock: Mutex::new(()),
-                render_catalog: crate::catalog::RenderCatalog::default(),
+                render_catalog: moose_params::RenderCatalog::new(),
                 global_edit_seq: AtomicU64::new(0),
                 param_edit_seqs: new_param_edit_seqs(&param_infos),
                 editor_gestures: moose_core::c_abi_driver::EditorGestures::default(),
@@ -442,9 +442,9 @@ pub(crate) unsafe extern "C" fn cb_set_active<P: PluginExport>(
                 audio.prepared = false;
                 audio.active_ramps.clear();
                 audio.active_ramps_scratch.clear();
-                inst.render_catalog.reclaim();
-                inst.render_catalog.install(&mut audio.catalog);
-                inst.render_catalog.reclaim();
+                let _ = inst.render_catalog.reclaim_retired();
+                inst.render_catalog.adopt_if_updated(&mut audio.catalog);
+                let _ = inst.render_catalog.reclaim_retired();
                 let mut plugin = enter_plugin(&inst.plugin);
                 inst.pending_state.mark_audio_inactive();
                 inst.snapshot.mark_audio_inactive();
@@ -559,13 +559,22 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
     sample_rate: f64,
     max_frames: u32,
 ) {
-    // Author `reset` runs here; firewall it so a panic can't unwind across
-    // the C ABI.
+    // SAFETY: Identical pointer and threading contract as `cb_reset_checked`.
+    let _ = unsafe { cb_reset_checked::<P>(ctx, sample_rate, max_frames) };
+}
+
+pub(crate) unsafe extern "C" fn cb_reset_checked<P: PluginExport>(
+    ctx: *mut std::ffi::c_void,
+    sample_rate: f64,
+    max_frames: u32,
+) -> i32 {
+    // Author `prepare` / `reset` runs here; firewall it so a panic can't unwind
+    // across the C ABI. Returns 1 when prepared/reset succeeds, 0 on failure.
     // SAFETY: The shim calls `reset` only with a live context (`au_v2_shim.c` checks `rustCtx`
     // first); mutable state is reached through `audio`/`plugin` cells, with `try_enter` on the
     // render thread.
     unsafe {
-        latched::<P, ()>(ctx, "AU reset", (), |inst| {
+        latched::<P, i32>(ctx, "AU reset", 0, |inst| {
             // Clamp host-supplied max_frames to a sane minimum.
             let max_frames = (max_frames as usize).max(1024);
             let mode_raw = inst.render_mode.load(Ordering::Relaxed);
@@ -581,7 +590,7 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 && inst.prepared_mode.load(Ordering::Relaxed) == mode_raw;
             let mut audio = if likely_same_config {
                 let Some(guard) = inst.audio.try_enter() else {
-                    return;
+                    return 1;
                 };
                 guard
             } else {
@@ -598,7 +607,7 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 && audio.prepared_mode == mode_raw;
             if same_config {
                 let Some(mut plugin) = inst.plugin.try_enter() else {
-                    return;
+                    return 1;
                 };
                 {
                     let _render_signals = inst.render_signals.enter();
@@ -608,15 +617,15 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 }
                 // A plain reset (maybe on the render thread) keeps the reported
                 // latency and tail; a change shows up at the next block.
-                return;
+                return 1;
             }
             inst.prepared_flag.store(false, Ordering::Release);
             inst.processing.store(false, Ordering::Release);
             inst.diagnostics.disarm_audio_process();
             audio.prepared = false;
-            inst.render_catalog.reclaim();
-            inst.render_catalog.install(&mut audio.catalog);
-            inst.render_catalog.reclaim();
+            let _ = inst.render_catalog.reclaim_retired();
+            inst.render_catalog.adopt_if_updated(&mut audio.catalog);
+            let _ = inst.render_catalog.reclaim_retired();
             audio.sample_rate = sample_rate;
             audio.max_block_size = max_frames;
             // Match the exact AU flattening: main + first sidechain input and
@@ -639,8 +648,9 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 )
                 .with_host(inst.host_identity.clone());
                 if plugin.prepare(&config).is_err() {
-                    // Stays unprepared: `cb_process` outputs silence.
-                    return;
+                    // Stays unprepared: checked shims fail initialization and
+                    // legacy shims output silence in `cb_process`.
+                    return 0;
                 }
                 inst.pending_state
                     .set_block_interval(sample_rate, max_frames);
@@ -657,7 +667,8 @@ pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
                 .store(max_frames, Ordering::Relaxed);
             inst.prepared_mode.store(mode_raw, Ordering::Relaxed);
             inst.prepared_flag.store(true, Ordering::Release);
-        });
+            1
+        })
     }
 }
 
@@ -1640,7 +1651,7 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
         let scr = &mut *audio;
         let _block_timing =
             latch.begin_audio_block_timing_for_mode(num_frames, scr.sample_rate, process_mode);
-        if inst.render_catalog.install(&mut scr.catalog) {
+        if inst.render_catalog.adopt_if_updated(&mut scr.catalog) {
             inst.render_signals.mark();
         }
 
@@ -1825,15 +1836,9 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
         // than it declared - or after changing the max without
         // reinitializing - would make `scratch.build` grow on demand (heap
         // alloc + memcpy) on the audio thread, exactly the RT violation the
-        // wrapper otherwise avoids. Zero the outputs and skip the block
-        // instead of allocating.
+        // wrapper otherwise avoids. Report an invalid render instead of
+        // allocating; the shared error tail below zeroes the outputs.
         if num_frames > scr.max_block_size {
-            for ch in 0..num_output_channels as usize {
-                let ptr = *outputs.add(ch);
-                if !ptr.is_null() {
-                    std::ptr::write_bytes(ptr, 0, num_frames);
-                }
-            }
             scr.event_list.clear();
             // Clear last block's output too: the shim drains
             // `output_*_count` unconditionally after every render, so
@@ -1843,6 +1848,7 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
             scr.ump_drain_cursor = UmpDrainCursor::HEAD;
             scr.midi_drain_cursor = NthCursor::HEAD;
             scr.sysex_drain_cursor = NthCursor::HEAD;
+            process_status = AU_PROCESS_INVALID;
             return;
         }
 
@@ -2066,13 +2072,23 @@ pub(crate) unsafe extern "C" fn cb_param_set_value<P: PluginExport>(
     // SAFETY: `latched` null-checks `ctx`; otherwise it is the live instance.
     unsafe {
         latched::<P, ()>(ctx, "AU param_set_value", (), |inst| {
-            // Process feedback is already committed. Replaying its host echo here
-            // could overwrite a host edit after the drain checked its sequence.
-            if !crate::gui::take_feedback_echo(ctx, id, value) {
+            let off_ui_active = inst.is_active() && !inst.is_ui_thread();
+            // Process feedback is already committed on the UI thread. Replaying
+            // its host echo here could overwrite a host edit after the drain
+            // checked its sequence. Skip the TLS echo check off the UI thread.
+            if off_ui_active || !crate::gui::take_feedback_echo(ctx, id, value) {
                 inst.edit_param(id, || inst.params_arc.set_plain(id, value));
             }
             if inst.params_arc.parameter_affects_presentation(id) {
-                inst.host_queue.signal(HostSignal::PRESENTATION);
+                if off_ui_active {
+                    // Audio-thread writes (shim bypass, AUv2 AudioUnitSetParameter /
+                    // AudioUnitScheduleParameters) must not invoke libdispatch wakes
+                    // inline; the active 30 Hz render timer drains `render_signals`.
+                    inst.host_queue.signal_no_wake(HostSignal::PRESENTATION);
+                    inst.render_signals.mark();
+                } else {
+                    inst.host_queue.signal(HostSignal::PRESENTATION);
+                }
             }
         });
     }

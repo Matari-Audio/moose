@@ -57,8 +57,7 @@ MooseAAX_GUI::MooseAAX_GUI()
     , mViewOpen(false) {}
 
 MooseAAX_GUI::~MooseAAX_GUI() {
-    auto* params = dynamic_cast<MooseAAX_Parameters*>(GetEffectParameters());
-    if (params) params->SetActiveGUI(nullptr);
+    DeleteViewContainer();
 }
 
 void* MooseAAX_GUI::GetRustCtx() const {
@@ -72,8 +71,6 @@ void MooseAAX_GUI::CreateViewContents() {
     void* ctx = GetRustCtx();
     if (!ctx || !cbs) return;
     mEditorExists = (cbs->editor_has(ctx) != 0);
-    auto* params = dynamic_cast<MooseAAX_Parameters*>(GetEffectParameters());
-    if (params) params->SetActiveGUI(this);
 }
 
 void MooseAAX_GUI::CreateViewContainer() {
@@ -97,8 +94,12 @@ void MooseAAX_GUI::CreateViewContainer() {
 #ifdef _WIN32
     mLastDpi = 0;
 #endif
+    auto* params = dynamic_cast<MooseAAX_Parameters*>(GetEffectParameters());
+    if (!params) return;
+    params->SetActiveGUI(this);
     mViewOpen = true;
-    if (cbs->editor_open(ctx, parentView, platform) == 0) {
+    if (cbs->editor_open(ctx, parentView, platform) == 0 || !mViewOpen) {
+        params->SetActiveGUI(nullptr);
         mViewOpen = false;
         return;
     }
@@ -110,6 +111,9 @@ void MooseAAX_GUI::CreateViewContainer() {
 
 void MooseAAX_GUI::DeleteViewContainer() {
     if (!mViewOpen) return;
+    mViewOpen = false;
+    auto* params = dynamic_cast<MooseAAX_Parameters*>(GetEffectParameters());
+    if (params) params->SetActiveGUI(nullptr);
     const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
     void* ctx = GetRustCtx();
     if (ctx && cbs) {
@@ -121,7 +125,6 @@ void MooseAAX_GUI::DeleteViewContainer() {
         cbs->editor_close(ctx);
 #endif
     }
-    mViewOpen = false;
 }
 
 AAX_Result MooseAAX_GUI::GetViewSize(AAX_Point* oViewSize) const {
@@ -239,12 +242,10 @@ AAX_Result MooseAAX_GUI::TimerWakeup() {
     const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
     void* ctx = GetRustCtx();
     if (ctx && cbs) {
-        if (mViewOpen && mEditorExists) {
 #ifdef _WIN32
-            SyncWindowsDpiScale(cbs, ctx, false);
+        if (mViewOpen && mEditorExists) SyncWindowsDpiScale(cbs, ctx, false);
 #endif
-            if (mViewOpen) cbs->editor_idle(ctx);
-        }
+        // The GUI drain already idles the open editor once.
         cbs->drain_host_queue(ctx);
     }
     return AAX_SUCCESS;

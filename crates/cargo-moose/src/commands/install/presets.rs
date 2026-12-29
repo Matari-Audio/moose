@@ -287,8 +287,7 @@ pub(crate) fn emit_native_preset_tree(
 }
 
 /// Emit `p`'s factory presets into the location a standalone host at
-/// `exec_path` resolves at runtime (`moose_standalone::presets::
-/// installed_factory_root`): `<App>.app/Contents/Resources/Presets`
+/// `exec_path` resolves at runtime (`moose_core::presets::factory_path`): `<App>.app/Contents/Resources/Presets`
 /// on macOS, a sibling `<bin>.presets/` directory otherwise. No-op
 /// when the plugin ships no authored library. Shared by
 /// `cargo moose run` (dev loop) and `stage_standalone` (packaging),
@@ -303,32 +302,9 @@ pub(crate) fn emit_standalone_factory(
     let Some(fp) = load_factory_presets(root, p, config)? else {
         return Ok(());
     };
-    let dest = standalone_factory_root(exec_path);
+    let dest = moose_core::presets::factory_path(exec_path)
+        .ok_or_else(|| format!("invalid standalone binary path: {}", exec_path.display()))?;
     emit_native_preset_tree(&fp, &dest, false, &format!("{}-standalone", p.bundle_id))
-}
-
-/// The factory-preset directory for a staged standalone executable,
-/// mirroring `installed_factory_root` on the standalone side so both
-/// agree without a shared constant across the crate boundary.
-fn standalone_factory_root(exec_path: &Path) -> PathBuf {
-    // macOS `.app`: .../Contents/MacOS/<bin> -> .../Contents/Resources/Presets
-    #[cfg(target_os = "macos")]
-    if let Some(macos) = exec_path.parent()
-        && macos.file_name() == Some(OsStr::new("MacOS"))
-        && let Some(contents) = macos.parent()
-    {
-        return contents.join("Resources/Presets");
-    }
-    // Bare binary (Linux / Windows, and the macOS run fallback):
-    // sibling `<stem>.presets/`.
-    let stem = exec_path.file_stem().map_or_else(
-        || "plugin".to_string(),
-        |s| s.to_string_lossy().into_owned(),
-    );
-    exec_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(format!("{stem}.presets"))
 }
 
 /// Emit `.vstpreset` files into the OS preset location hosts scan.

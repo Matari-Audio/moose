@@ -17,7 +17,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::raw::c_char;
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 struct ExposedEntry {
@@ -334,63 +333,6 @@ pub(crate) fn control_snapshot(
     exposed: &Mutex<Arc<AuExposedParams>>,
 ) -> Arc<AuExposedParams> {
     scoped_snapshot(ctx, exposed).unwrap_or_else(|| current_snapshot(exposed))
-}
-
-/// Latest catalog from control and one retired render catalog. Only the
-/// exclusive audio owner installs a catalog, and only control drains retire it.
-#[derive(Default)]
-pub(crate) struct RenderCatalog {
-    pending: AtomicPtr<ParamCatalog>,
-    retired: AtomicPtr<ParamCatalog>,
-}
-
-impl RenderCatalog {
-    pub(crate) fn publish(&self, catalog: Arc<ParamCatalog>) {
-        let previous = self
-            .pending
-            .swap(Arc::into_raw(catalog).cast_mut(), Ordering::AcqRel);
-        if !previous.is_null() {
-            // SAFETY: the swap transferred exclusive ownership of this Arc reference.
-            drop(unsafe { Arc::from_raw(previous) });
-        }
-    }
-
-    pub(crate) fn install(&self, current: &mut Arc<ParamCatalog>) -> bool {
-        if self.pending.load(Ordering::Relaxed).is_null()
-            || !self.retired.load(Ordering::Acquire).is_null()
-        {
-            return false;
-        }
-        let pending = self.pending.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if pending.is_null() {
-            return false;
-        }
-        // SAFETY: the swap removed this Arc reference from pending. This call
-        // holds the audio cell, so no other installer can write retired.
-        let old = std::mem::replace(current, unsafe { Arc::from_raw(pending) });
-        self.retired
-            .store(Arc::into_raw(old).cast_mut(), Ordering::Release);
-        true
-    }
-
-    pub(crate) fn reclaim(&self) {
-        let retired = self.retired.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !retired.is_null() {
-            // SAFETY: the swap transferred exclusive ownership of this Arc reference.
-            drop(unsafe { Arc::from_raw(retired) });
-        }
-    }
-}
-
-impl Drop for RenderCatalog {
-    fn drop(&mut self) {
-        self.reclaim();
-        let pending = *self.pending.get_mut();
-        if !pending.is_null() {
-            // SAFETY: exclusive access to the mailbox, owning this Arc reference.
-            drop(unsafe { Arc::from_raw(pending) });
-        }
-    }
 }
 
 #[cfg(test)]

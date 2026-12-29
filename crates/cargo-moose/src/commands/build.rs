@@ -256,14 +256,15 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
             }
             if aax {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if crate::commands::install::aax::emit_aax_bundle(
-                    &root,
-                    p,
-                    &config,
-                    &plan.stage_dir,
-                    plan.target,
-                    &[],
-                )? {
+                {
+                    crate::commands::install::aax::emit_aax_bundle(
+                        &root,
+                        p,
+                        &config,
+                        &plan.stage_dir,
+                        plan.target,
+                        &[],
+                    )?;
                     let filename = format!("{}.aaxplugin", p.file_stem());
                     crate::log_output(format!(
                         "AAX:  {}",

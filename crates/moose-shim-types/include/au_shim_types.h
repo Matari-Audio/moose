@@ -562,6 +562,11 @@ typedef struct {
 void moose_au_param_snapshot_begin(const void *ctx);
 void moose_au_param_snapshot_end(void);
 
+// Additive checked prepare/reset helper (returns 1 on success, 0 on prepare
+// failure). Preserves the v15 AuCallbacks table unchanged; falls back to
+// g_callbacks->reset (returning 1) when no checked callback is registered.
+int32_t moose_au_reset_checked(void *ctx, double sample_rate, uint32_t max_frames);
+
 // Populated by moose_au_register_v3() (called from the constructor).
 extern const AuPluginDescriptor *g_descriptor;
 extern const AuCallbacks *g_callbacks;
