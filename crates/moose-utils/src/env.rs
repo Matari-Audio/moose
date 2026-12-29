@@ -11,7 +11,9 @@ pub fn var(name: &str) -> Option<String> {
     resolve(name, non_empty)
 }
 
-fn resolve(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
+/// Use the same fallback order for process variables and Cargo configuration.
+#[must_use]
+pub fn resolve(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(v) = get(name) {
         return Some(v);
     }

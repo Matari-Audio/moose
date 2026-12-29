@@ -7,7 +7,7 @@ use crate::midi_proxy::{MIDI_PROXY_PER_CHANNEL, allocated_midi_proxy_id};
 
 use moose_core::editor::{
     EditGroup, Editor, EditorFeedback, HostContext, ParamModulation, PluginContext,
-    RawWindowHandle, clamp_logical_size, fit_logical_size,
+    RawWindowHandle, clamp_logical_size, fit_physical_size, logical_to_phys, phys_to_logical,
 };
 use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
@@ -330,9 +330,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 self.note_window_scale(editor.as_ref());
                 let view_scale = self.scale.view_rect_scale();
                 if editor.can_resize() {
-                    let (lw, lh) = phys_to_logical(w, h, view_scale);
-                    let (fw, fh) = fit_logical_size(lw, lh, editor.as_ref());
-                    logical_to_phys(fw, fh, view_scale)
+                    fit_physical_size(w, h, view_scale, editor.as_ref())
                 } else {
                     let (cw, ch) = editor.size();
                     logical_to_phys(cw, ch, view_scale)
@@ -629,15 +627,7 @@ impl<P: PluginExport> Vst3Instance<P> {
     }
 }
 
-pub(crate) fn phys_to_logical(pw: u32, ph: u32, host_scale: f64) -> (u32, u32) {
-    moose_core::editor::phys_to_logical(pw, ph, host_scale)
-}
-
-pub(crate) fn logical_to_phys(lw: u32, lh: u32, host_scale: f64) -> (u32, u32) {
-    moose_core::editor::logical_to_phys(lw, lh, host_scale)
-}
-
-pub(crate) fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
+fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
     if editor.can_resize() {
         let (lw, lh) = phys_to_logical(w, h, host_scale);
         let (cw, ch) = clamp_logical_size(lw, lh, editor);

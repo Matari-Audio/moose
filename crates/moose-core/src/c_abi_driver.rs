@@ -514,12 +514,25 @@ pub unsafe fn save_state_to_host_buf<P: PluginExport>(
 /// state commit/rollback.
 #[must_use]
 pub fn load_state_from_host_slice<P: PluginExport>(
-    mut blob: &[u8],
+    blob: &[u8],
     plugin_id_hash: u64,
     format: PluginFormat,
     source_key: Option<&str>,
     params: &P::Params,
 ) -> Option<(DeserializedState, ParamsBackup)> {
+    load_state_from_host_slice_with_context::<P>(blob, plugin_id_hash, format, source_key, params)
+        .map(|(state, backup, _)| (state, backup))
+}
+
+/// Like [`load_state_from_host_slice`], returning the context inferred from the container.
+#[must_use]
+pub fn load_state_from_host_slice_with_context<P: PluginExport>(
+    mut blob: &[u8],
+    plugin_id_hash: u64,
+    format: PluginFormat,
+    source_key: Option<&str>,
+    params: &P::Params,
+) -> Option<(DeserializedState, ParamsBackup, state::StateContext)> {
     if blob.is_empty() {
         return None;
     }
@@ -527,15 +540,16 @@ pub fn load_state_from_host_slice<P: PluginExport>(
     // Restores params if the read panics (a plugin's migration or persist
     // hook) or fails after a partial apply; disarmed only on success.
     let rollback = state::ParamsRollbackGuard::capture(params);
-    let deserialized = state::read_and_apply_params::<P>(
+    let (deserialized, context) = state::read_and_apply_params_with_context::<P>(
         |dst| std::io::Read::read(&mut blob, dst).map_or(-1, |n| i64::try_from(n).unwrap_or(-1)),
         plugin_id_hash,
         format,
         source_key,
         params,
         len,
+        state::StateContext::Unknown,
     )?;
-    Some((deserialized, rollback.into_backup()))
+    Some((deserialized, rollback.into_backup(), context))
 }
 
 /// Offer a foreign-format state blob to `P::migrate_state`, applying migrated

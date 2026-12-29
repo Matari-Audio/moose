@@ -409,13 +409,7 @@ pub(crate) struct ResolvedSuite<'a> {
 /// one-time deprecation warning) so a truce `.cargo/config.toml` keeps
 /// working.
 pub(crate) fn read_build_env(key: &str) -> Option<String> {
-    if let Some(v) = read_build_env_exact(key) {
-        return Some(v);
-    }
-    let legacy = moose_utils::env::legacy_name(key)?;
-    let v = read_build_env_exact(&legacy)?;
-    moose_utils::env::warn_once(&legacy, key);
-    Some(v)
+    moose_utils::env::resolve(key, read_build_env_exact)
 }
 
 fn read_build_env_exact(key: &str) -> Option<String> {

@@ -188,7 +188,7 @@ unsafe fn state_load_with_context<P: PluginExport>(
 
         let backup = state::ParamsBackup::capture(&*data.params_arc);
         let rollback = state::ParamsRollbackGuard::new(&backup, &*data.params_arc);
-        let Some(deserialized) = state::read_and_apply_params::<P>(
+        let Some((deserialized, context)) = state::read_and_apply_params_with_context::<P>(
             |buf| {
                 // SAFETY: `stream` is live and `buf` is writable for `buf.len()` bytes.
                 unsafe { read_fn(stream, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u64) }
@@ -198,6 +198,7 @@ unsafe fn state_load_with_context<P: PluginExport>(
             None,
             &*data.params_arc,
             P::max_host_state_bytes(),
+            context,
         ) else {
             return false;
         };
@@ -399,14 +400,16 @@ pub(crate) unsafe extern "C" fn preset_load_from_location<P: PluginExport>(
         let Some(bytes) = read_preset_file_bounded(path, max_bytes) else {
             return false;
         };
-        let Some((_, blob)) = parse_preset_file(&bytes) else {
+        let Some((meta, blob)) = parse_preset_file(&bytes) else {
             return false;
         };
-        let Some(deserialized) = state::parse_preset::<P>(
+        let Some(deserialized) = state::parse_preset_with_source::<P>(
             &*data.params_arc,
             &blob,
             data.plugin_id_hash,
             PluginFormat::Clap,
+            None,
+            &meta.uuid,
         ) else {
             return false;
         };

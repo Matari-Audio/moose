@@ -18,15 +18,15 @@ use crate::vlog;
 /// session can have the same numeric layout as a legacy product preset.
 pub(crate) enum InputState {
     Session(Vec<u8>),
-    Preset(DeserializedState),
+    Preset(DeserializedState, String),
 }
 
 impl InputState {
     pub(crate) fn read<P: PluginExport>(bytes: Vec<u8>) -> Result<Self, RestoreError> {
         let id = hash_plugin_id(P::info().clap_id);
-        if let Some((_, envelope)) = moose_utils::preset::parse_preset_file(&bytes) {
+        if let Some((meta, envelope)) = moose_utils::preset::parse_preset_file(&bytes) {
             return deserialize_state(&envelope, id)
-                .map(Self::Preset)
+                .map(|state| Self::Preset(state, meta.uuid))
                 .ok_or(RestoreError::Invalid);
         }
         Ok(Self::Session(bytes))
@@ -35,9 +35,10 @@ impl InputState {
     pub(crate) fn restore<P: PluginExport>(self, plugin: &mut P) -> Result<(), RestoreError> {
         match self {
             Self::Session(bytes) => restore_plugin(plugin, &bytes),
-            Self::Preset(state) => {
-                let state =
-                    prepare_preset::<P>(plugin.params(), state).map_err(RestoreError::LoadState)?;
+            Self::Preset(state, uuid) => {
+                let state = prepare_preset::<P>(plugin.params(), state)
+                    .and_then(|state| moose_core::state::bind_preset::<P>(state, &uuid))
+                    .map_err(RestoreError::LoadState)?;
                 apply_preset(plugin, &state)
             }
         }

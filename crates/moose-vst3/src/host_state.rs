@@ -113,13 +113,14 @@ impl<P: PluginExport> Vst3Instance<P> {
         run_extern_callback_with::<P, bool>("vst3", "load_state_stream", false, || {
             let backup = state::ParamsBackup::capture(&*self.params_arc);
             let rollback = state::ParamsRollbackGuard::new(&backup, &*self.params_arc);
-            let Some(deserialized) = state::read_and_apply_params::<P>(
+            let Some((deserialized, context)) = state::read_and_apply_params_with_context::<P>(
                 read,
                 self.plugin_id_hash,
                 state::PluginFormat::Vst3,
                 None,
                 &*self.params_arc,
                 P::max_host_state_bytes(),
+                context,
             ) else {
                 return false;
             };

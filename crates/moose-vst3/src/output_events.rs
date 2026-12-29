@@ -87,6 +87,31 @@ pub(crate) fn midi_event_from_map_with_range(
     }
 }
 
+// Filter before both preflight and encoding. A disconnected note-off
+// must neither fail the batch nor change the IDs of connected voices.
+fn disconnected(event: LosslessEventRef<'_>, ports: &[bool]) -> bool {
+    let port = match event {
+        LosslessEventRef::Typed(event) => u16::from(event.port),
+        LosslessEventRef::Exact(event) => match *event.body() {
+            ExactEventBody::Midi1 { port, .. }
+            | ExactEventBody::Ump { port, .. }
+            | ExactEventBody::SysEx { port } => port,
+            ExactEventBody::Note { address, .. }
+            | ExactEventBody::NoteExpression { address, .. }
+            | ExactEventBody::DetailedNote { address, .. }
+            | ExactEventBody::DetailedPolyPressure { address, .. }
+            | ExactEventBody::NormalizedNoteExpression { address, .. } => {
+                let Some(port) = address.port.value() else {
+                    return false;
+                };
+                port
+            }
+            _ => return false,
+        },
+    };
+    ports.get(usize::from(port)) == Some(&false)
+}
+
 pub(crate) enum Vst3EncodeResult {
     Emitted(Vst3NativeEvent, PendingOutputMutation),
     Unsupported,
@@ -119,6 +144,9 @@ impl<P: PluginExport> Vst3Instance<P> {
                         )
                         .is_none()
                         .then_some(VST3_EVENT_INVALID);
+                    }
+                    if disconnected(event, &audio.event_outputs) {
+                        return None;
                     }
                     match encode_vst3_output_event::<P>(
                         event,
@@ -161,7 +189,9 @@ impl<P: PluginExport> Vst3Instance<P> {
             ) {
                 continue;
             }
-            break event;
+            if !disconnected(event, &scr.event_outputs) {
+                break event;
+            }
         };
         match encode_vst3_output_event::<P>(
             event,

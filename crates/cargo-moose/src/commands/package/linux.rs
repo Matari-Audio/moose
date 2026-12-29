@@ -6,13 +6,8 @@
 //! system paths and per-plugin components. Native package formats
 //! (`.deb`, `.rpm`, `AppImage`, AUR) are out of scope here.
 //!
-//! The actual cross-compile to `x86_64-unknown-linux-gnu` is the
-//! plugin author's responsibility - this code organises whatever's
-//! sitting under `target/<profile>/` after a build into a tarball
-//! shaped for end-user install. Running `cargo moose package` on a
-//! macOS host produces a Linux tarball whose bundles are the host's
-//! Mach-O binaries; that's a developer error to catch in CI, not
-//! something the packager corrects automatically.
+//! Only CLAP and VST3 use the bundle manifest. Standalone binaries
+//! are built separately or reused from the staging directory.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -80,18 +75,22 @@ pub(crate) fn cmd_package_linux(args: &[String], selection: &SuiteSelection) -> 
         .into());
     }
 
-    // `--formats` drives the build step (Linux doesn't have a
-    // post-build filter the way macOS / Windows pkgbuild + iscc do -
-    // the tarball stages whatever's in the manifest). Combining
-    // `--formats` with `--no-build` is therefore a no-op at best and
-    // misleading at worst: the manifest already reflects whatever the
-    // prior build produced.
-    if no_build && formats.is_some() {
-        return Err("--formats cannot be combined with --no-build on Linux: \
-                    `--formats` drives the implicit `cargo moose build`, so \
-                    with `--no-build` the existing manifest is consumed as-is."
-            .into());
+    for target in &targets {
+        if target.split('-').nth(2) != Some("linux") {
+            return Err(format!("unsupported Linux package target: {target}").into());
+        }
     }
+    let mut build_args = Vec::new();
+    let mut build_standalone = false;
+    for format in formats.iter().flatten() {
+        match format {
+            PkgFormat::Clap => build_args.push("--clap".to_owned()),
+            PkgFormat::Vst3 => build_args.push("--vst3".to_owned()),
+            PkgFormat::Standalone => build_standalone = true,
+            other => return Err(format!("{} is unsupported on Linux", other.label()).into()),
+        }
+    }
+    let standalone_only = build_standalone && build_args.is_empty();
 
     let config = load_config()?;
     let root = project_root();
@@ -103,65 +102,6 @@ pub(crate) fn cmd_package_linux(args: &[String], selection: &SuiteSelection) -> 
     if config.plugin.is_empty() {
         return Err("no [[plugin]] entries in moose.toml".into());
     }
-
-    // Run `cargo moose build` first unless the caller opted out via
-    // `--no-build`. Cargo's incremental build makes a fresh `package`
-    // after a recent `build` essentially free. With `--target` flags,
-    // we pass them through so each requested target gets built /
-    // staged before we consume its manifest.
-    if !no_build {
-        eprintln!("Building bundles...");
-        let mut build_args: Vec<String> = Vec::new();
-        for t in &targets {
-            build_args.push("--target".into());
-            build_args.push(t.clone());
-        }
-        if let Some(ref fmts) = formats {
-            for f in fmts {
-                if let Some(flag) = build_flag_for_format(f) {
-                    build_args.push(flag.into());
-                }
-            }
-        }
-        if let Some(ref p) = plugin_filter {
-            build_args.push("-p".into());
-            build_args.push(p.clone());
-        }
-        if let Some(ref v) = target_cpu_arg {
-            build_args.push("--target-cpu".into());
-            build_args.push(v.clone());
-        }
-        super::super::build::cmd_build(&build_args)?;
-        eprintln!();
-    }
-
-    let dist_dir = moose_build::target_dir(&root).join("dist");
-    fs::create_dir_all(&dist_dir)?;
-
-    // Build a list of (target_triple, bundles_dir, manifest) tuples to
-    // package. With no `--target`, we read the flat
-    // `target/bundles/manifest.toml` (matches the historical layout);
-    // with one or more `--target`, we read each
-    // `target/bundles/<triple>/manifest.toml`.
-    let bundles_root = moose_build::target_dir(&root).join("bundles");
-    let plans: Vec<(String, PathBuf, BundleManifest)> = if targets.is_empty() {
-        let manifest = BundleManifest::load(&bundles_root).map_err(CargoMooseError::from)?;
-        validate_manifest_triple(&manifest, &bundles_root, moose_build::host_triple())?;
-        vec![(
-            manifest.target_triple.clone(),
-            bundles_root.clone(),
-            manifest,
-        )]
-    } else {
-        let mut out = Vec::new();
-        for t in &targets {
-            let dir = bundles_root.join(t);
-            let manifest = BundleManifest::load(&dir).map_err(CargoMooseError::from)?;
-            validate_manifest_triple(&manifest, &dir, t)?;
-            out.push((t.clone(), dir, manifest));
-        }
-        out
-    };
 
     // `-p <crate>` narrows packaging to a single plugin. Same rule as
     // the macOS / Windows packagers: a single-plugin run can't satisfy
@@ -181,30 +121,70 @@ pub(crate) fn cmd_package_linux(args: &[String], selection: &SuiteSelection) -> 
             .collect::<Result<_, _>>()?
     };
 
-    // The standalone host is a `[[bin]]`, not a cdylib, so the
-    // `cargo moose build` in the build phase above never produces it
-    // (`build_flag_for_format` returns `None` for it). macOS/Windows
-    // `package` build the standalone inline; Linux historically relied on
-    // a prior `cargo moose run` having staged it. Build it here too so a
-    // clean `package` (CI, with no prior `run`) still ships it - but only
-    // when `standalone` is *explicitly* requested, so a bare `cargo moose
-    // package` over a suite of effect-only plugins doesn't error trying
-    // to build a standalone bin they don't have. Without `--formats` we
-    // keep the old behaviour: stage a `run`-staged binary if present.
-    let build_standalone = formats
-        .as_ref()
-        .is_some_and(|f| f.contains(&PkgFormat::Standalone));
+    if !selection.want_per_plugin() && suites.is_empty() {
+        return Err("no Linux packages selected".into());
+    }
 
-    for (triple, bundles_dir, manifest) in &plans {
+    // A standalone is built separately and never recorded in the bundle manifest.
+    if standalone_only {
+        if let Some(cpu) = &target_cpu_arg {
+            crate::set_target_cpu(crate::util::parse_target_cpu_arg(cpu));
+        }
+    } else if !no_build {
+        eprintln!("Building bundles...");
+        for t in &targets {
+            build_args.push("--target".into());
+            build_args.push(t.clone());
+        }
+        if let Some(ref p) = plugin_filter {
+            build_args.push("-p".into());
+            build_args.push(p.clone());
+        }
+        if let Some(ref v) = target_cpu_arg {
+            build_args.push("--target-cpu".into());
+            build_args.push(v.clone());
+        }
+        super::super::build::cmd_build(&build_args)?;
+        eprintln!();
+    }
+
+    let dist_dir = moose_build::target_dir(&root).join("dist");
+    fs::create_dir_all(&dist_dir)?;
+
+    let bundles_root = moose_build::target_dir(&root).join("bundles");
+
+    let flat = targets.is_empty();
+    if flat {
+        targets.push(moose_build::host_triple().into());
+    }
+    for triple in &targets {
+        let bundles_dir = if flat {
+            bundles_root.clone()
+        } else {
+            bundles_root.join(triple)
+        };
+        let manifest = if standalone_only {
+            None
+        } else {
+            let manifest = BundleManifest::load(&bundles_dir).map_err(CargoMooseError::from)?;
+            validate_manifest_triple(&manifest, &bundles_dir, triple)?;
+            Some(manifest)
+        };
         let arch = arch_from_triple(triple);
-        if plans.len() > 1 {
+        if targets.len() > 1 {
             eprintln!("Target: {triple}");
         }
 
         if !no_build && build_standalone {
             let cross = (triple.as_str() != moose_build::host_triple()).then_some(triple.as_str());
             for plugin in &selected_plugins {
-                build_standalone_binary(&root, plugin, cross, bundles_dir)?;
+                if selection.want_per_plugin()
+                    || suites
+                        .iter()
+                        .any(|s| s.plugins.iter().any(|p| p.crate_name == plugin.crate_name))
+                {
+                    build_standalone_binary(&root, plugin, cross, &bundles_dir)?;
+                }
             }
         }
 
@@ -213,8 +193,9 @@ pub(crate) fn cmd_package_linux(args: &[String], selection: &SuiteSelection) -> 
             config: &config,
             dist_dir: &dist_dir,
             version: &version,
-            bundles_dir,
-            manifest,
+            bundles_dir: &bundles_dir,
+            manifest: manifest.as_ref(),
+            formats: formats.as_deref(),
             arch,
         };
 
@@ -233,7 +214,7 @@ pub(crate) fn cmd_package_linux(args: &[String], selection: &SuiteSelection) -> 
                 build_suite_tarball(&ctx, suite)?;
             }
         }
-        if plans.len() > 1 {
+        if targets.len() > 1 {
             eprintln!();
         }
     }
@@ -277,7 +258,8 @@ struct TarballCtx<'a> {
     dist_dir: &'a Path,
     version: &'a str,
     bundles_dir: &'a Path,
-    manifest: &'a BundleManifest,
+    manifest: Option<&'a BundleManifest>,
+    formats: Option<&'a [PkgFormat]>,
     arch: &'a str,
 }
 
@@ -288,14 +270,7 @@ fn build_per_plugin_tarball(ctx: &TarballCtx<'_>, plugin: &PluginDef) -> Res {
     let stem = format!("{}-{}-linux-{}", plugin.crate_name, ctx.version, ctx.arch);
     let staging = plugin_stage_dir(ctx.root, &plugin.bundle_id, ctx.arch)?;
 
-    let plugin_summary = stage_plugin_payload(
-        ctx.root,
-        ctx.config,
-        plugin,
-        &staging,
-        ctx.bundles_dir,
-        ctx.manifest,
-    )?;
+    let plugin_summary = stage_plugin_payload(ctx, plugin, &staging)?;
     let install_paths = expected_tarball_paths(&stem, &[&plugin_summary]);
     write_install_sh(&staging, ctx.config, &[plugin_summary], None)?;
     write_readme(&staging, ctx.config, ctx.version, &[plugin], None)?;
@@ -329,14 +304,7 @@ fn build_suite_tarball(ctx: &TarballCtx<'_>, suite: &ResolvedSuite<'_>) -> Res {
 
     let mut summaries = Vec::with_capacity(suite.plugins.len());
     for plugin in &suite.plugins {
-        summaries.push(stage_plugin_payload(
-            ctx.root,
-            ctx.config,
-            plugin,
-            &staging,
-            ctx.bundles_dir,
-            ctx.manifest,
-        )?);
+        summaries.push(stage_plugin_payload(ctx, plugin, &staging)?);
     }
     let summary_refs: Vec<&PluginSummary> = summaries.iter().collect();
     let install_paths = expected_tarball_paths(&stem, &summary_refs);
@@ -432,13 +400,13 @@ struct BundleEntry {
 /// error rather than a silent skip - empty plugin payloads ship
 /// broken tarballs.
 fn stage_plugin_payload(
-    root: &Path,
-    config: &Config,
+    ctx: &TarballCtx<'_>,
     plugin: &PluginDef,
     staging: &Path,
-    bundles_dir: &Path,
-    manifest: &BundleManifest,
 ) -> Result<PluginSummary, CargoMooseError> {
+    let (root, config, bundles_dir) = (ctx.root, ctx.config, ctx.bundles_dir);
+    // Incremental builds merge earlier formats into the manifest.
+    let selected = |format| ctx.formats.is_none_or(|formats| formats.contains(&format));
     let mut bundles = Vec::new();
 
     // Tarball layout mirrors the Linux install destinations: bundles
@@ -447,11 +415,18 @@ fn stage_plugin_payload(
     // This makes `tar xf … -C ~/.config/...` viable as a manual
     // alternative to `install.sh` and keeps install.sh's per-plugin
     // case bodies short (one path component to copy from).
-    for entry in manifest.bundles_for_plugin(&plugin.crate_name) {
-        let Some(slug) = linux_install_slug(&entry.format) else {
+    for entry in ctx
+        .manifest
+        .into_iter()
+        .flat_map(|m| m.bundles_for_plugin(&plugin.crate_name))
+    {
+        let Some((slug, format)) = linux_install_slug(&entry.format) else {
             // Unknown format slug in the manifest; skip defensively.
             continue;
         };
+        if !selected(format) {
+            continue;
+        }
         let src = bundles_dir.join(&entry.filename);
         if !src.exists() {
             return Err(format!(
@@ -475,6 +450,30 @@ fn stage_plugin_payload(
             format: slug,
             name: entry.filename.clone(),
         });
+    }
+
+    let standalone = if selected(PkgFormat::Standalone) {
+        stage_standalone_payload(plugin, staging, bundles_dir)?
+    } else {
+        None
+    };
+
+    for format in ctx.formats.unwrap_or_default() {
+        let present = match format {
+            PkgFormat::Standalone => standalone.is_some(),
+            PkgFormat::Clap => bundles.iter().any(|b| b.format == "clap"),
+            PkgFormat::Vst3 => bundles.iter().any(|b| b.format == "vst3"),
+            _ => false,
+        };
+        if !present {
+            return Err(format!(
+                "missing requested {} for {} in {}",
+                format.label(),
+                plugin.name,
+                bundles_dir.display()
+            )
+            .into());
+        }
     }
 
     // Factory presets, emitted at stage time (the build manifest only
@@ -517,12 +516,6 @@ fn stage_plugin_payload(
         }
     }
 
-    // Standalone - when the plugin has the `standalone` feature in
-    // its default features, `cargo moose run` stages a binary or
-    // .app under `target/bundles/<Plugin>.standalone[.app]`. On
-    // Linux it's a bare ELF; pick that up if present.
-    let standalone = stage_standalone_payload(plugin, staging, bundles_dir)?;
-
     // Factory presets for the standalone ride as a sibling
     // `<bin>.presets/` next to the staged binary - the same path the
     // installed standalone resolves at runtime (`standalone_factory_root`,
@@ -560,27 +553,12 @@ fn stage_plugin_payload(
     })
 }
 
-/// Map a `PkgFormat` to its `cargo moose build` flag, or `None` for
-/// formats that aren't a build target (the standalone host binary
-/// is staged by `cargo moose run`, not `build`). `Au2`/`Au3` map to
-/// their build flags even though AU is a no-op on Linux; `cargo moose
-/// build` emits a single skip line and returns cleanly.
-fn build_flag_for_format(f: &PkgFormat) -> Option<&'static str> {
-    match f {
-        PkgFormat::Clap => Some("--clap"),
-        PkgFormat::Vst3 => Some("--vst3"),
-        PkgFormat::Au2 => Some("--au2"),
-        PkgFormat::Au3 => Some("--au3"),
-        PkgFormat::Aax | PkgFormat::Standalone => None,
-    }
-}
-
 /// Map a manifest format slug to the install path slug used by
 /// `install.sh`'s `dest_dir()`. Returns `None` for unknown formats.
-fn linux_install_slug(format: &str) -> Option<&'static str> {
+fn linux_install_slug(format: &str) -> Option<(&'static str, PkgFormat)> {
     match format {
-        "clap" => Some("clap"),
-        "vst3" => Some("vst3"),
+        "clap" => Some(("clap", PkgFormat::Clap)),
+        "vst3" => Some(("vst3", PkgFormat::Vst3)),
         _ => None,
     }
 }
@@ -636,6 +614,8 @@ fn build_standalone_binary(
     let mut args: Vec<String> = vec![
         "-p".into(),
         plugin.crate_name.clone(),
+        "--bin".into(),
+        bin_stem.clone(),
         "--features".into(),
         "standalone".into(),
     ];
@@ -849,7 +829,9 @@ fn stage_dir(
         .join(arch)
         .join(kind)
         .join(bundle_id);
-    let _ = fs::remove_dir_all(&staging);
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
     fs::create_dir_all(&staging)?;
     Ok(staging)
 }

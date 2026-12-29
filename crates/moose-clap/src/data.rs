@@ -137,11 +137,8 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) selected_config: AtomicU32,
     /// Which enabled audio ports the host switched off through
     /// `clap.audio-ports-activation` (bit = port index; inputs, outputs).
-    /// Applied to the bus routing at `activate`; until the host uses the
-    /// extension every bus reports `BusActivation::Unknown`.
+    /// All ports start active. Changes take effect at the next `activate`.
     pub(crate) ports_inactive: [AtomicU32; 2],
-    /// The host has used `clap.audio-ports-activation`.
-    pub(crate) ports_activation_used: AtomicBool,
     /// Audio + lifecycle-owned per-block scratch. Behind a `PluginCell` so
     /// every callback reaches it through a shared `&ClapPluginData` - never a
     /// whole-struct `&mut`, which would alias a concurrent host-thread `&`

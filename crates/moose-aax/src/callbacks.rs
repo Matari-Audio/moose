@@ -15,7 +15,7 @@ use moose_core::TransportSlot;
 use moose_core::bus::{BusKind, BusLayout};
 use moose_core::c_abi_driver::{
     CAbiAudioBlock, EditorGestures, build_single_sidechain_bus_routing, format_param_to_c_buf,
-    load_foreign_state_from_host_slice, load_render_mode, load_state_from_host_slice,
+    load_foreign_state_from_host_slice, load_render_mode, load_state_from_host_slice_with_context,
     parse_param_from_c_str, run_c_abi_audio_block, save_state_to_host_buf, zero_raw_outputs,
 };
 use moose_core::cast::sample_pos_i64;
@@ -37,8 +37,9 @@ use moose_core::state::{self, PluginFormat, StateLoadQueue};
 use moose_core::tasks::InstanceContext;
 use moose_core::thread::MainThreadCell;
 use moose_core::wrapper::{
-    PanicLatch, PluginCell, apply_or_queue_state, apply_queued_state, copy_c_str, enter_plugin,
-    run_audio_block_latched_for_mode, run_extern_callback_latched, run_extern_callback_with,
+    PanicLatch, PluginCell, apply_or_queue_state, apply_or_queue_state_with_context,
+    apply_queued_state, copy_c_str, enter_plugin, run_audio_block_latched_for_mode,
+    run_extern_callback_latched, run_extern_callback_with,
 };
 use moose_params::{
     CatalogChange, CatalogSignal, ParamFlags, ParamRange, ParameterPresentation, Params,
@@ -1202,7 +1203,7 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
         // `P::max_host_state_bytes()` (checked on entry); `data` points to `len` bytes for this
         // call.
         let blob = unsafe { slice::from_raw_parts(data, len as usize) };
-        let Some((deserialized, backup)) = load_state_from_host_slice::<P>(
+        let Some((deserialized, backup, context)) = load_state_from_host_slice_with_context::<P>(
             blob,
             inst.plugin_id_hash,
             PluginFormat::Aax,
@@ -1211,7 +1212,7 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
         ) else {
             return 0;
         };
-        let ok = apply_or_queue_state(
+        let ok = apply_or_queue_state_with_context(
             &inst.plugin,
             inst.params_arc.as_ref(),
             &inst.snapshot,
@@ -1219,6 +1220,7 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
             deserialized,
             &backup,
             true,
+            context,
         )
         .is_ok();
         if ok {

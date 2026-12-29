@@ -34,6 +34,7 @@ use moose_core::midi::{
     per_note_bend_from_semitones,
 };
 use moose_core::ump::{decode_ump_channel_voice_2, encode_ump_channel_voice_2};
+use moose_core::wrapper::{midi1_message_len, raw_midi1_valid, valid_midi1_channel_voice};
 
 // ---------------------------------------------------------------------------
 // Event conversion: CLAP input events -> EventList
@@ -687,69 +688,15 @@ pub(crate) fn note_expression_value_is_valid(expression_id: i32, value: f64) -> 
     }
 }
 
-pub(crate) fn midi1_message_len(status: u8) -> Option<usize> {
-    if (0x80..=0xEF).contains(&status) {
-        return Some(if matches!(status & 0xF0, 0xC0 | 0xD0) {
-            2
-        } else {
-            3
-        });
-    }
-    match status {
-        0xF1 | 0xF3 => Some(2),
-        0xF2 => Some(3),
-        0xF6 | 0xF8 | 0xFA | 0xFB | 0xFC | 0xFE | 0xFF => Some(1),
-        _ => None,
-    }
-}
-
-pub(crate) fn raw_midi1_valid(message: RawMidi1) -> bool {
-    let bytes = message.bytes();
-    midi1_message_len(bytes[0]) == Some(bytes.len())
-        && bytes.iter().skip(1).all(|byte| byte & 0x80 == 0)
-}
-
 pub(crate) fn typed_output_body_is_valid(body: &EventBody) -> bool {
     match *body {
-        EventBody::NoteOn {
-            group,
-            channel,
-            note,
-            velocity,
-        }
-        | EventBody::NoteOff {
-            group,
-            channel,
-            note,
-            velocity,
-        } => group == 0 && channel < 16 && note < 128 && velocity < 128,
-        EventBody::Aftertouch {
-            group,
-            channel,
-            note,
-            pressure,
-        } => group == 0 && channel < 16 && note < 128 && pressure < 128,
-        EventBody::ChannelPressure {
-            group,
-            channel,
-            pressure,
-        } => group == 0 && channel < 16 && pressure < 128,
-        EventBody::ControlChange {
-            group,
-            channel,
-            cc,
-            value,
-        } => group == 0 && channel < 16 && cc < 128 && value < 128,
-        EventBody::PitchBend {
-            group,
-            channel,
-            value,
-        } => group == 0 && channel < 16 && value < 16_384,
-        EventBody::ProgramChange {
-            group,
-            channel,
-            program,
-        } => group == 0 && channel < 16 && program < 128,
+        EventBody::NoteOn { .. }
+        | EventBody::NoteOff { .. }
+        | EventBody::Aftertouch { .. }
+        | EventBody::ControlChange { .. }
+        | EventBody::ChannelPressure { .. }
+        | EventBody::PitchBend { .. }
+        | EventBody::ProgramChange { .. } => valid_midi1_channel_voice(body),
         EventBody::NoteOn2 {
             group,
             channel,

@@ -50,4 +50,4 @@ merging them.
 AU type codes (`aufx` / `aumu` / `aumi`) are derived from the plugin's
 `category` in `moose.toml` by `moose::plugin_info!()` at compile time.
 
-Part of [moose](https://github.com/moose-audio/moose). [Docs](https://moose.audio/docs/).
+Part of [moose](https://github.com/Matari-Audio/moose).

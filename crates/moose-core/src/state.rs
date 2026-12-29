@@ -742,6 +742,29 @@ pub fn read_and_apply_params<P: PluginExport>(
     params: &P::Params,
     limit: usize,
 ) -> Option<DeserializedState> {
+    read_and_apply_params_with_context::<P>(
+        read,
+        expected_plugin_id,
+        format,
+        source_key,
+        params,
+        limit,
+        StateContext::Unknown,
+    )
+    .map(|(state, _)| state)
+}
+
+/// Like [`read_and_apply_params`], returning the context for custom and persist
+/// callbacks. A native preset container only fills in missing host context.
+pub fn read_and_apply_params_with_context<P: PluginExport>(
+    read: impl FnMut(&mut [u8]) -> i64,
+    expected_plugin_id: u64,
+    format: PluginFormat,
+    source_key: Option<&str>,
+    params: &P::Params,
+    limit: usize,
+    mut context: StateContext,
+) -> Option<(DeserializedState, StateContext)> {
     use moose_utils::state_stream::{StreamState, read_state_stream_prepared};
     let expected_schema = P::state_schema_version();
     // Only use zero-copy prepared persistence streaming when the incoming
@@ -756,9 +779,24 @@ pub fn read_and_apply_params<P: PluginExport>(
         }
     })?;
     let mut state = match stream {
-        StreamState::Foreign(bytes) => {
-            parse_or_migrate::<P>(&bytes, expected_plugin_id, format, source_key)
-        }
+        // Packaged native presets keep their container. Its presence selects
+        // the plugin's preset decoder before applying any session values.
+        StreamState::Foreign(bytes) => match moose_utils::preset::parse_preset_exact(&bytes) {
+            Some((meta, blob)) => {
+                if context == StateContext::Unknown {
+                    context = StateContext::Preset;
+                }
+                parse_preset_with_source::<P>(
+                    params,
+                    blob,
+                    expected_plugin_id,
+                    format,
+                    source_key,
+                    &meta.uuid,
+                )
+            }
+            None => parse_or_migrate::<P>(&bytes, expected_plugin_id, format, source_key),
+        },
         StreamState::Envelope(StateParse::WrongPlugin { found, state })
             if found == expected_plugin_id =>
         {
@@ -777,7 +815,7 @@ pub fn read_and_apply_params<P: PluginExport>(
     } else {
         apply_params(params, &state);
     }
-    Some(state)
+    Some((state, context))
 }
 
 /// Apply just the parameter values from a deserialized state - the
@@ -1084,6 +1122,50 @@ fn finish_preset<P: PluginExport>(
     Ok(state)
 }
 
+/// Encode a product's decoded preset fields using the session writer.
+///
+/// # Errors
+/// A field could not be captured or its length cannot be represented.
+pub fn preset_fields(
+    fields: &[(&'static str, &dyn crate::custom_state::PersistField)],
+) -> Result<Vec<u8>, &'static str> {
+    use moose_params::{KeyedPersistWrite, PreparedPersistWrite};
+    let snapshots = fields
+        .iter()
+        .map(|(key, field)| Ok((*key, field.prepare_persist_write()?)))
+        .collect::<std::io::Result<Vec<_>>>();
+    let mut bytes = Vec::new();
+    snapshots
+        .and_then(KeyedPersistWrite::new)
+        .and_then(|fields| fields.write_to(&mut bytes))
+        .map_err(|_| "invalid preset field size")?;
+    Ok(bytes)
+}
+
+/// Prepare a migrated preset for host recall, including its file identity.
+///
+/// # Errors
+/// The product rejected the preset or its persisted fields.
+pub fn bind_preset<P: PluginExport>(
+    mut state: DeserializedState,
+    uuid: &str,
+) -> Result<DeserializedState, StateLoadError> {
+    if let Some(fields) = P::Params::prepare_preset_fields(uuid, state.extra.as_deref())
+        .map_err(StateLoadError::Malformed)?
+    {
+        if !state.persist.is_empty() {
+            return Err(StateLoadError::Malformed(
+                "conflicting preset field sources",
+            ));
+        }
+        P::Params::validate_persist_detail(&fields)
+            .map_err(|reason| StateLoadError::Other(reason.into_owned()))?;
+        state.persist = fields;
+        state.extra = None;
+    }
+    Ok(state)
+}
+
 /// Parse a file preset with the same foreign-format support as [`parse_or_migrate`].
 /// Native legacy values must be decoded before the schema chain advances.
 #[must_use]
@@ -1093,14 +1175,28 @@ pub fn parse_preset<P: PluginExport>(
     plugin_id_hash: u64,
     format: PluginFormat,
 ) -> Option<DeserializedState> {
+    parse_preset_with_source::<P>(params, data, plugin_id_hash, format, None, "")
+}
+
+/// Parse native state with the source metadata preserved for host recall.
+#[must_use]
+pub fn parse_preset_with_source<P: PluginExport>(
+    params: &P::Params,
+    data: &[u8],
+    plugin_id_hash: u64,
+    format: PluginFormat,
+    source_key: Option<&str>,
+    uuid: &str,
+) -> Option<DeserializedState> {
     match parse_state(data, plugin_id_hash) {
         StateParse::Ok(state) => prepare_preset::<P>(params, state),
         parsed => {
             // Foreign migrations already return plain parameter values.
-            let state = route_parsed_state(parsed, data, format, None, P::migrate_state)?;
+            let state = route_parsed_state(parsed, data, format, source_key, P::migrate_state)?;
             finish_preset::<P>(params, state)
         }
     }
+    .and_then(|state| bind_preset::<P>(state, uuid))
     .inspect_err(|err| crate::diagnostics::record_error("preset.load", &err.to_string()))
     .ok()
 }
@@ -1113,8 +1209,10 @@ pub fn load_preset_file<P: PluginExport>(
     plugin_id_hash: u64,
     params: &P::Params,
 ) -> Option<DeserializedState> {
-    let state = crate::presets::load_preset_file(path, plugin_id_hash)?;
-    prepare_preset::<P>(params, state)
+    let bytes = std::fs::read(path).ok()?;
+    let (meta, blob) = moose_utils::preset::parse_preset_exact(&bytes)?;
+    prepare_preset::<P>(params, deserialize_state(blob, plugin_id_hash)?)
+        .and_then(|state| bind_preset::<P>(state, &meta.uuid))
         .inspect_err(|err| {
             eprintln!("moose: preset {}: {err}", path.display());
             crate::diagnostics::record_error("preset.load", &format!("{}: {err}", path.display()));
@@ -1132,12 +1230,11 @@ pub fn load_preset<P: PluginExport>(
     params: &P::Params,
     uri_or_uuid: &str,
 ) -> Result<DeserializedState, crate::presets::PresetError> {
-    let state = store.load(uri_or_uuid)?;
-    prepare_preset::<P>(params, state).map_err(|err| {
-        eprintln!("moose: preset {uri_or_uuid}: {err}");
-        crate::diagnostics::record_error("preset.load", &format!("{uri_or_uuid}: {err}"));
-        crate::presets::PresetError::InvalidState
-    })
+    let entry = store
+        .find(uri_or_uuid)
+        .ok_or(crate::presets::PresetError::NotFound)?;
+    load_preset_file::<P>(&entry.path, store.plugin_id_hash(), params)
+        .ok_or(crate::presets::PresetError::InvalidState)
 }
 
 /// Resolve the state-envelope hash every format wrapper stamps into

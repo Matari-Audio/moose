@@ -75,7 +75,9 @@ use clap_sys::ext::track_info::{
 use clap_sys::ext::voice_info::{CLAP_EXT_VOICE_INFO, clap_plugin_voice_info};
 use clap_sys::plugin::clap_plugin;
 use moose_core::config::ProcessMode;
-use moose_core::editor::{Editor, RawWindowHandle, fit_logical_size};
+use moose_core::editor::{
+    Editor, RawWindowHandle, fit_logical_size, fit_physical_size, logical_to_phys, phys_to_logical,
+};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal};
 use moose_core::wrapper::{run_extern_callback_latched, run_extern_callback_with};
@@ -1396,7 +1398,7 @@ pub(crate) unsafe fn request_host_resize_for_data<P: PluginExport>(
         } else {
             host_scale
         };
-        let (pw, ph) = scale_logical_to_physical(lw, lh, scale);
+        let (pw, ph) = logical_to_phys(lw, lh, scale);
         let seq_before = data.scale.set_size_seq();
         let _in_flight = data.scale.begin_in_flight_request(pw, ph);
         let ok = req(data.host.as_ptr(), pw, ph);
@@ -1500,7 +1502,7 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
             // rejects or echoes below-min sizes cannot spin into a ping-pong
             // loop, while keeping above-min off-ratio drags and rounding
             // convergence responsive.
-            let req = scale_physical_to_logical(width, height, view_scale);
+            let req = phys_to_logical(width, height, view_scale);
             let (lw, lh) = fit_logical_size(req.0, req.1, editor.as_ref());
             let (min_w, min_h) = editor.min_size();
             let below_min = req.0 < min_w.max(1) || req.1 < min_h.max(1);
@@ -1572,10 +1574,7 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
         if editor.can_resize() {
             // SAFETY: `width` and `height` are non-null readable/writable in/out pointers.
             let (in_w, in_h) = unsafe { (*width, *height) };
-            let req = scale_physical_to_logical(in_w, in_h, view_scale);
-            let (lw, lh) = fit_logical_size(req.0, req.1, editor.as_ref());
-            // Convert clamped logical back to physical for the host.
-            let (pw, ph) = scale_logical_to_physical(lw, lh, view_scale);
+            let (pw, ph) = fit_physical_size(in_w, in_h, view_scale, editor.as_ref());
             // SAFETY: `width` and `height` are non-null writable out-pointers.
             unsafe {
                 *width = pw;
@@ -1601,47 +1600,28 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
     })
 }
 
-/// Convert physical points (what the host passes in resize APIs)
-/// to logical points (what `Editor` works in). CLAP host scale is
-/// 1.0 when the host hasn't called `set_scale`.
-pub(crate) fn scale_physical_to_logical(pw: u32, ph: u32, host_scale: f64) -> (u32, u32) {
-    moose_core::editor::phys_to_logical(pw, ph, host_scale)
-}
-
-/// Apply an accepted physical `(w, h)` to the editor: convert to logical
-/// points, fit to the editor's on-ratio box when resizable, and `set_size`.
-/// Shared by `gui_set_size`, silent-`true` `request_host_resize_for_data`, and
-/// the deferred-resize drain in `gui_get_size` / `gui_set_parent_inner` /
-/// `drain_pending_viewport` (including discrete-preset `!can_resize()` plugins
-/// whose `request_resize` was accepted silently by the host).
-pub(crate) fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
-    let (lw, lh) = scale_physical_to_logical(w, h, host_scale);
+// CLAP can commit an unconstrained rectangle. Fit resizable editors, but
+// let a fixed editor adopt its own host-approved discrete preset size.
+fn resize_target(editor: &dyn Editor, w: u32, h: u32, scale: f64) -> (u32, u32) {
+    let (w, h) = phys_to_logical(w, h, scale);
     if editor.can_resize() {
-        let (cw, ch) = fit_logical_size(lw, lh, editor);
-        editor.set_size(cw, ch);
+        fit_logical_size(w, h, editor)
     } else {
-        editor.set_size(lw, lh);
+        (w, h)
     }
 }
 
-/// Apply an overdue off-thread fallback physical `(w, h)` only when the editor
-/// has not already converged to the fitted logical size (e.g. via a native X11
-/// parent resize).
-fn apply_physical_resize_if_changed(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
-    let (lw, lh) = scale_physical_to_logical(w, h, host_scale);
-    let target = if editor.can_resize() {
-        fit_logical_size(lw, lh, editor)
-    } else {
-        (lw, lh)
-    };
+fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, scale: f64) {
+    let (w, h) = resize_target(editor, w, h, scale);
+    editor.set_size(w, h);
+}
+
+// A native parent resize may have already settled before a deferred fallback.
+fn apply_physical_resize_if_changed(editor: &mut dyn Editor, w: u32, h: u32, scale: f64) {
+    let target = resize_target(editor, w, h, scale);
     if editor.size() != target {
         editor.set_size(target.0, target.1);
     }
-}
-
-/// Inverse of `scale_physical_to_logical`.
-pub(crate) fn scale_logical_to_physical(lw: u32, lh: u32, host_scale: f64) -> (u32, u32) {
-    moose_core::editor::logical_to_phys(lw, lh, host_scale)
 }
 
 pub(crate) fn make_gui_extension<P: PluginExport>() -> clap_plugin_gui {

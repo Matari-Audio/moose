@@ -2,7 +2,7 @@
 
 Write an audio plugin once in Rust and export it as **CLAP**, **VST3**, **AU (v2 & v3 on macOS)**, **AAX (macOS & Windows)**, and a **standalone** app.
 
-Audio processing stays wait-free and allocation-free across every format, editors wake only on events, and `cargo moose` handles scaffolding, bundling, validation, and packaging.
+Matari Audio maintains Moose independently. We track host specifications directly and share code where formats agree. Each adapter owns its native lifecycle and timing rules. Use `cargo moose` to scaffold, inspect, build, validate and package a plugin.
 
 ## Quick Start
 
@@ -177,9 +177,11 @@ DAW host threads often have tight stack limits (1 MiB on Windows, 512 KiB on mac
 - **Windows:** MSVC build tools (`x86_64-pc-windows-msvc`); run `cargo moose install --system` from an Administrator prompt for system-wide directories
 - **Linux:** Wayland / X11 and Vulkan development headers, ALSA / JACK (or PipeWire's JACK shim)
 
-## Acknowledgements
+## Compatibility and origins
 
-moose is maintained by Matari Audio and is forked from [**truce**](https://github.com/truce-audio/truce) v6.3.0; see [`NOTICE`](NOTICE). truce drew on [**nih-plug**](https://github.com/robbert-vdh/nih-plug) by Robbert van der Helm.
+Use `moose.toml` and `MOOSE_*` for new projects. Earlier configuration names remain readable during migration. Existing preset extensions, project state keys and parameter IDs stay compatible.
+
+Moose began as a fork of [truce](https://github.com/truce-audio/truce) v6.3.0. The [NOTICE](NOTICE) records the fork point and attribution. Truce drew on [nih-plug](https://github.com/robbert-vdh/nih-plug) by Robbert van der Helm.
 
 ## License
 

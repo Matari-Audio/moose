@@ -670,6 +670,23 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// Restore parameter values from a list of (id, value) pairs.
     fn restore_values(&self, values: &[(u32, f64)]);
 
+    /// Decode native preset data into validated keyed persistence before any
+    /// live field changes. Only the root store opts in with
+    /// `#[params(preset_fields = "method")]`. By default the custom state
+    /// decoder owns the extra block. Session restores bypass this hook.
+    ///
+    /// # Errors
+    /// Reject invalid or ambiguous preset data before commit.
+    fn prepare_preset_fields(
+        _uuid: &str,
+        _extra: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, &'static str>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
+
     /// Adapt numeric schema-zero preset files to plain values before schema
     /// migration. Never called for DAW streams. Only edit the decoded entries,
     /// leaving the live store untouched. Identify units from the format.

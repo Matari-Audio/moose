@@ -1650,6 +1650,15 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
             }
         }
     });
+    let preset_fields = struct_attrs.preset_fields.as_ref().map(|m| {
+        quote! {
+            fn prepare_preset_fields(uuid: &str, extra: Option<&[u8]>)
+                -> Result<Option<Vec<u8>>, &'static str>
+            {
+                Self::#m(uuid, extra).map(Some)
+            }
+        }
+    });
     let preset_impl = struct_attrs.prepare_preset_values.as_ref().map(|m| {
         quote! {
             fn prepare_preset_values(&self, values: &mut Vec<(u32, f64)>, persist: &[u8])
@@ -2082,6 +2091,7 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
             #validate_impl
             #validate_detail_impl
             #restore_impl
+            #preset_fields
             #preset_impl
             #prepare_stream_impl
 

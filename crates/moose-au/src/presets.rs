@@ -133,7 +133,7 @@ pub(crate) unsafe extern "C" fn cb_factory_preset_load<P: PluginExport>(
             // handoff, editor notified.
             let backup = state::ParamsBackup::capture(&*inst.params_arc);
             state::apply_params(&*inst.params_arc, &deserialized);
-            if !load_custom_state(inst, deserialized, &backup) {
+            if !load_custom_state(inst, deserialized, &backup, state::StateContext::Preset) {
                 return 0;
             }
             if let Some(mut gui) = inst.gui.try_enter()

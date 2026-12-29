@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-use moose_utils::preset::parse_preset_file;
+use moose_utils::preset::parse_preset_exact;
 use moose_utils::state::{StateParse, parse_state};
 use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
@@ -43,13 +43,7 @@ pub(crate) fn pack(args: &[String]) -> Res {
     for (entry, path) in &files {
         let bytes = fs::read(path).map_err(|e| format!("{entry}: {e}"))?;
         let (meta, state) =
-            parse_preset_file(&bytes).ok_or_else(|| format!("{entry}: invalid TRPS preset"))?;
-        // The runtime reader tolerates bytes after the declared state.
-        let meta_len =
-            u32::from_le_bytes(bytes[8..12].try_into().expect("parsed TRPS header")) as usize;
-        if bytes.len() != 20 + meta_len + state.len() {
-            return Err(format!("{entry}: trailing data after preset").into());
-        }
+            parse_preset_exact(&bytes).ok_or_else(|| format!("{entry}: invalid TRPS preset"))?;
         if meta.name.trim().is_empty()
             || meta.uuid.trim().is_empty()
             || meta.name.contains('\0')
@@ -59,7 +53,7 @@ pub(crate) fn pack(args: &[String]) -> Res {
             return Err(format!("{entry}: invalid name or invalid/duplicate preset ID").into());
         }
         let expected = product.unwrap_or_default();
-        match parse_state(&state, expected) {
+        match parse_state(state, expected) {
             StateParse::Ok(_) => product = Some(expected),
             StateParse::WrongPlugin { found, .. } if product.is_none() => product = Some(found),
             StateParse::WrongPlugin { .. } => return Err(format!("{entry}: mixed products").into()),

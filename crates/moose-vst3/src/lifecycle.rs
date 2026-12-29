@@ -151,6 +151,8 @@ impl<P: PluginExport> Vst3Instance<P> {
                     event_list: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     input_num_frames: 0,
                     midi_input_ports: info.midi_input_ports,
+                    event_inputs: Vec::new(),
+                    event_outputs: Vec::new(),
                     output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
                     sub_event_scratch: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     sample_rate: 44100.0,
@@ -303,7 +305,7 @@ impl<P: PluginExport> Vst3Instance<P> {
 
     pub(crate) fn set_active_impl(&self, active: bool) {
         run_extern_callback_with::<P, ()>("vst3", "set_active", (), || {
-            self.active.store(active, Ordering::Relaxed);
+            self.active.store(active, Ordering::Release);
             self.processing.store(false, Ordering::Release);
             if !active {
                 self.diagnostics.disarm_audio_process();
@@ -722,6 +724,46 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn get_tail(&self) -> u32 {
         self.delay.tail()
+    }
+
+    fn activate_event_bus(&self, input: bool, index: usize, active: bool) -> bool {
+        let Some(mut audio) = self.audio.try_enter() else {
+            return false;
+        };
+        let info = P::info();
+        let count = if input {
+            info.midi_input_ports
+        } else {
+            info.midi_output_ports
+        };
+        if index >= usize::from(count) {
+            return false;
+        }
+        // Changing routes mid-stream could strand held notes. Reassertion is safe.
+        if self.active.load(Ordering::Acquire) {
+            let ports = if input {
+                &audio.event_inputs
+            } else {
+                &audio.event_outputs
+            };
+            return ports.get(index).copied().unwrap_or(true) == active;
+        }
+        // Legacy hosts can omit event activation altogether. Once a host
+        // participates, all buses in both directions start inactive. The
+        // default-active flag requests a host call, it doesn't replace one.
+        audio
+            .event_inputs
+            .resize(usize::from(info.midi_input_ports), false);
+        audio
+            .event_outputs
+            .resize(usize::from(info.midi_output_ports), false);
+        let ports = if input {
+            &mut audio.event_inputs
+        } else {
+            &mut audio.event_outputs
+        };
+        ports[index] = active;
+        true
     }
 
     fn audio_block(&self, num_frames: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {

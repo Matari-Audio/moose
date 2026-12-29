@@ -51,38 +51,53 @@ impl PresetFormat {
     }
 }
 
-/// A preset decoded from any native container: the canonical state
-/// envelope plus whatever display metadata the container carried.
+/// Keep the complete host payload. A TRPS header selects plugin-specific
+/// preset decoding, while bare OAST carries plain session values.
 pub(crate) struct DecodedPreset {
-    /// Display name. Containers that don't embed one leave it empty;
-    /// callers fall back to the file stem.
-    pub(crate) name: String,
-    /// Full metadata when the container carries it (`.moosepreset`).
-    pub(crate) meta: Option<moose_utils::preset::PresetMeta>,
-    /// The canonical state envelope.
-    pub(crate) blob: Vec<u8>,
+    pub(crate) meta: moose_utils::preset::PresetMeta,
+    pub(crate) payload: Vec<u8>,
+    state_start: usize,
 }
 
-/// Decode a native preset file's bytes by format. Returns `None`
-/// when the container doesn't parse or carries no envelope.
-pub(crate) fn decode(format: PresetFormat, bytes: &[u8]) -> Option<DecodedPreset> {
-    match format {
-        PresetFormat::MoosePreset => {
-            let (meta, blob) = moose_utils::preset::parse_preset_file(bytes)?;
-            Some(DecodedPreset {
-                name: meta.name.clone(),
-                meta: Some(meta),
-                blob,
-            })
+impl DecodedPreset {
+    pub(crate) fn session(meta: moose_utils::preset::PresetMeta, payload: Vec<u8>) -> Self {
+        Self {
+            meta,
+            payload,
+            state_start: 0,
         }
-        PresetFormat::Vst3 => parse_vstpreset(bytes).map(|blob| DecodedPreset {
-            name: String::new(),
-            meta: None,
-            blob,
-        }),
-        PresetFormat::Au => parse_aupreset(bytes),
-        PresetFormat::AuthoredToml => None, // parsed via moose_build::presets instead
     }
+
+    pub(crate) fn state(&self) -> &[u8] {
+        &self.payload[self.state_start..]
+    }
+
+    pub(crate) fn is_native(&self) -> bool {
+        self.state_start != 0
+    }
+}
+
+pub(crate) fn decode(format: PresetFormat, bytes: &[u8]) -> Option<DecodedPreset> {
+    let (name, payload) = match format {
+        PresetFormat::MoosePreset => (String::new(), bytes.to_vec()),
+        PresetFormat::Vst3 => (String::new(), parse_vstpreset(bytes)?),
+        PresetFormat::Au => parse_aupreset(bytes)?,
+        PresetFormat::AuthoredToml => return None,
+    };
+    let mut preset = if format == PresetFormat::MoosePreset || payload.starts_with(b"TRPS") {
+        let (meta, state) = moose_utils::preset::parse_preset_exact(&payload)?;
+        DecodedPreset {
+            meta,
+            state_start: payload.len() - state.len(),
+            payload,
+        }
+    } else {
+        DecodedPreset::session(moose_utils::preset::PresetMeta::default(), payload)
+    };
+    if preset.meta.name.is_empty() {
+        preset.meta.name = name;
+    }
+    Some(preset)
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +263,7 @@ pub(crate) fn xml_escape(s: &str) -> String {
 /// Extract name + envelope from an `.aupreset`. Goes through the
 /// `plist` crate so host-written binary plists (Logic saves those)
 /// parse the same as our XML emission.
-fn parse_aupreset(bytes: &[u8]) -> Option<DecodedPreset> {
+fn parse_aupreset(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
     let value = plist::Value::from_reader(std::io::Cursor::new(bytes)).ok()?;
     let dict = value.as_dictionary()?;
     let blob = dict.get("truce_state")?.as_data()?.to_vec();
@@ -257,11 +272,7 @@ fn parse_aupreset(bytes: &[u8]) -> Option<DecodedPreset> {
         .and_then(plist::Value::as_string)
         .unwrap_or_default()
         .to_string();
-    Some(DecodedPreset {
-        name,
-        meta: None,
-        blob,
-    })
+    Some((name, blob))
 }
 
 #[cfg(test)]
@@ -342,8 +353,8 @@ mod tests {
         );
         assert!(xml.contains("<integer>1635083896</integer>")); // 'aufx'
         let decoded = decode(PresetFormat::Au, xml.as_bytes()).unwrap();
-        assert_eq!(decoded.name, "Bright & <Saw>");
-        assert_eq!(decoded.blob, blob);
+        assert_eq!(decoded.meta.name, "Bright & <Saw>");
+        assert_eq!(decoded.state(), blob);
     }
 
     #[test]
@@ -356,9 +367,9 @@ mod tests {
         };
         let bytes = moose_utils::preset::write_preset_file(&meta, &blob);
         let decoded = decode(PresetFormat::MoosePreset, &bytes).unwrap();
-        assert_eq!(decoded.name, "Native");
-        assert_eq!(decoded.meta.unwrap().uuid, "u-tp");
-        assert_eq!(decoded.blob, blob);
+        assert_eq!(decoded.meta.name, "Native");
+        assert_eq!(decoded.meta.uuid, "u-tp");
+        assert_eq!(decoded.state(), blob);
     }
 
     #[test]

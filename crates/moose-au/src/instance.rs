@@ -144,6 +144,8 @@ pub(crate) struct AuInstance<P: PluginExport> {
     pub(crate) delay: moose_core::delay::ReportedDelay,
     /// Current render mode as a [`ProcessMode`] discriminant.
     pub(crate) render_mode: AtomicU8,
+    /// Same-config resets coalesce until both audio and plugin are available.
+    pub(crate) reset_pending: std::sync::atomic::AtomicBool,
     /// Atomic mirrors of the last prepared `(prepared, sample_rate, max_frames, mode)`
     /// so render-thread `AudioUnitReset` can detect `same_config` without taking a
     /// blocking `audio.enter()`.

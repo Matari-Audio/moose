@@ -705,89 +705,83 @@ AAX_Result MooseAAX_Parameters::GetChunkIDFromIndex(int32_t index, AAX_CTypeID* 
     return AAX_ERROR_INVALID_CHUNK_INDEX;
 }
 
+bool MooseAAX_Parameters::StateChunk::Save(const MooseAaxCallbacks* callbacks, void* ctx) {
+    owner = callbacks;
+    size = callbacks->state_save(ctx, &data);
+    // Rust returns zero/null on failure. AAX_SPlugInChunk::fSize is signed.
+    if (!data || size == 0 || size > static_cast<uint32_t>(INT32_MAX)) {
+        Clear();
+        return false;
+    }
+    return true;
+}
+
 AAX_Result MooseAAX_Parameters::GetChunkSize(AAX_CTypeID chunkID, uint32_t* oSize) const {
     if (!oSize) return AAX_ERROR_NULL_ARGUMENT;
-    const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
-    if (!mRustCtx || !cbs) return AAX_ERROR_NULL_OBJECT;
-    if (chunkID != kMooseControlsChunkID) {
-        *oSize = 0;
-        return AAX_ERROR_INVALID_CHUNK_ID;
+    *oSize = 0;
+    if (!mRustCtx || !mCallbacks) return AAX_ERROR_NULL_OBJECT;
+    if (chunkID != kMooseControlsChunkID) return AAX_ERROR_INVALID_CHUNK_ID;
+
+    // The SDK pairs each size request with a write. Resnapshot on a
+    // repeated query too: host automation need not signal a dirty generation.
+    // GetChunk has no input capacity, so never change an outstanding size.
+    const auto phase = mChunkPhase.exchange(ChunkPhase::Busy);
+    if (phase == ChunkPhase::Busy) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    const auto promised = mPendingChunk.size;
+    mPendingChunk.Clear();
+    mPendingGeneration = mStateGeneration.load(std::memory_order_acquire);
+    if (!mPendingChunk.Save(mCallbacks, mRustCtx) ||
+        (phase == ChunkPhase::Ready && promised != mPendingChunk.size)) {
+        mPendingChunk.Clear();
+        mChunkPhase.store(ChunkPhase::Empty);
+        return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     }
-    uint8_t* data = nullptr;
-    const uint32_t len = cbs->state_save(mRustCtx, &data);
-    if (data && len > 0) {
-        mPendingChunk.assign(data, data + len);
-        cbs->state_free(data, len);
-    } else {
-        mPendingChunk.clear();
-    }
-    *oSize = len;
+    *oSize = mPendingChunk.size;
+    mChunkPhase.store(ChunkPhase::Ready);
     return AAX_SUCCESS;
 }
 
 AAX_Result MooseAAX_Parameters::GetChunk(AAX_CTypeID chunkID, AAX_SPlugInChunk* oChunk) const {
     if (!oChunk) return AAX_ERROR_NULL_ARGUMENT;
-    const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
-    if (!mRustCtx || !cbs) return AAX_ERROR_NULL_OBJECT;
-    if (chunkID != kMooseControlsChunkID) {
-        return AAX_ERROR_INVALID_CHUNK_ID;
-    }
-    if (mPendingChunk.empty()) {
-        uint8_t* data = nullptr;
-        const uint32_t len = cbs->state_save(mRustCtx, &data);
-        if (data && len > 0) {
-            mPendingChunk.assign(data, data + len);
-            cbs->state_free(data, len);
-        }
-    }
-    const size_t size = mPendingChunk.size();
-    if (size > static_cast<size_t>(INT32_MAX)) {
-        mPendingChunk.clear();
-        mPendingChunk.shrink_to_fit();
+    if (!mRustCtx || !mCallbacks) return AAX_ERROR_NULL_OBJECT;
+    if (chunkID != kMooseControlsChunkID) return AAX_ERROR_INVALID_CHUNK_ID;
+
+    auto expected = ChunkPhase::Ready;
+    if (!mChunkPhase.compare_exchange_strong(expected, ChunkPhase::Busy)) {
         return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     }
-    if (size > 0) {
-        // Pro Tools allocates `oChunk` using the byte size returned by
-        // `GetChunkSize`; it does not guarantee `oChunk->fSize` is pre-filled.
-        std::memcpy(oChunk->fData, mPendingChunk.data(), size);
-    }
-    oChunk->fSize = static_cast<int32_t>(size);
-    mPendingChunk.clear();
-    mPendingChunk.shrink_to_fit();
-    mSavedGeneration.store(
-        mStateGeneration.load(std::memory_order_acquire),
-        std::memory_order_release);
+    // fSize is output only. Copy exactly the payload promised to the host.
+    std::memcpy(oChunk->fData, mPendingChunk.data, mPendingChunk.size);
+    oChunk->fSize = static_cast<int32_t>(mPendingChunk.size);
+    oChunk->fVersion = 1; // OAST envelope, independently versioned internally.
+    mPendingChunk.Clear();
+    mSavedGeneration.store(mPendingGeneration, std::memory_order_release);
+    mChunkPhase.store(ChunkPhase::Empty);
     return AAX_SUCCESS;
 }
 
 AAX_Result MooseAAX_Parameters::SetChunk(AAX_CTypeID chunkID, const AAX_SPlugInChunk* iChunk) {
-    const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
-    if (!mRustCtx || !cbs) return AAX_ERROR_NULL_OBJECT;
-    if (is_legacy_chunk(chunkID)) {
-        if (!iChunk || iChunk->fSize == 0) return AAX_SUCCESS;
-        if (cbs->state_load_foreign(mRustCtx,
-                                    static_cast<uint32_t>(chunkID),
-                                    reinterpret_cast<const uint8_t*>(iChunk->fData),
-                                    static_cast<uint32_t>(iChunk->fSize))) {
-            mSavedGeneration.store(
-                mStateGeneration.load(std::memory_order_acquire),
-                std::memory_order_release);
-            return AAX_SUCCESS;
-        }
-        return AAX_ERROR_INVALID_CHUNK_ID;
+    if (!mRustCtx || !mCallbacks) return AAX_ERROR_NULL_OBJECT;
+    const bool legacy = is_legacy_chunk(chunkID);
+    if (!legacy && chunkID != kMooseControlsChunkID) return AAX_ERROR_INVALID_CHUNK_ID;
+    if (!iChunk || iChunk->fSize == 0) return legacy ? AAX_SUCCESS : AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    if (iChunk->fSize < 0) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    const auto phase = mChunkPhase.exchange(ChunkPhase::Busy);
+    if (phase == ChunkPhase::Busy) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    const auto* data = reinterpret_cast<const uint8_t*>(iChunk->fData);
+    const auto size = static_cast<uint32_t>(iChunk->fSize);
+    const bool loaded = legacy
+        ? mCallbacks->state_load_foreign(mRustCtx, static_cast<uint32_t>(chunkID), data, size)
+        : mCallbacks->state_load(mRustCtx, data, size);
+    if (!loaded) {
+        mChunkPhase.store(phase);
+        return legacy ? AAX_ERROR_INVALID_CHUNK_ID : AAX_ERROR_INCORRECT_CHUNK_SIZE;
     }
-    if (chunkID != kMooseControlsChunkID) {
-        return AAX_ERROR_INVALID_CHUNK_ID;
-    }
-    if (!iChunk || iChunk->fSize <= 0) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
-    if (!cbs->state_load(mRustCtx,
-                         reinterpret_cast<const uint8_t*>(iChunk->fData),
-                         static_cast<uint32_t>(iChunk->fSize))) {
-        return AAX_ERROR_INCORRECT_CHUNK_SIZE;
-    }
+    mPendingChunk.Clear();
     mSavedGeneration.store(
         mStateGeneration.load(std::memory_order_acquire),
         std::memory_order_release);
+    mChunkPhase.store(ChunkPhase::Empty);
     return AAX_SUCCESS;
 }
 
@@ -795,31 +789,18 @@ AAX_Result MooseAAX_Parameters::CompareActiveChunk(
     const AAX_SPlugInChunk* iChunkP, AAX_CBoolean* oIsEqual) const
 {
     if (!oIsEqual) return AAX_ERROR_NULL_ARGUMENT;
-    if (!iChunkP || !mRustCtx || iChunkP->fSize < 0) {
-        *oIsEqual = false;
-        return AAX_SUCCESS;
-    }
+    *oIsEqual = false;
+    if (!iChunkP) return AAX_ERROR_NULL_ARGUMENT;
+    if (!mRustCtx || !mCallbacks) return AAX_ERROR_NULL_OBJECT;
+    if (iChunkP->fSize < 0) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    if (iChunkP->fSize == 0) return AAX_SUCCESS;
     if (mStateGeneration.load(std::memory_order_acquire) !=
         mSavedGeneration.load(std::memory_order_acquire)) {
-        *oIsEqual = false;
         return AAX_SUCCESS;
     }
-    const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
-    if (!cbs) {
-        *oIsEqual = false;
-        return AAX_SUCCESS;
-    }
-    // `kMooseControlsChunkID` holds moose's opaque OAST state envelope rather
-    // than AAX's SDK chunk-parser format, so compare directly against live state.
-    uint8_t* data = nullptr;
-    const uint32_t len = cbs->state_save(mRustCtx, &data);
-    bool equal = false;
-    if (len == static_cast<uint32_t>(iChunkP->fSize)) {
-        equal = (len == 0) || (data && std::memcmp(data, iChunkP->fData, len) == 0);
-    }
-    if (data) {
-        cbs->state_free(data, len);
-    }
-    *oIsEqual = equal;
+    StateChunk live;
+    if (!live.Save(mCallbacks, mRustCtx)) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    *oIsEqual = live.size == static_cast<uint32_t>(iChunkP->fSize) &&
+                std::memcmp(live.data, iChunkP->fData, live.size) == 0;
     return AAX_SUCCESS;
 }

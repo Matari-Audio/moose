@@ -48,4 +48,4 @@ So this crate exists to be the single, published, version-pinnable
 source of the header bytes. Same shape of rationale as `moose-font`
 (a data-only crate with multiple consumers needing identical bytes).
 
-Part of [moose](https://github.com/moose-audio/moose). [Docs](https://moose.audio/docs/).
+Part of [moose](https://github.com/Matari-Audio/moose).

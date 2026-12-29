@@ -1994,7 +1994,6 @@ unsafe fn create_gated<P: PluginExport>(
             delay,
             selected_config: AtomicU32::new(0),
             ports_inactive: [AtomicU32::new(0), AtomicU32::new(0)],
-            ports_activation_used: AtomicBool::new(false),
             exposed,
             parameter_restart_pending: AtomicBool::new(false),
             catalog_signal: None,

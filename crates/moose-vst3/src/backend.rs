@@ -266,6 +266,10 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
         0
     }
 
+    fn activate_event_bus(&self, _input: bool, _index: usize, _active: bool) -> bool {
+        false
+    }
+
     // --- Audio & Events (RT-safe: zero allocations) ---
 
     /// Run one audio block: `block` gets one exclusive handle for the

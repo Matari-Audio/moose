@@ -102,16 +102,23 @@ pub fn write_preset_file(meta: &PresetMeta, state_blob: &[u8]) -> Vec<u8> {
 /// enumeration during a host scan - the state blob is not copied.
 #[must_use]
 pub fn parse_preset_meta(data: &[u8]) -> Option<PresetMeta> {
-    parse_sections(data).map(|(meta, _)| meta)
+    parse_sections(data, false).map(|(meta, _)| meta)
 }
 
 /// Parse a preset file into metadata + the contained state blob.
 #[must_use]
 pub fn parse_preset_file(data: &[u8]) -> Option<(PresetMeta, Vec<u8>)> {
-    parse_sections(data).map(|(meta, blob)| (meta, blob.to_vec()))
+    parse_sections(data, false).map(|(meta, blob)| (meta, blob.to_vec()))
 }
 
-fn parse_sections(data: &[u8]) -> Option<(PresetMeta, &[u8])> {
+/// Borrow the embedded state from one complete preset. Unlike legacy file
+/// import, host chunks and packagers require an exact payload length.
+#[must_use]
+pub fn parse_preset_exact(data: &[u8]) -> Option<(PresetMeta, &[u8])> {
+    parse_sections(data, true)
+}
+
+fn parse_sections(data: &[u8], exact: bool) -> Option<(PresetMeta, &[u8])> {
     if data.len() < 12 || &data[0..4] != PRESET_MAGIC {
         return None;
     }
@@ -150,14 +157,13 @@ fn parse_sections(data: &[u8]) -> Option<(PresetMeta, &[u8])> {
         }
     }
 
-    // The wire format encodes `blob_len` as `u64`; the checked_add
-    // below validates against the buffer length, which bounds it to
-    // usize on every target.
-    #[allow(clippy::cast_possible_truncation)]
-    let blob_len = u64::from_le_bytes(data[meta_end..meta_end + 8].try_into().ok()?) as usize;
+    let blob_len = usize::try_from(u64::from_le_bytes(
+        data[meta_end..meta_end + 8].try_into().ok()?,
+    ))
+    .ok()?;
     let blob_start = meta_end + 8;
     let blob_end = blob_start.checked_add(blob_len)?;
-    if blob_end > data.len() {
+    if blob_end > data.len() || (exact && blob_end != data.len()) {
         return None;
     }
     Some((meta, &data[blob_start..blob_end]))

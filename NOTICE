@@ -2,7 +2,7 @@ moose
 Copyright Matari Audio
 
 This product is a fork of truce, the Rust audio plugin framework.
-  Upstream:   https://github.com/truce-audio/truce
+  Origin:     https://github.com/truce-audio/truce
   Fork point: v6.3.0 (commit 25791270)
 
 truce is licensed under The Truce License, Version 1.0
@@ -11,3 +11,6 @@ a framework rider. The full text is in LICENSE, LICENSE-APACHE and
 LICENSE-MIT; those files and their copyright notices are retained
 unmodified. The "truce" name belongs to its authors; this fork is
 renamed to moose and is not affiliated with or endorsed by them.
+
+The archive member preservation change originated in truce PR #224,
+commit 795a656dee875b90ae52bfcc515a757da6e0da24.

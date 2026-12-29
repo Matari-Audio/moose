@@ -2173,26 +2173,7 @@ pub const MAX_EDITOR_SCALE: f64 = 8.0;
 /// Non-finite or non-positive scales fall back to `1.0`.
 #[must_use]
 pub fn logical_to_phys(lw: u32, lh: u32, scale: f64) -> (u32, u32) {
-    if !scale.is_finite() || scale <= 0.0 {
-        return (lw, lh);
-    }
-    let scale = scale.clamp(MIN_EDITOR_SCALE, MAX_EDITOR_SCALE);
-    if (scale - 1.0).abs() < f64::EPSILON {
-        return (lw, lh);
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pw = if lw == 0 {
-        0
-    } else {
-        ((f64::from(lw) * scale).round() as u32).max(1)
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ph = if lh == 0 {
-        0
-    } else {
-        ((f64::from(lh) * scale).round() as u32).max(1)
-    };
-    (pw, ph)
+    scale_size(lw, lh, scale, |axis, factor| axis * factor)
 }
 
 /// Convert physical host pixels to logical editor points using `scale`,
@@ -2200,26 +2181,29 @@ pub fn logical_to_phys(lw: u32, lh: u32, scale: f64) -> (u32, u32) {
 /// Non-finite or non-positive scales fall back to `1.0`.
 #[must_use]
 pub fn phys_to_logical(pw: u32, ph: u32, scale: f64) -> (u32, u32) {
-    if !scale.is_finite() || scale <= 0.0 {
-        return (pw, ph);
+    scale_size(pw, ph, scale, |axis, factor| axis / factor)
+}
+
+fn scale_size(w: u32, h: u32, scale: f64, convert: impl Fn(f64, f64) -> f64) -> (u32, u32) {
+    if !scale.is_finite() || scale <= 0.0 || (scale - 1.0).abs() < f64::EPSILON {
+        return (w, h);
     }
     let scale = scale.clamp(MIN_EDITOR_SCALE, MAX_EDITOR_SCALE);
-    if (scale - 1.0).abs() < f64::EPSILON {
-        return (pw, ph);
-    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lw = if pw == 0 {
-        0
-    } else {
-        ((f64::from(pw) / scale).round() as u32).max(1)
+    let axis = |n: u32| match n {
+        0 => 0,
+        _ => (convert(f64::from(n), scale).round() as u32).max(1),
     };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lh = if ph == 0 {
-        0
-    } else {
-        ((f64::from(ph) / scale).round() as u32).max(1)
-    };
-    (lw, lh)
+    (axis(w), axis(h))
+}
+
+/// Fit a resizable editor during host negotiation, using one scale snapshot
+/// for both conversions. A later host commit may have different constraints.
+#[must_use]
+pub fn fit_physical_size(w: u32, h: u32, scale: f64, editor: &dyn Editor) -> (u32, u32) {
+    let (w, h) = phys_to_logical(w, h, scale);
+    let (w, h) = fit_logical_size(w, h, editor);
+    logical_to_phys(w, h, scale)
 }
 
 /// Atomic host-vs-window scale precedence (`host` > `window` > `1.0`).

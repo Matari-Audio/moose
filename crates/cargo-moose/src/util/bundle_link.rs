@@ -37,24 +37,15 @@ pub(crate) const VST3_EXPORTS: &[&str] = &[
 
 /// Single source of truth for the "no staticlib emitted" error.
 ///
-/// Plugins scaffolded before 0.44.0 ship `crate-type = ["cdylib",
-/// "rlib"]`. The 0.44.0 macOS bundle-link pipeline reads
-/// `lib<stem>.a` (a Rust `staticlib` archive) and feeds it to
-/// `clang -bundle` to produce an `MH_BUNDLE`, so the missing
-/// staticlib makes the install / package step fail. We surface the
-/// exact one-line `Cargo.toml` fix here so plugin authors don't
-/// have to hunt for it in release notes.
+/// Explain the archive required for a macOS bundle link.
 pub(crate) fn missing_staticlib_error(staticlib_path: &Path) -> String {
     format!(
         "macOS bundle link needs a Rust staticlib at\n  \
            {path}\n\
          but cargo didn't emit one.\n\
          \n\
-         Starting with truce 0.44.0, macOS bundle formats (CLAP / VST3) \
-         are linked from `lib<stem>.a` via `clang -bundle`. Plugins scaffolded \
-         before 0.44.0 only declared `[\"cdylib\", \"rlib\"]` and need to add \
-         `\"staticlib\"` to the `crate-type` array in their plugin crate's \
-         `Cargo.toml`.\n\
+         Moose links macOS bundles from `lib<stem>.a` with `clang -bundle`. \
+         Add `\"staticlib\"` to the plugin crate's `Cargo.toml`.\n\
          \n\
          Exact change:\n\
          \n\

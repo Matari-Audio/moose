@@ -7,12 +7,11 @@
 //!   and pack scopes.
 //! - `init` - stamp uuids into hand-authored `.preset` files.
 //! - `convert <in> <out>` - re-envelope a preset between any two
-//!   native formats (moose plugins only; the canonical state blob
-//!   inside every container is the same).
+//!   native formats, retaining the original session or preset payload.
 //! - `import <file>` - one native preset file into the authored
 //!   library as `.preset` TOML, or a `.zip` pack into the user
 //!   pack directory.
-//! - `export <out.zip>` - the authored library as a shareable pack
+//! - `export <out.zip>` - the factory library as a shareable pack
 //!   of per-format native files.
 //! - `pull [--watch]` - harvest host-saved presets from the OS
 //!   preset locations into the authored library. The DAW's own
@@ -22,8 +21,12 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::commands::install::presets::{authored_presets_dir, resolved_name};
-use crate::preset_codec::{PresetFormat, aupreset_xml, decode, fourcc_int, vstpreset_bytes};
+use crate::commands::install::presets::{
+    authored_presets_dir, load_factory_presets, resolved_name,
+};
+use crate::preset_codec::{
+    DecodedPreset, PresetFormat, aupreset_xml, decode, fourcc_int, vstpreset_bytes,
+};
 use crate::util::fs_ctx;
 use crate::{Config, PluginDef, Res, load_config, project_root};
 
@@ -33,13 +36,8 @@ use moose_build::presets::{
 };
 use moose_core::presets::{PresetStore, mint_uuid};
 use moose_utils::preset::PresetMeta;
-use moose_utils::state::{deserialize_state, hash_plugin_id, serialize_state};
+use moose_utils::state::{DeserializedState, deserialize_state, hash_plugin_id};
 use moose_utils::{safe_filename, slugify};
-
-/// `(meta, params, extra, persist)` for one decoded preset.
-type PresetParts = (PresetMeta, Vec<(u32, f64)>, Vec<u8>, Vec<u8>);
-/// `(params, extra, persist)` straight out of a state envelope.
-type StateParts = (Vec<(u32, f64)>, Vec<u8>, Vec<u8>);
 
 pub(crate) fn cmd_preset(args: &[String]) -> Res {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -82,7 +80,9 @@ FORMATS (by extension): .preset (authored TOML), .moosepreset (or the
 
 `pull` scans the OS preset locations hosts save into (Library/Audio/
 Presets, VST3 Presets, the moose user root) for presets
-belonging to the plugin, and converts them into the authored library.
+belonging to the plugin. Only plain numeric session state can be
+written to authored TOML. Native patches and named or versioned state
+require plugin decoding and are skipped.
 A library preset with the same display name is updated in place
 (keeping its uuid; regenerating the file drops hand-written
 comments); pass --new to always create instead, or --watch to
@@ -300,8 +300,8 @@ fn cmd_convert(args: &[String]) -> Res {
 
     let input = Path::new(input);
     let output = PathBuf::from(output);
-    let (meta, params, extra, persist) = read_native(&ctx, input)?;
-    let bytes = encode_native(&ctx, &output, &meta, &params, &extra, &persist)?;
+    let (preset, state) = read_native(&ctx, input)?;
+    let bytes = encode_native(&ctx, &output, preset, &state)?;
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs_ctx::create_dir_all(parent)?;
     }
@@ -310,88 +310,90 @@ fn cmd_convert(args: &[String]) -> Res {
     Ok(())
 }
 
-/// Decode any supported input into `(meta, params, extra, persist)`, with the
-/// envelope validated against the plugin's identity hash.
-fn read_native(ctx: &PluginCtx<'_>, path: &Path) -> Result<PresetParts, crate::CargoMooseError> {
+fn read_native(
+    ctx: &PluginCtx<'_>,
+    path: &Path,
+) -> Result<(DecodedPreset, DeserializedState), crate::CargoMooseError> {
     let format = ctx
         .format(path)
         .ok_or_else(|| format!("unsupported preset extension: {}", path.display()))?;
-
-    if format == PresetFormat::AuthoredToml {
+    let mut preset = if format == PresetFormat::AuthoredToml {
         let names = ParamNameMap::from_annotations(&ctx.annotations());
         let authored = moose_build::presets::read_single_preset(path, Some(&names))?;
-        return Ok((
-            authored.meta,
-            authored.params,
-            authored.extra,
-            authored.persist,
-        ));
-    }
-
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let decoded = decode(format, &bytes)
-        .ok_or_else(|| format!("{}: not a recognisable preset container", path.display()))?;
-    let (params, extra, persist) = blob_to_parts(ctx, &decoded.blob, path)?;
-    let mut meta = decoded.meta.unwrap_or_default();
-    if meta.name.is_empty() {
-        meta.name = if decoded.name.is_empty() {
-            path.file_stem()
-                .map_or_else(Default::default, |s| s.to_string_lossy().into_owned())
-        } else {
-            decoded.name
-        };
-    }
-    Ok((meta, params, extra, persist))
-}
-
-fn blob_to_parts(
-    ctx: &PluginCtx<'_>,
-    blob: &[u8],
-    path: &Path,
-) -> Result<StateParts, crate::CargoMooseError> {
-    let state = deserialize_state(blob, ctx.plugin_id_hash).ok_or_else(|| {
+        let blob = authored.state_blob(ctx.plugin_id_hash);
+        DecodedPreset::session(authored.meta, blob)
+    } else {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        decode(format, &bytes)
+            .ok_or_else(|| format!("{}: not a recognisable preset container", path.display()))?
+    };
+    let state = deserialize_state(preset.state(), ctx.plugin_id_hash).ok_or_else(|| {
         format!(
-            "{}: state belongs to a different plugin than \"{}\" (identity hash mismatch)",
+            "{}: corrupt state or plugin identity mismatch for {}",
             path.display(),
             ctx.p.name
         )
     })?;
-    Ok((state.params, state.extra.unwrap_or_default(), state.persist))
+    if preset.meta.name.is_empty() {
+        preset.meta.name = path
+            .file_stem()
+            .map_or_else(Default::default, |s| s.to_string_lossy().into_owned());
+    }
+    Ok((preset, state))
 }
 
-/// Encode `(meta, params, extra, persist)` into the format `output`'s
-/// extension selects.
+fn require_authored(preset: &DecodedPreset, state: &DeserializedState, path: &Path) -> Res {
+    if preset.is_native() || state.schema_version != 0 || !state.named_params.is_empty() {
+        return Err(format!("{}: authored TOML requires plain numeric session state; native preset decoding or schema migration requires the plugin", path.display()).into());
+    }
+    Ok(())
+}
+
 fn encode_native(
     ctx: &PluginCtx<'_>,
     output: &Path,
-    meta: &PresetMeta,
-    params: &[(u32, f64)],
-    extra: &[u8],
-    persist: &[u8],
+    mut preset: DecodedPreset,
+    state: &DeserializedState,
 ) -> Result<Vec<u8>, crate::CargoMooseError> {
     let format = ctx
         .format(output)
         .ok_or_else(|| format!("unsupported preset extension: {}", output.display()))?;
-    let ids: Vec<u32> = params.iter().map(|(id, _)| *id).collect();
-    let values: Vec<f64> = params.iter().map(|(_, v)| *v).collect();
-    let blob = serialize_state(ctx.plugin_id_hash, &ids, &values, extra, persist);
-    let mut meta = meta.clone();
-    if meta.uuid.is_empty() {
-        meta.uuid = mint_uuid();
+    if matches!(
+        format,
+        PresetFormat::MoosePreset | PresetFormat::AuthoredToml
+    ) && preset.meta.uuid.is_empty()
+    {
+        preset.meta.uuid = mint_uuid();
     }
-
     Ok(match format {
-        PresetFormat::MoosePreset => moose_utils::preset::write_preset_file(&meta, &blob),
-        PresetFormat::Vst3 => vstpreset_bytes(&ctx.config.vst3_cid(ctx.p), &blob),
+        PresetFormat::MoosePreset if preset.is_native() => preset.payload,
+        PresetFormat::MoosePreset => {
+            moose_utils::preset::write_preset_file(&preset.meta, &preset.payload)
+        }
+        PresetFormat::Vst3 => vstpreset_bytes(&ctx.config.vst3_cid(ctx.p), &preset.payload),
         PresetFormat::Au => {
             let au_type = fourcc_int(ctx.p.resolved_au_type())?;
             let subtype = fourcc_int(ctx.p.resolved_fourcc())?;
             let manufacturer = fourcc_int(&ctx.config.vendor.au_manufacturer)?;
-            aupreset_xml(au_type, subtype, manufacturer, &meta.name, &blob).into_bytes()
+            aupreset_xml(
+                au_type,
+                subtype,
+                manufacturer,
+                &preset.meta.name,
+                &preset.payload,
+            )
+            .into_bytes()
         }
         PresetFormat::AuthoredToml => {
-            render_preset_toml_with_persist(&meta, params, extra, persist, &ctx.annotations())
-                .into_bytes()
+            require_authored(&preset, state, output)?;
+            render_preset_toml_with_persist(
+                &preset.meta,
+                &state.params,
+                state.extra.as_deref().unwrap_or_default(),
+                &state.persist,
+                &ctx.annotations(),
+            )
+            .into_bytes()
         }
     })
 }
@@ -420,21 +422,20 @@ fn same_library_slot(meta: &PresetMeta, name: &str, category: &str) -> bool {
 /// with the same display name is regenerated in place (uuid and
 /// metadata preserved, state replaced) unless `always_new`;
 /// an exact state match is a no-op.
-#[allow(clippy::too_many_arguments)]
 fn import_into_library(
     ctx: &PluginCtx<'_>,
-    name: &str,
-    src_meta: Option<&PresetMeta>,
-    params: &[(u32, f64)],
-    extra: &[u8],
-    persist: &[u8],
+    src_meta: &PresetMeta,
+    state: DeserializedState,
     category: &str,
     always_new: bool,
 ) -> Result<ImportOutcome, crate::CargoMooseError> {
     let lib = ctx.library_dir()?;
     let library = ctx.library()?;
 
-    let mut sorted: Vec<(u32, f64)> = params.to_vec();
+    let name = &src_meta.name;
+    let extra = state.extra.as_deref().unwrap_or_default();
+    let persist = state.persist.as_slice();
+    let mut sorted = state.params;
     sorted.sort_by_key(|(id, _)| *id);
 
     if !always_new {
@@ -461,8 +462,7 @@ fn import_into_library(
         }
     }
 
-    let mut meta = src_meta.cloned().unwrap_or_default();
-    name.clone_into(&mut meta.name);
+    let mut meta = src_meta.clone();
     if meta.uuid.is_empty() || library.iter().any(|p| p.meta.uuid == meta.uuid) {
         meta.uuid = mint_uuid();
     }
@@ -531,21 +531,13 @@ fn cmd_import(args: &[String]) -> Res {
         return import_pack(&ctx, &file);
     }
 
-    let (meta, params, extra, persist) = read_native(&ctx, &file)?;
-    let outcome = import_into_library(
-        &ctx,
-        &meta.name.clone(),
-        Some(&meta),
-        &params,
-        &extra,
-        &persist,
-        &category,
-        false,
-    )?;
+    let (preset, state) = read_native(&ctx, &file)?;
+    require_authored(&preset, &state, &file)?;
+    let outcome = import_into_library(&ctx, &preset.meta, state, &category, false)?;
     if matches!(outcome, ImportOutcome::Unchanged) {
         eprintln!(
             "  unchanged: library already has \"{}\" with these values",
-            meta.name
+            preset.meta.name
         );
     }
     report_outcome(&outcome, &file);
@@ -629,10 +621,9 @@ fn cmd_export(args: &[String]) -> Res {
     };
     let config = load_config()?;
     let ctx = ctx(&config, filter.as_deref())?;
-    let presets = ctx.library()?;
-    if presets.is_empty() {
-        return Err(format!("no authored presets for \"{}\"", ctx.p.name).into());
-    }
+    let bank = load_factory_presets(&ctx.root, ctx.p, ctx.config)?
+        .ok_or_else(|| format!("no factory presets for {}", ctx.p.name))?;
+    let presets = bank.presets;
 
     let out_path = PathBuf::from(out);
     let file = std::fs::File::create(&out_path).map_err(|e| format!("{out}: {e}"))?;
@@ -642,31 +633,29 @@ fn cmd_export(args: &[String]) -> Res {
     let ext = ctx.native_ext();
 
     for preset in &presets {
-        let blob = preset.state_blob(ctx.plugin_id_hash);
-        let category = safe_filename(&preset.meta.category);
-        let dir = if category.is_empty() {
-            String::new()
-        } else {
-            format!("{category}/")
-        };
-        let display = safe_filename(&preset.meta.name);
-
-        zip.start_file(format!("{ext}/{dir}{}.{ext}", preset.stem), options)
+        let blob = preset.host_payload();
+        zip.start_file_from_path(Path::new(ext).join(&preset.native.0), options)
             .map_err(zip_err)?;
-        zip.write_all(&moose_utils::preset::write_preset_file(&preset.meta, &blob))?;
+        zip.write_all(&preset.native.1)?;
 
-        zip.start_file(format!("vstpreset/{dir}{display}.vstpreset"), options)
-            .map_err(zip_err)?;
-        zip.write_all(&vstpreset_bytes(&ctx.config.vst3_cid(ctx.p), &blob))?;
+        zip.start_file_from_path(
+            Path::new("vstpreset").join(preset.display_rel_path("vstpreset")),
+            options,
+        )
+        .map_err(zip_err)?;
+        zip.write_all(&vstpreset_bytes(&ctx.config.vst3_cid(ctx.p), blob))?;
 
-        zip.start_file(format!("aupreset/{dir}{display}.aupreset"), options)
-            .map_err(zip_err)?;
+        zip.start_file_from_path(
+            Path::new("aupreset").join(preset.display_rel_path("aupreset")),
+            options,
+        )
+        .map_err(zip_err)?;
         let au = aupreset_xml(
             fourcc_int(ctx.p.resolved_au_type())?,
             fourcc_int(ctx.p.resolved_fourcc())?,
             fourcc_int(&ctx.config.vendor.au_manufacturer)?,
             &preset.meta.name,
-            &blob,
+            blob,
         );
         zip.write_all(au.as_bytes())?;
     }
@@ -715,10 +704,7 @@ fn cmd_pull(args: &[String]) -> Res {
     }
     let imported = pull_once(&ctx, &category, always_new)?;
     if imported == 0 {
-        eprintln!(
-            "nothing new - host-saved presets for \"{}\" are already in the library",
-            ctx.p.name
-        );
+        eprintln!("no new or updated presets for \"{}\"", ctx.p.name);
     }
     Ok(())
 }
@@ -733,39 +719,18 @@ fn pull_once(
 ) -> Result<u32, crate::CargoMooseError> {
     let mut imported = 0u32;
     for path in host_preset_files(ctx) {
-        let Some(format) = ctx.format(&path) else {
+        // Shared directories also hold presets belonging to other plugins.
+        let Ok((preset, state)) = read_native(ctx, &path) else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Some(decoded) = decode(format, &bytes) else {
-            continue;
-        };
-        // The identity hash is the gate: shared directories hold other
-        // plugins' presets.
-        let Some(state) = deserialize_state(&decoded.blob, ctx.plugin_id_hash) else {
-            continue;
-        };
-        let name = if decoded.name.is_empty() {
-            path.file_stem()
-                .map_or_else(Default::default, |s| s.to_string_lossy().into_owned())
-        } else {
-            decoded.name.clone()
-        };
-        if name.is_empty() {
+        if let Err(error) = require_authored(&preset, &state, &path) {
+            eprintln!("skipped: {error}");
             continue;
         }
-        let outcome = import_into_library(
-            ctx,
-            &name,
-            decoded.meta.as_ref(),
-            &state.params,
-            &state.extra.unwrap_or_default(),
-            &state.persist,
-            category,
-            always_new,
-        )?;
+        if preset.meta.name.is_empty() {
+            continue;
+        }
+        let outcome = import_into_library(ctx, &preset.meta, state, category, always_new)?;
         if !matches!(outcome, ImportOutcome::Unchanged) {
             imported += 1;
         }
@@ -877,7 +842,7 @@ mod tests {
     use moose_utils::state::{deserialize_state, hash_plugin_id, serialize_state};
 
     use super::{
-        PluginCtx, blob_to_parts, collect_store_user_files, encode_native, import_pack_into,
+        DecodedPreset, PluginCtx, collect_store_user_files, encode_native, import_pack_into,
         same_library_slot,
     };
     use crate::preset_codec::{PresetFormat, decode};
@@ -931,8 +896,7 @@ fourcc = "Tst1"
             plugin_id_hash: hash_plugin_id("com.test.synth"),
         };
         let source = serialize_state(ctx.plugin_id_hash, &[7], &[0.5], b"extra", b"patch");
-        let (params, extra, persist) =
-            blob_to_parts(&ctx, &source, Path::new("source.moosepreset")).unwrap();
+        let state = deserialize_state(&source, ctx.plugin_id_hash).unwrap();
         for (path, format) in [
             ("dest.moosepreset", PresetFormat::MoosePreset),
             ("dest.trucepreset", PresetFormat::MoosePreset),
@@ -941,14 +905,12 @@ fourcc = "Tst1"
             let encoded = encode_native(
                 &ctx,
                 Path::new(path),
-                &meta("Warm", "Lead"),
-                &params,
-                &extra,
-                &persist,
+                DecodedPreset::session(meta("Warm", "Lead"), source.clone()),
+                &state,
             )
             .unwrap();
-            let blob = decode(format, &encoded).unwrap().blob;
-            let restored = deserialize_state(&blob, ctx.plugin_id_hash).unwrap();
+            let decoded = decode(format, &encoded).unwrap();
+            let restored = deserialize_state(decoded.state(), ctx.plugin_id_hash).unwrap();
             assert_eq!(restored.params, vec![(7, 0.5)]);
             assert_eq!(restored.extra.as_deref(), Some(&b"extra"[..]));
             assert_eq!(restored.persist, b"patch", "{path}");

@@ -442,7 +442,7 @@ mod imp {
     use std::cell::RefCell;
     #[cfg(target_os = "macos")]
     use std::ffi::c_char;
-    use std::ffi::{c_int, c_void};
+    use std::ffi::c_void;
     use std::rc::Rc;
     use std::sync::Arc;
     #[cfg(target_os = "macos")]
@@ -455,49 +455,9 @@ mod imp {
         ViewDisplayAttachment, resolve_link_liveness,
     };
 
-    #[repr(C)]
-    struct DispatchOpaque([u8; 0]);
-
-    unsafe extern "C" {
-        static _dispatch_main_q: DispatchOpaque;
-        #[cfg(target_os = "macos")]
-        static _dispatch_source_type_data_or: DispatchOpaque;
-        #[cfg(target_os = "macos")]
-        fn dispatch_source_create(
-            kind: *const DispatchOpaque,
-            handle: usize,
-            mask: usize,
-            queue: *const DispatchOpaque,
-        ) -> *mut c_void;
-        #[cfg(target_os = "macos")]
-        fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
-        #[cfg(target_os = "macos")]
-        fn dispatch_source_set_event_handler_f(
-            source: *mut c_void,
-            handler: unsafe extern "C" fn(*mut c_void),
-        );
-        #[cfg(target_os = "macos")]
-        fn dispatch_source_set_cancel_handler_f(
-            source: *mut c_void,
-            handler: unsafe extern "C" fn(*mut c_void),
-        );
-        #[cfg(target_os = "macos")]
-        fn dispatch_resume(object: *mut c_void);
-        #[cfg(target_os = "macos")]
-        fn dispatch_retain(object: *mut c_void);
-        #[cfg(target_os = "macos")]
-        fn dispatch_source_merge_data(source: *mut c_void, value: usize);
-        #[cfg(target_os = "macos")]
-        fn dispatch_source_cancel(source: *mut c_void);
-        #[cfg(target_os = "macos")]
-        fn dispatch_release(object: *mut c_void);
-        fn dispatch_async_f(
-            queue: *const DispatchOpaque,
-            context: *mut c_void,
-            work: unsafe extern "C" fn(*mut c_void),
-        );
-        fn pthread_main_np() -> c_int;
-    }
+    use crate::apple_dispatch::{_dispatch_main_q, dispatch_async_f, on_main_thread};
+    #[cfg(target_os = "macos")]
+    use crate::apple_dispatch::{MainQueueWake, WakeRef};
 
     #[repr(C)]
     struct CfRunLoopTimerContext {
@@ -834,11 +794,6 @@ mod imp {
                 self.ticks_until_recheck = CV_DISPLAY_RECHECK_TICKS;
             }
         }
-    }
-
-    fn on_main_thread() -> bool {
-        // SAFETY: `pthread_main_np` takes no arguments and only reads current thread state.
-        unsafe { pthread_main_np() != 0 }
     }
 
     /// Main-thread-only callback context stored behind `Rc` (never `Arc`) so
@@ -1184,7 +1139,7 @@ mod imp {
     #[cfg(target_os = "macos")]
     struct CvCallbackCtx {
         signal: Arc<PacerSignal>,
-        source: *mut c_void,
+        source: WakeRef,
     }
 
     #[cfg(target_os = "macos")]
@@ -1205,7 +1160,7 @@ mod imp {
         if ctx.signal.try_arm_vblank() {
             // SAFETY: `ctx.source` holds its own `dispatch_retain` owned by `CvCallbackCtx`;
             // `dispatch_source_merge_data` is thread-safe, lock-free, and allocation-free.
-            unsafe { dispatch_source_merge_data(ctx.source, 1) };
+            unsafe { ctx.source.signal() };
         }
         K_CV_RETURN_SUCCESS
     }
@@ -1261,21 +1216,12 @@ mod imp {
                 let _ = binding.sync_display(display_id, bind_cv_display_link);
             }
         }
-        // SAFETY: Creates a coalescing `DATA_OR` source bound to `_dispatch_main_q`.
-        let source = unsafe {
-            dispatch_source_create(
-                &raw const _dispatch_source_type_data_or,
-                0,
-                0,
-                &raw const _dispatch_main_q,
-            )
-        };
-        if source.is_null() {
+        let Some(source) = MainQueueWake::suspended() else {
             binding.detach();
             // SAFETY: Releases the display link created above on failure.
             unsafe { CVDisplayLinkRelease(link) };
             return None;
-        }
+        };
 
         if let Some(view) = ns_view {
             // SAFETY: `view` is a live `NSView` for the duration of `start`; `WeakObjcRef`
@@ -1297,16 +1243,12 @@ mod imp {
         // SAFETY: `source` is valid and newly created; configuring handlers + resuming before
         // publishing `source` ensures `dispatch_release` is always valid.
         unsafe {
-            dispatch_set_context(source, main_ctx_raw);
-            dispatch_source_set_event_handler_f(source, gcd_tick_handler);
-            dispatch_source_set_cancel_handler_f(source, gcd_cancel_handler);
-            dispatch_resume(source);
-            dispatch_retain(source);
+            source.activate(main_ctx_raw, gcd_tick_handler, gcd_cancel_handler);
         }
 
         let cb_ctx = Box::into_raw(Box::new(CvCallbackCtx {
             signal: Arc::clone(signal),
-            source,
+            source: source.retain(),
         }));
 
         // SAFETY: `link` is live and `cb_ctx` stays valid until `CVDisplayLinkStop` returns.
@@ -1324,9 +1266,8 @@ mod imp {
             unsafe {
                 CVDisplayLinkRelease(link);
                 let cb = Box::from_raw(cb_ctx);
-                dispatch_release(cb.source);
-                dispatch_source_cancel(source);
-                dispatch_release(source);
+                cb.source.release();
+                drop(source);
             }
             return None;
         }
@@ -1410,7 +1351,7 @@ mod imp {
         #[cfg(target_os = "macos")]
         CvDisplayLink {
             display_link: *mut c_void,
-            source: *mut c_void,
+            source: MainQueueWake,
             cb_ctx: *mut CvCallbackCtx,
             binding: Arc<CvDisplayTarget<RawCvDisplayLink>>,
         },
@@ -1456,9 +1397,8 @@ mod imp {
                     CVDisplayLinkStop(display_link);
                     CVDisplayLinkRelease(display_link);
                     let cb = Box::from_raw(cb_ctx);
-                    dispatch_release(cb.source);
-                    dispatch_source_cancel(source);
-                    dispatch_release(source);
+                    cb.source.release();
+                    drop(source);
                 }
             }
             PacerInner::CfRunLoopTimer { timer } => {

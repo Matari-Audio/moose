@@ -51,7 +51,7 @@ use moose_core::events::{EventBody, LosslessEventRef, OutputEventStatus, Transpo
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
 use moose_core::info::MidiDialect;
-use moose_core::midi::pitch_bend_to_bytes;
+use moose_core::midi::event_to_midi1;
 use moose_core::process::ProcessStatus;
 use moose_core::rt::{RtSection, audit};
 use moose_core::ump::encode_ump_channel_voice_2;
@@ -342,7 +342,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // Panicked earlier and not re-activated since: don't re-enter a
             // plugin in an unknown state. Silence; the error was reported once.
             if data.panic_latch.is_failed() {
-                zero_clap_output_buffers(process);
+                zero_clap_output_buffers(process, None);
                 return CLAP_PROCESS_SLEEP;
             }
 
@@ -350,7 +350,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // parking the audio thread. If a misbehaving host overlaps a
             // main-thread callback with `process`, output silence for this block.
             let Some(mut instance) = data.plugin.try_enter() else {
-                zero_clap_output_buffers(process);
+                zero_clap_output_buffers(process, None);
                 return CLAP_PROCESS_CONTINUE;
             };
 
@@ -483,12 +483,24 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             }
             let mut flat_in_idx = 0usize;
             let bus_routing = scr.bus_routing;
+            let inactive_inputs = data.ports_inactive[0].load(Ordering::Relaxed);
             for bus_idx in 0..proc.audio_inputs_count {
                 let buf = &*proc.audio_inputs.add(bus_idx as usize);
                 let bus_is_f64 = !buf.data64.is_null();
                 for ch in 0..buf.channel_count {
                     let scratch = &mut scr.input_widen[flat_in_idx];
-                    let slice: &'static [P::Sample] = if bus_is_f64 {
+                    let slice: &'static [P::Sample] = if port_selected(inactive_inputs, bus_idx)
+                        || (buf.data32.is_null() && !bus_is_f64)
+                    {
+                        // Inactive or disconnected input. Never clear host memory
+                        // here: the input may alias an active output.
+                        input_channel_slice::<P::Sample, f32>(
+                            ptr::null(),
+                            num_frames,
+                            scratch,
+                            false,
+                        )
+                    } else if bus_is_f64 {
                         let host_ptr: *const f64 = *buf.data64.add(ch as usize);
                         input_channel_slice::<P::Sample, f64>(
                             host_ptr,
@@ -499,15 +511,6 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                                 num_frames * size_of::<f64>(),
                                 proc,
                             ),
-                        )
-                    } else if buf.data32.is_null() {
-                        // Whole input port disconnected (null channel-pointer
-                        // array): feed this channel block-length silence.
-                        input_channel_slice::<P::Sample, f32>(
-                            std::ptr::null(),
-                            num_frames,
-                            scratch,
-                            false,
                         )
                     } else {
                         let host_ptr: *const f32 = *buf.data32.add(ch as usize);
@@ -534,33 +537,44 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                 buf.clear();
             }
             scr.host_out_ptrs.clear();
+            let inactive_outputs = data.ports_inactive[1].load(Ordering::Relaxed);
             let mut flat_out_idx = 0usize;
             for bus_idx in 0..proc.audio_outputs_count {
                 let buf = &mut *proc.audio_outputs.add(bus_idx as usize);
+                buf.constant_mask = 0;
                 let bus_is_f64 = !buf.data64.is_null();
                 for ch in 0..buf.channel_count {
                     let scratch = &mut scr.output_narrow[flat_out_idx];
-                    let slice: &'static mut [P::Sample] = if bus_is_f64 {
-                        let host_ptr: *mut f64 = *buf.data64.add(ch as usize);
-                        scr.host_out_ptrs.push(if host_ptr.is_null() {
-                            HostOutPtr::Null
+                    let slice: &'static mut [P::Sample] =
+                        if port_selected(inactive_outputs, bus_idx) {
+                            // Disabled lanes can share host storage. Give the DSP distinct discard buffers.
+                            scr.host_out_ptrs.push(HostOutPtr::Null);
+                            output_channel_slice::<P::Sample, f32>(
+                                ptr::null_mut(),
+                                num_frames,
+                                scratch,
+                            )
+                        } else if bus_is_f64 {
+                            let host_ptr: *mut f64 = *buf.data64.add(ch as usize);
+                            scr.host_out_ptrs.push(if host_ptr.is_null() {
+                                HostOutPtr::Null
+                            } else {
+                                HostOutPtr::F64(host_ptr)
+                            });
+                            output_channel_slice::<P::Sample, f64>(host_ptr, num_frames, scratch)
                         } else {
-                            HostOutPtr::F64(host_ptr)
-                        });
-                        output_channel_slice::<P::Sample, f64>(host_ptr, num_frames, scratch)
-                    } else {
-                        let host_ptr: *mut f32 = if buf.data32.is_null() {
-                            std::ptr::null_mut()
-                        } else {
-                            *buf.data32.add(ch as usize)
+                            let host_ptr: *mut f32 = if buf.data32.is_null() {
+                                std::ptr::null_mut()
+                            } else {
+                                *buf.data32.add(ch as usize)
+                            };
+                            scr.host_out_ptrs.push(if host_ptr.is_null() {
+                                HostOutPtr::Null
+                            } else {
+                                HostOutPtr::F32(host_ptr)
+                            });
+                            output_channel_slice::<P::Sample, f32>(host_ptr, num_frames, scratch)
                         };
-                        scr.host_out_ptrs.push(if host_ptr.is_null() {
-                            HostOutPtr::Null
-                        } else {
-                            HostOutPtr::F32(host_ptr)
-                        });
-                        output_channel_slice::<P::Sample, f32>(host_ptr, num_frames, scratch)
-                    };
                     scr.output_slices.push(slice);
                     flat_out_idx += 1;
                 }
@@ -802,24 +816,8 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                             note,
                             velocity,
                             ..
-                        } => {
-                            let ev = clap_event_note {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_note>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_NOTE_ON,
-                                    flags: 0,
-                                },
-                                note_id: -1,
-                                port_index: i16::from(out_port),
-                                channel: i16::from(*channel),
-                                key: i16::from(*note),
-                                velocity: f64::from(*velocity) / 127.0,
-                            };
-                            push_output!(queue_open, &raw const ev.header);
                         }
-                        EventBody::NoteOff {
+                        | EventBody::NoteOff {
                             channel,
                             note,
                             velocity,
@@ -830,7 +828,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                                     size: size_of_u32::<clap_event_note>(),
                                     time: event.sample_offset,
                                     space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_NOTE_OFF,
+                                    type_: if matches!(event.body, EventBody::NoteOn { .. }) {
+                                        CLAP_EVENT_NOTE_ON
+                                    } else {
+                                        CLAP_EVENT_NOTE_OFF
+                                    },
                                     flags: 0,
                                 },
                                 note_id: -1,
@@ -841,33 +843,15 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                             };
                             push_output!(queue_open, &raw const ev.header);
                         }
-                        // CLAP carries MIDI 1.0 control / channel events as
-                        // `CLAP_EVENT_MIDI` 3-byte packets. The host
-                        // demuxes them on the receiving side; we just
-                        // build the standard MIDI status byte and pass
-                        // the data bytes through.
-                        EventBody::ControlChange {
-                            channel, cc, value, ..
-                        } => {
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xB0 | *channel, *cc, *value],
+                        EventBody::ControlChange { .. }
+                        | EventBody::Aftertouch { .. }
+                        | EventBody::ChannelPressure { .. }
+                        | EventBody::PitchBend { .. }
+                        | EventBody::ProgramChange { .. } => {
+                            let Some((_, bytes)) = event_to_midi1(&event.body) else {
+                                output_status = OutputEventStatus::Invalid;
+                                break 'output_events;
                             };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::Aftertouch {
-                            channel,
-                            note,
-                            pressure,
-                            ..
-                        } => {
                             let ev = clap_event_midi {
                                 header: clap_event_header {
                                     size: size_of_u32::<clap_event_midi>(),
@@ -877,54 +861,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                                     flags: 0,
                                 },
                                 port_index: u16::from(out_port),
-                                data: [0xA0 | *channel, *note, *pressure],
-                            };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::ChannelPressure {
-                            channel, pressure, ..
-                        } => {
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xD0 | *channel, *pressure, 0],
-                            };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::PitchBend { channel, value, .. } => {
-                            let (lsb, msb) = pitch_bend_to_bytes(*value);
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xE0 | *channel, lsb, msb],
-                            };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::ProgramChange {
-                            channel, program, ..
-                        } => {
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xC0 | *channel, *program, 0],
+                                data: bytes,
                             };
                             push_output!(queue_open, &raw const ev.header);
                         }
@@ -1050,6 +987,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             scr.input_slices.clear();
             scr.output_slices.clear();
 
+            // Only touch disabled host buffers once all input borrows have ended.
+            if inactive_outputs != 0 {
+                zero_clap_output_buffers(process, Some(inactive_outputs));
+            }
+
             match status {
                 ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
                 ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
@@ -1073,19 +1015,21 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
     if result == CLAP_PROCESS_ERROR && audio_buffers_valid {
         // SAFETY: `audio_buffers_valid` means `process` passed validation, so its output buffers
         // hold `frames_count` samples.
-        unsafe { zero_clap_output_buffers(process) };
+        unsafe { zero_clap_output_buffers(process, None) };
     }
     result
 }
 
-/// Zero every output-buffer channel in `process` (both `f32` and `f64` wires).
-/// Used on the process error path so a caught panic doesn't leak stale samples
-/// into the host's speakers.
+fn port_selected(mask: u32, port: u32) -> bool {
+    mask & 1_u32.checked_shl(port).unwrap_or(0) != 0
+}
+
+/// Silence the selected output ports, or all ports on process failure.
 ///
 /// # Safety
 /// `process`, when non-null, must be a valid `clap_process` whose output
 /// buffers are sized to `frames_count`.
-pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process) {
+unsafe fn zero_clap_output_buffers(process: *const clap_process, ports: Option<u32>) {
     if process.is_null() {
         return;
     }
@@ -1098,7 +1042,14 @@ pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process) {
             return;
         }
         for bus_idx in 0..proc.audio_outputs_count {
-            let buf = &*proc.audio_outputs.add(bus_idx as usize);
+            if ports.is_some_and(|mask| !port_selected(mask, bus_idx)) {
+                continue;
+            }
+            let buf = &mut *proc.audio_outputs.add(bus_idx as usize);
+            buf.constant_mask = 1u64
+                .checked_shl(buf.channel_count)
+                .unwrap_or(0)
+                .wrapping_sub(1);
             let ch_count = buf.channel_count as usize;
             if !buf.data32.is_null() {
                 for ch in 0..ch_count {
@@ -1107,7 +1058,8 @@ pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process) {
                         std::ptr::write_bytes(ptr, 0, num_frames);
                     }
                 }
-            } else if !buf.data64.is_null() {
+            }
+            if !buf.data64.is_null() {
                 for ch in 0..ch_count {
                     let ptr = *buf.data64.add(ch);
                     if !ptr.is_null() {

@@ -22,10 +22,78 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use moose_params::ParamInfo;
 
+use crate::events::{EventBody, RawMidi1};
 use crate::export::PluginExport;
 
 pub(crate) use plugin_cell::thread_token as current_thread_token;
 pub use plugin_cell::{PluginCell, PluginGuard};
+
+/// Length of a fixed-size MIDI 1 message, excluding `SysEx` and undefined statuses.
+#[must_use]
+pub fn midi1_message_len(status: u8) -> Option<usize> {
+    match status {
+        0xC0..=0xDF | 0xF1 | 0xF3 => Some(2),
+        0x80..=0xBF | 0xE0..=0xEF | 0xF2 => Some(3),
+        0xF6 | 0xF8 | 0xFA | 0xFB | 0xFC | 0xFE | 0xFF => Some(1),
+        _ => None,
+    }
+}
+
+/// Check the declared length and data bits without interpreting note semantics.
+#[must_use]
+pub fn raw_midi1_valid(message: RawMidi1) -> bool {
+    let bytes = message.bytes();
+    midi1_message_len(bytes[0]) == Some(bytes.len())
+        && bytes.iter().skip(1).all(|byte| byte & 0x80 == 0)
+}
+
+/// Check representability before the MIDI 1 encoder masks out-of-range fields.
+/// Byte transports cannot carry a nonzero UMP group.
+#[must_use]
+pub fn valid_midi1_channel_voice(body: &EventBody) -> bool {
+    match *body {
+        EventBody::NoteOn {
+            group: 0,
+            channel,
+            note: data1,
+            velocity: data2,
+        }
+        | EventBody::NoteOff {
+            group: 0,
+            channel,
+            note: data1,
+            velocity: data2,
+        }
+        | EventBody::Aftertouch {
+            group: 0,
+            channel,
+            note: data1,
+            pressure: data2,
+        }
+        | EventBody::ControlChange {
+            group: 0,
+            channel,
+            cc: data1,
+            value: data2,
+        } => channel < 16 && data1 < 128 && data2 < 128,
+        EventBody::ChannelPressure {
+            group: 0,
+            channel,
+            pressure: data1,
+        }
+        | EventBody::ProgramChange {
+            group: 0,
+            channel,
+            program: data1,
+        } => channel < 16 && data1 < 128,
+        EventBody::PitchBend {
+            group: 0,
+            channel,
+            value,
+        } => channel < 16 && value < 16_384,
+        _ => false,
+    }
+}
 
 /// Take ownership of the plugin for a **non-real-time** lifecycle callback
 /// (host main thread). Uncontended entry takes no OS lock; if a misbehaving
