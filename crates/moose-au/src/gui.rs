@@ -5,7 +5,10 @@ use crate::host_drain::HostSink as AuHostSink;
 use crate::instance::{AuCtx, AuGui, AuInstance, EditorGesture};
 
 use moose_core::Float;
-use moose_core::editor::{Editor, HostContext, PluginContext, RawWindowHandle, fit_logical_size};
+use moose_core::editor::{
+    Editor, HostContext, PluginContext, RawWindowHandle, ResizeConstraint::FitAspect,
+    fit_logical_size,
+};
 use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
@@ -179,14 +182,6 @@ fn deliver_gesture<P: PluginExport>(inst: &AuInstance<P>, gesture: EditorGesture
     }
 }
 
-fn fit_for_editor(editor: &dyn Editor, w: u32, h: u32) -> (u32, u32) {
-    if editor.can_resize() {
-        fit_logical_size(w, h, editor)
-    } else {
-        (w, h)
-    }
-}
-
 pub(crate) fn close_editor_in_session<P: PluginExport>(
     inst: &AuInstance<P>,
     editor: &mut dyn Editor,
@@ -204,7 +199,7 @@ fn try_resize<P: PluginExport>(inst: &AuInstance<P>, w: u32, h: u32) -> Option<b
     let diag = inst.diagnostics.handle();
     let resized_to = moose_core::diagnostics::with_active_session(&diag, || {
         gui.editor.as_mut().and_then(|e| {
-            let (cw, ch) = fit_for_editor(e.as_ref(), w, h);
+            let (cw, ch) = FitAspect.target(e.as_ref(), (w, h));
             e.set_size(cw, ch).then(|| e.size())
         })
     });
@@ -610,7 +605,7 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
             if let Some((rw, rh)) = inst.pending_resize.peek()
                 && let Some(ref editor) = gui.editor
             {
-                return Some(fit_for_editor(editor.as_ref(), rw, rh));
+                return Some(FitAspect.target(editor.as_ref(), (rw, rh)));
             }
             gui.editor.as_ref().map(|editor| editor.size())
         })

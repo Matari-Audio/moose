@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use moose_core::Float;
 use moose_core::c_abi_driver::EditorGesture;
-use moose_core::editor::{HostContext, PluginContext, fit_logical_size};
+use moose_core::editor::{HostContext, PluginContext, ResizeConstraint::FitAspect};
 use moose_core::editor_host::{FormatHost, InstanceView};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostSignal, HostSink, InstanceRef, dispatch};
@@ -314,21 +314,12 @@ fn try_apply_plugin_resize<P: PluginExport>(inst: &AaxInstance<P>, w: u32, h: u3
         return Some(false);
     };
     if !inst.is_macos_view() {
-        if let Some(scale) = inst.scale.host()
-            && inst.scale.applied_host_scale() != Some(scale)
-        {
-            editor.set_scale_factor(scale);
-            inst.scale.set_applied_host_scale(scale);
-        }
+        inst.scale.sync_host_scale(editor.as_mut());
         inst.scale.note_window(editor.as_ref());
     }
     let prev_logical = editor.size();
     let prev_phys = inst.logical_to_view(prev_logical.0, prev_logical.1);
-    let req_logical = if editor.can_resize() {
-        fit_logical_size(w, h, editor.as_ref())
-    } else {
-        (w, h)
-    };
+    let req_logical = FitAspect.target(editor.as_ref(), (w, h));
     let req_view = inst.logical_to_view(req_logical.0, req_logical.1);
     let seq_before = inst.scale.set_size_seq();
     drop(gui);
@@ -533,13 +524,7 @@ pub(crate) unsafe fn run_host_drain<P: PluginExport>(inst: &AaxInstance<P>, ctx:
     if let Some(mut gui) = inst.gui.try_enter() {
         let gui_open = gui.open;
         if let Some(editor) = gui.editor.as_mut() {
-            if let Some((pw, ph)) = inst.scale.take_pending_resize()
-                && editor.can_resize()
-            {
-                let (lw, lh) = inst.view_to_logical(pw, ph);
-                let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
-                let _ = editor.set_size(cw, ch);
-            }
+            crate::callbacks::apply_stashed_phys_resize(inst, editor.as_mut());
             if gui_open {
                 editor.idle();
             }

@@ -389,7 +389,9 @@ pub(crate) trait Vst3Backend: Send + Sync + 'static {
 
     fn gui_close(&self) {}
 
-    fn gui_set_content_scale(&self, _scale: f64) {}
+    fn gui_set_content_scale(&self, _scale: f64) -> bool {
+        false
+    }
 
     fn gui_can_resize(&self) -> bool {
         false

@@ -892,8 +892,8 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
         self.gui_close_impl();
     }
 
-    fn gui_set_content_scale(&self, scale: f64) {
-        self.gui_set_content_scale_impl(scale);
+    fn gui_set_content_scale(&self, scale: f64) -> bool {
+        self.gui_set_content_scale_impl(scale)
     }
 
     fn gui_can_resize(&self) -> bool {
