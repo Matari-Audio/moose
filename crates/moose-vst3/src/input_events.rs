@@ -32,7 +32,6 @@ impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn begin_input_events_impl(audio: &mut Vst3Scratch<P>, num_frames: u32) {
         audio.event_list.clear();
         audio.event_list.clear_overflow();
-        audio.sub_event_scratch.clear_overflow();
         audio.input_num_frames = num_frames;
     }
 

@@ -166,7 +166,11 @@ jobs:
         # Windows runs cargo-moose's tests (scaffold_e2e: ~6 min of
         # scaffolded cargo builds) in the parallel `cargo-moose tests
         # (windows-latest)` job below; Linux/macOS keep them here.
-        run: cargo test --workspace ${{ runner.os == 'Windows' && '--exclude cargo-moose' || '' }}
+        run: cargo test --workspace --exclude moose-clap --exclude moose-vst3 ${{ runner.os == 'Windows' && '--exclude cargo-moose' || '' }}
+      # The diagnostics lifecycle check owns process-wide report routing.
+      # Concurrent intentional panics can otherwise write into its session.
+      - name: CLAP and VST3 tests with isolated diagnostics
+        run: cargo test -p moose-clap -p moose-vst3 -- --test-threads=1
       # The runners are administrators, so no permission prompt gets in the way.
       - name: plugin updates in system folders
         if: runner.os != 'Linux'

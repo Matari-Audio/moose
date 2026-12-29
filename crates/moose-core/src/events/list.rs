@@ -776,6 +776,13 @@ impl EventList {
     }
 
     pub fn clear(&mut self) {
+        self.clear_entries();
+        self.sysex_pool.clear();
+    }
+
+    /// Release event carriers without invalidating host pointers into the
+    /// `SysEx` pool. Only the next block or a lifecycle reset may reuse it.
+    pub(super) fn clear_entries(&mut self) {
         self.typed.clear();
         self.typed_order.clear();
         self.exact_events.clear();
@@ -784,9 +791,6 @@ impl EventList {
         self.last_typed_offset = 0;
         self.exact_sorted = true;
         self.last_exact_offset = 0;
-        // `Vec::clear` preserves capacity; the pool stays
-        // pre-allocated for the next block.
-        self.sysex_pool.clear();
         let maximum_block_sequences = self
             .typed
             .capacity()
@@ -866,6 +870,13 @@ impl EventList {
         &'a self,
         cursor: &mut LosslessEventCursor,
     ) -> Option<LosslessEventRef<'a>> {
+        self.lossless_next_indexed(cursor).map(|(event, _)| event)
+    }
+
+    pub(super) fn lossless_next_indexed<'a>(
+        &'a self,
+        cursor: &mut LosslessEventCursor,
+    ) -> Option<(LosslessEventRef<'a>, Option<usize>)> {
         while self
             .typed_order
             .get(cursor.event_order_index)
@@ -898,18 +909,45 @@ impl EventList {
             (Some(_), None) => {
                 let event = &typed_entry?.event;
                 cursor.event_order_index += 1;
-                Some(LosslessEventRef::Typed(event))
+                Some((LosslessEventRef::Typed(event), None))
             }
             (Some(typed), Some(exact)) if typed <= exact => {
                 let event = &typed_entry?.event;
                 cursor.event_order_index += 1;
-                Some(LosslessEventRef::Typed(event))
+                Some((LosslessEventRef::Typed(event), None))
             }
             (_, Some(_)) => {
-                let event = self.exact_ref(exact_storage_index?)?;
+                let index = exact_storage_index?;
+                let event = self.exact_ref(index)?;
                 cursor.exact_order_index += 1;
-                Some(LosslessEventRef::Exact(event))
+                Some((LosslessEventRef::Exact(event), Some(index)))
             }
+        }
+    }
+
+    pub(super) fn begin_exact_delivery_at(
+        &self,
+        index: usize,
+    ) -> Result<Option<ExactEventToken>, super::ExactDeliveryError> {
+        let stored = self
+            .exact_events
+            .get(index)
+            .ok_or(super::ExactDeliveryError::Stale)?;
+        match &stored.delivery {
+            ExactDeliveryCarrier::Untracked => Ok(None),
+            ExactDeliveryCarrier::NonEmittable => Err(super::ExactDeliveryError::Stale),
+            ExactDeliveryCarrier::Tracked(permit) => {
+                permit.begin_native_raw()?;
+                Ok(Some(stored.token))
+            }
+        }
+    }
+
+    pub(super) fn delivery_permit(&self, token: ExactEventToken) -> Option<&ExactDeliveryPermit> {
+        let index = self.exact_index_for_token(token)?;
+        match &self.exact_events[index as usize].delivery {
+            ExactDeliveryCarrier::Tracked(permit) => Some(permit),
+            _ => None,
         }
     }
 

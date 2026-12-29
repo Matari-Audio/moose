@@ -49,22 +49,8 @@ fn write_aax_template_sources(src_dir: &Path) -> Res {
     Ok(())
 }
 
-/// Build and stage one plugin's `.aaxplugin` bundle into `stage_dir`.
-///
-/// Missing prerequisites are errors. Install may otherwise reuse a prior build.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) fn emit_aax_bundle(
-    root: &Path,
-    p: &PluginDef,
-    config: &Config,
-    stage_dir: &Path,
-    target: Option<&str>,
-    mac_slices: &[&str],
-) -> Res {
-    use crate::templates::aax;
-    use crate::util::fs_ctx;
-    use std::process::Command;
-
+fn checked_aax_sdk(p: &PluginDef) -> Result<PathBuf, crate::CargoMooseError> {
     let sdk_path = resolve_aax_sdk_path().ok_or_else(|| {
         format!(
             "AAX ({}): set AAX_SDK_PATH to the Avid AAX SDK directory",
@@ -83,7 +69,26 @@ pub(crate) fn emit_aax_bundle(
             .into());
         }
     }
+    Ok(sdk_path.canonicalize()?)
+}
 
+/// Build and stage one plugin's `.aaxplugin` bundle into `stage_dir`.
+///
+/// Missing prerequisites are errors. Install may otherwise reuse a prior build.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn emit_aax_bundle(
+    root: &Path,
+    p: &PluginDef,
+    config: &Config,
+    stage_dir: &Path,
+    target: Option<&str>,
+    mac_slices: &[&str],
+) -> Res {
+    use crate::templates::aax;
+    use crate::util::fs_ctx;
+    use std::process::Command;
+
+    let sdk_path = checked_aax_sdk(p)?;
     let staticlib =
         crate::release_static_for_target(root, &format!("{}_aax", p.dylib_stem()), target);
     if !staticlib.is_file() {
@@ -96,7 +101,6 @@ pub(crate) fn emit_aax_bundle(
         .into());
     }
 
-    let sdk_path = sdk_path.canonicalize()?;
     #[cfg(target_os = "macos")]
     let arch = if mac_slices.is_empty() {
         match target.unwrap_or_else(|| moose_build::host_triple()) {

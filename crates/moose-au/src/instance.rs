@@ -9,7 +9,7 @@ use moose_core::TransportSlot;
 use moose_core::buffer::RawBufferScratch;
 use moose_core::editor::Editor;
 use moose_core::editor::EditorBuilder;
-use moose_core::events::{EventList, LosslessEventCursor};
+use moose_core::events::{EventList, OutputEventDrain};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
 use moose_core::main_thread::MainThreadHooks;
@@ -464,13 +464,12 @@ pub(crate) struct AuAudio<P: PluginExport> {
     /// Same for `output_event_at` and `output_sysex_at`.
     pub(crate) midi_drain_cursor: NthCursor,
     pub(crate) sysex_drain_cursor: NthCursor,
-    pub(crate) native_output_cursor: LosslessEventCursor,
+    pub(crate) native_output_drain: OutputEventDrain,
     pub(crate) native_output_carriers: u32,
     pub(crate) native_output_num_frames: u32,
     pub(crate) native_output_ump_protocol: u8,
     pub(crate) native_output_max_absolute_offset: u32,
     pub(crate) native_output_ump_time_valid: bool,
-    pub(crate) native_output_status: u32,
     /// Per-sub-block scratch for `chunked_process::process_chunked`.
     pub(crate) sub_event_scratch: EventList,
     /// Per-instance UMP `SysEx` reassembler.

@@ -47,7 +47,9 @@ use moose_core::chunked_process::{
 };
 use moose_core::config::ProcessMode;
 use moose_core::denormal::DenormalGuard;
-use moose_core::events::{EventBody, LosslessEventRef, OutputEventStatus, TransportInfo};
+use moose_core::events::{
+    EventBody, LosslessEventRef, OutputEventStatus, TransportInfo, finish_output_delivery,
+};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
 use moose_core::info::MidiDialect;
@@ -384,7 +386,6 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // Convert CLAP input events to our EventList - sort by
             // sample offset so the plugin sees them in time order.
             // Recall precedes surviving flushes, then all live host input.
-            scr.sub_event_scratch.clear_overflow();
             convert_input_events::<P>(
                 scr,
                 &data.info,
@@ -661,6 +662,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                 // emit partially written scratch buffers or audio; return
                 // `CLAP_PROCESS_ERROR` so `zero_clap_output_buffers` silences this
                 // block and `request_callback` reports the latched panic.
+                finish_output_delivery(&mut scr.output_events, OutputEventStatus::Invalid);
                 scr.input_slices.clear();
                 scr.output_slices.clear();
                 data.host.on_audio_thread().as_any().request_callback();
@@ -715,32 +717,32 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // to the plugin output lane, so an unrelated GUI refusal cannot hide
             // a staging BufferFull root cause.
             let _ = flush_gui_changes::<P>(data, proc.out_events);
-            let mut output_status = scr
-                .output_events
-                .overflow()
-                .map_or(OutputEventStatus::Success, OutputEventStatus::BufferFull);
-            if output_status == OutputEventStatus::Success && !scr.output_events.is_empty() {
-                // CLAP requires globally time-sorted output. Preflight the exact
-                // sequence the host will see before allowing the first push.
-                scr.output_events.ensure_sorted_by_offset();
-                output_status = preflight_clap_output(
-                    &scr.output_events,
-                    &data.info,
-                    &scr.catalog,
-                    proc.frames_count,
-                );
-            }
+            let mut output_status =
+                if scr.output_events.overflow().is_some() || scr.output_events.is_empty() {
+                    OutputEventStatus::Success
+                } else {
+                    // `process_chunked` already sorted `output_events` globally.
+                    // Preflight the exact sequence the host will see before allowing the first push.
+                    preflight_clap_output(
+                        &scr.output_events,
+                        &data.info,
+                        &scr.catalog,
+                        proc.frames_count,
+                    )
+                };
 
             // Forward plugin output events (MIDI output from instruments/effects)
-            if output_status == OutputEventStatus::Success && !scr.output_events.is_empty() {
+            if scr.output_events.overflow().is_none()
+                && output_status == OutputEventStatus::Success
+                && !scr.output_events.is_empty()
+            {
                 let try_push = if proc.out_events.is_null() {
                     None
                 } else {
                     (*proc.out_events).try_push
                 };
                 let Some(try_push) = try_push else {
-                    scr.output_events
-                        .set_output_status(OutputEventStatus::Unsupported);
+                    finish_output_delivery(&mut scr.output_events, OutputEventStatus::Unsupported);
                     scr.input_slices.clear();
                     scr.output_slices.clear();
                     return match status {
@@ -975,7 +977,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                     }
                 }
             }
-            scr.output_events.set_output_status(output_status);
+            finish_output_delivery(&mut scr.output_events, output_status);
 
             // Drop the channel-slice borrows we transmuted to `'static`
             // for the duration of this call. The host's `audio_inputs` /
@@ -999,6 +1001,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             }
         });
     let result = result.unwrap_or_else(|| {
+        if let Some(mut audio) = data.audio.try_enter() {
+            finish_output_delivery(&mut audio.output_events, OutputEventStatus::Invalid);
+            audio.input_slices.clear();
+            audio.output_slices.clear();
+        }
         // First panic: print the latched message from the main thread.
         // SAFETY: the wrapper retains the host for the instance's lifetime;
         // `request_callback` is thread-safe (CLAP host.h).

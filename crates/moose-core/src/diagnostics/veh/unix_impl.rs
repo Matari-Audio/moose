@@ -1435,7 +1435,13 @@ mod tests {
         let parsed = crate::diagnostics::DiagnosticsReport::from_json(report.as_bytes())
             .expect("report parses");
         let crash = parsed.native_crash.expect("native_crash detail");
-        assert_eq!(crash.exception_name, "SIGSEGV");
+        // Darwin can report a stack guard page fault as SIGBUS.
+        let signal = i32::try_from(crash.exception_code).expect("Unix signal number");
+        assert!(
+            signal == libc::SIGSEGV || (cfg!(target_os = "macos") && signal == libc::SIGBUS),
+            "unexpected stack overflow signal {signal}"
+        );
+        assert_eq!(crash.exception_name, super::signal_name(signal));
         assert!(crash.rva > 0);
         assert_eq!(crash.thread_name, "stack-probe");
         assert!(

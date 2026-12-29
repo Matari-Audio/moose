@@ -178,6 +178,14 @@ jobs:
             echo "::error::validate skipped a step - failing"; exit 1
           fi
 
+      - name: Recall and render the installed VST3 in a JUCE host
+        if: matrix.part != 'scaffolds'
+        timeout-minutes: 4
+        run: |
+          python -m pip install --only-binary=:all: pedalboard==0.9.26 numpy==2.6.0
+          run=""; [ "$RUNNER_OS" = Linux ] && run="xvfb-run -a"
+          $run python scripts/ci/host_gain.py
+
       - name: uninstall moose-example-gain
         if: matrix.part != 'scaffolds'
         run: |

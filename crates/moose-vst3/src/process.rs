@@ -45,6 +45,7 @@ impl<P: PluginExport> Vst3Instance<P> {
             "VST3",
             process_mode,
             || unsafe {
+                audio.output_drain.clear_block(&mut audio.output_events);
                 let num_frames = nf;
 
                 if !audio.prepared || self.panic_latch.is_failed() {
@@ -55,8 +56,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                         }
                     }
                     audio.event_list.clear();
-                    audio.output_events.clear();
-                    audio.output_events.clear_overflow();
                     return;
                 }
 
@@ -76,8 +75,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                         }
                     }
                     audio.event_list.clear();
-                    audio.output_events.clear();
-                    audio.output_events.clear_overflow();
                     return;
                 };
 
@@ -162,8 +159,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                     },
                 };
 
-                scr.output_events.clear();
-                scr.output_events.clear_overflow();
                 self.transport_slot.write(&transport);
 
                 let mut transport_snap = transport;
@@ -188,7 +183,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                     bus_routing,
                     &self.param_infos,
                 );
-                scr.output_events.ensure_sorted_by_offset();
                 let _ = audio_buffer;
                 scr.scratch
                     .finish_widening(outputs, num_output_channels, len_u32(num_frames));
@@ -226,9 +220,8 @@ impl<P: PluginExport> Vst3Instance<P> {
                     }
                 }
             }
+            audio.output_drain.abort(&mut audio.output_events);
             audio.event_list.clear();
-            audio.output_events.clear();
-            audio.output_events.clear_overflow();
             audio.param_changed_this_block = false;
         }
         ok
