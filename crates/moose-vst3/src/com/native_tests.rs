@@ -4729,10 +4729,9 @@ mod deferred_scale_resize {
         fn gui_set_size(&self, w: u32, h: u32) {
             self.0.gui_set_size_impl(w, h);
         }
-        fn gui_set_content_scale(&self, scale: f64) {
-            let busy = self.0.gui.enter();
-            self.0.gui_set_content_scale_impl(scale);
-            drop(busy);
+        fn gui_set_content_scale(&self, scale: f64) -> bool {
+            let _busy = self.0.gui.enter();
+            self.0.gui_set_content_scale_impl(scale)
         }
         fn bind_host(
             &self,

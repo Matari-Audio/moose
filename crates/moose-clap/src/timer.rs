@@ -72,7 +72,6 @@ impl EditorTimer {
         self.parent_view = parent_view;
     }
 
-    #[cfg(all(test, not(target_os = "macos")))]
     #[must_use]
     pub(crate) const fn parent_view(&self) -> usize {
         self.parent_view

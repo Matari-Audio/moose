@@ -667,8 +667,7 @@ impl IPlugViewContentScaleSupportTrait for View {
             if !factor.is_finite() || factor <= 0.0 {
                 return kInvalidArgument;
             }
-            self.host.backend().gui_set_content_scale(factor);
-            kResultOk
+            result_ok(self.host.backend().gui_set_content_scale(factor))
         })
     }
 }
@@ -1429,8 +1428,8 @@ mod resize_contract_tests {
             self.0.gui_close_impl();
         }
 
-        fn gui_set_content_scale(&self, scale: f64) {
-            self.0.gui_set_content_scale_impl(scale);
+        fn gui_set_content_scale(&self, scale: f64) -> bool {
+            self.0.gui_set_content_scale_impl(scale)
         }
 
         fn gui_can_resize(&self) -> bool {
@@ -1490,7 +1489,7 @@ mod resize_contract_tests {
                 open: true,
                 set_size_log: Arc::clone(&set_size_log),
             }));
-            inst.store_phys_size(640, 480);
+            inst.scale.store_last_phys_size(640, 480);
 
             let reg: &'static Registration = Box::leak(Box::new(Registration {
                 desc: PluginDescriptor::default(),

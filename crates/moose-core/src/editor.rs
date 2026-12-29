@@ -458,6 +458,13 @@ pub trait Editor: Send {
         false
     }
 
+    /// A pixel-based host has committed an exact client rectangle. Integer
+    /// logical points alone cannot represent every extent at fractional DPI.
+    /// Existing editors can continue to implement only [`Self::set_size`].
+    fn set_view_size(&mut self, logical: (u32, u32), _pixels: (u32, u32)) -> bool {
+        self.set_size(logical.0, logical.1)
+    }
+
     /// Whether the plugin supports resizing.
     fn can_resize(&self) -> bool {
         false
@@ -881,6 +888,10 @@ impl Editor for TaskBoundEditor {
 
     fn set_size(&mut self, width: u32, height: u32) -> bool {
         self.editor.set_size(width, height)
+    }
+
+    fn set_view_size(&mut self, logical: (u32, u32), pixels: (u32, u32)) -> bool {
+        self.editor.set_view_size(logical, pixels)
     }
 
     fn can_resize(&self) -> bool {
@@ -2206,6 +2217,28 @@ pub fn fit_physical_size(w: u32, h: u32, scale: f64, editor: &dyn Editor) -> (u3
     logical_to_phys(w, h, scale)
 }
 
+/// A host may commit a raw drag rectangle or one already fitted in preflight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeConstraint {
+    FitAspect,
+    ClampBounds,
+}
+
+impl ResizeConstraint {
+    /// Apply constraints to a plugin-requested size. Fixed editors can still
+    /// request distinct preset sizes even though they disallow host drags.
+    #[must_use]
+    pub fn target(self, editor: &dyn Editor, (w, h): (u32, u32)) -> (u32, u32) {
+        if !editor.can_resize() {
+            return (w, h);
+        }
+        match self {
+            Self::FitAspect => fit_logical_size(w, h, editor),
+            Self::ClampBounds => clamp_logical_size(w, h, editor),
+        }
+    }
+}
+
 /// Atomic host-vs-window scale precedence (`host` > `window` > `1.0`).
 #[derive(Debug, Default)]
 pub struct ScaleOrder {
@@ -2377,6 +2410,186 @@ impl EditorViewportCoordinator {
         } else {
             None
         }
+    }
+
+    /// Record delivery only after the editor hook returns successfully.
+    pub fn apply_scale(&self, editor: &mut dyn Editor, scale: f64) {
+        editor.set_scale_factor(scale);
+        self.set_applied_host_scale(scale);
+    }
+
+    /// A freshly created or attached editor needs the host scale even when
+    /// the previous editor or its pre-open configuration already received it.
+    pub fn replay_host_scale(&self, editor: &mut dyn Editor) {
+        if let Some(scale) = self.host() {
+            self.apply_scale(editor, scale);
+        }
+    }
+
+    /// Deliver a scale deferred by reentry. A query-only host callback may
+    /// instead schedule a wake without consuming it. Return the old scale
+    /// for rollback if a frame refuses a size the editor needs.
+    pub fn sync_host_scale(&self, editor: &mut dyn Editor) -> Option<f64> {
+        let scale = self.host()?;
+        let applied = self.applied_host_scale();
+        if applied == Some(scale) {
+            return None;
+        }
+        let previous = applied.or_else(|| self.window()).unwrap_or(1.0);
+        self.apply_scale(editor, scale);
+        Some(previous)
+    }
+
+    /// Keep a host's exact pixels as long as they still describe the editor.
+    /// At 150%, both 601 px and 602 px correspond to 401 logical points.
+    pub fn cache_editor_size(&self, editor: &dyn Editor, scale: f64) -> (u32, u32) {
+        let logical = editor.size();
+        if let Some((w, h)) = self.last_phys_size()
+            && phys_to_logical(w, h, scale) == logical
+        {
+            return (w, h);
+        }
+        let size = logical_to_phys(logical.0, logical.1, scale);
+        self.store_last_phys_size(size.0, size.1);
+        size
+    }
+
+    /// Apply one approved host rectangle. Keep the exact extent only when
+    /// the editor could actually accept it. `AppKit` handles its own backing scale.
+    pub fn commit_resize(
+        &self,
+        editor: &mut dyn Editor,
+        (w, h): (u32, u32),
+        scale: f64,
+        constraint: ResizeConstraint,
+    ) -> bool {
+        let requested = phys_to_logical(w, h, scale);
+        let target = constraint.target(editor, requested);
+        let accepted = if !cfg!(target_os = "macos") && target == requested {
+            editor.set_view_size(target, (w, h))
+        } else {
+            editor.set_size(target.0, target.1)
+        };
+        if accepted {
+            if editor.size() == requested {
+                self.store_last_phys_size(w, h);
+            } else {
+                self.cache_editor_size(editor, scale);
+            }
+        }
+        accepted
+    }
+
+    /// Return the previous grant to restore if the host declined a DPI change.
+    /// A synchronous callback or detach supersedes the decision. Call this
+    /// outside the editor borrow so the host can immediately commit a size.
+    pub fn negotiate_scale(
+        &self,
+        proposed: (u32, u32),
+        request: impl FnOnce(u32, u32) -> bool,
+    ) -> Option<(u32, u32)> {
+        let seq = self.set_size_seq();
+        let scale = self.host();
+        let previous = self.last_phys_size();
+        if proposed.0 == 0
+            || proposed.1 == 0
+            || request(proposed.0, proposed.1)
+            || self.set_size_seq() != seq
+            || self.host() != scale
+        {
+            return None;
+        }
+        previous
+    }
+
+    /// Keep the new DPI if the last grant can accommodate the editor.
+    /// Otherwise restore the previous presentation scale, including for
+    /// fixed editors. Return whether the requested DPI could be applied.
+    pub fn restore_grant(&self, editor: &mut dyn Editor, grant: (u32, u32), previous: f64) -> bool {
+        let scale = self.view_rect_scale();
+        let logical = phys_to_logical(grant.0, grant.1, scale);
+        if editor.can_resize()
+            && clamp_logical_size(logical.0, logical.1, editor) == logical
+            && self.commit_resize(editor, grant, scale, ResizeConstraint::ClampBounds)
+        {
+            return true;
+        }
+        self.set_host(previous);
+        self.apply_scale(editor, previous);
+        self.commit_resize(editor, grant, previous, ResizeConstraint::ClampBounds);
+        false
+    }
+
+    /// Finish embedding, returning a proposal only for newly discovered
+    /// monitor DPI. Restore odd pixels granted before the window existed.
+    pub fn attach(
+        &self,
+        editor: &mut dyn Editor,
+        constraint: ResizeConstraint,
+    ) -> Option<(u32, u32)> {
+        self.set_can_resize(editor.can_resize());
+        self.replay_host_scale(editor);
+        let first_dpi = self.note_window_first_dpi(editor);
+        if let Some(size) = self.take_pending_resize() {
+            self.commit_resize(editor, size, self.view_rect_scale(), constraint);
+        } else if !cfg!(target_os = "macos") && first_dpi.is_some() {
+            let (w, h) = editor.size();
+            return Some(self.logical_to_phys(w, h));
+        } else {
+            self.replay_grant(editor, self.view_rect_scale(), constraint);
+        }
+        None
+    }
+
+    /// A grant made before opening has no native surface to resize yet.
+    /// Replay it only if logical dimensions alone would lose pixels.
+    pub fn replay_grant(
+        &self,
+        editor: &mut dyn Editor,
+        scale: f64,
+        constraint: ResizeConstraint,
+    ) -> (u32, u32) {
+        let grant = self.cache_editor_size(editor, scale);
+        let (w, h) = editor.size();
+        if grant != logical_to_phys(w, h, scale) {
+            self.commit_resize(editor, grant, scale, constraint);
+        }
+        grant
+    }
+
+    /// Release the native parent. A replacement view may already have
+    /// provided its own size, so keep the editor's pending and last sizes.
+    pub fn replace_parent(&self) {
+        self.bump_set_size_seq();
+        self.clear_in_flight_request();
+        self.set_window(0.0);
+        self.clear_applied_host_scale();
+    }
+
+    /// A full close also discards geometry. The instance keeps its host DPI.
+    pub fn detach(&self) {
+        self.replace_parent();
+        self.clear_pending_resize();
+        self.last_phys_size.store(0, Ordering::Release);
+        self.set_can_resize(false);
+    }
+
+    /// Supersede both a deferred size and a possible silent acceptance.
+    /// Return the outgoing proposal so a fixed editor can recognize its echo.
+    pub fn acknowledge_resize(&self) -> Option<(u32, u32)> {
+        self.bump_set_size_seq();
+        self.clear_pending_resize();
+        unpack_size(self.in_flight_request_phys.swap(0, Ordering::AcqRel))
+    }
+
+    /// Only queue sizes authorized for delivery. A fixed editor can accept
+    /// its own preset request, but not an unrelated host drag during reentry.
+    pub fn defer_host_resize(&self, size: (u32, u32), proposal: Option<(u32, u32)>) -> bool {
+        if !self.can_resize() && proposal != Some(size) {
+            return self.last_phys_size() == Some(size);
+        }
+        self.stash_pending_resize(size.0, size.1);
+        true
     }
 
     /// The last host content scale actually applied to the editor.

@@ -282,13 +282,6 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     pub(crate) render_mode: AtomicU8,
     pub(crate) floating_mode: AtomicBool,
     pub(crate) menu_popup_supported: AtomicBool,
-    /// Legacy slot retained for struct-literal compatibility in `lib.rs`;
-    /// lock-free `can_resize` caching is coordinated via `scale`.
-    #[allow(
-        dead_code,
-        reason = "retained for struct-literal compatibility in lib.rs; coordinated via data.scale"
-    )]
-    pub(crate) can_resize: AtomicBool,
     pub(crate) floating_visible: Arc<AtomicBool>,
     /// Last `Params::parameter_presentation_revision` the host saw.
     pub(crate) presentation_revision: AtomicU64,
@@ -306,13 +299,6 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     /// without premature `N -> N-1 -> N` bounces, while silent-`true` hosts still
     /// settle after a short fallback delay.
     pub(crate) deferred_offthread_resize: crate::gui::DeferredOffThreadResize,
-    /// Legacy slot retained for struct-literal compatibility in `lib.rs`;
-    /// deferred physical resizes are coordinated via `scale`.
-    #[allow(
-        dead_code,
-        reason = "retained for struct-literal compatibility in lib.rs; coordinated via data.scale"
-    )]
-    pub(crate) pending_resize: AtomicU64,
     /// The immutable extension vtables this instance hands the host from
     /// `clap_plugin_get_extension`. Stored per-instance rather than in a
     /// generic function-local static: a static inside a generic fn is
@@ -402,6 +388,8 @@ pub(crate) struct ClapGui {
     /// repeatedly sends sizes below `editor.min_size()`. Clears as soon as the
     /// host sends a size at or above `min_size()` on both axes.
     pub(crate) below_min_pushed_back: bool,
+    /// Synchronous aspect corrections currently inside host callbacks.
+    pub(crate) correction_depth: u8,
     #[cfg(all(target_os = "linux", feature = "clap-draft"))]
     pub(crate) nested: wayland_nested::Session,
 }

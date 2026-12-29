@@ -2047,14 +2047,12 @@ unsafe fn create_gated<P: PluginExport>(
             render_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),
             floating_mode: AtomicBool::new(false),
             menu_popup_supported: AtomicBool::new(false),
-            can_resize: AtomicBool::new(false),
             floating_visible: Arc::new(AtomicBool::new(false)),
             presentation_revision: AtomicU64::new(0),
             remote_pages,
             transport_slot: TransportSlot::new(),
             scale: moose_core::editor::EditorScale::default(),
             deferred_offthread_resize: crate::gui::DeferredOffThreadResize::new(),
-            pending_resize: AtomicU64::new(0),
             extensions: Extensions::<P>::new(),
             audio: PluginCell::new(ClapAudio {
                 event_list: EventList::with_capacity_and_pool(input_capacity, in_pool),
@@ -2080,6 +2078,7 @@ unsafe fn create_gated<P: PluginExport>(
                 title: String::new(),
                 editor_timer: crate::timer::EditorTimer::new(),
                 below_min_pushed_back: false,
+                correction_depth: 0,
                 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
                 nested: wayland_nested::Session::default(),
             }),

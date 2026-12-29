@@ -151,23 +151,6 @@ impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn com_host(&self) -> &Weak<Host> {
         self.com_host.get().unwrap_or(&UNBOUND)
     }
-
-    /// Cache the most recently computed non-zero physical editor size.
-    pub(crate) fn store_phys_size(&self, w: u32, h: u32) {
-        self.scale.store_last_phys_size(w, h);
-    }
-
-    pub(crate) fn reported_host_scale(&self) -> Option<f64> {
-        self.scale.host()
-    }
-
-    pub(crate) fn note_window_scale(&self, editor: &dyn Editor) {
-        self.scale.note_window(editor);
-    }
-
-    pub(crate) fn set_host_scale(&self, scale: f64) {
-        self.scale.set_host(scale);
-    }
 }
 
 /// Checks VST3's "edit-controller calls run on the UI thread" rule instead of

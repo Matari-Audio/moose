@@ -202,11 +202,6 @@ impl<P: PluginExport> AaxInstance<P> {
         self.scale.logical_to_phys_on(lw, lh, self.is_macos_view())
     }
 
-    #[must_use]
-    pub(crate) fn view_to_logical(&self, pw: u32, ph: u32) -> (u32, u32) {
-        self.scale.phys_to_logical_on(pw, ph, self.is_macos_view())
-    }
-
     /// Rebuild the live exposed catalog snapshot from `params_arc` and return
     /// any consumed [`CatalogChanges`] so the caller can forward `VALUES` /
     /// `INFO` / `STRUCTURE` notices to the host sink.

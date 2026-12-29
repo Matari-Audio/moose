@@ -239,7 +239,7 @@ impl<P: PluginExport> FormatHost for ClapHost<P> {
             // counts. On macOS, Cocoa coordinates are always logical points (1.0).
             // SAFETY: `data` and its host outlive `with_open`; `gui.request_resize` is
             // `[thread-safe & !floating]` (gui.h).
-            unsafe { request_host_resize_for_data(data, data.scale.view_rect_scale(), w, h) }
+            unsafe { request_host_resize_for_data(data, data.scale.logical_to_phys(w, h)) }
         })
         .unwrap_or(false)
     }
