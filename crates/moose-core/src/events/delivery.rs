@@ -5,6 +5,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use super::{EventList, ExactEventToken, LosslessEventCursor, LosslessEventRef, OutputEventStatus};
+
 /// Result of an ACTUAL native output attempt. Core cancellation is deliberately
 /// not represented as acceptance and must be handled by the real Core owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +263,7 @@ impl ExactDeliveryPermit {
             Ordering::Acquire,
         );
     }
-    pub(super) fn begin_native(&self) -> Result<ExactPendingDelivery<'_>, ExactDeliveryError> {
+    pub(super) fn begin_native_raw(&self) -> Result<(), ExactDeliveryError> {
         self.slot()
             .tagged
             .compare_exchange(
@@ -270,7 +272,27 @@ impl ExactDeliveryPermit {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map_err(|_| ExactDeliveryError::Stale)?;
+            .map(|_| ())
+            .map_err(|_| ExactDeliveryError::Stale)
+    }
+    pub(super) fn accept_emitting(&self) {
+        let _ = self.slot().tagged.compare_exchange(
+            self.word(DELIVERY_EMITTING),
+            self.word(DELIVERY_ACCEPTED),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    pub(super) fn refuse_emitting(&self) {
+        let _ = self.slot().tagged.compare_exchange(
+            self.word(DELIVERY_EMITTING),
+            self.word(DELIVERY_REFUSED),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    pub(super) fn begin_native(&self) -> Result<ExactPendingDelivery<'_>, ExactDeliveryError> {
+        self.begin_native_raw()?;
         Ok(ExactPendingDelivery {
             permit: self,
             committed: false,
@@ -280,6 +302,7 @@ impl ExactDeliveryPermit {
 impl Drop for ExactDeliveryPermit {
     fn drop(&mut self) {
         self.finalize_pending();
+        self.refuse_emitting();
         // An un-staged reservation has no native debt; resolve its credit.
         let _ = self.slot().tagged.compare_exchange(
             self.word(DELIVERY_RESERVED),
@@ -334,6 +357,235 @@ impl Clone for ExactDeliveryCarrier {
             Self::Untracked => Self::Untracked,
             _ => Self::NonEmittable,
         }
+    }
+}
+
+/// How a pull-based host drain confirms that a yielded output event was
+/// accepted by the host sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullCommitMode {
+    /// The caller explicitly confirms each accepted event through
+    /// [`OutputEventDrain::commit_current`] before pulling the next one
+    /// (VST3 `commit_output_event`).
+    Explicit,
+    /// Pulling the next event (including reaching end-of-stream) confirms that
+    /// the host accepted the previously yielded event (AU / AAX C-shim loops).
+    OnNextPull,
+}
+
+/// Release the completed block's event carriers and publish [`OutputEventStatus`].
+/// Retain host-visible `SysEx` bytes until [`EventList::clear`] starts the next block.
+///
+/// A staging [`OutputEventStatus::BufferFull`] recorded on `events` always
+/// takes precedence over `host_status` so framework storage exhaustion is never
+/// masked by a downstream refusal.
+pub fn finish_output_delivery(
+    events: &mut EventList,
+    host_status: OutputEventStatus,
+) -> OutputEventStatus {
+    let final_status = events
+        .overflow()
+        .map_or(host_status, OutputEventStatus::BufferFull);
+    // Dropping the original carriers settles pending permits and releases
+    // consumed slots even if the host sleeps indefinitely after this block.
+    events.clear_entries();
+    events.clear_overflow();
+    events.set_output_status(final_status);
+    final_status
+}
+
+/// Allocation-free transaction state shared by pull-based output event drains
+/// (VST3, AU, AAX).
+///
+/// Enforces one cross-format contract:
+/// 1. Staging overflow (`BufferFull`) blocks draining and remains authoritative.
+/// 2. Pure preflight inspects every item before any host call without claiming
+///    delivery permits, and rejects non-emittable (cloned) exact payloads.
+/// 3. Each emitted tracked exact event enters `EMITTING` before the host call,
+///    commits `Accepted` only after host acceptance, and fails closed to
+///    `NotDelivered` on host refusal, encode error, or early teardown.
+/// 4. [`Self::finish`] settles any uncommitted in-flight and remaining pending
+///    permits before publishing [`OutputEventStatus`].
+#[derive(Debug, Default)]
+pub struct OutputEventDrain {
+    cursor: LosslessEventCursor,
+    preflight: OutputEventStatus,
+    in_flight_exact: Option<ExactEventToken>,
+    active: bool,
+}
+
+impl OutputEventDrain {
+    /// Create an idle drain transaction.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Abort any uncommitted in-flight exact event and reset the transaction
+    /// back to idle. Call before clearing `events` on a new block or error exit.
+    fn reset(&mut self, events: &EventList) {
+        self.refuse_current(events);
+        self.cursor = LosslessEventCursor::default();
+        self.preflight = OutputEventStatus::Success;
+        self.active = false;
+    }
+
+    /// Start a drain transaction by running pure preflight over `events`.
+    ///
+    /// Never claims tracked exact permits during preflight. Rejects staging
+    /// overflow (`BufferFull`) and non-emittable exact payloads before invoking
+    /// `preflight_item`.
+    pub fn begin(
+        &mut self,
+        events: &EventList,
+        mut preflight_item: impl FnMut(LosslessEventRef<'_>) -> OutputEventStatus,
+    ) -> OutputEventStatus {
+        self.reset(events);
+        self.active = true;
+        if let Some(error) = events.overflow() {
+            self.preflight = OutputEventStatus::BufferFull(error);
+            return self.preflight;
+        }
+        for item in events.lossless_iter() {
+            if let LosslessEventRef::Exact(exact) = item
+                && !exact.payload().is_emittable()
+            {
+                self.preflight = OutputEventStatus::Unsupported;
+                return self.preflight;
+            }
+            let status = preflight_item(item);
+            if status != OutputEventStatus::Success {
+                self.preflight = status;
+                return status;
+            }
+        }
+        OutputEventStatus::Success
+    }
+
+    /// Start a drain transaction that immediately latches a preflight failure
+    /// (preserving `BufferFull` precedence if `events` already overflowed).
+    pub fn begin_failed(
+        &mut self,
+        events: &EventList,
+        status: OutputEventStatus,
+    ) -> OutputEventStatus {
+        self.reset(events);
+        self.active = true;
+        self.preflight = events
+            .overflow()
+            .map_or(status, OutputEventStatus::BufferFull);
+        self.preflight
+    }
+
+    /// Record a post-scan preflight failure (for example queue capacity checks)
+    /// without overwriting an earlier overflow or item-level failure.
+    pub fn fail_preflight(&mut self, status: OutputEventStatus) {
+        if self.preflight == OutputEventStatus::Success && status != OutputEventStatus::Success {
+            self.preflight = status;
+        }
+    }
+
+    /// Discard an abandoned block and its overflow before processing or resetting.
+    /// Clearing the list releases original carriers and settles pending receipts.
+    pub fn clear_block(&mut self, events: &mut EventList) {
+        self.reset(events);
+        events.clear();
+        events.clear_overflow();
+    }
+
+    /// Pull the next included output event in global lossless order.
+    ///
+    /// Claims tracked exact delivery (`PENDING -> EMITTING`) when an exact item
+    /// is yielded. Under [`PullCommitMode::OnNextPull`], any prior yielded
+    /// exact item is committed `Accepted` before advancing.
+    ///
+    /// # Errors
+    /// Returns the latched preflight error once, or [`OutputEventStatus::Unsupported`]
+    /// if an exact event's delivery permit cannot enter native emission.
+    /// An unacknowledged tracked event in explicit mode returns [`OutputEventStatus::Invalid`].
+    pub fn next_event<'a>(
+        &mut self,
+        events: &'a EventList,
+        commit_mode: PullCommitMode,
+        mut include: impl FnMut(LosslessEventRef<'a>) -> bool,
+    ) -> Result<Option<LosslessEventRef<'a>>, OutputEventStatus> {
+        if !self.active {
+            return Ok(None);
+        }
+        match commit_mode {
+            PullCommitMode::OnNextPull => self.commit_current(events),
+            PullCommitMode::Explicit if self.in_flight_exact.is_some() => {
+                self.refuse_current(events);
+                return Err(OutputEventStatus::Invalid);
+            }
+            PullCommitMode::Explicit => {}
+        }
+        if self.preflight != OutputEventStatus::Success {
+            self.active = false;
+            return Err(self.preflight);
+        }
+        while let Some((item, exact_index)) = events.lossless_next_indexed(&mut self.cursor) {
+            if !include(item) {
+                continue;
+            }
+            if let Some(index) = exact_index {
+                self.in_flight_exact = events.begin_exact_delivery_at(index).map_err(|_| {
+                    self.active = false;
+                    OutputEventStatus::Unsupported
+                })?;
+            }
+            return Ok(Some(item));
+        }
+        Ok(None)
+    }
+
+    /// Confirm that the host accepted the currently in-flight output event.
+    /// Used under [`PullCommitMode::Explicit`].
+    pub fn commit_current(&mut self, events: &EventList) {
+        if let Some(permit) = self
+            .in_flight_exact
+            .take()
+            .and_then(|token| events.delivery_permit(token))
+        {
+            permit.accept_emitting();
+        }
+    }
+
+    /// Mark the currently in-flight output event as not delivered (for example
+    /// if native encoding fails after pulling the event).
+    pub fn refuse_current(&mut self, events: &EventList) {
+        self.active = false;
+        if let Some(permit) = self
+            .in_flight_exact
+            .take()
+            .and_then(|token| events.delivery_permit(token))
+        {
+            permit.refuse_emitting();
+        }
+    }
+
+    /// Discard a failed render before any legacy host can read its output.
+    /// Keep overflow until the native finish callback publishes the final status.
+    pub fn abort(&mut self, events: &mut EventList) {
+        self.reset(events);
+        events.clear_entries();
+        events.set_output_status(
+            events
+                .overflow()
+                .map_or(OutputEventStatus::Invalid, OutputEventStatus::BufferFull),
+        );
+    }
+
+    /// Complete the drain transaction: fail closed any uncommitted in-flight
+    /// event, settle remaining pending permits, and publish the authoritative
+    /// [`OutputEventStatus`].
+    pub fn finish(
+        &mut self,
+        events: &mut EventList,
+        host_status: OutputEventStatus,
+    ) -> OutputEventStatus {
+        self.reset(events);
+        finish_output_delivery(events, host_status)
     }
 }
 

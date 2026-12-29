@@ -378,6 +378,7 @@ where
         block_start = block_end;
     }
 
+    output_events.ensure_sorted_by_offset();
     last_status
 }
 
@@ -534,6 +535,7 @@ fn rebase_events_into(
     block_end: usize,
 ) {
     scratch.clear();
+    scratch.clear_overflow();
     if let Some(error) = events.overflow() {
         scratch.record_overflow(error);
     }

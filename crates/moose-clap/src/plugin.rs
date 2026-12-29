@@ -462,6 +462,10 @@ pub(crate) unsafe extern "C" fn clap_plugin_deactivate<P: PluginExport>(
         data.active.store(false, Ordering::Release);
         data.processing.store(false, Ordering::Release);
         data.diagnostics.disarm_audio_process();
+        if let Some(mut audio) = data.audio.try_enter() {
+            audio.output_events.clear();
+            audio.output_events.clear_overflow();
+        }
         data.pending_state.mark_audio_inactive();
         data.snapshot.mark_audio_inactive();
         if data.feedback.clear_poly_mod() {
@@ -565,6 +569,8 @@ pub(crate) unsafe extern "C" fn clap_plugin_reset<P: PluginExport>(plugin: *cons
         let Some(mut audio) = data.audio.try_enter() else {
             return;
         };
+        audio.output_events.clear();
+        audio.output_events.clear_overflow();
         audio.sounding_notes.clear_all();
         data.params_arc.clear_modulations();
         data.feedback.clear_poly_mod();

@@ -6,7 +6,7 @@ use crate::output_events::MidiMap;
 use moose_core::TransportSlot;
 use moose_core::buffer::RawBufferScratch;
 use moose_core::editor::{Editor, EditorBuilder, EditorFeedback};
-use moose_core::events::{EVENT_LIST_PREALLOC, EventList, LosslessEventCursor};
+use moose_core::events::{EVENT_LIST_PREALLOC, EventList, OutputEventDrain};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
 use moose_core::main_thread::MainThreadHooks;
@@ -239,8 +239,7 @@ pub(crate) struct Vst3Scratch<P: PluginExport> {
     pub(crate) prepared: bool,
     /// Reused per-block scratch for `RawBufferScratch::build`.
     pub(crate) scratch: RawBufferScratch<<P as PluginRuntime>::Sample>,
-    pub(crate) output_cursor: LosslessEventCursor,
-    pub(crate) output_preflight_status: u32,
+    pub(crate) output_drain: OutputEventDrain,
     pub(crate) output_note_ids: OutputNoteIds,
     pub(crate) pending_output_mutation: PendingOutputMutation,
     /// Coalesced flag set by `push_vst3_param_change` so `process_block`

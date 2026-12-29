@@ -67,8 +67,9 @@ pub use editor_gate::EditorGate;
 pub use events::{
     AuEventMetadata, Event, EventBody, EventList, ExactAddress, ExactEvent, ExactEventBody,
     ExactEventMetadata, ExactEventQualifiers, ExactEventRef, ExactEventToken, ExactNoteAddress,
-    ExactNoteKind, LosslessEventCursor, LosslessEventRef, OutputEventStatus, PushError, RawMidi1,
-    RawUmp, SYSEX_POOL_PREALLOC, TransportInfo, Vst3EventMetadata,
+    ExactNoteKind, LosslessEventCursor, LosslessEventRef, OutputEventDrain, OutputEventStatus,
+    PullCommitMode, PushError, RawMidi1, RawUmp, SYSEX_POOL_PREALLOC, TransportInfo,
+    Vst3EventMetadata, finish_output_delivery,
 };
 pub use export::PluginExport;
 pub use heap_init::{HeapInit, heap_box_array_init};

@@ -3,10 +3,10 @@
 use crate::au_process_capacity;
 use crate::catalog::{self, AuExposedParams};
 use crate::ffi::{
-    AU_NATIVE_EVENT_MIDI1, AU_NATIVE_EVENT_SYSEX, AU_NATIVE_EVENT_UMP, AU_OUTPUT_END,
-    AU_PARAM_EVENT_EXACT_OFFSET, AU_PARAM_EVENT_HAS_START_VALUE, AU_PROCESS_INVALID, AU_PROCESS_OK,
-    AU_PROCESS_QUEUE_FULL, AuMidi2Event, AuMidiEvent, AuNativeEvent, AuParamEvent, AuParamEventV2,
-    AuParamInfoOut, AuTransportSnapshot, MooseAuHostSink,
+    AU_NATIVE_EVENT_MIDI1, AU_NATIVE_EVENT_SYSEX, AU_NATIVE_EVENT_UMP, AU_PARAM_EVENT_EXACT_OFFSET,
+    AU_PARAM_EVENT_HAS_START_VALUE, AU_PROCESS_INVALID, AU_PROCESS_OK, AU_PROCESS_QUEUE_FULL,
+    AuMidi2Event, AuMidiEvent, AuNativeEvent, AuParamEvent, AuParamEventV2, AuParamInfoOut,
+    AuTransportSnapshot, MooseAuHostSink,
 };
 use crate::gui::{close_editor_in_session, free, malloc};
 use crate::host_drain::{self, HostSink, RenderSignals};
@@ -27,7 +27,7 @@ use moose_core::cast::{len_u32, sample_pos_i64};
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{
     AuEventMetadata, EVENT_LIST_PREALLOC, Event, EventBody, EventList, ExactEvent, ExactEventBody,
-    ExactEventMetadata, LosslessEventCursor, PushError, RawMidi1, RawUmp, TransportInfo,
+    ExactEventMetadata, OutputEventDrain, PushError, RawMidi1, RawUmp, TransportInfo,
 };
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal};
@@ -291,13 +291,12 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 ump_drain_cursor: UmpDrainCursor::HEAD,
                 midi_drain_cursor: NthCursor::HEAD,
                 sysex_drain_cursor: NthCursor::HEAD,
-                native_output_cursor: LosslessEventCursor::default(),
+                native_output_drain: OutputEventDrain::new(),
                 native_output_carriers: 0,
                 native_output_num_frames: 0,
                 native_output_ump_protocol: 0,
                 native_output_max_absolute_offset: u32::MAX,
                 native_output_ump_time_valid: true,
-                native_output_status: AU_OUTPUT_END,
                 sub_event_scratch: EventList::with_capacity_and_pool(
                     EVENT_LIST_PREALLOC.max(1024),
                     in_pool,
@@ -440,6 +439,7 @@ pub(crate) unsafe extern "C" fn cb_set_active<P: PluginExport>(ctx: *mut c_void,
                 let mut audio = inst.audio.enter();
                 inst.prepared_flag.store(false, Ordering::Release);
                 inst.reset_pending.store(false, Ordering::Release);
+                reset_output_events(&mut audio);
                 audio.prepared = false;
                 audio.active_ramps.clear();
                 audio.active_ramps_scratch.clear();
@@ -614,6 +614,7 @@ pub(crate) unsafe extern "C" fn cb_reset_checked<P: PluginExport>(
                 && audio.sample_rate == sample_rate
                 && audio.max_block_size == max_frames
                 && audio.prepared_mode == mode_raw;
+            reset_output_events(&mut audio);
             if same_config {
                 if !likely_same_config {
                     inst.reset_pending.store(true, Ordering::Release);
@@ -1483,8 +1484,9 @@ pub(crate) unsafe extern "C" fn cb_process_native_v13<P: PluginExport>(
 }
 
 fn reset_output_events<P: PluginExport>(audio: &mut AuAudio<P>) {
-    audio.output_events.clear();
-    audio.output_events.clear_overflow();
+    audio
+        .native_output_drain
+        .clear_block(&mut audio.output_events);
     audio.ump_drain_cursor = UmpDrainCursor::HEAD;
     audio.midi_drain_cursor = NthCursor::HEAD;
     audio.sysex_drain_cursor = NthCursor::HEAD;
@@ -1875,6 +1877,11 @@ unsafe fn cb_process_impl<P: PluginExport>(
     })
     .is_some();
     if !ok {
+        // SAFETY: `ctx` was null-checked on entry and points to the live instance.
+        if let Some(mut audio) = unsafe { &*ctx.cast::<AuInstance<P>>() }.audio.try_enter() {
+            let scr = &mut *audio;
+            scr.native_output_drain.abort(&mut scr.output_events);
+        }
         process_status = AU_PROCESS_INVALID;
     }
     if !ok || process_status != AU_PROCESS_OK {

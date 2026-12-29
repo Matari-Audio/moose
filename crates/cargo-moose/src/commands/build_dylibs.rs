@@ -55,7 +55,7 @@ enum LinuxExportSet {
     CombinedClapVst3,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl LinuxExportSet {
     const fn label(self) -> &'static str {
         match self {
