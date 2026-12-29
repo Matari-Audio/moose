@@ -9,7 +9,7 @@ use moose_core::bus::BusLayout;
 use moose_core::c_abi_driver::EditorGestures;
 use moose_core::delay::ReportedDelay;
 use moose_core::editor::{Editor, EditorBuilder, EditorViewportCoordinator, PendingSize};
-use moose_core::events::{EventList, LosslessEventCursor};
+use moose_core::events::{EventList, OutputEventDrain};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostQueue;
 use moose_core::main_thread::MainThreadHooks;
@@ -38,13 +38,6 @@ pub(crate) fn current_thread_token() -> u64 {
 use crate::ffi::{MOOSE_AAX_EVENT_END, MOOSE_AAX_VIEW_HWND, MOOSE_AAX_VIEW_NSVIEW};
 use crate::host_sink::AaxHostSink;
 
-/// Active output event transaction between `begin_output_events` and
-/// `finish_output_events`.
-pub(crate) struct OutputTransaction {
-    pub(crate) cursor: LosslessEventCursor,
-    pub(crate) preflight_error: u32,
-}
-
 /// Audio-thread and preparation scratch owned by an `AaxInstance`.
 pub(crate) struct AaxAudio<P: PluginExport> {
     pub(crate) scratch: RawBufferScratch<<P as PluginRuntime>::Sample>,
@@ -54,7 +47,7 @@ pub(crate) struct AaxAudio<P: PluginExport> {
     pub(crate) sample_rate: f64,
     pub(crate) max_frames: u32,
     pub(crate) catalog: Arc<ParamCatalog>,
-    pub(crate) output_tx: Option<OutputTransaction>,
+    pub(crate) output_drain: OutputEventDrain,
     pub(crate) staging_status: u32,
     pub(crate) emits_midi: bool,
     pub(crate) prepared: bool,
@@ -72,7 +65,7 @@ impl<P: PluginExport> AaxAudio<P> {
             sample_rate: 44_100.0,
             max_frames: 0,
             catalog,
-            output_tx: None,
+            output_drain: OutputEventDrain::new(),
             staging_status: MOOSE_AAX_EVENT_END,
             emits_midi,
             prepared: false,

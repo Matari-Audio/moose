@@ -16,7 +16,7 @@ use moose_core::midi::per_note_bend_from_semitones;
 use moose_core::cast::len_u32;
 use moose_core::events::{
     Event, EventBody, EventList, ExactAddress, ExactEventBody, ExactEventMetadata,
-    ExactNoteAddress, ExactNoteKind, LosslessEventCursor, LosslessEventRef, OutputEventStatus,
+    ExactNoteAddress, ExactNoteKind, LosslessEventRef, OutputEventStatus, PullCommitMode,
 };
 use moose_core::export::PluginExport;
 use moose_core::midi::{
@@ -118,52 +118,67 @@ pub(crate) enum Vst3EncodeResult {
     Invalid,
 }
 
+fn vst3_code_from_output_status(status: OutputEventStatus) -> u32 {
+    match status {
+        OutputEventStatus::Success => VST3_EVENT_END,
+        OutputEventStatus::BufferFull(_) | OutputEventStatus::HostQueueFull => {
+            VST3_EVENT_QUEUE_FULL
+        }
+        OutputEventStatus::Unsupported => VST3_EVENT_UNSUPPORTED,
+        OutputEventStatus::Invalid => VST3_EVENT_INVALID,
+    }
+}
+
+fn output_status_from_vst3_code(status: u32) -> OutputEventStatus {
+    match status {
+        VST3_EVENT_END | VST3_EVENT_EMITTED => OutputEventStatus::Success,
+        VST3_EVENT_UNSUPPORTED => OutputEventStatus::Unsupported,
+        VST3_EVENT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
+        _ => OutputEventStatus::Invalid,
+    }
+}
+
 impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn begin_output_events_impl(&self, audio: &mut Vst3Scratch<P>) {
-        audio.output_cursor = LosslessEventCursor::default();
-        audio.output_preflight_status = if audio.output_events.overflow().is_some() {
-            VST3_EVENT_QUEUE_FULL
-        } else {
-            let mut note_ids = audio.output_note_ids;
-            audio
-                .output_events
-                .lossless_iter()
-                .find_map(|event| {
-                    if let LosslessEventRef::Typed(
-                        event @ Event {
-                            body: EventBody::ParamChange { .. },
-                            ..
-                        },
-                    ) = event
-                    {
-                        return valid_output_param(
-                            event,
-                            audio.input_num_frames,
-                            &self.param_infos,
-                            self.params_arc.as_ref(),
-                        )
-                        .is_none()
-                        .then_some(VST3_EVENT_INVALID);
-                    }
-                    if disconnected(event, &audio.event_outputs) {
-                        return None;
-                    }
-                    match encode_vst3_output_event::<P>(
-                        event,
-                        &audio.output_events,
-                        &note_ids,
-                        audio.input_num_frames,
-                    ) {
-                        Vst3EncodeResult::Emitted(_, mutation) => {
-                            note_ids.commit(mutation);
-                            None
-                        }
-                        Vst3EncodeResult::Unsupported => Some(VST3_EVENT_UNSUPPORTED),
-                        Vst3EncodeResult::Invalid => Some(VST3_EVENT_INVALID),
-                    }
-                })
-                .unwrap_or(VST3_EVENT_END)
-        };
+        let mut note_ids = audio.output_note_ids;
+        let _ = audio.output_drain.begin(&audio.output_events, |event| {
+            if let LosslessEventRef::Typed(
+                event @ Event {
+                    body: EventBody::ParamChange { .. },
+                    ..
+                },
+            ) = event
+            {
+                return if valid_output_param(
+                    event,
+                    audio.input_num_frames,
+                    &self.param_infos,
+                    self.params_arc.as_ref(),
+                )
+                .is_some()
+                {
+                    OutputEventStatus::Success
+                } else {
+                    OutputEventStatus::Invalid
+                };
+            }
+            if disconnected(event, &audio.event_outputs) {
+                return OutputEventStatus::Success;
+            }
+            match encode_vst3_output_event::<P>(
+                event,
+                &audio.output_events,
+                &note_ids,
+                audio.input_num_frames,
+            ) {
+                Vst3EncodeResult::Emitted(_, mutation) => {
+                    note_ids.commit(mutation);
+                    OutputEventStatus::Success
+                }
+                Vst3EncodeResult::Unsupported => OutputEventStatus::Unsupported,
+                Vst3EncodeResult::Invalid => OutputEventStatus::Invalid,
+            }
+        });
         audio.pending_output_mutation = PendingOutputMutation::None;
     }
 
@@ -173,25 +188,22 @@ impl<P: PluginExport> Vst3Instance<P> {
     ) -> u32 {
         audio.pending_output_mutation = PendingOutputMutation::None;
         let scr = audio;
-        if scr.output_preflight_status != VST3_EVENT_END {
-            return std::mem::replace(&mut scr.output_preflight_status, VST3_EVENT_END);
-        }
-        let event = loop {
-            let Some(event) = scr.output_events.lossless_next(&mut scr.output_cursor) else {
-                return VST3_EVENT_END;
-            };
-            if matches!(
-                event,
-                LosslessEventRef::Typed(Event {
-                    body: EventBody::ParamChange { .. },
-                    ..
-                })
-            ) {
-                continue;
-            }
-            if !disconnected(event, &scr.event_outputs) {
-                break event;
-            }
+        let event = match scr.output_drain.next_event(
+            &scr.output_events,
+            PullCommitMode::Explicit,
+            |event| {
+                !matches!(
+                    event,
+                    LosslessEventRef::Typed(Event {
+                        body: EventBody::ParamChange { .. },
+                        ..
+                    })
+                ) && !disconnected(event, &scr.event_outputs)
+            },
+        ) {
+            Ok(Some(event)) => event,
+            Ok(None) => return VST3_EVENT_END,
+            Err(status) => return vst3_code_from_output_status(status),
         };
         match encode_vst3_output_event::<P>(
             event,
@@ -204,25 +216,28 @@ impl<P: PluginExport> Vst3Instance<P> {
                 *out = native;
                 VST3_EVENT_EMITTED
             }
-            Vst3EncodeResult::Unsupported => VST3_EVENT_UNSUPPORTED,
-            Vst3EncodeResult::Invalid => VST3_EVENT_INVALID,
+            Vst3EncodeResult::Unsupported => {
+                scr.output_drain.refuse_current(&scr.output_events);
+                VST3_EVENT_UNSUPPORTED
+            }
+            Vst3EncodeResult::Invalid => {
+                scr.output_drain.refuse_current(&scr.output_events);
+                VST3_EVENT_INVALID
+            }
         }
     }
 
     pub(crate) fn finish_output_events_impl(audio: &mut Vst3Scratch<P>, status: u32) {
-        let status = audio.output_events.overflow().map_or(
-            match status {
-                VST3_EVENT_END | VST3_EVENT_EMITTED => OutputEventStatus::Success,
-                VST3_EVENT_UNSUPPORTED => OutputEventStatus::Unsupported,
-                VST3_EVENT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
-                _ => OutputEventStatus::Invalid,
-            },
-            OutputEventStatus::BufferFull,
+        audio.pending_output_mutation = PendingOutputMutation::None;
+        audio.output_drain.finish(
+            &mut audio.output_events,
+            output_status_from_vst3_code(status),
         );
-        audio.output_events.set_output_status(status);
     }
 
     pub(crate) fn commit_output_event_impl(audio: &mut Vst3Scratch<P>) {
+        // Confirm host acceptance before updating note-id bookkeeping.
+        audio.output_drain.commit_current(&audio.output_events);
         let mutation = std::mem::replace(
             &mut audio.pending_output_mutation,
             PendingOutputMutation::None,

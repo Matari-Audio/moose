@@ -55,6 +55,7 @@ use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routi
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{
     EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus, TransportInfo,
+    finish_output_delivery,
 };
 use moose_core::export::PluginExport;
 use moose_core::plugin::PluginRuntime;
@@ -1321,7 +1322,6 @@ impl<P: PluginExport> PluginDriver<P> {
                 &param_catalog,
             );
             let _ = audio;
-            output_events_block.ensure_sorted_by_offset();
             // Narrow rendered f64 output back into the f32 `out_bufs`
             // when the plugin's `Sample = f64`. No-op otherwise.
             // SAFETY: same pointers + counts as the `build` call above.
@@ -1343,23 +1343,19 @@ impl<P: PluginExport> PluginDriver<P> {
             // wrapping. The captured offsets are still informative
             // up to that point and clamped beyond rather than
             // silently mis-attributed to early frames.
-            let output_status = output_events_block.overflow().map_or_else(
-                || {
-                    if output_events_block.is_empty() {
-                        OutputEventStatus::Success
-                    } else if self.capture.output_events {
-                        preflight_driver_output(
-                            &output_events_block,
-                            &param_catalog,
-                            midi_output_ports,
-                            block_u32,
-                        )
-                    } else {
-                        OutputEventStatus::Unsupported
-                    }
-                },
-                OutputEventStatus::BufferFull,
-            );
+            let host_status = if output_events_block.is_empty() {
+                OutputEventStatus::Success
+            } else if self.capture.output_events {
+                preflight_driver_output(
+                    &output_events_block,
+                    &param_catalog,
+                    midi_output_ports,
+                    block_u32,
+                )
+            } else {
+                OutputEventStatus::Unsupported
+            };
+            let output_status = finish_output_delivery(&mut output_events_block, host_status);
             if output_status == OutputEventStatus::Success && self.capture.output_events {
                 let cursor_u32 = u32::try_from(cursor).unwrap_or(u32::MAX);
                 for ev in output_events_block.iter() {
@@ -1376,7 +1372,6 @@ impl<P: PluginExport> PluginDriver<P> {
                     }
                 }
             }
-            output_events_block.set_output_status(output_status);
 
             // Capture per-block meters / param snapshots.
             if matches!(self.capture.meters, MeterCapture::PerBlock) {

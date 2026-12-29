@@ -25,16 +25,18 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use moose_core::buffer::RawBufferScratch;
 use moose_core::bus_routing::{BusActivation, BusRouting, bus_layout_fits_routing};
 use moose_core::cast::sample_count_usize;
-use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing};
+use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing_and_catalog};
 use moose_core::config::{AudioConfig, ProcessMode};
-use moose_core::events::{EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus};
+use moose_core::events::{
+    EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus, finish_output_delivery,
+};
 use moose_core::export::{PluginExport, read_custom_state_offthread};
 use moose_core::snapshot::{SnapshotGeneration, SnapshotSlot};
 use moose_core::tasks::InstanceContext;
 use moose_core::wrapper::{
     AUDIO_HANDSHAKE_WAIT, PanicLatch, run_audio_block_latched, run_extern_callback_latched,
 };
-use moose_params::{ParamInfo, Params};
+use moose_params::{ParamCatalog, Params};
 
 use crate::cli::Options;
 
@@ -2150,11 +2152,11 @@ fn build_output_stream<P: PluginExport>(
     let mut event_list = EventList::with_capacity(EVENT_LIST_PREALLOC);
     let mut output_events = EventList::with_capacity(EVENT_LIST_PREALLOC);
     let mut sub_event_scratch = EventList::with_capacity(EVENT_LIST_PREALLOC);
-    // Cached for `chunked_process::process_chunked`: the chunker can't call
+    // Cached for `chunked_process`: the chunker can't call
     // `plugin.params()` itself because it already holds `&mut plugin`.
-    let (param_infos, params_arc) = {
+    let (param_catalog, params_arc) = {
         let p = lock(&plugin_a);
-        (p.params().param_infos(), p.params_arc())
+        (ParamCatalog::new(p.params().param_infos()), p.params_arc())
     };
     let automation = P::info().automation;
     // Pre-grow the widening / alias-copy scratch to the stream's frame
@@ -2199,7 +2201,7 @@ fn build_output_stream<P: PluginExport>(
                     &mut event_list,
                     &mut output_events,
                     &mut sub_event_scratch,
-                    &param_infos,
+                    &param_catalog,
                     &params_arc,
                     automation,
                     &mut ptr_scratch,
@@ -2645,7 +2647,7 @@ fn audio_callback<P: PluginExport>(
     event_list: &mut EventList,
     output_events: &mut EventList,
     sub_event_scratch: &mut EventList,
-    param_infos: &[ParamInfo],
+    param_catalog: &ParamCatalog,
     params_arc: &Arc<P::Params>,
     automation: moose_core::Automation,
     ptr_scratch: &mut CallbackPtrScratch,
@@ -2690,6 +2692,7 @@ fn audio_callback<P: PluginExport>(
             // `event_list.capacity()` via `try_push` so a concurrent producer
             // burst can never reallocate or livelock the audio callback.
             event_list.clear();
+            event_list.clear_overflow();
             output_events.clear();
             output_events.clear_overflow();
             while event_list.len() < event_list.capacity()
@@ -2815,29 +2818,25 @@ fn audio_callback<P: PluginExport>(
                 params_fn: None,
                 meters_fn: None,
                 latency_change_request: None,
-                param_infos,
+                param_infos: param_catalog,
                 automation,
             };
             let _block_timing = panic_latch.begin_audio_block_timing(num_frames, sample_rate);
-            process_chunked_with_bus_routing(
+            process_chunked_with_bus_routing_and_catalog(
                 &mut *plugin,
                 params_arc.as_ref() as &dyn Params,
                 &mut audio_buffer,
                 chunk_args,
                 bus_routing,
+                param_catalog,
             );
             let _ = audio_buffer;
-            let output_status = output_events.overflow().map_or_else(
-                || {
-                    if output_events.is_empty() {
-                        OutputEventStatus::Success
-                    } else {
-                        OutputEventStatus::Unsupported
-                    }
-                },
-                OutputEventStatus::BufferFull,
-            );
-            output_events.set_output_status(output_status);
+            let host_status = if output_events.is_empty() {
+                OutputEventStatus::Success
+            } else {
+                OutputEventStatus::Unsupported
+            };
+            finish_output_delivery(output_events, host_status);
             // Narrow rendered f64 output back to host f32 when the plugin's
             // `Sample = f64`. No-op for `f32` plugins.
             // SAFETY: `ptr_scratch.outputs` lives through this function;
@@ -2863,6 +2862,7 @@ fn audio_callback<P: PluginExport>(
             );
         });
         if succeeded.is_none() {
+            finish_output_delivery(output_events, OutputEventStatus::Invalid);
             chunk.fill(0.0);
         }
     }
@@ -3602,7 +3602,7 @@ mod host_control_tests {
         event_list: EventList,
         output_events: EventList,
         sub_event_scratch: EventList,
-        param_infos: Vec<ParamInfo>,
+        param_catalog: ParamCatalog,
         params_arc: Arc<moose_params::DynamicParams<0>>,
         ptr_scratch: CallbackPtrScratch,
         scratch: RawBufferScratch<f32>,
@@ -3630,7 +3630,7 @@ mod host_control_tests {
                 event_list: EventList::with_capacity(4),
                 output_events: EventList::with_capacity(4),
                 sub_event_scratch: EventList::with_capacity(4),
-                param_infos: Vec::new(),
+                param_catalog: ParamCatalog::new(Vec::new()),
                 params_arc,
                 ptr_scratch: CallbackPtrScratch {
                     inputs: Vec::with_capacity(2),
@@ -3665,7 +3665,7 @@ mod host_control_tests {
                 &mut self.event_list,
                 &mut self.output_events,
                 &mut self.sub_event_scratch,
-                &self.param_infos,
+                &self.param_catalog,
                 &self.params_arc,
                 moose_core::Automation::DEFAULT,
                 &mut self.ptr_scratch,

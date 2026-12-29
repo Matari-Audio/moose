@@ -54,6 +54,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                             std::ptr::write_bytes(ptr, 0, num_frames);
                         }
                     }
+                    audio.output_drain.reset(&audio.output_events);
                     audio.event_list.clear();
                     audio.output_events.clear();
                     audio.output_events.clear_overflow();
@@ -75,6 +76,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                             std::ptr::write_bytes(ptr, 0, num_frames);
                         }
                     }
+                    audio.output_drain.reset(&audio.output_events);
                     audio.event_list.clear();
                     audio.output_events.clear();
                     audio.output_events.clear_overflow();
@@ -162,6 +164,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                     },
                 };
 
+                scr.output_drain.reset(&scr.output_events);
                 scr.output_events.clear();
                 scr.output_events.clear_overflow();
                 self.transport_slot.write(&transport);
@@ -188,7 +191,6 @@ impl<P: PluginExport> Vst3Instance<P> {
                     bus_routing,
                     &self.param_infos,
                 );
-                scr.output_events.ensure_sorted_by_offset();
                 let _ = audio_buffer;
                 scr.scratch
                     .finish_widening(outputs, num_output_channels, len_u32(num_frames));
@@ -226,6 +228,8 @@ impl<P: PluginExport> Vst3Instance<P> {
                     }
                 }
             }
+            audio.output_drain.reset(&audio.output_events);
+            audio.output_events.finalize_pending_delivery();
             audio.event_list.clear();
             audio.output_events.clear();
             audio.output_events.clear_overflow();

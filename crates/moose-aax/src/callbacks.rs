@@ -23,8 +23,8 @@ use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::delay::ReportedDelay;
 use moose_core::editor::{Editor, RawWindowHandle, ResizeConstraint::FitAspect, fit_logical_size};
 use moose_core::events::{
-    Event, EventBody, ExactEvent, ExactEventBody, LosslessEventCursor, LosslessEventRef,
-    OutputEventStatus, RawMidi1, TransportInfo,
+    Event, EventBody, ExactEvent, ExactEventBody, LosslessEventRef, OutputEventStatus,
+    PullCommitMode, RawMidi1, TransportInfo,
 };
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal};
@@ -56,7 +56,7 @@ use crate::ffi::{
     MooseAaxParamInfo, MooseAaxTransportSnapshot,
 };
 use crate::host_sink::{AaxHostSink, editor_context, run_host_drain};
-use crate::instance::{AaxAudio, AaxGui, AaxInstance, OutputTransaction};
+use crate::instance::{AaxAudio, AaxGui, AaxInstance};
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
@@ -554,12 +554,14 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
             // Wait-free, alloc-free: adopt the newest published catalog.
             inst.render_catalog.adopt_if_updated(&mut audio.catalog);
 
-            if !audio.prepared || num_frames > audio.max_frames {
+            let scr = &mut *audio;
+            if !scr.prepared || num_frames > scr.max_frames {
                 // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
                 // samples long.
                 unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
-                audio.output_events.clear();
-                audio.staging_status = MOOSE_AAX_EVENT_INVALID;
+                scr.output_drain.reset(&scr.output_events);
+                scr.output_events.clear();
+                scr.staging_status = MOOSE_AAX_EVENT_INVALID;
                 return MOOSE_AAX_EVENT_INVALID;
             }
             // Arm `AudioProcessEnter` strictly when real audio processing starts (wait-free,
@@ -572,15 +574,15 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
             }
             let _block_timing = inst.panic_latch.begin_audio_block_timing_for_mode(
                 nf,
-                audio.sample_rate,
+                scr.sample_rate,
                 process_mode,
             );
 
-            audio.event_list.clear();
-            audio.event_list.clear_overflow();
-            audio.output_events.clear();
-            audio.output_events.clear_overflow();
-            audio.output_tx = None;
+            scr.output_drain.reset(&scr.output_events);
+            scr.event_list.clear();
+            scr.event_list.clear_overflow();
+            scr.output_events.clear();
+            scr.output_events.clear_overflow();
 
             let mut stage_status = input_status;
             if stage_status == MOOSE_AAX_EVENT_END && num_events > 0 {
@@ -684,7 +686,9 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
                     }
                 }
             }
-            if stage_status != MOOSE_AAX_EVENT_END {
+            if stage_status == MOOSE_AAX_EVENT_END {
+                audio.event_list.ensure_sorted_by_offset();
+            } else {
                 audio.event_list.clear();
             }
 
@@ -753,6 +757,14 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
         });
 
     if inst.panic_latch.is_failed() {
+        if let Some(mut audio) = inst.audio.try_enter() {
+            let AaxAudio {
+                output_events,
+                output_drain,
+                ..
+            } = &mut *audio;
+            output_drain.finish(output_events, OutputEventStatus::Invalid);
+        }
         // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf` samples
         // long.
         unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
@@ -765,73 +777,24 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
 // Transactional output MIDI / SysEx drain
 // ---------------------------------------------------------------------------
 
-fn preflight_aax_output(audio: &AaxAudio<impl PluginExport>, num_frames: u32) -> u32 {
-    if audio.staging_status != MOOSE_AAX_EVENT_END {
-        return audio.staging_status;
-    }
-    if audio.output_events.overflow().is_some() {
-        return MOOSE_AAX_EVENT_QUEUE_FULL;
-    }
-    if audio.output_events.is_empty() {
-        return MOOSE_AAX_EVENT_END;
-    }
-    if !audio.emits_midi {
-        return MOOSE_AAX_EVENT_UNSUPPORTED;
-    }
-    let mut event_count = 0u32;
-    let mut sysex_bytes = 0usize;
-    for item in audio.output_events.lossless_iter() {
-        let sample_offset = match item {
-            LosslessEventRef::Typed(ev) => ev.sample_offset,
-            LosslessEventRef::Exact(exact) => exact.sample_offset(),
-        };
-        if sample_offset >= num_frames {
-            return MOOSE_AAX_EVENT_INVALID;
+fn aax_code_from_output_status(status: OutputEventStatus) -> u32 {
+    match status {
+        OutputEventStatus::Success => MOOSE_AAX_EVENT_END,
+        OutputEventStatus::BufferFull(_) | OutputEventStatus::HostQueueFull => {
+            MOOSE_AAX_EVENT_QUEUE_FULL
         }
-        event_count = event_count.saturating_add(1);
-        if event_count > MOOSE_AAX_NATIVE_EVENT_CAP {
-            return MOOSE_AAX_EVENT_QUEUE_FULL;
-        }
-        match item {
-            LosslessEventRef::Typed(ev) => match &ev.body {
-                EventBody::SysEx { .. } => {
-                    let payload = audio.output_events.sysex_bytes(&ev.body);
-                    sysex_bytes = sysex_bytes.saturating_add(payload.len());
-                    if sysex_bytes > crate::ffi::MOOSE_AAX_SYSEX_POOL_CAP as usize {
-                        return MOOSE_AAX_EVENT_QUEUE_FULL;
-                    }
-                }
-                _ => {
-                    if event_to_midi1(&ev.body).is_none() {
-                        return MOOSE_AAX_EVENT_UNSUPPORTED;
-                    }
-                }
-            },
-            LosslessEventRef::Exact(exact) => {
-                if !exact.payload().is_emittable() || !exact.metadata().is_none() {
-                    return MOOSE_AAX_EVENT_UNSUPPORTED;
-                }
-                match exact.body() {
-                    ExactEventBody::Midi1 { port: 0, message } => {
-                        if message.is_empty() || message.len() > 3 {
-                            return MOOSE_AAX_EVENT_INVALID;
-                        }
-                    }
-                    ExactEventBody::SysEx { port: 0 } => {
-                        let Some(payload) = exact.sysex_bytes_checked() else {
-                            return MOOSE_AAX_EVENT_INVALID;
-                        };
-                        sysex_bytes = sysex_bytes.saturating_add(payload.len());
-                        if sysex_bytes > crate::ffi::MOOSE_AAX_SYSEX_POOL_CAP as usize {
-                            return MOOSE_AAX_EVENT_QUEUE_FULL;
-                        }
-                    }
-                    _ => return MOOSE_AAX_EVENT_UNSUPPORTED,
-                }
-            }
-        }
+        OutputEventStatus::Unsupported => MOOSE_AAX_EVENT_UNSUPPORTED,
+        OutputEventStatus::Invalid => MOOSE_AAX_EVENT_INVALID,
     }
-    MOOSE_AAX_EVENT_END
+}
+
+fn output_status_from_aax_code(status: u32) -> OutputEventStatus {
+    match status {
+        MOOSE_AAX_EVENT_END | MOOSE_AAX_EVENT_EMITTED => OutputEventStatus::Success,
+        MOOSE_AAX_EVENT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
+        MOOSE_AAX_EVENT_UNSUPPORTED => OutputEventStatus::Unsupported,
+        _ => OutputEventStatus::Invalid,
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_begin_output_events<P: PluginExport>(
@@ -844,10 +807,80 @@ pub(crate) unsafe extern "C" fn cb_begin_output_events<P: PluginExport>(
             let Some(mut audio) = inst.audio.try_enter() else {
                 return;
             };
-            let preflight_error = preflight_aax_output(&audio, num_frames);
-            audio.output_tx = Some(OutputTransaction {
-                cursor: LosslessEventCursor::default(),
-                preflight_error,
+            let AaxAudio {
+                output_events,
+                output_drain,
+                staging_status,
+                emits_midi,
+                ..
+            } = &mut *audio;
+            if *staging_status != MOOSE_AAX_EVENT_END {
+                output_drain
+                    .begin_failed(output_events, output_status_from_aax_code(*staging_status));
+                return;
+            }
+            if !output_events.is_empty() && !*emits_midi {
+                output_drain.begin_failed(output_events, OutputEventStatus::Unsupported);
+                return;
+            }
+            let mut event_count = 0u32;
+            let mut sysex_bytes = 0usize;
+            let _ = output_drain.begin(output_events, |item| {
+                let sample_offset = match item {
+                    LosslessEventRef::Typed(ev) => ev.sample_offset,
+                    LosslessEventRef::Exact(exact) => exact.sample_offset(),
+                };
+                if sample_offset >= num_frames {
+                    return OutputEventStatus::Invalid;
+                }
+                event_count = event_count.saturating_add(1);
+                if event_count > MOOSE_AAX_NATIVE_EVENT_CAP {
+                    return OutputEventStatus::HostQueueFull;
+                }
+                match item {
+                    LosslessEventRef::Typed(ev) => match &ev.body {
+                        EventBody::SysEx { .. } => {
+                            let payload = output_events.sysex_bytes(&ev.body);
+                            sysex_bytes = sysex_bytes.saturating_add(payload.len());
+                            if sysex_bytes > crate::ffi::MOOSE_AAX_SYSEX_POOL_CAP as usize {
+                                return OutputEventStatus::HostQueueFull;
+                            }
+                            OutputEventStatus::Success
+                        }
+                        _ => {
+                            if event_to_midi1(&ev.body).is_some() {
+                                OutputEventStatus::Success
+                            } else {
+                                OutputEventStatus::Unsupported
+                            }
+                        }
+                    },
+                    LosslessEventRef::Exact(exact) => {
+                        if !exact.metadata().is_none() {
+                            return OutputEventStatus::Unsupported;
+                        }
+                        match exact.body() {
+                            ExactEventBody::Midi1 { port: 0, message } => {
+                                if message.is_empty() || message.len() > 3 {
+                                    OutputEventStatus::Invalid
+                                } else {
+                                    OutputEventStatus::Success
+                                }
+                            }
+                            ExactEventBody::SysEx { port: 0 } => {
+                                let Some(payload) = exact.sysex_bytes_checked() else {
+                                    return OutputEventStatus::Invalid;
+                                };
+                                sysex_bytes = sysex_bytes.saturating_add(payload.len());
+                                if sysex_bytes > crate::ffi::MOOSE_AAX_SYSEX_POOL_CAP as usize {
+                                    return OutputEventStatus::HostQueueFull;
+                                }
+                                OutputEventStatus::Success
+                            }
+                            _ => OutputEventStatus::Unsupported,
+                        }
+                    }
+                }
             });
         });
     }
@@ -893,24 +926,22 @@ pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
         };
         let AaxAudio {
             output_events,
-            output_tx,
+            output_drain,
             ..
         } = &mut *audio;
-        let Some(tx) = output_tx.as_mut() else {
-            return MOOSE_AAX_EVENT_END;
-        };
-        if tx.preflight_error != MOOSE_AAX_EVENT_END {
-            return tx.preflight_error;
-        }
-        let Some(item) = output_events.lossless_next(&mut tx.cursor) else {
-            return MOOSE_AAX_EVENT_END;
-        };
+        let item =
+            match output_drain.next_event(output_events, PullCommitMode::OnNextPull, |_| true) {
+                Ok(Some(item)) => item,
+                Ok(None) => return MOOSE_AAX_EVENT_END,
+                Err(status) => return aax_code_from_output_status(status),
+            };
         let ev = match item {
             LosslessEventRef::Typed(typed) => {
                 if let EventBody::SysEx { .. } = &typed.body {
                     native_sysex_event(typed.sample_offset, output_events.sysex_bytes(&typed.body))
                 } else {
                     let Some((len, bytes)) = event_to_midi1(&typed.body) else {
+                        output_drain.refuse_current(output_events);
                         return MOOSE_AAX_EVENT_UNSUPPORTED;
                     };
                     native_midi1_event(typed.sample_offset, &bytes[..len])
@@ -924,7 +955,10 @@ pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
                     exact.sample_offset(),
                     exact.sysex_bytes_checked().unwrap_or(&[]),
                 ),
-                _ => return MOOSE_AAX_EVENT_UNSUPPORTED,
+                _ => {
+                    output_drain.refuse_current(output_events);
+                    return MOOSE_AAX_EVENT_UNSUPPORTED;
+                }
             },
         };
         // SAFETY: `out_event` is non-null (checked on entry) and is the shim's event slot. Using
@@ -955,18 +989,16 @@ pub(crate) unsafe extern "C" fn cb_finish_output_events<P: PluginExport>(
             let Some(mut audio) = inst.audio.try_enter() else {
                 return;
             };
-            let result = match (audio.output_events.overflow(), status) {
-                (Some(error), _) => OutputEventStatus::BufferFull(error),
-                (_, MOOSE_AAX_EVENT_END | MOOSE_AAX_EVENT_EMITTED) => OutputEventStatus::Success,
-                (_, MOOSE_AAX_EVENT_QUEUE_FULL) => OutputEventStatus::HostQueueFull,
-                (_, MOOSE_AAX_EVENT_UNSUPPORTED) => OutputEventStatus::Unsupported,
-                _ => OutputEventStatus::Invalid,
-            };
-            audio.output_events.set_output_status(result);
-            audio.output_tx = None;
-            audio.output_events.clear();
-            audio.output_events.clear_overflow();
-            audio.staging_status = MOOSE_AAX_EVENT_END;
+            let AaxAudio {
+                output_events,
+                output_drain,
+                staging_status,
+                ..
+            } = &mut *audio;
+            output_drain.finish(output_events, output_status_from_aax_code(status));
+            output_events.clear();
+            output_events.clear_overflow();
+            *staging_status = MOOSE_AAX_EVENT_END;
         },
     );
 }

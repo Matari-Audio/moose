@@ -866,6 +866,13 @@ impl EventList {
         &'a self,
         cursor: &mut LosslessEventCursor,
     ) -> Option<LosslessEventRef<'a>> {
+        self.lossless_next_indexed(cursor).map(|(event, _)| event)
+    }
+
+    pub(super) fn lossless_next_indexed<'a>(
+        &'a self,
+        cursor: &mut LosslessEventCursor,
+    ) -> Option<(LosslessEventRef<'a>, Option<usize>)> {
         while self
             .typed_order
             .get(cursor.event_order_index)
@@ -898,18 +905,50 @@ impl EventList {
             (Some(_), None) => {
                 let event = &typed_entry?.event;
                 cursor.event_order_index += 1;
-                Some(LosslessEventRef::Typed(event))
+                Some((LosslessEventRef::Typed(event), None))
             }
             (Some(typed), Some(exact)) if typed <= exact => {
                 let event = &typed_entry?.event;
                 cursor.event_order_index += 1;
-                Some(LosslessEventRef::Typed(event))
+                Some((LosslessEventRef::Typed(event), None))
             }
             (_, Some(_)) => {
-                let event = self.exact_ref(exact_storage_index?)?;
+                let index = exact_storage_index?;
+                let event = self.exact_ref(index)?;
                 cursor.exact_order_index += 1;
-                Some(LosslessEventRef::Exact(event))
+                Some((LosslessEventRef::Exact(event), Some(index)))
             }
+        }
+    }
+
+    pub(super) fn begin_exact_delivery_at(
+        &self,
+        exact_index: usize,
+    ) -> Result<(), super::ExactDeliveryError> {
+        let stored = self
+            .exact_events
+            .get(exact_index)
+            .ok_or(super::ExactDeliveryError::Stale)?;
+        match &stored.delivery {
+            ExactDeliveryCarrier::Untracked => Ok(()),
+            ExactDeliveryCarrier::NonEmittable => Err(super::ExactDeliveryError::Stale),
+            ExactDeliveryCarrier::Tracked(permit) => permit.begin_native_raw(),
+        }
+    }
+
+    pub(super) fn accept_exact_delivery_at(&self, exact_index: usize) {
+        if let Some(stored) = self.exact_events.get(exact_index)
+            && let ExactDeliveryCarrier::Tracked(permit) = &stored.delivery
+        {
+            permit.accept_emitting();
+        }
+    }
+
+    pub(super) fn refuse_exact_delivery_at(&self, exact_index: usize) {
+        if let Some(stored) = self.exact_events.get(exact_index)
+            && let ExactDeliveryCarrier::Tracked(permit) = &stored.delivery
+        {
+            permit.refuse_emitting();
         }
     }
 

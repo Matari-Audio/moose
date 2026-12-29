@@ -817,6 +817,43 @@ pub(crate) fn exact_note_fields(
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExactEmitMode {
+    Preflight,
+    Deliver,
+}
+
+unsafe fn push_exact_clap(
+    out_events: *const clap_output_events,
+    try_push: ClapTryPush,
+    event: ExactEventRef<'_>,
+    header: *const clap_event_header,
+    mode: ExactEmitMode,
+) -> ExactEmit {
+    match mode {
+        ExactEmitMode::Preflight => {
+            // SAFETY: Preflight passes `accept_output_push`, which never dereferences `out_events`.
+            exact_push_result(unsafe { try_push(out_events, header) })
+        }
+        ExactEmitMode::Deliver => {
+            let Ok(pending) = event.pending_delivery() else {
+                return ExactEmit::Unsupported;
+            };
+            // SAFETY: `out_events` is the host's live output list and `header` points to a local
+            // CLAP event copied by `try_push`.
+            let accepted = unsafe { try_push(out_events, header) };
+            if accepted {
+                if let Some(pending) = pending {
+                    pending.commit_accepted();
+                }
+                ExactEmit::Emitted
+            } else {
+                ExactEmit::QueueFull
+            }
+        }
+    }
+}
+
 /// Emit an exact event when the configured CLAP port can legally carry it.
 /// Unsupported and invalid representations fail closed, while queue exhaustion
 /// stops the globally ordered replay.
@@ -827,7 +864,28 @@ pub(crate) unsafe fn emit_exact_clap(
     info: &PluginInfo,
     frames_count: u32,
 ) -> ExactEmit {
-    if !event.metadata().is_none() {
+    // SAFETY: Caller upholds the `out_events`/`try_push` contract for live delivery.
+    unsafe {
+        emit_exact_clap_impl(
+            out_events,
+            try_push,
+            event,
+            info,
+            frames_count,
+            ExactEmitMode::Deliver,
+        )
+    }
+}
+
+unsafe fn emit_exact_clap_impl(
+    out_events: *const clap_output_events,
+    try_push: ClapTryPush,
+    event: ExactEventRef<'_>,
+    info: &PluginInfo,
+    frames_count: u32,
+    mode: ExactEmitMode,
+) -> ExactEmit {
+    if !event.payload().is_emittable() || !event.metadata().is_none() {
         return ExactEmit::Unsupported;
     }
     let sample_offset = event.sample_offset();
@@ -854,7 +912,7 @@ pub(crate) unsafe fn emit_exact_clap(
             // SAFETY: `out_events` is the host's output list for this block (or null in preflight,
             // where `try_push` never dereferences it); `ev` is a local that outlives the push,
             // which copies it.
-            exact_push_result(unsafe { try_push(out_events, &raw const ev.header) })
+            unsafe { push_exact_clap(out_events, try_push, event, &raw const ev.header, mode) }
         }
         ExactEventBody::Ump { port, packet } => {
             if *port >= u16::from(info.midi_output_ports)
@@ -878,7 +936,7 @@ pub(crate) unsafe fn emit_exact_clap(
             };
             // SAFETY: Same as above: `out_events` is the block's output list (or null in
             // preflight), and `ev` is a local copied by the push.
-            exact_push_result(unsafe { try_push(out_events, &raw const ev.header) })
+            unsafe { push_exact_clap(out_events, try_push, event, &raw const ev.header, mode) }
         }
         ExactEventBody::SysEx { port } => {
             if *port >= u16::from(info.midi_output_ports) {
@@ -902,7 +960,7 @@ pub(crate) unsafe fn emit_exact_clap(
             // SAFETY: `out_events` is the block's output list (or null in preflight). `ev.buffer`
             // borrows `bytes`, which outlives the push, and the host copies `SysEx` payloads during
             // `try_push`.
-            exact_push_result(unsafe { try_push(out_events, &raw const ev.header) })
+            unsafe { push_exact_clap(out_events, try_push, event, &raw const ev.header, mode) }
         }
         ExactEventBody::Note {
             kind,
@@ -951,7 +1009,7 @@ pub(crate) unsafe fn emit_exact_clap(
             };
             // SAFETY: `out_events` is the block's output list (or null in preflight), and `ev` is a
             // local copied by the push.
-            exact_push_result(unsafe { try_push(out_events, &raw const ev.header) })
+            unsafe { push_exact_clap(out_events, try_push, event, &raw const ev.header, mode) }
         }
         ExactEventBody::NoteExpression {
             expression_id,
@@ -983,7 +1041,7 @@ pub(crate) unsafe fn emit_exact_clap(
             };
             // SAFETY: `out_events` is the block's output list (or null in preflight), and `ev` is a
             // local copied by the push.
-            exact_push_result(unsafe { try_push(out_events, &raw const ev.header) })
+            unsafe { push_exact_clap(out_events, try_push, event, &raw const ev.header, mode) }
         }
         _ => ExactEmit::Unsupported,
     }
@@ -1001,12 +1059,13 @@ pub(crate) fn preflight_clap_output(
                 // SAFETY: Preflight passes a null list together with `accept_output_push`, which
                 // never dereferences it, so no host memory is touched.
                 let status = unsafe {
-                    emit_exact_clap(
+                    emit_exact_clap_impl(
                         std::ptr::null(),
                         accept_output_push,
                         exact,
                         info,
                         frames_count,
+                        ExactEmitMode::Preflight,
                     )
                 };
                 match status {

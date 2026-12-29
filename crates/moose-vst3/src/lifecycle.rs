@@ -4,7 +4,6 @@ use crate::backend::{
     ParamPresentation, Vst3Backend, Vst3Block, Vst3LearnSource, Vst3TrackInfo, WakerFn,
 };
 use crate::com::{self, Host, HostWakes};
-use crate::input_events::VST3_EVENT_END;
 use crate::instance::{
     EditorScaleState, K_IO_CHANGED, K_KEYSWITCH_CHANGED, K_LATENCY_CHANGED, K_PARAM_VALUES_CHANGED,
     K_RELOAD_COMPONENT, OutputNoteIds, PendingOutputMutation, Vst3Gui, Vst3Instance, Vst3Scratch,
@@ -20,9 +19,7 @@ use moose_core::TransportSlot;
 use moose_core::buffer::RawBufferScratch;
 use moose_core::bus::{BusConfig, BusKind, BusLayout};
 use moose_core::config::{AudioConfig, ProcessMode};
-use moose_core::events::{
-    EVENT_LIST_PREALLOC, EventList, LosslessEventCursor, SYSEX_POOL_PREALLOC,
-};
+use moose_core::events::{EVENT_LIST_PREALLOC, EventList, OutputEventDrain, SYSEX_POOL_PREALLOC};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal, HostSink, dispatch};
 use moose_core::info::HostIdentity;
@@ -159,8 +156,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                     max_block_size: 8192,
                     prepared: false,
                     scratch: RawBufferScratch::default(),
-                    output_cursor: LosslessEventCursor::default(),
-                    output_preflight_status: VST3_EVENT_END,
+                    output_drain: OutputEventDrain::new(),
                     output_note_ids: OutputNoteIds::new(),
                     pending_output_mutation: PendingOutputMutation::None,
                     param_changed_this_block: false,

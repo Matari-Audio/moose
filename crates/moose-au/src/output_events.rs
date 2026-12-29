@@ -17,7 +17,7 @@ use moose_core::Float;
 use moose_core::cast::len_u32;
 use moose_core::events::{
     Event, EventBody, EventList, ExactEventBody, ExactEventMetadata, ExactEventQualifiers,
-    LosslessEventCursor, LosslessEventRef, OutputEventStatus,
+    LosslessEventRef, OutputEventStatus, PullCommitMode,
 };
 use moose_core::export::PluginExport;
 use moose_core::info::MidiDialect;
@@ -783,6 +783,24 @@ pub(crate) fn encode_native_output_checked<P: PluginExport>(
     }
 }
 
+fn au_code_from_output_status(status: OutputEventStatus) -> u32 {
+    match status {
+        OutputEventStatus::Success => AU_OUTPUT_END,
+        OutputEventStatus::BufferFull(_) | OutputEventStatus::HostQueueFull => AU_OUTPUT_QUEUE_FULL,
+        OutputEventStatus::Unsupported => AU_OUTPUT_UNSUPPORTED,
+        OutputEventStatus::Invalid => AU_OUTPUT_INVALID,
+    }
+}
+
+fn output_status_from_au_code(status: u32) -> OutputEventStatus {
+    match status {
+        AU_OUTPUT_END | AU_OUTPUT_EMITTED => OutputEventStatus::Success,
+        AU_OUTPUT_UNSUPPORTED => OutputEventStatus::Unsupported,
+        AU_OUTPUT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
+        _ => OutputEventStatus::Invalid,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn begin_output_events<P: PluginExport>(
     inst: &AuInstance<P>,
@@ -793,57 +811,53 @@ pub(crate) fn begin_output_events<P: PluginExport>(
     max_absolute_offset: u32,
     ump_time_valid: u32,
 ) {
-    audio.native_output_cursor = LosslessEventCursor::default();
     audio.native_output_carriers = carrier_mask & (AU_NATIVE_CARRIER_BYTES | AU_NATIVE_CARRIER_UMP);
     audio.native_output_num_frames = num_frames;
     audio.native_output_ump_protocol = u8::try_from(ump_protocol).unwrap_or(0);
     audio.native_output_max_absolute_offset = max_absolute_offset;
     audio.native_output_ump_time_valid = ump_time_valid != 0;
-    if audio.output_events.overflow().is_some() {
-        audio.native_output_status = AU_OUTPUT_QUEUE_FULL;
-        return;
-    }
 
     let mut param_count = 0usize;
-    let status = audio.output_events.lossless_iter().find_map(|event| {
-        if let LosslessEventRef::Typed(Event {
-            sample_offset,
-            body: EventBody::ParamChange { id, value },
-            ..
-        }) = event
-        {
-            if *sample_offset >= num_frames
-                || !value.is_finite()
-                || audio.catalog.by_id(*id).is_none()
+    let status = audio
+        .native_output_drain
+        .begin(&audio.output_events, |event| {
+            if let LosslessEventRef::Typed(Event {
+                sample_offset,
+                body: EventBody::ParamChange { id, value },
+                ..
+            }) = event
             {
-                return Some(AU_OUTPUT_INVALID);
+                if *sample_offset >= num_frames
+                    || !value.is_finite()
+                    || audio.catalog.by_id(*id).is_none()
+                {
+                    return OutputEventStatus::Invalid;
+                }
+                if !f32::from_f64(*value).is_finite() {
+                    return OutputEventStatus::Invalid;
+                }
+                if !inst.host_sink.has_set_param() {
+                    return OutputEventStatus::Unsupported;
+                }
+                param_count += 1;
+                return OutputEventStatus::Success;
             }
-            if !f32::from_f64(*value).is_finite() {
-                return Some(AU_OUTPUT_INVALID);
+            match encode_native_output_checked::<P>(
+                event,
+                &audio.output_events,
+                audio.native_output_carriers,
+                num_frames,
+                audio.native_output_ump_protocol,
+                max_absolute_offset,
+                audio.native_output_ump_time_valid,
+            ) {
+                NativeEncodeResult::Emitted(_) => OutputEventStatus::Success,
+                NativeEncodeResult::Unsupported => OutputEventStatus::Unsupported,
+                NativeEncodeResult::Invalid => OutputEventStatus::Invalid,
             }
-            if !inst.host_sink.has_set_param() {
-                return Some(AU_OUTPUT_UNSUPPORTED);
-            }
-            param_count += 1;
-            return None;
-        }
-        match encode_native_output_checked::<P>(
-            event,
-            &audio.output_events,
-            audio.native_output_carriers,
-            num_frames,
-            audio.native_output_ump_protocol,
-            max_absolute_offset,
-            audio.native_output_ump_time_valid,
-        ) {
-            NativeEncodeResult::Emitted(_) => None,
-            NativeEncodeResult::Unsupported => Some(AU_OUTPUT_UNSUPPORTED),
-            NativeEncodeResult::Invalid => Some(AU_OUTPUT_INVALID),
-        }
-    });
-    audio.native_output_status = status.unwrap_or(AU_OUTPUT_END);
+        });
 
-    if audio.native_output_status == AU_OUTPUT_END
+    if status == OutputEventStatus::Success
         && param_count > 0
         && inst
             .param_out_queue
@@ -851,7 +865,9 @@ pub(crate) fn begin_output_events<P: PluginExport>(
             .saturating_sub(inst.param_out_queue.len())
             < param_count
     {
-        audio.native_output_status = AU_OUTPUT_QUEUE_FULL;
+        audio
+            .native_output_drain
+            .fail_preflight(OutputEventStatus::HostQueueFull);
     }
 }
 
@@ -951,25 +967,22 @@ pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
                 return AU_OUTPUT_END;
             };
             let scr = &mut *audio;
-            if scr.native_output_status != AU_OUTPUT_END {
-                return std::mem::replace(&mut scr.native_output_status, AU_OUTPUT_END);
-            }
-            let event = loop {
-                let Some(event) = scr
-                    .output_events
-                    .lossless_next(&mut scr.native_output_cursor)
-                else {
-                    return AU_OUTPUT_END;
-                };
-                if !matches!(
-                    event,
-                    LosslessEventRef::Typed(Event {
-                        body: EventBody::ParamChange { .. },
-                        ..
-                    })
-                ) {
-                    break event;
-                }
+            let event = match scr.native_output_drain.next_event(
+                &scr.output_events,
+                PullCommitMode::OnNextPull,
+                |event| {
+                    !matches!(
+                        event,
+                        LosslessEventRef::Typed(Event {
+                            body: EventBody::ParamChange { .. },
+                            ..
+                        })
+                    )
+                },
+            ) {
+                Ok(Some(event)) => event,
+                Ok(None) => return AU_OUTPUT_END,
+                Err(status) => return au_code_from_output_status(status),
             };
             match encode_native_output_checked::<P>(
                 event,
@@ -984,8 +997,14 @@ pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
                     out.write(event);
                     AU_OUTPUT_EMITTED
                 }
-                NativeEncodeResult::Unsupported => AU_OUTPUT_UNSUPPORTED,
-                NativeEncodeResult::Invalid => AU_OUTPUT_INVALID,
+                NativeEncodeResult::Unsupported => {
+                    scr.native_output_drain.refuse_current(&scr.output_events);
+                    AU_OUTPUT_UNSUPPORTED
+                }
+                NativeEncodeResult::Invalid => {
+                    scr.native_output_drain.refuse_current(&scr.output_events);
+                    AU_OUTPUT_INVALID
+                }
             }
         })
     }
@@ -1058,16 +1077,9 @@ pub(crate) unsafe extern "C" fn cb_finish_output_events<P: PluginExport>(
             let Some(mut audio) = inst.audio.try_enter() else {
                 return;
             };
-            let status = audio.output_events.overflow().map_or(
-                match status {
-                    AU_OUTPUT_END | AU_OUTPUT_EMITTED => OutputEventStatus::Success,
-                    AU_OUTPUT_UNSUPPORTED => OutputEventStatus::Unsupported,
-                    AU_OUTPUT_QUEUE_FULL => OutputEventStatus::HostQueueFull,
-                    _ => OutputEventStatus::Invalid,
-                },
-                OutputEventStatus::BufferFull,
-            );
-            audio.output_events.set_output_status(status);
+            let scr = &mut *audio;
+            scr.native_output_drain
+                .finish(&mut scr.output_events, output_status_from_au_code(status));
         });
     }
 }

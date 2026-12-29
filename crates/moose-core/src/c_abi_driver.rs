@@ -357,7 +357,6 @@ pub unsafe fn run_c_abi_audio_block<P: PluginExport>(block: &mut CAbiAudioBlock<
             .scratch
             .finish_widening(block.outputs, block.num_output_channels, block.num_frames);
     }
-    block.output_events.ensure_sorted_by_offset();
 }
 
 // ---------------------------------------------------------------------------
