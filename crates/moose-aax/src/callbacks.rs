@@ -251,7 +251,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             let meter_store = plugin.meter_store();
             let snapshot = plugin.snapshot_slot();
             // One audio heartbeat serves the state queue and the snapshot slot.
-            let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot));
+            let pending_state = StateLoadQueue::for_host(&snapshot, &host_queue);
             let task_spawner = plugin.task_spawner();
             let editor_builder = plugin.editor_builder();
 

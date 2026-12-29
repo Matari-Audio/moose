@@ -195,7 +195,30 @@ pub fn apply_queued_state<P: PluginExport>(
     let ticket = slot.request_fresh();
     slot.record_load_ticket(load_id, ticket);
     queue.mark_applied_id(load_id, result.is_ok());
+    if result.is_err() {
+        queue.request_rescan();
+    }
     Some(result)
+}
+
+/// Settle a recall while the host owns the stopped plugin. A rejected
+/// load may be left over from the last render block or discovered here.
+/// Restore its parameters before publishing anything to the editor or host.
+/// Formats with newer buffered edits can replay them after a successful load.
+pub fn finish_queued_state<P: PluginExport>(
+    plugin: &mut P,
+    queue: &crate::state::StateLoadQueue,
+    replay: impl FnOnce(u64),
+) -> Option<Result<(), crate::state::StateLoadError>> {
+    let applied = apply_queued_state(plugin, queue);
+    let restored = queue.rollback_and_rescan(plugin.params());
+    if matches!(applied, Some(Ok(()))) {
+        replay(queue.applied_generation());
+    }
+    if restored || applied.is_some() {
+        plugin.republish_snapshot();
+    }
+    applied
 }
 
 /// Load a host state into the plugin. With `can_own` (the wrapper is not
@@ -419,9 +442,7 @@ pub fn custom_state_for_save_with_context<P: PluginExport>(
     context: crate::state::StateContext,
 ) -> Vec<u8> {
     if can_own && let Some(mut instance) = plugin.try_enter() {
-        if apply_queued_state(&mut *instance, queue).is_some() {
-            instance.republish_snapshot();
-        }
+        finish_queued_state(&mut *instance, queue, |_| {});
         queue.reclaim_retired();
         return crate::export::current_custom_state_with_context(&*instance, context)
             .or_else(|| slot.read_current())

@@ -2034,6 +2034,31 @@ fn foreign_state_at_old_schema_runs_the_chain<H: Harness>() {
 }
 for_each_format!(foreign_state_at_old_schema_runs_the_chain);
 
+/// Dedicated native legacy keys bypass ordinary stream identification but
+/// must still run the plugin's schema chain before applying the values.
+#[test]
+fn foreign_state_native_keys_run_both_migrations() {
+    let bytes = fixture::LEGACY_SCHEMA0;
+    let len = bytes.len() as u32;
+    let au = AuH::create();
+    assert_eq!(
+        unsafe { (au.cb.state_load_foreign)(au.ctx, c"legacy".as_ptr(), bytes.as_ptr(), len) },
+        1
+    );
+    assert_eq!(fixture::live().label(), "legacy|m0|m1");
+    assert!(close(au.get_plain(GAIN), 0.4));
+    drop(au);
+
+    let aax = AaxH::create();
+    let key = u32::from_be_bytes(*b"LGCY");
+    assert_eq!(
+        unsafe { (aax.cb.state_load_foreign)(aax.ctx, key, bytes.as_ptr(), len) },
+        1
+    );
+    assert_eq!(fixture::live().label(), "legacy|m0|m1");
+    assert!(close(aax.get_plain(GAIN), 0.4));
+}
+
 fn state_renumbered_string_ids_restore_without_touching_new_owner<H: Harness>() {
     let mut h = H::create();
     // Live values that must survive: `mix` now owns numeric ID 10.
@@ -2108,6 +2133,15 @@ fn state_bad_blobs_fail_and_roll_back<H: Harness>() {
         H::NAME
     );
     assert_eq!(snapshot(&h), before, "{}: truncated left state", H::NAME);
+
+    // EOF exactly after custom data used to be accepted as an empty
+    // persistence lane, silently replacing live settings in all four ABIs.
+    assert!(
+        !h.load(&good[..good.len() - persist.len() - 8]),
+        "{}",
+        H::NAME
+    );
+    assert_eq!(snapshot(&h), before, "{}: missing v2 length", H::NAME);
 
     // Unknown envelope version.
     let mut bad_version = good.clone();
@@ -2193,6 +2227,77 @@ fn au_state_rejection_after_timeout_restores_params_and_persist() {
         if !on_stop {
             h.stop();
         }
+    }
+}
+
+/// Save before the host drains notifications. VST3 can also stop processing
+/// before rendering, leaving getState itself to discover the rejection.
+#[test]
+fn state_save_after_rejection_without_another_host_callback() {
+    fn exercise<H: Harness>(finish: impl FnOnce(&mut H)) {
+        let mut h = H::create();
+        let accepted = serialize_state_v2(
+            hash(),
+            2,
+            &[("gain", GAIN, 0.25)],
+            b"accepted-extra",
+            &ContractParams::persist_blob("accepted"),
+        );
+        assert!(h.load(&accepted));
+        let before = h.save();
+        assert!(before.windows(14).any(|bytes| bytes == b"accepted-extra"));
+        h.start(48000.0);
+        let poison = serialize_state_v2(
+            hash(),
+            2,
+            &[("gain", GAIN, 0.75)],
+            fixture::POISON_EXTRA,
+            &ContractParams::persist_blob("rejected"),
+        );
+        assert!(h.load(&poison), "{}", H::NAME);
+        finish(&mut h);
+        assert_eq!(h.save(), before, "{}: first save", H::NAME);
+        assert_eq!(h.save(), before, "{}: repeated save", H::NAME);
+        h.stop();
+    }
+    exercise::<Vst3H>(|h| h.set_processing(false));
+    exercise::<ClapH>(|h| {
+        h.process(64, 0.0, &[]);
+    });
+    exercise::<AuH>(|h| {
+        h.process(64, 0.0, &[]);
+    });
+}
+
+#[test]
+fn clap_state_deactivation_rescans_only_restored_values() {
+    use std::sync::atomic::Ordering;
+    for render in [false, true] {
+        let mut h = ClapH::create();
+        h.suspended_param_flush(&[(GAIN, 0.25)]);
+        fixture::live().set_label("accepted");
+        h.start(48000.0);
+        let poison = serialize_state_v2(
+            hash(),
+            2,
+            &[("gain", GAIN, 0.75)],
+            fixture::POISON_EXTRA,
+            &ContractParams::persist_blob("rejected"),
+        );
+        assert!(h.load(&poison));
+        h.on_main_thread();
+        h.log.rescan_flags.store(0, Ordering::Relaxed);
+        if render {
+            h.process(64, 0.0, &[]);
+        }
+        h.stop();
+        assert_ne!(
+            h.log.rescan_flags.load(Ordering::Relaxed)
+                & clap_sys::ext::params::CLAP_PARAM_RESCAN_VALUES,
+            0
+        );
+        assert_eq!(h.get_plain(GAIN), 0.25);
+        assert_eq!(fixture::live().label(), "accepted");
     }
 }
 

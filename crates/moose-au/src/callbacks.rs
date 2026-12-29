@@ -45,7 +45,7 @@ use moose_core::ump::{
 };
 use moose_core::wrapper::{
     PluginCell, apply_or_queue_state_with_context, apply_queued_state, copy_c_str, enter_plugin,
-    run_audio_block_latched_for_mode, run_extern_callback_with,
+    finish_queued_state, run_audio_block_latched_for_mode, run_extern_callback_with,
 };
 use moose_core::{SYSEX_POOL_PREALLOC, TransportSlot};
 use moose_params::{CatalogSignal, Params};
@@ -179,8 +179,6 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             .map_or(0, |bus| bus.channels.channel_count());
         let params_arc = plugin.params_arc();
         let snapshot_slot = plugin.snapshot_slot();
-        // One audio heartbeat serves the state queue and the snapshot slot.
-        let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot_slot));
         let wants_persist = params_arc.wants_persist_notifications();
 
         let render_signals = Arc::new(RenderSignals::default());
@@ -198,6 +196,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                     return std::ptr::null_mut();
                 };
 
+        let pending_state = StateLoadQueue::for_host(&snapshot_slot, &host_queue);
         let persist_signal = wants_persist.then(|| {
             let queue = Arc::clone(&host_queue);
             let signal = Arc::new(moose_params::PersistChangeSignal::new(move || {
@@ -448,10 +447,7 @@ pub(crate) unsafe extern "C" fn cb_set_active<P: PluginExport>(ctx: *mut c_void,
                 let mut plugin = enter_plugin(&inst.plugin);
                 inst.pending_state.mark_audio_inactive();
                 inst.snapshot.mark_audio_inactive();
-                if apply_queued_state(&mut *plugin, &inst.pending_state).is_some() {
-                    plugin.republish_snapshot();
-                }
-                inst.pending_state.rollback_failed(&*inst.params_arc);
+                finish_queued_state(&mut *plugin, &inst.pending_state, |_| {});
             }
             if let Some(dispatch) = &inst.host_dispatch {
                 dispatch.stop_render_polling();
@@ -1589,14 +1585,8 @@ unsafe fn cb_process_impl<P: PluginExport>(
         // entire block. See `pending_state` field comment for the
         // queue-overflow policy.
         inst.pending_state.record_audio_block();
-        if matches!(
-            apply_queued_state(&mut *plugin, &inst.pending_state),
-            Some(Err(_))
-        ) {
-            // Rejected load: the host drain owes `rollback_failed` (it
-            // locks and allocates, so not here). Wake it.
-            inst.render_signals.mark();
-        }
+        // The shared rejection signal uses this instance's deferred render wake.
+        apply_queued_state(&mut *plugin, &inst.pending_state);
 
         // Paranoid allocation check (the `rt-paranoid` feature): guard the
         // wrapper's per-block glue - event conversion, transport, process,
@@ -2259,13 +2249,10 @@ pub(crate) fn load_custom_state<P: PluginExport>(
                     .unwrap_or_else(PoisonError::into_inner);
                 if inst.is_known_inactive() {
                     let mut plugin = enter_plugin(&inst.plugin);
-                    match apply_queued_state(&mut *plugin, &inst.pending_state) {
-                        Some(Ok(())) => plugin.republish_snapshot(),
-                        Some(Err(e)) => {
-                            inst.pending_state.rollback_failed(&*inst.params_arc);
-                            return report_state_load_rejected(&e);
-                        }
-                        None => {}
+                    if let Some(Err(e)) =
+                        finish_queued_state(&mut *plugin, &inst.pending_state, |_| {})
+                    {
+                        return report_state_load_rejected(&e);
                     }
                 }
             }

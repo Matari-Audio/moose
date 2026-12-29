@@ -36,7 +36,7 @@ use moose_core::state;
 use moose_core::tasks::InstanceContext;
 use moose_core::thread::{MainThread, MainThreadCell};
 use moose_core::wrapper::{
-    PluginCell, apply_queued_state, enter_plugin, run_extern_callback_latched,
+    PluginCell, enter_plugin, finish_queued_state, run_extern_callback_latched,
     run_extern_callback_with,
 };
 use moose_params::{MidiSource, ParamFunction, ParamRange, Params, PersistChangeSignal};
@@ -86,7 +86,7 @@ impl<P: PluginExport> Vst3Instance<P> {
             ));
             let snapshot = plugin.snapshot_slot();
             // One audio heartbeat serves the state queue and the snapshot slot.
-            let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot));
+            let pending_state = StateLoadQueue::for_host(&snapshot, &host_queue);
             let task_spawner = plugin.task_spawner();
             let editor_builder = plugin.editor_builder();
             let delay = moose_core::delay::ReportedDelay::new(plugin.latency(), plugin.tail());
@@ -312,9 +312,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 self.pending_state.mark_audio_inactive();
                 self.snapshot.mark_audio_inactive();
                 let mut plugin = enter_plugin(&self.plugin);
-                if apply_queued_state(&mut *plugin, &self.pending_state).is_some() {
-                    plugin.republish_snapshot();
-                }
+                finish_queued_state(&mut *plugin, &self.pending_state, |_| {});
             }
         });
     }

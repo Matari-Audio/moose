@@ -30,7 +30,7 @@ use moose_core::plugin::{PreparationConfig, PreparationFrameBound};
 use moose_core::rt::RtSection;
 use moose_core::thread::MainThread;
 use moose_core::wrapper::{
-    apply_queued_state, enter_plugin, run_extern_callback_latched, run_extern_callback_with,
+    enter_plugin, finish_queued_state, run_extern_callback_latched, run_extern_callback_with,
 };
 use moose_params::Params;
 use std::ffi::CStr;
@@ -488,22 +488,18 @@ pub(crate) unsafe extern "C" fn clap_plugin_deactivate<P: PluginExport>(
         // deactivate.
         {
             let mut instance = enter_plugin(&data.plugin);
-            if let Some(result) = apply_queued_state(&mut *instance, &data.pending_state) {
-                if result.is_ok() {
-                    let load = data.pending_state.applied_generation();
-                    let mut audio = data.audio.enter();
-                    audio
-                        .deferred_params
-                        .retain(|&(_, _, generation)| generation >= load);
-                    // Applying the queued recall restored older values.
-                    // Keep host reads and saves consistent with the edits
-                    // still due at offset zero after reactivation.
-                    for &(id, value, _) in &audio.deferred_params {
-                        data.params_arc.set_plain(id, value);
-                    }
+            finish_queued_state(&mut *instance, &data.pending_state, |load| {
+                let mut audio = data.audio.enter();
+                audio
+                    .deferred_params
+                    .retain(|&(_, _, generation)| generation >= load);
+                // Applying the queued recall restored older values.
+                // Keep host reads and saves consistent with the edits
+                // still due at offset zero after reactivation.
+                for &(id, value, _) in &audio.deferred_params {
+                    data.params_arc.set_plain(id, value);
                 }
-                instance.republish_snapshot();
-            }
+            });
         }
         // SAFETY: `plugin` is our live instance on the main thread while inactive.
         unsafe { clap_plugin_reset::<P>(plugin) };
@@ -819,7 +815,9 @@ fn main_thread_pass<P: PluginExport>(plugin: *const clap_plugin, data: &ClapPlug
             }
         }
         // A queued load the audio thread rejected is rolled back here.
-        data.pending_state.rollback_failed(&*data.params_arc);
+        if data.pending_state.rollback_failed(&*data.params_arc) {
+            data.host_queue.signal_no_wake(HostSignal::PARAM_RESCAN);
+        }
         // Everything raised from here on wakes the host again.
         let drain = data.host_queue.drain(&main);
         let mut sink = ClapSink {

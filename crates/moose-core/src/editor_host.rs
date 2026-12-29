@@ -45,6 +45,19 @@ impl<Pm: Params> InstanceView<Pm> {
         }
     }
 
+    /// Bind an undo capture to this view's state handoff, including any
+    /// rollback still owed before reading the parameter store.
+    #[must_use]
+    pub fn staged_save<'a, P: crate::export::PluginExport<Params = Pm>>(
+        &'a self,
+        extra: &'a [u8],
+    ) -> crate::state::SaveSource<'a, P> {
+        crate::state::SaveSource::Staged {
+            extra,
+            pending: &self.pending_state,
+        }
+    }
+
     /// Queue raw custom-state bytes (what `save_state()` emits) for the
     /// thread that owns the plugin. Never applied here: this can run on the
     /// editor's own thread.

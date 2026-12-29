@@ -22,10 +22,8 @@ use crate::host_queue::{HostQueue, HostSignal};
 use crate::info::Automation;
 use crate::plugin::PluginRuntime;
 use crate::snapshot::SnapshotSlot;
-use crate::state::{
-    self, DeserializedState, ForeignState, ParamsBackup, PluginFormat, StateLoadQueue,
-};
-use crate::wrapper::{PluginCell, copy_c_str, custom_state_for_save};
+use crate::state::{self, DeserializedState, ParamsBackup, PluginFormat, StateLoadQueue};
+use crate::wrapper::{PluginCell, copy_c_str};
 use moose_params::{ParamCatalog, Params};
 
 // ---------------------------------------------------------------------------
@@ -457,56 +455,53 @@ pub unsafe fn save_state_to_host_buf<P: PluginExport>(
         }
     }
 
-    let (ids, values) = params.collect_values();
-    let extra = custom_state_for_save(plugin, snapshot, pending_state, can_own);
-    let persist = params.prepare_persist_write().ok()?;
-    let len = state::plugin_state_stream_size::<P>(
-        params.as_ref(),
-        &ids,
-        &values,
-        &extra,
-        persist.byte_len(),
-        P::max_host_state_bytes(),
-    )?;
-    let host_len = u32::try_from(len).ok()?;
-    let mut guard = Guard {
-        // SAFETY: The caller guarantees `alloc_fn` returns null or `len` writable bytes.
-        ptr: unsafe { alloc_fn(len) }.cast::<u8>(),
-        free_fn,
+    let source = state::SaveSource::Live {
+        plugin,
+        snapshot,
+        pending: pending_state,
+        can_own,
+        context: state::StateContext::Unknown,
     };
-    if guard.ptr.is_null() {
-        return None;
-    }
-    let mut offset = 0usize;
-    let ok = state::write_plugin_state_stream::<P>(
-        plugin_id_hash,
-        params.as_ref(),
-        &ids,
-        &values,
-        &extra,
-        persist.byte_len(),
-        P::max_host_state_bytes(),
-        |output| moose_params::write_prepared_persist(persist.as_ref(), output),
-        |bytes| {
-            if bytes.len() > len - offset {
-                return -1;
-            }
-            // SAFETY: `bytes.len() <= len - offset` (checked above), so the destination stays
-            // inside the `len`-byte `alloc_fn` buffer, which cannot overlap the serializer's
-            // `bytes`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.ptr.add(offset), bytes.len());
-            }
-            offset += bytes.len();
-            i64::try_from(bytes.len()).unwrap_or(-1)
-        },
-    );
-    if !ok {
-        return None;
-    }
-    let ptr = guard.ptr;
-    guard.ptr = std::ptr::null_mut();
-    Some((ptr, host_len))
+    state::with_host_snapshot(params.as_ref(), &source, |stream, persist| {
+        let len = stream.byte_len();
+        let host_len = u32::try_from(len).ok()?;
+        let mut guard = Guard {
+            // SAFETY: The caller guarantees `alloc_fn` returns null or `len` writable bytes.
+            ptr: unsafe { alloc_fn(len) }.cast::<u8>(),
+            free_fn,
+        };
+        if guard.ptr.is_null() {
+            return None;
+        }
+        let mut offset = 0usize;
+        let ok = stream.write(
+            plugin_id_hash,
+            |output| moose_params::write_prepared_persist(persist, output),
+            |bytes| {
+                if bytes.len() > len - offset {
+                    return -1;
+                }
+                // SAFETY: `bytes.len() <= len - offset` (checked above), so the destination stays
+                // inside the `len`-byte `alloc_fn` buffer, which cannot overlap the serializer's
+                // `bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        guard.ptr.add(offset),
+                        bytes.len(),
+                    );
+                }
+                offset += bytes.len();
+                i64::try_from(bytes.len()).unwrap_or(-1)
+            },
+        );
+        if !ok || offset != len {
+            return None;
+        }
+        let ptr = guard.ptr;
+        guard.ptr = std::ptr::null_mut();
+        Some((ptr, host_len))
+    })?
 }
 
 /// Parse a host state blob, migrate it if needed, and apply parameters
@@ -564,12 +559,13 @@ pub fn load_foreign_state_from_host_slice<P: PluginExport>(
     if bytes.is_empty() {
         return None;
     }
-    let migrated = P::migrate_state(&ForeignState::Raw {
-        format,
-        source_key: key,
-        bytes,
-    })?;
-    let deserialized: DeserializedState = migrated.into();
+    // The native key selects a raw migration even if its payload happens
+    // to start with OAST. Run the same schema and persistence gate as streams.
+    let mut deserialized =
+        state::finish_parse_or_migrate::<P>(state::StateParse::NotAnEnvelope, bytes, format, key)?;
+    if !deserialized.named_params.is_empty() {
+        state::resolve_named_params(&mut deserialized, &params.param_catalog());
+    }
     let rollback = state::ParamsRollbackGuard::capture(params);
     state::apply_params(params, &deserialized);
     Some((deserialized, rollback.into_backup()))

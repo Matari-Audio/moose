@@ -6,10 +6,7 @@ use crate::instance::Vst3Instance;
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
 use moose_core::state::{self, StateContext};
-use moose_core::wrapper::{
-    apply_or_queue_state_with_context, custom_state_for_save_with_context, run_extern_callback_with,
-};
-use moose_params::Params;
+use moose_core::wrapper::{apply_or_queue_state_with_context, run_extern_callback_with};
 use std::sync::atomic::Ordering;
 
 pub(crate) fn apply_host_state_with_context<P: PluginExport>(
@@ -54,20 +51,6 @@ pub(crate) fn apply_host_state_with_context<P: PluginExport>(
     true
 }
 
-/// Live custom state for `getState`; see `wrapper::custom_state_for_save_with_context`.
-pub(crate) fn save_custom_state_with_context<P: PluginExport>(
-    inst: &Vst3Instance<P>,
-    context: StateContext,
-) -> Vec<u8> {
-    custom_state_for_save_with_context(
-        &inst.plugin,
-        &inst.snapshot,
-        &inst.pending_state,
-        !inst.processing.load(Ordering::Acquire),
-        context,
-    )
-}
-
 impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn state_save_stream_impl(&self, write: &mut dyn FnMut(&[u8]) -> i64) -> bool {
         self.state_save_stream_with_context_impl(StateContext::Unknown, write)
@@ -79,25 +62,14 @@ impl<P: PluginExport> Vst3Instance<P> {
         write: &mut dyn FnMut(&[u8]) -> i64,
     ) -> bool {
         run_extern_callback_with::<P, bool>("vst3", "save_state_stream", false, || {
-            // Run custom-state handshake BEFORE collecting parameter values so
-            // any queued load or audio-block boundary lands before both params
-            // and custom bytes are captured (matching CLAP state_save).
-            let extra = save_custom_state_with_context(self, context);
-            let (ids, values) = self.params_arc.collect_values();
-            let Ok(persist) = self.params_arc.prepare_persist_write() else {
-                return false;
+            let source = state::SaveSource::Live {
+                plugin: &self.plugin,
+                snapshot: &self.snapshot,
+                pending: &self.pending_state,
+                can_own: !self.processing.load(Ordering::Acquire),
+                context,
             };
-            state::write_plugin_state_stream::<P>(
-                self.plugin_id_hash,
-                &self.params_arc,
-                &ids,
-                &values,
-                &extra,
-                persist.byte_len(),
-                P::max_host_state_bytes(),
-                |output| moose_params::write_prepared_persist(persist.as_ref(), output),
-                write,
-            )
+            state::write_host_snapshot::<P>(self.plugin_id_hash, &self.params_arc, &source, write)
         })
     }
 

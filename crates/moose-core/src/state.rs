@@ -5,6 +5,7 @@
 //! `cargo-moose` can emit byte-identical blobs (factory preset files)
 //! without inheriting `moose-core`'s runtime dependency chain.
 
+use moose_utils::state_stream::StateStream;
 pub use moose_utils::state_stream::{
     state_stream_size, state_stream_size_v2, write_state_stream, write_state_stream_v2,
     write_state_stream_v2_with_persist, write_state_stream_with_persist,
@@ -616,7 +617,7 @@ pub fn parse_or_migrate<P: PluginExport>(
     )
 }
 
-fn finish_parse_or_migrate<P: PluginExport>(
+pub(crate) fn finish_parse_or_migrate<P: PluginExport>(
     parsed: StateParse,
     data: &[u8],
     format: PluginFormat,
@@ -777,6 +778,13 @@ pub fn read_and_apply_params_with_context<P: PluginExport>(
         } else {
             None
         }
+    })
+    .or_else(|| {
+        crate::diagnostics::record_error(
+            "state.read_failed",
+            "invalid state stream, persistence or host read",
+        );
+        None
     })?;
     let mut state = match stream {
         // Packaged native presets keep their container. Its presence selects
@@ -891,6 +899,104 @@ impl std::fmt::Display for RestoreError {
 
 impl std::error::Error for RestoreError {}
 
+// Keep the catalog alive across sizing, allocation and output. A dynamic
+// catalog may return different keys on a second lookup.
+fn with_plugin_stream<P: PluginExport, R>(
+    params: &P::Params,
+    ids: &[u32],
+    values: &[f64],
+    extra: &[u8],
+    persist_len: u64,
+    limit: usize,
+    emit: impl FnOnce(StateStream<'_>) -> R,
+) -> Option<R> {
+    if ids.len() != values.len() {
+        return None;
+    }
+    let schema = P::state_schema_version();
+    if schema == 0 {
+        return StateStream::numeric(ids, values, extra, persist_len, limit).map(emit);
+    }
+    let catalog = params.param_catalog();
+    let entries = state_entries(&catalog, ids, values);
+    StateStream::named(schema, &entries, extra, persist_len, limit).map(emit)
+}
+
+/// The host decides when it can own the plugin. Undo captures already
+/// have the exact custom bytes for their edit group.
+pub enum SaveSource<'a, P: PluginExport> {
+    Live {
+        plugin: &'a crate::wrapper::PluginCell<P>,
+        snapshot: &'a crate::snapshot::SnapshotSlot,
+        pending: &'a StateLoadQueue,
+        can_own: bool,
+        context: StateContext,
+    },
+    Staged {
+        extra: &'a [u8],
+        pending: &'a StateLoadQueue,
+    },
+}
+
+/// Capture after the custom-state handshake, which can itself restore
+/// parameters. Release plugin ownership before invoking any host callback.
+pub(crate) fn with_host_snapshot<P: PluginExport, R>(
+    params: &P::Params,
+    source: &SaveSource<'_, P>,
+    emit: impl FnOnce(StateStream<'_>, &dyn moose_params::PreparedPersistWrite) -> R,
+) -> Option<R> {
+    let live;
+    let (extra, pending) = match *source {
+        SaveSource::Staged { extra, pending } => (extra, pending),
+        SaveSource::Live {
+            plugin,
+            snapshot,
+            pending,
+            can_own,
+            context,
+        } => {
+            // A context hook can itself read the live parameter store.
+            pending.rollback_and_rescan(params);
+            live = crate::wrapper::custom_state_for_save_with_context(
+                plugin, snapshot, pending, can_own, context,
+            );
+            (live.as_slice(), pending)
+        }
+    };
+    // A rejection can arrive during the handshake. A stopped host may
+    // save again without ever delivering a timer or process callback.
+    pending.rollback_and_rescan(params);
+    let (ids, values) = params.collect_values();
+    let persist = params.prepare_persist_write().ok()?;
+    with_plugin_stream::<P, _>(
+        params,
+        &ids,
+        &values,
+        extra,
+        persist.byte_len(),
+        P::max_host_state_bytes(),
+        |stream| emit(stream, persist.as_ref()),
+    )
+}
+
+/// Save directly to a short-writing host stream or a staged undo buffer.
+#[must_use]
+pub fn write_host_snapshot<P: PluginExport>(
+    plugin_id: u64,
+    params: &P::Params,
+    source: &SaveSource<'_, P>,
+    write: impl FnMut(&[u8]) -> i64,
+) -> bool {
+    with_host_snapshot(params, source, |stream, persist| {
+        stream.write(
+            plugin_id,
+            |output| moose_params::write_prepared_persist(persist, output),
+            write,
+        )
+    })
+    .unwrap_or(false)
+}
+
 /// Compute the exact serialized byte size for a plugin's state stream (v1 when
 /// `P::state_schema_version() == 0`, v2 otherwise).
 #[must_use]
@@ -902,16 +1008,9 @@ pub fn plugin_state_stream_size<P: PluginExport>(
     persist_len: u64,
     limit: usize,
 ) -> Option<usize> {
-    if ids.len() != values.len() {
-        return None;
-    }
-    if P::state_schema_version() == 0 {
-        state_stream_size(ids, values, extra, persist_len, limit)
-    } else {
-        let catalog = params.param_catalog();
-        let entries = state_entries(&catalog, ids, values);
-        state_stream_size_v2(&entries, extra, persist_len, limit)
-    }
+    with_plugin_stream::<P, _>(params, ids, values, extra, persist_len, limit, |stream| {
+        stream.byte_len()
+    })
 }
 
 /// Stream a plugin's state envelope (v1 when `P::state_schema_version() == 0`,
@@ -928,35 +1027,10 @@ pub fn write_plugin_state_stream<P: PluginExport>(
     persist: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
     write: impl FnMut(&[u8]) -> i64,
 ) -> bool {
-    if ids.len() != values.len() {
-        return false;
-    }
-    let schema_version = P::state_schema_version();
-    if schema_version == 0 {
-        write_state_stream_with_persist(
-            plugin_id,
-            ids,
-            values,
-            extra,
-            persist_len,
-            limit,
-            persist,
-            write,
-        )
-    } else {
-        let catalog = params.param_catalog();
-        let entries = state_entries(&catalog, ids, values);
-        write_state_stream_v2_with_persist(
-            plugin_id,
-            schema_version,
-            &entries,
-            extra,
-            persist_len,
-            limit,
-            persist,
-            write,
-        )
-    }
+    with_plugin_stream::<P, _>(params, ids, values, extra, persist_len, limit, |stream| {
+        stream.write(plugin_id, persist, write)
+    })
+    .unwrap_or(false)
 }
 
 /// Serialize a plugin instance into the canonical state envelope -
@@ -1560,6 +1634,7 @@ type RetainedOwner = (
 /// call. Persist lanes have already been applied on the host and are released
 /// there.
 pub struct StateLoadQueue {
+    host: Option<std::sync::Arc<crate::host_queue::HostQueue>>,
     ready: crossbeam_queue::ArrayQueue<QueuedLoad>,
     retired: crossbeam_queue::ArrayQueue<DecodedState>,
     owners: std::sync::Mutex<Vec<RetainedOwner>>,
@@ -1595,6 +1670,7 @@ impl StateLoadQueue {
     pub fn new(capacity: usize) -> Self {
         assert_eq!(capacity, 1, "state loads coalesce in one slot");
         Self {
+            host: None,
             ready: crossbeam_queue::ArrayQueue::new(1),
             retired: crossbeam_queue::ArrayQueue::new(RETIRED_STATE_CAP),
             owners: std::sync::Mutex::new(Vec::with_capacity(3)),
@@ -1619,6 +1695,35 @@ impl StateLoadQueue {
             ..Self::new(1)
         }
     }
+
+    /// Share the instance heartbeat and its existing format-specific wake.
+    /// A rejected render-side load needs a main-thread parameter refresh
+    /// even if a synchronous save performs the rollback before that drain.
+    #[must_use]
+    pub fn for_host(
+        slot: &crate::snapshot::SnapshotSlot,
+        host: &std::sync::Arc<crate::host_queue::HostQueue>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            host: Some(std::sync::Arc::clone(host)),
+            ..Self::with_shared_heartbeat(slot)
+        })
+    }
+
+    pub(crate) fn request_rescan(&self) {
+        if let Some(host) = &self.host {
+            host.signal(crate::host_queue::HostSignal::PARAM_RESCAN);
+        }
+    }
+
+    pub(crate) fn rollback_and_rescan<P: moose_params::Params>(&self, params: &P) -> bool {
+        let restored = self.rollback_failed(params);
+        if restored {
+            self.request_rescan();
+        }
+        restored
+    }
+
     /// Host thread (on prepare/activate): configure the negotiated block
     /// interval for sleeping-host heartbeat detection.
     pub fn set_block_interval(&self, sample_rate: f64, max_block_size: usize) {
@@ -1779,7 +1884,11 @@ impl StateLoadQueue {
     /// a newer load has been pushed since (it overwrites the same state).
     /// Returns whether a rollback ran.
     pub fn rollback_failed<P: moose_params::Params>(&self, params: &P) -> bool {
-        let id = self.failed.swap(0, std::sync::atomic::Ordering::AcqRel);
+        use std::sync::atomic::Ordering;
+        if self.failed.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let id = self.failed.swap(0, Ordering::AcqRel);
         if id == 0 {
             return false;
         }

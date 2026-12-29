@@ -19,9 +19,7 @@ use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
 use moose_core::presets::parse_preset_file;
 use moose_core::state::{self, PluginFormat, StateContext};
-use moose_core::wrapper::{
-    apply_or_queue_state_with_context, custom_state_for_save_with_context, run_extern_callback_with,
-};
+use moose_core::wrapper::{apply_or_queue_state_with_context, run_extern_callback_with};
 use moose_params::Params;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
@@ -94,41 +92,18 @@ unsafe fn state_save_with_context<P: PluginExport>(
         // parameter values, leaving the drain to process or deactivate.
         let can_own =
             !data.processing.load(Ordering::Acquire) && data.pending_state.unapplied().is_none();
-        let extra = custom_state_for_save_with_context(
-            &data.plugin,
-            &data.snapshot,
-            &data.pending_state,
+        let source = state::SaveSource::Live {
+            plugin: &data.plugin,
+            snapshot: &data.snapshot,
+            pending: &data.pending_state,
             can_own,
             context,
-        );
-        write_snapshot::<P>(data.plugin_id_hash, &data.params_arc, &extra, |bytes| {
+        };
+        state::write_host_snapshot::<P>(data.plugin_id_hash, &data.params_arc, &source, |bytes| {
             // SAFETY: `stream` is live and `bytes` is readable for `bytes.len()` bytes.
             unsafe { write_fn(stream, bytes.as_ptr().cast::<c_void>(), bytes.len() as u64) }
         })
     })
-}
-
-pub(crate) fn write_snapshot<P: PluginExport>(
-    plugin_id: u64,
-    params: &P::Params,
-    extra: &[u8],
-    write: impl FnMut(&[u8]) -> i64,
-) -> bool {
-    let (ids, values) = params.collect_values();
-    let Ok(persist) = params.prepare_persist_write() else {
-        return false;
-    };
-    state::write_plugin_state_stream::<P>(
-        plugin_id,
-        params,
-        &ids,
-        &values,
-        extra,
-        persist.byte_len(),
-        P::max_host_state_bytes(),
-        |output| moose_params::write_prepared_persist(persist.as_ref(), output),
-        write,
-    )
 }
 
 /// Largest state blob a host stream may hand us. Anything bigger is a

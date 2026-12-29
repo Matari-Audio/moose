@@ -1936,7 +1936,7 @@ unsafe fn create_gated<P: PluginExport>(
         ));
         let snapshot = instance.snapshot_slot();
         // One audio heartbeat serves the state queue and the snapshot slot.
-        let pending_state = Arc::new(StateLoadQueue::with_shared_heartbeat(&snapshot));
+        let pending_state = StateLoadQueue::for_host(&snapshot, &host_queue);
         let task_spawner = instance.task_spawner();
         let editor_builder = instance.editor_builder();
         let delay = moose_core::delay::ReportedDelay::new(instance.latency(), instance.tail());

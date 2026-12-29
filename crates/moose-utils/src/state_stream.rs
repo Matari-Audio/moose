@@ -1,7 +1,9 @@
-//! Bounded incremental OAST input. No full-envelope staging allocation: read
+//! Shared OAST codec for files and bounded host streams. No full-envelope staging allocation: read
 //! parameter records and the two owned state lanes directly into their final
 //! buffers. Legacy foreign blobs retain the bounded migration fallback.
-use crate::state::{DeserializedState, NamedParam, STATE_VERSION_V1, STATE_VERSION_V2, StateParse};
+use crate::state::{
+    DeserializedState, NamedParam, STATE_MAGIC, STATE_VERSION_V1, STATE_VERSION_V2, StateParse,
+};
 
 pub enum StreamState {
     Envelope(StateParse),
@@ -94,7 +96,7 @@ pub fn read_state_stream_prepared<T>(
         }
         prefix.extend_from_slice(&buf[..n]);
     }
-    if prefix != b"OAST" {
+    if prefix != STATE_MAGIC {
         let mut buf = [0; 8192];
         loop {
             let n = input.read(&mut buf)?;
@@ -105,13 +107,42 @@ pub fn read_state_stream_prepared<T>(
         }
         return Some((StreamState::Foreign(prefix), None));
     }
+    let (parsed, prepared) = decode(input, None, prepare)?;
+    Some((StreamState::Envelope(parsed), prepared))
+}
+
+/// Slice callers have already checked the magic. Keep the foreign path
+/// borrowed and bound all allocations by the actual bytes left in the file.
+pub(crate) fn parse_envelope(mut bytes: &[u8], expected_id: u64) -> StateParse {
+    let input = Input {
+        limit: bytes.len(),
+        used: 0,
+        read: |dst: &mut [u8]| {
+            std::io::Read::read(&mut bytes, dst).map_or(-1, |n| i64::try_from(n).unwrap_or(-1))
+        },
+    };
+    decode::<()>(input, Some(expected_id), |_, _, _, _| None)
+        .map_or(StateParse::Corrupt, |(parsed, _)| parsed)
+}
+
+/// Host streams route IDs in core and require exact EOF. Legacy v1 files
+/// additionally tolerate padding, including a partial trailing length.
+fn decode<T>(
+    mut input: Input<impl FnMut(&mut [u8]) -> i64>,
+    expected_id: Option<u64>,
+    prepare: impl FnOnce(
+        u64,
+        u32,
+        &mut dyn std::io::Read,
+        usize,
+    ) -> Option<std::io::Result<(Vec<u8>, T)>>,
+) -> Option<(StateParse, Option<T>)> {
+    let limit = input.limit;
     let version = u32::from_le_bytes(input.word()?);
     if version != STATE_VERSION_V1 && version != STATE_VERSION_V2 {
-        return Some((
-            StreamState::Envelope(StateParse::UnknownVersion(version)),
-            None,
-        ));
+        return Some((StateParse::UnknownVersion(version), None));
     }
+    let legacy_file = version == STATE_VERSION_V1 && expected_id.is_some();
     let plugin_id = u64::from_le_bytes(input.word()?);
     let schema_version = if version == STATE_VERSION_V2 {
         u32::from_le_bytes(input.word()?)
@@ -119,45 +150,42 @@ pub fn read_state_stream_prepared<T>(
         0
     };
     let count = u32::from_le_bytes(input.word()?) as usize;
-    let (params, named_params) = if version == STATE_VERSION_V1 {
-        if count.checked_mul(12)? > limit.checked_sub(input.used)? {
-            return None;
-        }
-        let mut params = Vec::new();
-        params.try_reserve_exact(count).ok()?;
-        for _ in 0..count {
-            params.push((
-                u32::from_le_bytes(input.word()?),
-                f64::from_le_bytes(input.word()?),
-            ));
-        }
-        (params, Vec::new())
-    } else {
-        if count.checked_mul(14)? > limit.checked_sub(input.used)? {
-            return None;
-        }
-        let mut params = Vec::new();
-        params.try_reserve_exact(count).ok()?;
-        let mut named_params = Vec::new();
+    let keyed = version == STATE_VERSION_V2;
+    let row_min = if keyed { 14 } else { 12 };
+    if count.checked_mul(row_min)? > limit.checked_sub(input.used)? {
+        return None;
+    }
+    let mut params = Vec::new();
+    let mut named_params = Vec::new();
+    if keyed {
         named_params.try_reserve_exact(count).ok()?;
-        for _ in 0..count {
-            let key_len = usize::from(u16::from_le_bytes(input.word()?));
-            let key_bytes = input.bytes(key_len)?;
-            let key = String::from_utf8(key_bytes).ok()?;
-            let id = u32::from_le_bytes(input.word()?);
-            let value = f64::from_le_bytes(input.word()?);
-            if key.is_empty() {
-                params.push((id, value));
-            } else {
-                named_params.push(NamedParam {
-                    key,
-                    fallback_id: Some(id),
-                    value,
-                });
-            }
+    } else {
+        params.try_reserve_exact(count).ok()?;
+    }
+    for _ in 0..count {
+        let key_len = if keyed {
+            usize::from(u16::from_le_bytes(input.word()?))
+        } else {
+            0
+        };
+        let key = if key_len == 0 {
+            None
+        } else {
+            Some(String::from_utf8(input.bytes(key_len)?).ok()?)
+        };
+        let id = u32::from_le_bytes(input.word()?);
+        let value = f64::from_le_bytes(input.word()?);
+        if let Some(key) = key {
+            named_params.push(NamedParam {
+                key,
+                fallback_id: Some(id),
+                value,
+            });
+        } else {
+            params.try_reserve(1).ok()?;
+            params.push((id, value));
         }
-        (params, named_params)
-    };
+    }
     let extra_len = usize::try_from(u64::from_le_bytes(input.word()?)).ok()?;
     let extra = if extra_len == 0 {
         None
@@ -166,7 +194,11 @@ pub fn read_state_stream_prepared<T>(
     };
     let mut first = [0];
     let mut prepared = None;
-    let persist = if input.read(&mut first)? == 0 {
+    let persist = if (legacy_file && limit - input.used < 8) || input.read(&mut first)? == 0 {
+        // Only v1 predates persistence. In v2 even an empty lane has a length.
+        if keyed {
+            return None;
+        }
         Vec::new()
     } else {
         let mut word = [0; 8];
@@ -191,26 +223,27 @@ pub fn read_state_stream_prepared<T>(
             }
             input.bytes(len)?
         };
-        if input.read(&mut first)? != 0 {
+        if !legacy_file && input.read(&mut first)? != 0 {
             return None;
         }
         bytes
     };
-    // Reuse the format parser's routing for renamed plugin IDs without copying
-    // either custom-state lane into another whole-envelope buffer.
-    Some((
-        StreamState::Envelope(StateParse::WrongPlugin {
+    let state = DeserializedState {
+        params,
+        named_params,
+        schema_version,
+        extra,
+        persist,
+    };
+    let parsed = if expected_id == Some(plugin_id) {
+        StateParse::Ok(state)
+    } else {
+        StateParse::WrongPlugin {
             found: plugin_id,
-            state: DeserializedState {
-                params,
-                named_params,
-                schema_version,
-                extra,
-                persist,
-            },
-        }),
-        prepared,
-    ))
+            state,
+        }
+    };
+    Some((parsed, prepared))
 }
 
 #[cfg(test)]
@@ -265,6 +298,172 @@ mod tests {
     }
 }
 
+/// Parameter sources used by both file and host writers. A missing schema
+/// means v1, while an explicit zero still selects v2 for forced-v2 exports.
+#[derive(Clone, Copy)]
+pub(crate) enum Rows<'a> {
+    Numeric(&'a [u32], &'a [f64]),
+    Entries(Option<u32>, &'a [(&'a str, u32, f64)]),
+}
+
+impl Rows<'_> {
+    fn layout(self) -> (Option<u32>, usize) {
+        match self {
+            Self::Numeric(ids, _) => (None, ids.len()),
+            Self::Entries(schema, entries) => (schema, entries.len()),
+        }
+    }
+
+    fn byte_len(self, extra: &[u8], persist_len: u64) -> Option<usize> {
+        let (_, count) = self.layout();
+        u32::try_from(count).ok()?;
+        // Magic, version, plugin ID, count and two lane lengths. Each v2
+        // entry additionally carries a u16 length and its UTF-8 key.
+        let mut total = 36usize.checked_add(count.checked_mul(12)?)?;
+        if let Self::Entries(Some(_), entries) = self {
+            total = total.checked_add(4)?;
+            for &(key, _, _) in entries {
+                let len = u16::try_from(key.len()).ok()?;
+                total = total.checked_add(2 + usize::from(len))?;
+            }
+        }
+        total
+            .checked_add(extra.len())?
+            .checked_add(usize::try_from(persist_len).ok()?)
+    }
+
+    fn encode(
+        self,
+        plugin_id: u64,
+        extra: &[u8],
+        persist_len: u64,
+        out: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        let (schema, count) = self.layout();
+        let version = if schema.is_some() {
+            STATE_VERSION_V2
+        } else {
+            STATE_VERSION_V1
+        };
+        out.write_all(STATE_MAGIC)?;
+        out.write_all(&version.to_le_bytes())?;
+        out.write_all(&plugin_id.to_le_bytes())?;
+        if let Some(schema) = schema {
+            out.write_all(&schema.to_le_bytes())?;
+        }
+        out.write_all(&crate::cast::len_u32(count).to_le_bytes())?;
+        let mut row = |key: &str, id: u32, value: f64| {
+            if schema.is_some() {
+                let len = u16::try_from(key.len()).map_err(|_| {
+                    std::io::Error::other("parameter string ID exceeds u16::MAX bytes")
+                })?;
+                out.write_all(&len.to_le_bytes())?;
+                out.write_all(key.as_bytes())?;
+            }
+            out.write_all(&id.to_le_bytes())?;
+            out.write_all(&value.to_le_bytes())
+        };
+        match self {
+            Self::Numeric(ids, values) => {
+                for (&id, &value) in ids.iter().zip(values) {
+                    row("", id, value)?;
+                }
+            }
+            Self::Entries(_, entries) => {
+                for &(key, id, value) in entries {
+                    row(key, id, value)?;
+                }
+            }
+        }
+        out.write_all(&(extra.len() as u64).to_le_bytes())?;
+        out.write_all(extra)?;
+        out.write_all(&persist_len.to_le_bytes())
+    }
+
+    pub(crate) fn serialize(self, plugin_id: u64, extra: &[u8], persist: &[u8]) -> Vec<u8> {
+        let len = self
+            .byte_len(extra, persist.len() as u64)
+            .expect("OAST count, key or length out of range");
+        let mut data = Vec::with_capacity(len);
+        self.encode(plugin_id, extra, persist.len() as u64, &mut data)
+            .expect("invalid OAST parameter encoding");
+        data.extend_from_slice(persist);
+        data
+    }
+}
+
+/// A bounded OAST stream. Sizing and output borrow the same rows and
+/// custom bytes, including when a host allocates its own destination.
+pub struct StateStream<'a> {
+    rows: Rows<'a>,
+    extra: &'a [u8],
+    persist_len: u64,
+    size: usize,
+}
+
+impl<'a> StateStream<'a> {
+    /// Validate a numeric v1 envelope before touching the destination.
+    #[must_use]
+    pub fn numeric(
+        ids: &'a [u32],
+        values: &'a [f64],
+        extra: &'a [u8],
+        persist_len: u64,
+        limit: usize,
+    ) -> Option<Self> {
+        let size = state_stream_size(ids, values, extra, persist_len, limit)?;
+        Some(Self {
+            rows: Rows::Numeric(ids, values),
+            extra,
+            persist_len,
+            size,
+        })
+    }
+
+    /// Validate a keyed v2 envelope, including UTF-8 byte lengths.
+    #[must_use]
+    pub fn named(
+        schema: u32,
+        entries: &'a [(&'a str, u32, f64)],
+        extra: &'a [u8],
+        persist_len: u64,
+        limit: usize,
+    ) -> Option<Self> {
+        let size = state_stream_size_v2(entries, extra, persist_len, limit)?;
+        Some(Self {
+            rows: Rows::Entries(Some(schema), entries),
+            extra,
+            persist_len,
+            size,
+        })
+    }
+
+    /// Exact destination length, including persistence.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.size
+    }
+
+    /// Stream to a host accepting short writes. Discard any partial output on failure.
+    #[must_use]
+    pub fn write(
+        &self,
+        plugin_id: u64,
+        persist: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+        write: impl FnMut(&[u8]) -> i64,
+    ) -> bool {
+        let mut output = Output {
+            write,
+            remaining: self.size,
+        };
+        self.rows
+            .encode(plugin_id, self.extra, self.persist_len, &mut output)
+            .and_then(|()| persist(&mut output))
+            .is_ok()
+            && output.remaining == 0
+    }
+}
+
 /// Write byte-identical OAST v1 framing without a second full-state buffer.
 /// Reject a state outside the plugin's proven bound before writing any bytes.
 pub fn write_state_stream(
@@ -303,32 +502,8 @@ pub fn write_state_stream_with_persist(
     persist: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
     write: impl FnMut(&[u8]) -> i64,
 ) -> bool {
-    use std::io::Write;
-    let Some(size) = state_stream_size(ids, values, extra, persist_len, limit) else {
-        return false;
-    };
-    let Ok(count) = u32::try_from(ids.len()) else {
-        return false;
-    };
-    let mut output = Output {
-        write,
-        remaining: size,
-    };
-    let result = (|| {
-        output.write_all(b"OAST")?;
-        output.write_all(&1_u32.to_le_bytes())?;
-        output.write_all(&plugin_id.to_le_bytes())?;
-        output.write_all(&count.to_le_bytes())?;
-        for (&id, &value) in ids.iter().zip(values) {
-            output.write_all(&id.to_le_bytes())?;
-            output.write_all(&value.to_le_bytes())?;
-        }
-        output.write_all(&(extra.len() as u64).to_le_bytes())?;
-        output.write_all(extra)?;
-        output.write_all(&persist_len.to_le_bytes())?;
-        persist(&mut output)
-    })();
-    result.is_ok() && output.remaining == 0
+    StateStream::numeric(ids, values, extra, persist_len, limit)
+        .is_some_and(|stream| stream.write(plugin_id, persist, write))
 }
 
 /// Validate all lengths before allocating a contiguous host-owned v2 output.
@@ -339,20 +514,8 @@ pub fn state_stream_size_v2(
     persist_len: u64,
     limit: usize,
 ) -> Option<usize> {
-    if u32::try_from(named_params.len()).is_err() {
-        return None;
-    }
-    let persist_size = usize::try_from(persist_len).ok()?;
-    let mut total: usize = 40;
-    for &(key, _, _) in named_params {
-        if u16::try_from(key.len()).is_err() {
-            return None;
-        }
-        total = total.checked_add(14)?.checked_add(key.len())?;
-    }
-    total
-        .checked_add(extra.len())?
-        .checked_add(persist_size)
+    Rows::Entries(Some(0), named_params)
+        .byte_len(extra, persist_len)
         .filter(|size| *size <= limit)
 }
 
@@ -391,37 +554,8 @@ pub fn write_state_stream_v2_with_persist(
     persist: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
     write: impl FnMut(&[u8]) -> i64,
 ) -> bool {
-    use std::io::Write;
-    let Some(size) = state_stream_size_v2(named_params, extra, persist_len, limit) else {
-        return false;
-    };
-    let Ok(count) = u32::try_from(named_params.len()) else {
-        return false;
-    };
-    let mut output = Output {
-        write,
-        remaining: size,
-    };
-    let result = (|| {
-        output.write_all(b"OAST")?;
-        output.write_all(&STATE_VERSION_V2.to_le_bytes())?;
-        output.write_all(&plugin_id.to_le_bytes())?;
-        output.write_all(&schema_version.to_le_bytes())?;
-        output.write_all(&count.to_le_bytes())?;
-        for &(key, id, value) in named_params {
-            let key_len = u16::try_from(key.len())
-                .map_err(|_| std::io::Error::other("parameter string ID exceeds u16::MAX"))?;
-            output.write_all(&key_len.to_le_bytes())?;
-            output.write_all(key.as_bytes())?;
-            output.write_all(&id.to_le_bytes())?;
-            output.write_all(&value.to_le_bytes())?;
-        }
-        output.write_all(&(extra.len() as u64).to_le_bytes())?;
-        output.write_all(extra)?;
-        output.write_all(&persist_len.to_le_bytes())?;
-        persist(&mut output)
-    })();
-    result.is_ok() && output.remaining == 0
+    StateStream::named(schema_version, named_params, extra, persist_len, limit)
+        .is_some_and(|stream| stream.write(plugin_id, persist, write))
 }
 
 /// Validate all lengths before allocating a contiguous host-owned output.
@@ -433,15 +567,11 @@ pub fn state_stream_size(
     persist_len: u64,
     limit: usize,
 ) -> Option<usize> {
-    if ids.len() != values.len() || u32::try_from(ids.len()).is_err() {
+    if ids.len() != values.len() {
         return None;
     }
-    let persist_size = usize::try_from(persist_len).ok()?;
-    ids.len()
-        .checked_mul(12)?
-        .checked_add(36)?
-        .checked_add(extra.len())?
-        .checked_add(persist_size)
+    Rows::Numeric(ids, values)
+        .byte_len(extra, persist_len)
         .filter(|size| *size <= limit)
 }
 

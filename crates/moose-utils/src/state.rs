@@ -8,13 +8,14 @@
 //! plugin-coupled helpers (`apply_state`, `snapshot_plugin`, ...)
 //! on top.
 
+use crate::state_stream::Rows;
+
 /// Magic bytes for state identification.
-const STATE_MAGIC: &[u8; 4] = b"OAST";
+pub(crate) const STATE_MAGIC: &[u8; 4] = b"OAST";
 /// Envelope v1: numeric-ID parameter entries.
 pub const STATE_VERSION_V1: u32 = 1;
 /// Envelope v2: schema-versioned, string-keyed parameter entries with numeric fallback IDs.
 pub const STATE_VERSION_V2: u32 = 2;
-const STATE_VERSION: u32 = STATE_VERSION_V1;
 
 /// Serialize plugin state in canonical OAST v1 format: numeric parameter IDs + extra + persist.
 /// Empty `extra` slice serializes as the same `0u64` length-prefix that an
@@ -28,33 +29,7 @@ pub fn serialize_state(
     extra: &[u8],
     persist: &[u8],
 ) -> Vec<u8> {
-    let mut data = Vec::new();
-
-    // Header
-    data.extend_from_slice(STATE_MAGIC);
-    data.extend_from_slice(&STATE_VERSION.to_le_bytes());
-    data.extend_from_slice(&plugin_id_hash.to_le_bytes());
-
-    // Parameter block
-    let count = crate::cast::len_u32(param_ids.len());
-    data.extend_from_slice(&count.to_le_bytes());
-    for (id, value) in param_ids.iter().zip(param_values.iter()) {
-        data.extend_from_slice(&id.to_le_bytes());
-        data.extend_from_slice(&value.to_le_bytes());
-    }
-
-    // Extra state block: length-prefixed, may be zero-length.
-    data.extend_from_slice(&(extra.len() as u64).to_le_bytes());
-    data.extend_from_slice(extra);
-
-    // `#[persist]` block: length-prefixed, appended after `extra`. A
-    // trailing block so envelopes written before persistence existed
-    // (which stop after `extra`) still parse - `parse_state` reads it
-    // only when bytes remain, defaulting to empty.
-    data.extend_from_slice(&(persist.len() as u64).to_le_bytes());
-    data.extend_from_slice(persist);
-
-    data
+    Rows::Numeric(param_ids, param_values).serialize(plugin_id_hash, extra, persist)
 }
 
 /// Serialize plugin state in OAST v2 format: schema version + string-keyed
@@ -71,34 +46,7 @@ pub fn serialize_state_v2(
     extra: &[u8],
     persist: &[u8],
 ) -> Vec<u8> {
-    let mut data = Vec::new();
-
-    // Header: magic + envelope version (2) + plugin hash + plugin schema version
-    data.extend_from_slice(STATE_MAGIC);
-    data.extend_from_slice(&STATE_VERSION_V2.to_le_bytes());
-    data.extend_from_slice(&plugin_id_hash.to_le_bytes());
-    data.extend_from_slice(&schema_version.to_le_bytes());
-
-    // Parameter block: count + (u16 key_len, utf8 key, u32 numeric_id, f64 value)
-    let count = crate::cast::len_u32(named_params.len());
-    data.extend_from_slice(&count.to_le_bytes());
-    for &(key, id, value) in named_params {
-        let key_len = u16::try_from(key.len()).expect("parameter string ID exceeds u16::MAX bytes");
-        data.extend_from_slice(&key_len.to_le_bytes());
-        data.extend_from_slice(key.as_bytes());
-        data.extend_from_slice(&id.to_le_bytes());
-        data.extend_from_slice(&value.to_le_bytes());
-    }
-
-    // Extra state block
-    data.extend_from_slice(&(extra.len() as u64).to_le_bytes());
-    data.extend_from_slice(extra);
-
-    // `#[persist]` block
-    data.extend_from_slice(&(persist.len() as u64).to_le_bytes());
-    data.extend_from_slice(persist);
-
-    data
+    Rows::Entries(Some(schema_version), named_params).serialize(plugin_id_hash, extra, persist)
 }
 
 /// Serialize the envelope a plugin's state schema calls for - the one
@@ -122,13 +70,11 @@ pub fn serialize_state_for_schema(
     extra: &[u8],
     persist: &[u8],
 ) -> Vec<u8> {
-    if schema_version == 0 {
-        let ids: Vec<u32> = entries.iter().map(|&(_, id, _)| id).collect();
-        let values: Vec<f64> = entries.iter().map(|&(_, _, value)| value).collect();
-        serialize_state(plugin_id_hash, &ids, &values, extra, persist)
-    } else {
-        serialize_state_v2(plugin_id_hash, schema_version, entries, extra, persist)
-    }
+    Rows::Entries((schema_version != 0).then_some(schema_version), entries).serialize(
+        plugin_id_hash,
+        extra,
+        persist,
+    )
 }
 
 /// A string-keyed parameter entry decoded from an OAST v2 envelope, keeping
@@ -212,198 +158,11 @@ pub fn deserialize_state(data: &[u8], expected_plugin_id: u64) -> Option<Deseria
 /// Parse a state blob, distinguishing every failure cause. See
 /// [`StateParse`] for the routing each variant is meant for.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn parse_state(data: &[u8], expected_plugin_id: u64) -> StateParse {
-    if data.len() < 8 || &data[0..4] != STATE_MAGIC {
+    if data.len() < 8 || !data.starts_with(STATE_MAGIC) {
         return StateParse::NotAnEnvelope;
     }
-
-    let Ok(version_bytes) = data[4..8].try_into() else {
-        return StateParse::NotAnEnvelope;
-    };
-    let version = u32::from_le_bytes(version_bytes);
-    if version != STATE_VERSION_V1 && version != STATE_VERSION_V2 {
-        return StateParse::UnknownVersion(version);
-    }
-
-    // From here on the bytes claim to be a known-version envelope:
-    // any structural violation is corruption, not foreign data.
-    let Some(id_bytes) = data.get(8..16) else {
-        return StateParse::Corrupt;
-    };
-    let Ok(id_bytes) = id_bytes.try_into() else {
-        return StateParse::Corrupt;
-    };
-    let plugin_id = u64::from_le_bytes(id_bytes);
-
-    let mut offset = 16;
-
-    let schema_version = if version == STATE_VERSION_V2 {
-        let Some(sv_bytes) = data.get(offset..offset + 4) else {
-            return StateParse::Corrupt;
-        };
-        let Ok(sv_bytes) = sv_bytes.try_into() else {
-            return StateParse::Corrupt;
-        };
-        offset += 4;
-        u32::from_le_bytes(sv_bytes)
-    } else {
-        0
-    };
-
-    // Parameter block
-    if offset + 4 > data.len() {
-        return StateParse::Corrupt;
-    }
-    let Ok(count_bytes) = data[offset..offset + 4].try_into() else {
-        return StateParse::Corrupt;
-    };
-    let count = u32::from_le_bytes(count_bytes) as usize;
-    offset += 4;
-
-    let (params, named_params) = if version == STATE_VERSION_V1 {
-        // Cap the pre-allocation by what the remaining buffer could
-        // possibly hold (12 bytes per v1 entry).
-        let max_count = data.len().saturating_sub(offset) / 12;
-        let mut params = Vec::with_capacity(count.min(max_count));
-        for _ in 0..count {
-            if offset + 12 > data.len() {
-                return StateParse::Corrupt;
-            }
-            let Ok(id_bytes) = data[offset..offset + 4].try_into() else {
-                return StateParse::Corrupt;
-            };
-            let id = u32::from_le_bytes(id_bytes);
-            offset += 4;
-            let Ok(value_bytes) = data[offset..offset + 8].try_into() else {
-                return StateParse::Corrupt;
-            };
-            let value = f64::from_le_bytes(value_bytes);
-            offset += 8;
-            params.push((id, value));
-        }
-        (params, Vec::new())
-    } else {
-        // v2 entry: u16 key_len + key_bytes + u32 numeric_id + f64 value (min 14 bytes).
-        let max_count = data.len().saturating_sub(offset) / 14;
-        let prealloc = count.min(max_count);
-        let mut params = Vec::with_capacity(prealloc);
-        let mut named_params = Vec::with_capacity(prealloc);
-        for _ in 0..count {
-            if offset + 2 > data.len() {
-                return StateParse::Corrupt;
-            }
-            let Ok(klen_bytes) = data[offset..offset + 2].try_into() else {
-                return StateParse::Corrupt;
-            };
-            let key_len = usize::from(u16::from_le_bytes(klen_bytes));
-            offset += 2;
-            let Some(key_end) = offset.checked_add(key_len) else {
-                return StateParse::Corrupt;
-            };
-            let Some(entry_end) = key_end.checked_add(12) else {
-                return StateParse::Corrupt;
-            };
-            if entry_end > data.len() {
-                return StateParse::Corrupt;
-            }
-            let Ok(key) = std::str::from_utf8(&data[offset..key_end]) else {
-                return StateParse::Corrupt;
-            };
-            offset = key_end;
-            let Ok(id_bytes) = data[offset..offset + 4].try_into() else {
-                return StateParse::Corrupt;
-            };
-            let id = u32::from_le_bytes(id_bytes);
-            offset += 4;
-            let Ok(value_bytes) = data[offset..offset + 8].try_into() else {
-                return StateParse::Corrupt;
-            };
-            let value = f64::from_le_bytes(value_bytes);
-            offset += 8;
-            if key.is_empty() {
-                params.push((id, value));
-            } else {
-                named_params.push(NamedParam {
-                    key: key.to_owned(),
-                    fallback_id: Some(id),
-                    value,
-                });
-            }
-        }
-        (params, named_params)
-    };
-
-    // Extra state block
-    if offset + 8 > data.len() {
-        return StateParse::Corrupt;
-    }
-    let Ok(len_bytes) = data[offset..offset + 8].try_into() else {
-        return StateParse::Corrupt;
-    };
-    // The wire format encodes `extra_len` as `u64`; on 32-bit
-    // targets the cast may truncate, but the next branch validates
-    // `offset.checked_add(extra_len)` against the buffer length.
-    #[allow(clippy::cast_possible_truncation)]
-    let extra_len = u64::from_le_bytes(len_bytes) as usize;
-    offset += 8;
-
-    let extra = if extra_len > 0 {
-        // `offset + extra_len` can wrap to a small value when
-        // `extra_len` is huge (host-supplied), making the comparison
-        // pass even though the slice would overrun. Use `checked_add`
-        // and reject overflow as malformed.
-        match offset.checked_add(extra_len) {
-            Some(end) if end <= data.len() => Some(data[offset..end].to_vec()),
-            _ => return StateParse::Corrupt,
-        }
-    } else {
-        None
-    };
-    offset += extra_len;
-
-    // `#[persist]` block: trailing and optional. Absent (older envelope,
-    // or no persist fields) when no bytes remain - then it's empty.
-    let persist = if offset + 8 <= data.len() {
-        let Ok(len_bytes) = data[offset..offset + 8].try_into() else {
-            return StateParse::Corrupt;
-        };
-        #[allow(clippy::cast_possible_truncation)]
-        let persist_len = u64::from_le_bytes(len_bytes) as usize;
-        offset += 8;
-        match offset.checked_add(persist_len) {
-            Some(end) if end <= data.len() => {
-                if version == STATE_VERSION_V2 && end != data.len() {
-                    return StateParse::Corrupt;
-                }
-                data[offset..end].to_vec()
-            }
-            _ => return StateParse::Corrupt,
-        }
-    } else if version == STATE_VERSION_V2 {
-        // Every v2 writer emits the persist block, so a v2 blob without it
-        // (or with a partial length) is truncated: failing beats silently
-        // loading empty `#[persist]` state.
-        return StateParse::Corrupt;
-    } else {
-        Vec::new()
-    };
-
-    let state = DeserializedState {
-        params,
-        named_params,
-        schema_version,
-        extra,
-        persist,
-    };
-    if plugin_id == expected_plugin_id {
-        StateParse::Ok(state)
-    } else {
-        StateParse::WrongPlugin {
-            found: plugin_id,
-            state,
-        }
-    }
+    crate::state_stream::parse_envelope(&data[4..], expected_plugin_id)
 }
 
 /// Compute a simple hash of the plugin ID string for state identification.

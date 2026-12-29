@@ -101,10 +101,10 @@ impl<P: PluginExport> ClapHost<P> {
                         let extra = staged
                             .unwrap_or_else(|| moose_core::editor::EditorBridge::get_state(self));
                         let mut bytes = Vec::new();
-                        let ok = crate::state_ext::write_snapshot::<P>(
+                        let ok = moose_core::state::write_host_snapshot::<P>(
                             moose_core::state::hash_plugin_id(P::info().clap_id),
                             &self.view.params,
-                            &extra,
+                            &self.view.staged_save::<P>(&extra),
                             |chunk| {
                                 bytes.extend_from_slice(chunk);
                                 i64::try_from(chunk.len()).unwrap_or(-1)
