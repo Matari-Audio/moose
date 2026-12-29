@@ -1027,6 +1027,13 @@ class MooseAUAudioUnit: AUAudioUnit {
         }
     }
 
+    override func reset() {
+        super.reset()
+        guard renderResourcesAllocated, let ctx = rustCtx, let cb = g_callbacks else { return }
+        // Use the prepared format and direct callback. Symbol lookup belongs to allocation.
+        cb.pointee.reset(ctx, _sampleRate, _maxFrames)
+    }
+
     override func deallocateRenderResources() {
         if _isActive, let ctx = rustCtx, let cb = g_callbacks,
            mooseAbiTailVersion(cb) >= 13, let setActive = cb.pointee.set_active {

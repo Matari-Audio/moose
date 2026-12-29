@@ -240,6 +240,7 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
                 plugin: PluginCell::new(plugin),
                 delay,
                 render_mode: AtomicU8::new(ProcessMode::Realtime.as_u8()),
+                reset_pending: std::sync::atomic::AtomicBool::new(false),
                 prepared_flag: std::sync::atomic::AtomicBool::new(false),
                 processing: std::sync::atomic::AtomicBool::new(false),
                 prepared_rate_bits: AtomicU64::new(0),
@@ -554,6 +555,26 @@ pub(crate) unsafe extern "C" fn cb_param_clump_name<P: PluginExport>(
     })
 }
 
+// Both cells are held. Consume before calling plugin code so a reentrant
+// reset stays pending. Only retained ramps belong to the old timeline.
+fn apply_pending_reset<P: PluginExport>(
+    inst: &AuInstance<P>,
+    audio: &mut AuAudio<P>,
+    plugin: &mut P,
+) {
+    if inst.reset_pending.load(Ordering::Acquire)
+        && inst.reset_pending.swap(false, Ordering::AcqRel)
+    {
+        audio.active_ramps.clear();
+        audio.active_ramps_scratch.clear();
+        let _rt = RtSection::enter();
+        plugin.reset(
+            &AudioConfig::new(audio.sample_rate, audio.max_block_size)
+                .with_process_mode(ProcessMode::from_u8(audio.prepared_mode)),
+        );
+    }
+}
+
 pub(crate) unsafe extern "C" fn cb_reset<P: PluginExport>(
     ctx: *mut std::ffi::c_void,
     sample_rate: f64,
@@ -569,7 +590,7 @@ pub(crate) unsafe extern "C" fn cb_reset_checked<P: PluginExport>(
     max_frames: u32,
 ) -> i32 {
     // Author `prepare` / `reset` runs here; firewall it so a panic can't unwind
-    // across the C ABI. Returns 1 when prepared/reset succeeds, 0 on failure.
+    // across the C ABI. Returns 1 for preparation or an accepted reset, 0 on failure.
     // SAFETY: The shim calls `reset` only with a live context (`au_v2_shim.c` checks `rustCtx`
     // first); mutable state is reached through `audio`/`plugin` cells, with `try_enter` on the
     // render thread.
@@ -589,6 +610,8 @@ pub(crate) unsafe extern "C" fn cb_reset_checked<P: PluginExport>(
                 && inst.prepared_max_frames.load(Ordering::Relaxed) == max_frames
                 && inst.prepared_mode.load(Ordering::Relaxed) == mode_raw;
             let mut audio = if likely_same_config {
+                // Publish first so a racing render can service the request.
+                inst.reset_pending.store(true, Ordering::Release);
                 let Some(guard) = inst.audio.try_enter() else {
                     return 1;
                 };
@@ -597,28 +620,29 @@ pub(crate) unsafe extern "C" fn cb_reset_checked<P: PluginExport>(
                 inst.audio.enter()
             };
 
-            audio.active_ramps.clear();
-            audio.active_ramps_scratch.clear();
-
             #[allow(clippy::float_cmp, reason = "same host value, not arithmetic")]
             let same_config = audio.prepared
                 && audio.sample_rate == sample_rate
                 && audio.max_block_size == max_frames
                 && audio.prepared_mode == mode_raw;
             if same_config {
-                let Some(mut plugin) = inst.plugin.try_enter() else {
-                    return 1;
-                };
-                {
-                    let _render_signals = inst.render_signals.enter();
-                    let _rt = RtSection::enter();
-                    plugin
-                        .reset(&AudioConfig::new(sample_rate, max_frames).with_process_mode(mode));
+                if !likely_same_config {
+                    inst.reset_pending.store(true, Ordering::Release);
                 }
-                // A plain reset (maybe on the render thread) keeps the reported
-                // latency and tail; a change shows up at the next block.
+                if let Some(mut plugin) = inst.plugin.try_enter() {
+                    let _render_signals = inst.render_signals.enter();
+                    apply_pending_reset(inst, &mut audio, &mut *plugin);
+                }
                 return 1;
             }
+            // A lifecycle transition raced the atomic snapshot. Never prepare
+            // from the render-thread fast path.
+            if likely_same_config {
+                return 1;
+            }
+            inst.reset_pending.store(false, Ordering::Release);
+            audio.active_ramps.clear();
+            audio.active_ramps_scratch.clear();
             inst.prepared_flag.store(false, Ordering::Release);
             inst.processing.store(false, Ordering::Release);
             inst.diagnostics.disarm_audio_process();
@@ -1612,6 +1636,9 @@ pub(crate) unsafe fn cb_process_impl<P: PluginExport>(
             }
             return;
         };
+
+        // Resolve contention before translating this slice's fresh events.
+        apply_pending_reset(inst, &mut audio, &mut *plugin);
 
         // Arm `AudioProcessEnter` strictly when real audio rendering starts (wait-free,
         // zero allocations/locks) so AU validation/scanners or idle `AudioUnitInitialize`
