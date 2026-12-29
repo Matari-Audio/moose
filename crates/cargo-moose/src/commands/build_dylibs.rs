@@ -16,7 +16,7 @@
 //!    at the same canonical cargo path).
 
 use crate::util::fs_ctx;
-use crate::{PluginDef, Res, cargo_build, release_lib_for_target};
+use crate::{PluginDef, Res, cargo_build, cargo_rustc_lib_cdylib, release_lib_for_target};
 use moose_utils::shell_sidecar::sidecar_path;
 use std::path::Path;
 
@@ -36,6 +36,43 @@ const LINUX_MOOSE_EXPORTS: &[&str] = &["__moose_param_index", "__moose_controls"
 /// Standard linker-injected ELF symbols permitted in Linux cdylib `.dynsym`.
 #[cfg(any(target_os = "linux", test))]
 const ELF_LINKER_SYMBOLS: &[&str] = &["_init", "_fini", "__bss_start", "_edata", "_end"];
+
+/// Controls whether a format build runs standard `cargo build` (emitting every
+/// `[lib] crate-type`, including `staticlib` needed by macOS bundles and AAX) or
+/// Linux fast `cdylib`-only mode (`cargo rustc --lib --crate-type cdylib`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DylibBuildMode {
+    Standard,
+    FastCdylibOnly,
+}
+
+/// Expected Linux dynamic export set verified via `nm -D --defined-only`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxExportSet {
+    Clap,
+    Vst3,
+    CombinedClapVst3,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxExportSet {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Clap => "CLAP",
+            Self::Vst3 => "VST3",
+            Self::CombinedClapVst3 => "CLAP + VST3",
+        }
+    }
+
+    const fn from_format(format: BuildFormat) -> Option<Self> {
+        match format {
+            BuildFormat::Clap => Some(Self::Clap),
+            BuildFormat::Vst3 => Some(Self::Vst3),
+            BuildFormat::Au2 | BuildFormat::Aax => None,
+        }
+    }
+}
 
 /// One of the per-format cdylib targets the build / install pipelines
 /// produce. Encodes the cargo feature flag, the format-suffix used in
@@ -82,6 +119,89 @@ impl BuildFormat {
     }
 }
 
+/// Build a single Linux `cdylib` per plugin with both `clap` and `vst3` features
+/// enabled, then copy it to both `<stem>_clap` and `<stem>_vst3`.
+///
+/// Used ONLY in `--fast` (non-shell) Linux builds so local iteration compiles
+/// once instead of twice and skips generating the unused Linux `staticlib`
+/// archive. Shipping release builds always stay on per-format `cargo build`.
+pub(crate) fn build_combined_linux_clap_vst3_cdylib(
+    plugins: &[&PluginDef],
+    extra_features: &[&str],
+    root: &Path,
+    deployment_target: &str,
+    target: Option<&str>,
+) -> Res {
+    if extra_features.is_empty() {
+        crate::vprintln!("Building CLAP + VST3 (fast cdylib)...");
+    } else {
+        let extras = extra_features.join(" + ");
+        crate::vprintln!("Building CLAP + VST3 (fast cdylib, {extras})...");
+    }
+
+    let mut base_features: Vec<String> = vec!["clap".into(), "vst3".into()];
+    base_features.extend(extra_features.iter().map(|s| (*s).to_string()));
+    let features_with = |crate_name: &str| -> String {
+        let mut feats = base_features.clone();
+        feats.extend(crate::namespaced_nonformat_defaults(root, &[crate_name]));
+        feats.join(",")
+    };
+
+    for p in plugins {
+        let mut cargo_args: Vec<String> = Vec::with_capacity(10);
+        cargo_args.push("-p".into());
+        cargo_args.push(p.crate_name.clone());
+        cargo_args.push("--lib".into());
+        cargo_args.push("--crate-type".into());
+        cargo_args.push("cdylib".into());
+        cargo_args.push("--no-default-features".into());
+        cargo_args.push("--features".into());
+        cargo_args.push(features_with(&p.crate_name));
+        if let Some(t) = target {
+            cargo_args.push("--target".into());
+            cargo_args.push(t.into());
+        }
+        let cargo_arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
+        cargo_rustc_lib_cdylib(&[], &cargo_arg_refs, deployment_target)?;
+    }
+
+    for p in plugins {
+        let src = release_lib_for_target(root, &p.dylib_stem(), target);
+        if src.exists() {
+            let clap_dst =
+                release_lib_for_target(root, &format!("{}_clap", p.dylib_stem()), target);
+            let vst3_dst =
+                release_lib_for_target(root, &format!("{}_vst3", p.dylib_stem()), target);
+            fs_ctx::copy(&src, &clap_dst)?;
+            fs_ctx::copy(&src, &vst3_dst)?;
+
+            #[cfg(target_os = "linux")]
+            {
+                let triple = target.unwrap_or_else(|| moose_build::host_triple());
+                if crate::target_os_of(triple) == "linux" {
+                    verify_linux_cdylib_exports(
+                        &clap_dst,
+                        triple,
+                        LinuxExportSet::CombinedClapVst3,
+                        &p.linux_extra_exports,
+                    )?;
+                }
+            }
+
+            if target.is_none_or(|t| t == moose_build::host_triple()) {
+                crate::param_index::write_param_index(root, p, &clap_dst)?;
+            } else {
+                crate::vprintln!(
+                    "  Note: {} is not a host binary; its param_index.toml is not refreshed",
+                    clap_dst.display()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Build cdylibs for one format across `plugins`. Centralizes the
 /// per-format banner, env-var assembly, cargo build, and copy-to-suffix
 /// step that `cargo moose build` and `cargo moose install` share.
@@ -99,6 +219,7 @@ impl BuildFormat {
 /// stagers must read from there too.
 pub(crate) fn build_format_dylibs(
     format: BuildFormat,
+    mode: DylibBuildMode,
     plugins: &[&PluginDef],
     extra_features: &[&str],
     root: &Path,
@@ -126,11 +247,21 @@ pub(crate) fn build_format_dylibs(
 
     // Build banner. Shell-mode label gets the extra-feature list
     // parenthesised (e.g. "Building CLAP (shell)...").
-    if extra_features.is_empty() {
-        crate::vprintln!("Building {}...", format.label());
-    } else {
-        let extras = extra_features.join(" + ");
-        crate::vprintln!("Building {} ({extras})...", format.label());
+    match (mode, extra_features.is_empty()) {
+        (DylibBuildMode::FastCdylibOnly, true) => {
+            crate::vprintln!("Building {} (fast cdylib)...", format.label());
+        }
+        (DylibBuildMode::FastCdylibOnly, false) => {
+            let extras = extra_features.join(" + ");
+            crate::vprintln!("Building {} (fast cdylib, {extras})...", format.label());
+        }
+        (DylibBuildMode::Standard, true) => {
+            crate::vprintln!("Building {}...", format.label());
+        }
+        (DylibBuildMode::Standard, false) => {
+            let extras = extra_features.join(" + ");
+            crate::vprintln!("Building {} ({extras})...", format.label());
+        }
     }
 
     // Base features for every build in this format: the format itself plus
@@ -171,6 +302,24 @@ pub(crate) fn build_format_dylibs(
             let cargo_arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
             cargo_build(env_pairs, &cargo_arg_refs, deployment_target)?;
         }
+    } else if mode == DylibBuildMode::FastCdylibOnly {
+        for p in plugins {
+            let mut cargo_args: Vec<String> = Vec::with_capacity(10);
+            cargo_args.push("-p".into());
+            cargo_args.push(p.crate_name.clone());
+            cargo_args.push("--lib".into());
+            cargo_args.push("--crate-type".into());
+            cargo_args.push("cdylib".into());
+            cargo_args.push("--no-default-features".into());
+            cargo_args.push("--features".into());
+            cargo_args.push(features_with(&[p.crate_name.as_str()]));
+            if let Some(t) = target {
+                cargo_args.push("--target".into());
+                cargo_args.push(t.into());
+            }
+            let cargo_arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
+            cargo_rustc_lib_cdylib(&[], &cargo_arg_refs, deployment_target)?;
+        }
     } else {
         let env_pairs: &[(&str, &str)] = &[];
         let mut cargo_args: Vec<String> = Vec::with_capacity(plugins.len() * 2 + 5);
@@ -209,10 +358,10 @@ pub(crate) fn build_format_dylibs(
             #[cfg(target_os = "linux")]
             {
                 let triple = target.unwrap_or_else(|| moose_build::host_triple());
-                if matches!(format, BuildFormat::Clap | BuildFormat::Vst3)
+                if let Some(expected) = LinuxExportSet::from_format(format)
                     && crate::target_os_of(triple) == "linux"
                 {
-                    verify_linux_cdylib_exports(&dst, triple, format, &p.linux_extra_exports)?;
+                    verify_linux_cdylib_exports(&dst, triple, expected, &p.linux_extra_exports)?;
                 }
             }
             // The preset tooling's param index comes from the built
@@ -453,7 +602,7 @@ fn link_macos_bundle_for_plugin(
 fn verify_linux_cdylib_exports(
     so_path: &Path,
     target: &str,
-    format: BuildFormat,
+    expected: LinuxExportSet,
     extra_exports: &[String],
 ) -> Res {
     use std::io::ErrorKind;
@@ -501,10 +650,10 @@ fn verify_linux_cdylib_exports(
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let symbols = parse_nm_defined_dynamic_symbols(&stdout);
-    check_linux_cdylib_exports(&symbols, format, extra_exports).map_err(|msg| {
+    check_linux_cdylib_exports(&symbols, expected, extra_exports).map_err(|msg| {
         format!(
             "Linux {} export check failed for {}: {msg}",
-            format.label(),
+            expected.label(),
             so_path.display()
         )
         .into()
@@ -553,17 +702,21 @@ fn parse_nm_defined_dynamic_symbols(stdout: &str) -> Vec<&str> {
 }
 
 /// Validate `symbols` against the required and permitted Linux dynamic exports
-/// for `format`.
+/// for `expected`.
 #[cfg(any(target_os = "linux", test))]
 fn check_linux_cdylib_exports(
     symbols: &[&str],
-    format: BuildFormat,
+    expected: LinuxExportSet,
     extra_exports: &[String],
 ) -> Result<(), crate::CargoMooseError> {
-    let required: &[&str] = match format {
-        BuildFormat::Clap => LINUX_CLAP_EXPORTS,
-        BuildFormat::Vst3 => LINUX_VST3_EXPORTS,
-        BuildFormat::Au2 | BuildFormat::Aax => return Ok(()),
+    let required: Vec<&str> = match expected {
+        LinuxExportSet::Clap => LINUX_CLAP_EXPORTS.to_vec(),
+        LinuxExportSet::Vst3 => LINUX_VST3_EXPORTS.to_vec(),
+        LinuxExportSet::CombinedClapVst3 => LINUX_CLAP_EXPORTS
+            .iter()
+            .chain(LINUX_VST3_EXPORTS.iter())
+            .copied()
+            .collect(),
     };
 
     for sym in extra_exports {
@@ -638,7 +791,7 @@ mod linux_export_check_tests {
 ";
         let syms = parse_nm_defined_dynamic_symbols(stdout);
         assert_eq!(syms, vec!["clap_entry", "_init", "_fini"]);
-        check_linux_cdylib_exports(&syms, BuildFormat::Clap, &[]).unwrap();
+        check_linux_cdylib_exports(&syms, LinuxExportSet::Clap, &[]).unwrap();
     }
 
     #[test]
@@ -649,29 +802,73 @@ mod linux_export_check_tests {
 00000000004068b8 T ModuleExit
 ";
         let syms = parse_nm_defined_dynamic_symbols(stdout);
-        check_linux_cdylib_exports(&syms, BuildFormat::Vst3, &[]).unwrap();
+        check_linux_cdylib_exports(&syms, LinuxExportSet::Vst3, &[]).unwrap();
+    }
+
+    #[test]
+    fn combined_clap_vst3_requires_both_sets_and_rejects_leaks() {
+        let combined = vec![
+            "clap_entry",
+            "GetPluginFactory",
+            "ModuleEntry",
+            "ModuleExit",
+            "__moose_param_index",
+            "_init",
+        ];
+        check_linux_cdylib_exports(&combined, LinuxExportSet::CombinedClapVst3, &[]).unwrap();
+
+        let missing_clap = vec!["GetPluginFactory", "ModuleEntry", "ModuleExit"];
+        let err = check_linux_cdylib_exports(&missing_clap, LinuxExportSet::CombinedClapVst3, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("clap_entry"), "unexpected error: {err}");
+
+        let missing_vst3 = vec!["clap_entry", "GetPluginFactory", "ModuleEntry"];
+        let err = check_linux_cdylib_exports(&missing_vst3, LinuxExportSet::CombinedClapVst3, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ModuleExit"), "unexpected error: {err}");
+
+        let leaked = vec![
+            "clap_entry",
+            "GetPluginFactory",
+            "ModuleEntry",
+            "ModuleExit",
+            "accidental_leak",
+        ];
+        let err = check_linux_cdylib_exports(&leaked, LinuxExportSet::CombinedClapVst3, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("accidental_leak"), "unexpected error: {err}");
+
+        check_linux_cdylib_exports(
+            &leaked,
+            LinuxExportSet::CombinedClapVst3,
+            &["accidental_leak".into()],
+        )
+        .unwrap();
     }
 
     #[test]
     fn rejects_leaked_and_missing_symbols_and_honors_extra_exports() {
         let leaked = vec!["clap_entry", "accidental_leak"];
-        let err = check_linux_cdylib_exports(&leaked, BuildFormat::Clap, &[])
+        let err = check_linux_cdylib_exports(&leaked, LinuxExportSet::Clap, &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("accidental_leak"), "unexpected error: {err}");
 
-        check_linux_cdylib_exports(&leaked, BuildFormat::Clap, &["accidental_leak".into()])
+        check_linux_cdylib_exports(&leaked, LinuxExportSet::Clap, &["accidental_leak".into()])
             .unwrap();
 
         let missing = vec!["GetPluginFactory", "ModuleEntry"];
-        let err = check_linux_cdylib_exports(&missing, BuildFormat::Vst3, &[])
+        let err = check_linux_cdylib_exports(&missing, LinuxExportSet::Vst3, &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("ModuleExit"), "unexpected error: {err}");
 
         for bad in ["", "123bad", "bad;local:*", "bad space", "a/b", "*"] {
             assert!(
-                check_linux_cdylib_exports(&["clap_entry"], BuildFormat::Clap, &[bad.into()])
+                check_linux_cdylib_exports(&["clap_entry"], LinuxExportSet::Clap, &[bad.into()])
                     .is_err(),
                 "must reject {bad:?}"
             );

@@ -360,6 +360,44 @@ pub(crate) fn cargo_build_debug(
     cargo_build_with_profile(env_vars, extra_args, deployment_target, "debug")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CargoSubcommand {
+    Build,
+    Rustc,
+}
+
+impl CargoSubcommand {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Rustc => "rustc",
+        }
+    }
+
+    const fn failure_label(self) -> &'static str {
+        match self {
+            Self::Build => "cargo build failed",
+            Self::Rustc => "cargo rustc failed",
+        }
+    }
+}
+
+/// Run `cargo rustc` with the active profile (e.g., `--lib --crate-type cdylib`
+/// for fast Linux builds that skip generating unused `staticlib`/`rlib` outputs).
+pub(crate) fn cargo_rustc_lib_cdylib(
+    env_vars: &[(&str, &str)],
+    extra_args: &[&str],
+    deployment_target: &str,
+) -> crate::Res {
+    cargo_command_inner(
+        CargoSubcommand::Rustc,
+        env_vars,
+        extra_args,
+        deployment_target,
+        &build_profile_name(),
+    )
+}
+
 /// Run `cargo build` with an explicit profile, regardless of the
 /// process-global profile flag. `"release"` adds `--release`, `"debug"`
 /// adds nothing (cargo's default), any other name adds `--profile <name>`
@@ -370,10 +408,17 @@ pub(crate) fn cargo_build_with_profile(
     deployment_target: &str,
     profile: &str,
 ) -> crate::Res {
-    cargo_build_inner(env_vars, extra_args, deployment_target, profile)
+    cargo_command_inner(
+        CargoSubcommand::Build,
+        env_vars,
+        extra_args,
+        deployment_target,
+        profile,
+    )
 }
 
-fn cargo_build_inner(
+fn cargo_command_inner(
+    subcommand: CargoSubcommand,
     env_vars: &[(&str, &str)],
     extra_args: &[&str],
     deployment_target: &str,
@@ -387,14 +432,29 @@ fn cargo_build_inner(
     if has_global_override && targets_need_different_flags(&targets, flags_for) {
         for triple in targets {
             let args = args_for_target(extra_args, triple);
-            cargo_build_one(env_vars, &args, &[triple], deployment_target, profile)?;
+            cargo_command_one(
+                subcommand,
+                env_vars,
+                &args,
+                &[triple],
+                deployment_target,
+                profile,
+            )?;
         }
         return Ok(());
     }
-    cargo_build_one(env_vars, extra_args, &targets, deployment_target, profile)
+    cargo_command_one(
+        subcommand,
+        env_vars,
+        extra_args,
+        &targets,
+        deployment_target,
+        profile,
+    )
 }
 
-fn cargo_build_one(
+fn cargo_command_one(
+    subcommand: CargoSubcommand,
     env_vars: &[(&str, &str)],
     extra_args: &[&str],
     targets: &[&str],
@@ -410,7 +470,7 @@ fn cargo_build_one(
     #[cfg(target_os = "windows")]
     let msvc_plan = resolve_msvc_plan(targets)?;
 
-    let mut cmd = build_cargo_command(profile);
+    let mut cmd = build_cargo_subcommand(subcommand, profile);
     if cfg!(target_os = "macos") || targets.iter().any(|t| crate::target_os_of(t) == "macos") {
         cmd.env("MACOSX_DEPLOYMENT_TARGET", deployment_target);
     }
@@ -433,12 +493,12 @@ fn cargo_build_one(
 
     #[cfg(target_os = "windows")]
     if let Some((vcvarsall, arch_arg)) = msvc_plan {
-        return run_via_vcvarsall(&cmd, &vcvarsall, arch_arg, "cargo build failed");
+        return run_via_vcvarsall(&cmd, &vcvarsall, arch_arg, subcommand.failure_label());
     }
 
     let status = cmd.status()?;
     if !status.success() {
-        return Err("cargo build failed".into());
+        return Err(subcommand.failure_label().into());
     }
     Ok(())
 }
@@ -483,11 +543,16 @@ fn apply_profile_args(cmd: &mut Command, profile: &str) {
     }
 }
 
-fn build_cargo_command(profile: &str) -> Command {
+fn build_cargo_subcommand(subcommand: CargoSubcommand, profile: &str) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.arg("build");
+    cmd.arg(subcommand.as_str());
     apply_profile_args(&mut cmd, profile);
     cmd
+}
+
+#[cfg(test)]
+fn build_cargo_command(profile: &str) -> Command {
+    build_cargo_subcommand(CargoSubcommand::Build, profile)
 }
 
 /// Walk the windows-msvc targets in this cargo invocation and decide
@@ -1154,6 +1219,24 @@ mod rustflags_tests {
         );
         assert!(
             args.contains(&"profile.fast.incremental=true".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.ends_with(&["--profile".to_string(), "fast".to_string()]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn fast_profile_rustc_subcommand_preserves_inline_fast_config() {
+        let cmd = super::build_cargo_subcommand(super::CargoSubcommand::Rustc, "fast");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("rustc"));
+        assert!(
+            args.contains(&"profile.fast.lto=false".to_string()),
             "{args:?}"
         );
         assert!(

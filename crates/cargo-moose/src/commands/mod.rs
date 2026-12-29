@@ -18,16 +18,48 @@ pub(crate) mod validate;
 use std::collections::HashSet;
 use std::path::Path;
 
-use self::build_dylibs::{BuildFormat, build_format_dylibs};
+use self::build_dylibs::{
+    BuildFormat, DylibBuildMode, build_combined_linux_clap_vst3_cdylib, build_format_dylibs,
+};
 use crate::format::Format;
 use crate::util::{TargetCpu, arg_value};
 use crate::{CargoMooseError, Config, PluginDef, Res};
+
+/// Strategy for building CLAP/VST3 dylibs for a target OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxFastPlan {
+    /// Standard per-format `cargo build` (all release/debug/shell/non-Linux builds).
+    Standard,
+    /// Single-format Linux `--fast` build using `cargo rustc --lib --crate-type cdylib`.
+    SingleCdylib,
+    /// Combined Linux `--fast` CLAP+VST3 build using one `cargo rustc --lib --crate-type cdylib`.
+    CombinedClapVst3Cdylib,
+}
+
+fn plan_linux_fast_mode(
+    profile: &str,
+    shell_mode: bool,
+    target_os: &str,
+    formats: &HashSet<Format>,
+) -> LinuxFastPlan {
+    if profile != "fast" || shell_mode || target_os != "linux" {
+        return LinuxFastPlan::Standard;
+    }
+    let has_clap = formats.contains(&Format::Clap);
+    let has_vst3 = formats.contains(&Format::Vst3);
+    if has_clap && has_vst3 {
+        LinuxFastPlan::CombinedClapVst3Cdylib
+    } else if has_clap || has_vst3 {
+        LinuxFastPlan::SingleCdylib
+    } else {
+        LinuxFastPlan::Standard
+    }
+}
 
 /// CLI options shared between `cargo moose build` and `cargo moose install`.
 pub(crate) struct CommonBuildArgs {
     formats: HashSet<Format>,
     pub(crate) shell_mode: bool,
-    pub(crate) debug: bool,
     pub(crate) no_default_features: bool,
     logic_profile: Result<String, &'static str>,
     target_cpu: TargetCpu,
@@ -57,6 +89,12 @@ impl CommonBuildArgs {
     }
 
     /// Run `build_format_dylibs` for each selected dylib-backed format.
+    ///
+    /// On Linux with `--fast` (and not `--shell`), compiles `cdylib`-only via
+    /// `cargo rustc --lib --crate-type cdylib` (skipping the unused Linux
+    /// `staticlib` archive and `rlib`). When both CLAP and VST3 are requested,
+    /// compiles once with `--features clap,vst3` and stages both `_clap` and
+    /// `_vst3` dylibs from that single `.so`.
     pub(crate) fn build_dylibs(
         &self,
         plugins: &[&PluginDef],
@@ -64,15 +102,42 @@ impl CommonBuildArgs {
         dt: &str,
         target: Option<&str>,
     ) -> Res {
+        let target_os = crate::target_os_of(target.unwrap_or_else(|| moose_build::host_triple()));
+        let profile = self.logic_profile.as_deref().unwrap_or("release");
+        let fast_plan = plan_linux_fast_mode(profile, self.shell_mode, target_os, &self.formats);
+
+        if fast_plan == LinuxFastPlan::CombinedClapVst3Cdylib {
+            build_combined_linux_clap_vst3_cdylib(
+                plugins,
+                self.extra_cargo_features(),
+                root,
+                dt,
+                target,
+            )?;
+        }
+
         for (format, build_format) in [
             (Format::Clap, BuildFormat::Clap),
             (Format::Vst3, BuildFormat::Vst3),
             (Format::Au2, BuildFormat::Au2),
             (Format::Aax, BuildFormat::Aax),
         ] {
+            if fast_plan == LinuxFastPlan::CombinedClapVst3Cdylib
+                && matches!(format, Format::Clap | Format::Vst3)
+            {
+                continue;
+            }
             if self.formats.contains(&format) {
+                let mode = if fast_plan == LinuxFastPlan::SingleCdylib
+                    && matches!(format, Format::Clap | Format::Vst3)
+                {
+                    DylibBuildMode::FastCdylibOnly
+                } else {
+                    DylibBuildMode::Standard
+                };
                 build_format_dylibs(
                     build_format,
+                    mode,
                     plugins,
                     self.extra_cargo_features(),
                     root,
@@ -159,7 +224,6 @@ impl CommonBuildArgs {
         Ok(Some(Self {
             formats,
             shell_mode,
-            debug,
             no_default_features,
             logic_profile,
             target_cpu,
@@ -243,5 +307,68 @@ pub(crate) fn pick_plugins<'a>(
             Ok(matched)
         }
         None => Ok(config.plugin.iter().collect()),
+    }
+}
+
+#[cfg(test)]
+mod fast_plan_tests {
+    use super::*;
+
+    fn set(items: &[Format]) -> HashSet<Format> {
+        items.iter().copied().collect()
+    }
+
+    #[test]
+    fn linux_fast_combines_clap_and_vst3_only() {
+        assert_eq!(
+            plan_linux_fast_mode("fast", false, "linux", &set(&[Format::Clap, Format::Vst3])),
+            LinuxFastPlan::CombinedClapVst3Cdylib
+        );
+        assert_eq!(
+            plan_linux_fast_mode(
+                "fast",
+                false,
+                "linux",
+                &set(&[Format::Clap, Format::Vst3, Format::Au2])
+            ),
+            LinuxFastPlan::CombinedClapVst3Cdylib
+        );
+        assert_eq!(
+            plan_linux_fast_mode("fast", false, "linux", &set(&[Format::Clap])),
+            LinuxFastPlan::SingleCdylib
+        );
+        assert_eq!(
+            plan_linux_fast_mode("fast", false, "linux", &set(&[Format::Vst3])),
+            LinuxFastPlan::SingleCdylib
+        );
+        assert_eq!(
+            plan_linux_fast_mode("fast", false, "linux", &set(&[Format::Au2, Format::Aax])),
+            LinuxFastPlan::Standard
+        );
+    }
+
+    #[test]
+    fn release_shell_and_non_linux_never_use_fast_combined_mode() {
+        let both = set(&[Format::Clap, Format::Vst3]);
+        assert_eq!(
+            plan_linux_fast_mode("release", false, "linux", &both),
+            LinuxFastPlan::Standard
+        );
+        assert_eq!(
+            plan_linux_fast_mode("debug", false, "linux", &both),
+            LinuxFastPlan::Standard
+        );
+        assert_eq!(
+            plan_linux_fast_mode("fast", true, "linux", &both),
+            LinuxFastPlan::Standard
+        );
+        assert_eq!(
+            plan_linux_fast_mode("fast", false, "macos", &both),
+            LinuxFastPlan::Standard
+        );
+        assert_eq!(
+            plan_linux_fast_mode("fast", false, "windows", &both),
+            LinuxFastPlan::Standard
+        );
     }
 }

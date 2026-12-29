@@ -226,7 +226,7 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
             &plan.stage_dir,
             &plan.triple,
             opts.shell_mode,
-            opts.debug,
+            logic_profile,
             &produced,
         )?;
     }
@@ -240,16 +240,10 @@ fn write_bundle_manifest(
     bundles_dir: &std::path::Path,
     target_triple: &str,
     shell_mode: bool,
-    debug: bool,
+    logic_profile: &str,
     produced: &[BundleEntry],
 ) -> Res {
-    let profile = if shell_mode {
-        "shell"
-    } else if debug {
-        "debug"
-    } else {
-        "release"
-    };
+    let profile = if shell_mode { "shell" } else { logic_profile };
     let mut next = BundleManifest::new(target_triple, profile);
     next.bundles = produced.to_vec();
 
@@ -324,4 +318,96 @@ Options:
                      <literal>  passed verbatim to rustc (apple-m1, znver4)
   -h, --help       Show this message"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_bundle_manifest;
+    use moose_build::{BundleEntry, BundleManifest};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn write_bundle_manifest_records_fast_profile_and_replaces_on_release() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cargo-moose-manifest-fast-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let fast_entries = vec![
+            BundleEntry {
+                plugin_crate: "korrelate".into(),
+                plugin_name: "KORRELATE".into(),
+                plugin_bundle_id: "com.matariaudio.korrelate".into(),
+                format: "clap".into(),
+                filename: "KORRELATE.clap".into(),
+            },
+            BundleEntry {
+                plugin_crate: "korrelate".into(),
+                plugin_name: "KORRELATE".into(),
+                plugin_bundle_id: "com.matariaudio.korrelate".into(),
+                format: "vst3".into(),
+                filename: "KORRELATE.vst3".into(),
+            },
+        ];
+        write_bundle_manifest(
+            &dir,
+            "x86_64-unknown-linux-gnu",
+            false,
+            "fast",
+            &fast_entries,
+        )
+        .expect("write fast manifest");
+
+        let loaded_fast = BundleManifest::load_if_present(&dir)
+            .expect("load fast")
+            .expect("fast manifest present");
+        assert_eq!(loaded_fast.profile, "fast");
+        assert_eq!(loaded_fast.bundles.len(), 2);
+
+        // Subsequent partial release build must wipe stale fast entries rather
+        // than merging release CLAP with fast VST3.
+        let release_clap = vec![BundleEntry {
+            plugin_crate: "korrelate".into(),
+            plugin_name: "KORRELATE".into(),
+            plugin_bundle_id: "com.matariaudio.korrelate".into(),
+            format: "clap".into(),
+            filename: "KORRELATE.clap".into(),
+        }];
+        write_bundle_manifest(
+            &dir,
+            "x86_64-unknown-linux-gnu",
+            false,
+            "release",
+            &release_clap,
+        )
+        .expect("write release manifest");
+
+        let loaded_release = BundleManifest::load_if_present(&dir)
+            .expect("load release")
+            .expect("release manifest present");
+        assert_eq!(loaded_release.profile, "release");
+        assert_eq!(loaded_release.bundles.len(), 1);
+        assert_eq!(loaded_release.bundles[0].format, "clap");
+
+        // Shell mode overrides logic_profile.
+        write_bundle_manifest(
+            &dir,
+            "x86_64-unknown-linux-gnu",
+            true,
+            "fast",
+            &release_clap,
+        )
+        .expect("write shell manifest");
+        let loaded_shell = BundleManifest::load_if_present(&dir)
+            .expect("load shell")
+            .expect("shell manifest present");
+        assert_eq!(loaded_shell.profile, "shell");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

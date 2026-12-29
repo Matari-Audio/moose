@@ -35,8 +35,8 @@ pub(crate) use config::{
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use util::tmp_verify;
 pub(crate) use util::{
-    apply_extra_features, cargo_build, cargo_build_debug, check_cmd, confirm_prompt,
-    detect_default_features, find_on_path, is_debug_profile, log_output, log_skip,
+    apply_extra_features, cargo_build, cargo_build_debug, cargo_rustc_lib_cdylib, check_cmd,
+    confirm_prompt, detect_default_features, find_on_path, is_debug_profile, log_output, log_skip,
     namespaced_nonformat_defaults, parse_extra_features, project_root, read_standalone_bin_name,
     set_build_profile, set_debug_profile, set_extra_features, set_no_default_features,
     set_target_cpu, tag_fail, tag_ok, tag_warn, take_outputs, take_skipped,

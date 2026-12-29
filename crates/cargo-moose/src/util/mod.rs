@@ -27,7 +27,8 @@ pub(crate) use build::msvc_dynamic_crt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use build::rustup_has_target;
 pub(crate) use build::{
-    MacArch, apply_extra_features, cargo_build, cargo_build_debug, lipo_into, sccache_wrapper,
+    MacArch, apply_extra_features, cargo_build, cargo_build_debug, cargo_rustc_lib_cdylib,
+    lipo_into, sccache_wrapper,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use build::{
