@@ -1,6 +1,6 @@
 //! Factory-preset emission.
 //!
-//! Reads the plugin's authored `.preset` TOML library
+//! Reads native containers and the authored `.preset` TOML library
 //! (`moose_build::presets`), renders each preset's canonical state
 //! envelope once, and re-envelopes it into every format's native
 //! preset file during install:
@@ -20,6 +20,7 @@
 //! the binary, so emitted blobs load through the exact session-restore
 //! path at runtime.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::install_scope::InstallScope;
@@ -34,7 +35,7 @@ use std::ffi::OsStr;
 use crate::preset_codec::vstpreset_bytes;
 #[cfg(target_os = "macos")]
 use crate::preset_codec::{aupreset_xml, fourcc_int};
-use moose_utils::preset::{PresetMeta, write_preset_file};
+use moose_utils::preset::{PresetMeta, parse_preset_file, write_preset_file};
 use moose_utils::{safe_filename, state};
 
 /// One preset ready for per-format emission.
@@ -43,23 +44,9 @@ pub(crate) struct EmittablePreset {
     /// Canonical state envelope, already stamped with the plugin's
     /// identity hash.
     blob: Vec<u8>,
-    /// Source file stem; per-format files reuse it.
-    stem: String,
 }
 
 impl EmittablePreset {
-    /// Path of this preset relative to a format's preset root:
-    /// `<category>/<stem>.<ext>`, flat when the preset has no
-    /// category. The source-file stem keeps native preset paths
-    /// stable for CLAP hosts that persist location URIs.
-    fn rel_path(&self, ext: &str) -> PathBuf {
-        self.rel(&self.stem, ext)
-    }
-
-    /// Like [`Self::rel_path`] but named after the display name - for
-    /// the host-facing formats (`.vstpreset`, `.aupreset`) whose
-    /// hosts label presets by file name. Library validation rejects
-    /// duplicate (category, name) pairs, so the path is unique.
     fn display_rel_path(&self, ext: &str) -> PathBuf {
         self.rel(&safe_filename(&self.meta.name), ext)
     }
@@ -77,8 +64,8 @@ impl EmittablePreset {
 /// A plugin's parsed factory-preset library.
 pub(crate) struct FactoryPresets {
     presets: Vec<EmittablePreset>,
-    /// Native container extension (`[presets] extension`).
-    extension: String,
+    /// Preserve native paths and bytes, including metadata unknown to the writer.
+    native: Vec<(PathBuf, Vec<u8>)>,
 }
 
 /// The plugin's authored-library directory (`presets/` next to the
@@ -176,23 +163,72 @@ pub(crate) fn load_factory_presets(
     );
     let names = moose_build::presets::ParamNameMap::from_annotations(&annotations);
     let authored = moose_build::presets::read_presets_dir(&dir, true, Some(&names))?;
-    if authored.is_empty() {
-        return Ok(None);
-    }
-
     let hash = state::hash_plugin_id(&moose_build::plugin_id(&config.vendor.id, &p.bundle_id));
-    let presets = authored
-        .into_iter()
-        .map(|a| EmittablePreset {
+    let extension = moose_build::preset_extension(p);
+    let mut fp = FactoryPresets {
+        presets: Vec::new(),
+        native: Vec::new(),
+    };
+    for a in authored {
+        let preset = EmittablePreset {
             blob: a.state_blob(hash),
             meta: a.meta,
-            stem: a.stem,
-        })
-        .collect();
-    Ok(Some(FactoryPresets {
-        presets,
-        extension: moose_build::preset_extension(p).to_string(),
-    }))
+        };
+        fp.native.push((
+            preset.rel(&a.stem, extension),
+            write_preset_file(&preset.meta, &preset.blob),
+        ));
+        fp.presets.push(preset);
+    }
+    if extension != "preset" {
+        fp.read_native(&dir, Path::new(""), extension, hash)?;
+    }
+    // A mixed bank must not overwrite either native or host-facing files.
+    let mut paths = HashSet::new();
+    let mut names = HashSet::new();
+    let mut ids = HashSet::new();
+    for (preset, (path, _)) in fp.presets.iter().zip(&fp.native) {
+        if !paths.insert(path)
+            || !names.insert(preset.display_rel_path("vstpreset"))
+            || !ids.insert(&preset.meta.uuid)
+        {
+            return Err(format!("duplicate factory preset: {}", path.display()).into());
+        }
+    }
+    Ok((!fp.presets.is_empty()).then_some(fp))
+}
+
+impl FactoryPresets {
+    // Runtime discovery skips corrupt files. Packaging must report them.
+    fn read_native(&mut self, root: &Path, relative: &Path, extension: &str, hash: u64) -> Res {
+        for entry in std::fs::read_dir(root.join(relative))? {
+            let entry = entry?;
+            let rel = relative.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() && rel.components().count() <= moose_core::presets::MAX_WALK_DEPTH {
+                self.read_native(root, &rel, extension, hash)?;
+            } else if kind.is_file() && rel.extension().is_some_and(|ext| ext == extension) {
+                let bytes = std::fs::read(entry.path())?;
+                let (mut meta, blob) = parse_preset_file(&bytes)
+                    .ok_or_else(|| format!("invalid preset: {}", entry.path().display()))?;
+                if !matches!(state::parse_state(&blob, hash), state::StateParse::Ok(_)) {
+                    return Err(format!(
+                        "invalid or mismatched preset state: {}",
+                        entry.path().display()
+                    )
+                    .into());
+                }
+                if meta.category.is_empty()
+                    && let Some(category) = relative.file_name()
+                {
+                    meta.category = category.to_string_lossy().into_owned();
+                }
+                self.native.push((rel, bytes));
+                self.presets.push(EmittablePreset { meta, blob });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Write a preset tree (relative path → bytes) under `dest_root`,
@@ -267,17 +303,8 @@ pub(crate) fn emit_native_preset_tree(
     needs_sudo: bool,
     tag: &str,
 ) -> Res {
-    let files: Vec<_> = fp
-        .presets
-        .iter()
-        .map(|p| {
-            (
-                p.rel_path(&fp.extension),
-                write_preset_file(&p.meta, &p.blob),
-            )
-        })
-        .collect();
-    write_tree(&files, dest_root, true, needs_sudo, tag)?;
+    let files = &fp.native;
+    write_tree(files, dest_root, true, needs_sudo, tag)?;
     crate::log_output(format!(
         "      {} factory presets -> {}",
         files.len(),
