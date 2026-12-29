@@ -151,6 +151,8 @@ impl<P: PluginExport> Vst3Instance<P> {
                     event_list: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     input_num_frames: 0,
                     midi_input_ports: info.midi_input_ports,
+                    event_inputs: Vec::new(),
+                    event_outputs: Vec::new(),
                     output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
                     sub_event_scratch: EventList::with_capacity_and_pool(event_capacity, in_pool),
                     sample_rate: 44100.0,
@@ -722,6 +724,33 @@ impl<P: PluginExport> Vst3Backend for Vst3Instance<P> {
 
     fn get_tail(&self) -> u32 {
         self.delay.tail()
+    }
+
+    fn activate_event_bus(&self, input: bool, index: usize, active: bool) -> bool {
+        let Some(mut audio) = self.audio.try_enter() else {
+            return false;
+        };
+        let (ports, count) = if input {
+            (&mut audio.event_inputs, P::info().midi_input_ports)
+        } else {
+            (&mut audio.event_outputs, P::info().midi_output_ports)
+        };
+        if index >= usize::from(count) {
+            return false;
+        }
+        // IComponent::activateBus is a Setup Done call. Changing routing
+        // mid-stream could strand held notes on either side of the plug-in.
+        if self.active.load(Ordering::Acquire) {
+            return ports.get(index).copied().unwrap_or(true) == active;
+        }
+        // Hosts omitting activation use kDefaultActive. A first enable
+        // selects from initially inactive buses, while a first disable
+        // opts out of just that default route.
+        if ports.is_empty() {
+            ports.resize(usize::from(count), !active);
+        }
+        ports[index] = active;
+        true
     }
 
     fn audio_block(&self, num_frames: u32, block: &mut dyn FnMut(&mut dyn Vst3Block)) -> bool {

@@ -91,6 +91,9 @@ pub(crate) fn push_vst3_param_change<P: PluginExport>(
     let limit = param_typed_limit(list, audio.midi_input_ports);
     if let Some((port, channel, controller)) = allocated_midi_proxy_decode(&inst.midi_proxy_ids, id)
     {
+        if audio.event_inputs.get(usize::from(port)) == Some(&false) {
+            return true;
+        }
         if list.len().saturating_add(1) > limit {
             list.record_overflow(PushError::EventFull);
             return false;
@@ -105,7 +108,11 @@ pub(crate) fn push_vst3_param_change<P: PluginExport>(
             ))
             .is_ok();
     }
-    let mapped = inst.midi_maps.binary_search_by_key(&id, |(id, _)| *id).ok();
+    let mapped = inst
+        .midi_maps
+        .binary_search_by_key(&id, |(id, _)| *id)
+        .ok()
+        .filter(|_| audio.event_inputs.first() != Some(&false));
     if list.len().saturating_add(1 + usize::from(mapped.is_some())) > limit {
         list.record_overflow(PushError::EventFull);
         return false;
@@ -228,6 +235,9 @@ pub(crate) fn push_vst3_input_event<P: PluginExport>(
     };
     if sample_offset >= audio.input_num_frames || port >= audio.midi_input_ports {
         return VST3_EVENT_INVALID;
+    }
+    if audio.event_inputs.get(usize::from(port)) == Some(&false) {
+        return VST3_EVENT_END;
     }
     let Some((qualifiers, metadata)) = vst3_exact_provenance(event) else {
         return VST3_EVENT_INVALID;

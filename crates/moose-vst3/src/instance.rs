@@ -244,6 +244,8 @@ pub(crate) struct Vst3Scratch<P: PluginExport> {
     pub(crate) event_list: EventList,
     pub(crate) input_num_frames: u32,
     pub(crate) midi_input_ports: u8,
+    pub(crate) event_inputs: Vec<bool>,
+    pub(crate) event_outputs: Vec<bool>,
     pub(crate) output_events: EventList,
     /// Per-sub-block scratch for `chunked_process::process_chunked`.
     pub(crate) sub_event_scratch: EventList,

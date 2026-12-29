@@ -3201,10 +3201,17 @@ impl IComponentTrait for Component {
                 } else {
                     d.midi_output_ports
                 };
-                return if index < count {
+                if index >= count {
+                    return kInvalidArgument;
+                }
+                return if self
+                    .host
+                    .backend()
+                    .activate_event_bus(input, index as usize, state != 0)
+                {
                     kResultOk
                 } else {
-                    kInvalidArgument
+                    kResultFalse
                 };
             }
             if kind != MediaTypes_::kAudio as i32 {
