@@ -166,6 +166,28 @@ pub(crate) struct ParamAttrs {
     pub(crate) errors: Vec<proc_macro2::TokenStream>,
 }
 
+impl ParamAttrs {
+    fn push_err(&mut self, err: &syn::Error) {
+        self.errors.push(err.to_compile_error());
+    }
+
+    fn string_slot(&mut self, key: &str) -> Option<&mut Option<String>> {
+        match key {
+            "name" => Some(&mut self.name),
+            "short_name" => Some(&mut self.short_name),
+            "group" => Some(&mut self.group),
+            "range" => Some(&mut self.range),
+            "unit" => Some(&mut self.unit),
+            "flags" => Some(&mut self.flags),
+            "smooth" => Some(&mut self.smooth),
+            "format" => Some(&mut self.format_fn),
+            "parse" => Some(&mut self.parse_fn),
+            "desc" => Some(&mut self.desc),
+            _ => None,
+        }
+    }
+}
+
 /// Derive-side mirror of `moose_params::ParamSnap`, validated once during
 /// attribute parsing so invalid strings get a single spanned compile error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,16 +323,7 @@ pub(crate) fn type_last_segment(ty: &Type) -> Option<String> {
 
 /// Extract the generic type argument from `EnumParam<T>`.
 pub(crate) fn extract_enum_type_arg(ty: &Type) -> Option<syn::Type> {
-    if let Type::Path(TypePath { path, .. }) = ty {
-        let seg = path.segments.last()?;
-        if seg.ident == "EnumParam"
-            && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
-            && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
-        {
-            return Some(inner.clone());
-        }
-    }
-    None
+    crate::heap_init::extract_single_type_arg(ty, "EnumParam").cloned()
 }
 
 pub(crate) fn classify_param_type(ty: &Type) -> Option<ParamKind> {
@@ -333,22 +346,21 @@ pub(crate) fn parse_midi_attr(
     meta: &syn::meta::ParseNestedMeta,
     attrs: &mut ParamAttrs,
 ) -> syn::Result<()> {
-    let push = |attrs: &mut ParamAttrs, e: syn::Error| attrs.errors.push(e.to_compile_error());
     let value: Lit = meta.value()?.parse()?;
     match (key, value) {
         ("midi_cc", Lit::Int(lit)) => match lit.base10_parse::<u16>() {
             Ok(cc) if cc <= 127 => {
                 let cc = u8::try_from(cc).expect("checked <= 127");
                 if attrs.midi_map.is_some() {
-                    push(attrs, meta.error(MIDI_BOTH_SET));
+                    attrs.push_err(&meta.error(MIDI_BOTH_SET));
                 } else {
                     attrs.midi_map = Some(MidiBindKind::Cc(cc));
                 }
             }
-            _ => push(
-                attrs,
-                syn::Error::new_spanned(lit, "`#[param(midi_cc = …)]` must be 0..=127"),
-            ),
+            _ => attrs.push_err(&syn::Error::new_spanned(
+                lit,
+                "`#[param(midi_cc = …)]` must be 0..=127",
+            )),
         },
         ("midi_source", Lit::Str(s)) => {
             let kind = match s.value().as_str() {
@@ -358,41 +370,32 @@ pub(crate) fn parse_midi_attr(
                 _ => None,
             };
             match kind {
-                _ if attrs.midi_map.is_some() => push(attrs, meta.error(MIDI_BOTH_SET)),
+                _ if attrs.midi_map.is_some() => attrs.push_err(&meta.error(MIDI_BOTH_SET)),
                 Some(k) => attrs.midi_map = Some(k),
-                None => push(
-                    attrs,
-                    syn::Error::new_spanned(
-                        s,
-                        "`#[param(midi_source = …)]` expects \"pitchbend\", \"pressure\", \
-                         or \"program\"",
-                    ),
-                ),
+                None => attrs.push_err(&syn::Error::new_spanned(
+                    s,
+                    "`#[param(midi_source = …)]` expects \"pitchbend\", \"pressure\", \
+                     or \"program\"",
+                )),
             }
         }
         ("midi_channel", Lit::Int(lit)) => match lit.base10_parse::<u16>() {
             Ok(ch) if (1..=16).contains(&ch) => {
                 attrs.midi_channel = Some(u8::try_from(ch - 1).expect("checked 1..=16"));
             }
-            _ => push(
-                attrs,
-                syn::Error::new_spanned(lit, "`#[param(midi_channel = …)]` must be 1..=16"),
-            ),
+            _ => attrs.push_err(&syn::Error::new_spanned(
+                lit,
+                "`#[param(midi_channel = …)]` must be 1..=16",
+            )),
         },
-        ("midi_source", other) => push(
-            attrs,
-            syn::Error::new_spanned(
-                other,
-                "`#[param(midi_source = …)]` expects a string literal",
-            ),
-        ),
-        (k, other) => push(
-            attrs,
-            syn::Error::new_spanned(
-                other,
-                format!("`#[param({k} = …)]` expects an integer literal"),
-            ),
-        ),
+        ("midi_source", other) => attrs.push_err(&syn::Error::new_spanned(
+            other,
+            "`#[param(midi_source = …)]` expects a string literal",
+        )),
+        (k, other) => attrs.push_err(&syn::Error::new_spanned(
+            other,
+            format!("`#[param({k} = …)]` expects an integer literal"),
+        )),
     }
     Ok(())
 }
@@ -415,13 +418,10 @@ fn parse_detents_attr(
             }
             _ => {
                 ok = false;
-                attrs.errors.push(
-                    syn::Error::new_spanned(
-                        elem,
-                        "`#[param(detents = [...])]` elements must be finite numeric literals",
-                    )
-                    .to_compile_error(),
-                );
+                attrs.push_err(&syn::Error::new_spanned(
+                    elem,
+                    "`#[param(detents = [...])]` elements must be finite numeric literals",
+                ));
             }
         }
     }
@@ -437,14 +437,12 @@ fn parse_snap_attr(meta: &syn::meta::ParseNestedMeta, attrs: &mut ParamAttrs) ->
     match value {
         Lit::Str(lit) => match SnapKind::parse_str(&lit.value()) {
             Ok(kind) => attrs.snap = Some(kind),
-            Err(msg) => attrs
-                .errors
-                .push(syn::Error::new_spanned(lit, msg).to_compile_error()),
+            Err(msg) => attrs.push_err(&syn::Error::new_spanned(lit, msg)),
         },
-        other => attrs.errors.push(
-            syn::Error::new_spanned(other, "`#[param(snap = ...)]` expects a string literal")
-                .to_compile_error(),
-        ),
+        other => attrs.push_err(&syn::Error::new_spanned(
+            other,
+            "`#[param(snap = ...)]` expects a string literal",
+        )),
     }
     Ok(())
 }
@@ -455,158 +453,89 @@ fn parse_snap_attr(meta: &syn::meta::ParseNestedMeta, attrs: &mut ParamAttrs) ->
 /// `compile_error!` rather than the first one short-circuiting).
 pub(crate) fn parse_param_attrs(field: &syn::Field) -> ParamAttrs {
     let mut attrs = ParamAttrs::default();
-    // Helper: turn a `syn::Error` into a `compile_error!` token stream
-    // and stash it. Used both by the explicit "unknown key" / "wrong
-    // literal kind" arms and by `parse_nested_meta`'s own bubbled
-    // errors below.
-    let push_err = |attrs: &mut ParamAttrs, e: syn::Error| {
-        attrs.errors.push(e.to_compile_error());
-    };
     for attr in &field.attrs {
         if !attr.path().is_ident("param") {
             continue;
         }
-        // `parse_nested_meta`'s closure can only return one error per
-        // call (it short-circuits the *current* attribute group on
-        // first Err), so route per-key errors through `attrs.errors`
-        // instead - each malformed key generates a `compile_error!`
-        // and parsing continues.
+        // `parse_nested_meta`'s closure short-circuits the current attribute
+        // group on first Err, so route per-key errors through `attrs.errors`.
         let parse_result = attr.parse_nested_meta(|meta| {
             let key = meta
                 .path
                 .get_ident()
                 .map_or_else(String::new, std::string::ToString::to_string);
-            // Two-step pattern for the string-typed keys: parse the
-            // literal first, then either assign or stash a
-            // compile_error. Avoids needing `&mut attrs` aliased with
-            // `&mut attrs.<field>` inside a closure.
-            let take_str_into = |slot: &mut Option<String>,
-                                 errors: &mut Vec<proc_macro2::TokenStream>,
-                                 key_name: &str|
-             -> syn::Result<()> {
+            if let Some(slot) = attrs.string_slot(&key) {
                 let value: Lit = meta.value()?.parse()?;
                 match value {
-                    Lit::Str(lit) => {
-                        *slot = Some(lit.value());
-                    }
-                    other => {
-                        errors.push(
-                            syn::Error::new_spanned(
-                                other,
-                                format!("`#[param({key_name} = ...)]` expects a string literal"),
-                            )
-                            .to_compile_error(),
-                        );
-                    }
+                    Lit::Str(lit) => *slot = Some(lit.value()),
+                    other => attrs.push_err(&syn::Error::new_spanned(
+                        other,
+                        format!("`#[param({key} = ...)]` expects a string literal"),
+                    )),
                 }
-                Ok(())
-            };
+                return Ok(());
+            }
             match key.as_str() {
-                "id" => {
-                    let value: Lit = meta.value()?.parse()?;
-                    match value {
-                        Lit::Int(lit) => attrs.id = Some(lit.base10_parse()?),
-                        other => push_err(
-                            &mut attrs,
-                            syn::Error::new_spanned(
-                                other,
-                                "`#[param(id = ...)]` expects an integer literal",
-                            ),
-                        ),
-                    }
-                }
-                "name" => take_str_into(&mut attrs.name, &mut attrs.errors, "name")?,
-                "short_name" => {
-                    take_str_into(&mut attrs.short_name, &mut attrs.errors, "short_name")?;
-                }
-                "group" => take_str_into(&mut attrs.group, &mut attrs.errors, "group")?,
-                "range" => take_str_into(&mut attrs.range, &mut attrs.errors, "range")?,
+                "id" => match meta.value()?.parse::<Lit>()? {
+                    Lit::Int(lit) => attrs.id = Some(lit.base10_parse()?),
+                    other => attrs.push_err(&syn::Error::new_spanned(
+                        other,
+                        "`#[param(id = ...)]` expects an integer literal",
+                    )),
+                },
                 "default" => {
-                    // `meta.value()` returns the stream after `=`. Parse as
-                    // an `Expr` so we accept negative literals like
-                    // `default = -1` (which `Lit` alone refuses - `-1` is
-                    // an `Expr::Unary(Neg, Lit::Int(1))`, not a literal).
+                    // Parse as `Expr` so negative literals like `-1` and
+                    // `std::f64::consts::*` paths are accepted.
                     let expr: Expr = meta.value()?.parse()?;
                     match parse_default_expr(&expr) {
-                        Some(value) => {
-                            attrs.default = Some(DefaultExpr { value });
-                        }
-                        None => push_err(
-                            &mut attrs,
-                            syn::Error::new_spanned(
-                                &expr,
-                                "expected a numeric literal or `std::f64::consts::*` constant for \
-                                 `default` (e.g. `default = 0.5`, `default = -1`, \
-                                 `default = std::f64::consts::SQRT_2`)",
-                            ),
-                        ),
+                        Some(value) => attrs.default = Some(DefaultExpr { value }),
+                        None => attrs.push_err(&syn::Error::new_spanned(
+                            &expr,
+                            "expected a numeric literal or `std::f64::consts::*` constant for \
+                             `default` (e.g. `default = 0.5`, `default = -1`, \
+                             `default = std::f64::consts::SQRT_2`)",
+                        )),
                     }
                 }
-                "unit" => take_str_into(&mut attrs.unit, &mut attrs.errors, "unit")?,
-                "flags" => take_str_into(&mut attrs.flags, &mut attrs.errors, "flags")?,
-                "smooth" => take_str_into(&mut attrs.smooth, &mut attrs.errors, "smooth")?,
-                "format" => take_str_into(&mut attrs.format_fn, &mut attrs.errors, "format")?,
-                "parse" => take_str_into(&mut attrs.parse_fn, &mut attrs.errors, "parse")?,
-                "desc" => take_str_into(&mut attrs.desc, &mut attrs.errors, "desc")?,
                 "snap" => parse_snap_attr(&meta, &mut attrs)?,
                 "detents" => parse_detents_attr(&meta, &mut attrs)?,
-                "chunk" => {
-                    let value: Lit = meta.value()?.parse()?;
-                    match value {
-                        Lit::Bool(lit) => attrs.chunk = Some(lit.value),
-                        other => push_err(
-                            &mut attrs,
-                            syn::Error::new_spanned(
-                                other,
-                                "`#[param(chunk = ...)]` expects a bool literal (e.g. \
-                                 `chunk = false` for params too expensive to retarget mid-block)",
-                            ),
-                        ),
-                    }
-                }
+                "chunk" => match meta.value()?.parse::<Lit>()? {
+                    Lit::Bool(lit) => attrs.chunk = Some(lit.value),
+                    other => attrs.push_err(&syn::Error::new_spanned(
+                        other,
+                        "`#[param(chunk = ...)]` expects a bool literal (e.g. \
+                         `chunk = false` for params too expensive to retarget mid-block)",
+                    )),
+                },
                 "midi_cc" | "midi_source" | "midi_channel" => {
                     parse_midi_attr(key.as_str(), &meta, &mut attrs)?;
                 }
-                "key" => {
-                    let value: Lit = meta.value()?.parse()?;
-                    match value {
-                        Lit::Str(lit) if !lit.value().is_empty() => {
-                            attrs.key = Some(lit.value());
-                        }
-                        other => push_err(
-                            &mut attrs,
-                            syn::Error::new_spanned(
-                                other,
-                                "`#[param(key = ...)]` expects a non-empty string literal (e.g. `key = \"osc1.cutoff\"`)",
-                            ),
-                        ),
-                    }
-                }
-                other => {
-                    push_err(
-                        &mut attrs,
-                        meta.error(format!(
-                            "unknown `#[param]` key `{other}` (expected one of: id, key, name, \
-                             short_name, group, range, default, unit, flags, smooth, format, \
-                             parse, desc, detents, snap, chunk, midi_cc, midi_source, midi_channel)",
-                        )),
-                    );
-                }
+                "key" => match meta.value()?.parse::<Lit>()? {
+                    Lit::Str(lit) if !lit.value().is_empty() => attrs.key = Some(lit.value()),
+                    other => attrs.push_err(&syn::Error::new_spanned(
+                        other,
+                        "`#[param(key = ...)]` expects a non-empty string literal (e.g. `key = \"osc1.cutoff\"`)",
+                    )),
+                },
+                other => attrs.push_err(&meta.error(format!(
+                    "unknown `#[param]` key `{other}` (expected one of: id, key, name, \
+                     short_name, group, range, default, unit, flags, smooth, format, \
+                     parse, desc, detents, snap, chunk, midi_cc, midi_source, midi_channel)",
+                ))),
             }
             Ok(())
         });
-        // `parse_nested_meta` itself can fail at the tokenizer level
-        // (mis-typed `=`, stray punctuation). Surface those too.
         if let Err(e) = parse_result {
-            push_err(&mut attrs, e);
+            attrs.push_err(&e);
         }
     }
     attrs
 }
 
-/// Check if a field has `#[nested]` attribute.
-pub(crate) fn has_nested_attr(field: &syn::Field) -> bool {
-    field.attrs.iter().any(|a| a.path().is_ident("nested"))
+/// Whether `field` carries an attribute with the given identifier (`#[nested]`,
+/// `#[meter]`, `#[skip]`, `#[persist]`, `#[persist_missing]`).
+pub(crate) fn has_attr(field: &syn::Field, name: &str) -> bool {
+    field.attrs.iter().any(|a| a.path().is_ident(name))
 }
 
 /// Parse the optional `base = N` from `#[nested(base = N)]`. Returns
@@ -635,43 +564,9 @@ pub(crate) fn nested_base(field: &syn::Field) -> syn::Result<Option<u32>> {
         .ok_or_else(|| syn::Error::new_spanned(attr, "expected `base = N`"))
 }
 
-/// Check if a field has `#[meter]` attribute.
-pub(crate) fn has_meter_attr(field: &syn::Field) -> bool {
-    field.attrs.iter().any(|a| a.path().is_ident("meter"))
-}
-
 /// Check if a field type is `MeterSlot`.
 pub(crate) fn is_meter_slot(ty: &Type) -> bool {
     type_last_segment(ty).is_some_and(|s| s == "MeterSlot")
-}
-
-/// Check if a field has the `#[skip]` attribute. Such fields are not
-/// parameters: they carry plugin-owned state the editor reaches through
-/// the shared `Arc<Params>` (e.g. a lock-free queue of audio-thread
-/// events). They're `Default`-initialized in the generated `new()` and
-/// excluded from everything else (ids, infos, state, count).
-pub(crate) fn has_skip_attr(field: &syn::Field) -> bool {
-    field.attrs.iter().any(|a| a.path().is_ident("skip"))
-}
-
-/// A `#[persist]` field: a non-parameter value the host saves alongside
-/// the param values (editor-editable config). Like a `#[skip]` field it
-/// is `Default`-initialized in `new()` and excluded from ids / infos /
-/// count, but its bytes are round-tripped through the generated
-/// `serialize_persist` / `load_persist`.
-pub(crate) fn has_persist_attr(field: &syn::Field) -> bool {
-    field.attrs.iter().any(|a| a.path().is_ident("persist"))
-}
-
-/// `#[persist_missing]`: when a non-empty saved blob lacks this field's
-/// key, `load_persist` still calls its `persist_read` with an empty
-/// cursor so the field can migrate from older documents. Opt-in: empty
-/// input has no generic `PersistField` meaning.
-pub(crate) fn has_persist_missing_attr(field: &syn::Field) -> bool {
-    field
-        .attrs
-        .iter()
-        .any(|a| a.path().is_ident("persist_missing"))
 }
 
 /// The `#[persist = "key"]` string key, or the field name when the
@@ -697,11 +592,12 @@ pub(crate) fn persist_key(field: &syn::Field) -> String {
 
 /// How auto-assigned parameter IDs are derived when `#[param(id = N)]`
 /// is omitted.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum IdScheme {
     /// Default: a deterministic hash of the field name. Stable under
     /// reordering / inserting fields, so a host's saved automation and
     /// presets keep mapping to the right parameter across versions.
+    #[default]
     Hash,
     /// Legacy: a sequential counter from `0` in field-declaration
     /// order. Reordering or inserting a field shifts later IDs and
@@ -712,6 +608,7 @@ pub(crate) enum IdScheme {
 }
 
 /// Struct-level `#[params(...)]` settings.
+#[derive(Default)]
 pub(crate) struct ParamsStructAttrs {
     pub(crate) persist_changed: Option<syn::Ident>,
     pub(crate) projection: Option<syn::TypePath>,
@@ -755,26 +652,7 @@ pub(crate) struct ParamsStructAttrs {
 pub(crate) fn parse_params_struct_attrs(
     attrs: &[syn::Attribute],
 ) -> Result<ParamsStructAttrs, syn::Error> {
-    let mut parsed = ParamsStructAttrs {
-        persist_changed: None,
-        projection: None,
-        id_scheme: IdScheme::Hash,
-        post_load: None,
-        pre_save: None,
-        validate_persist: None,
-        validate_persist_detail: None,
-        restore_state: None,
-        prepare_preset_values: None,
-        preset_fields: None,
-        prepare_persist_stream: None,
-        presentation: None,
-        presentation_revision: None,
-        presentation_change: None,
-        function: None,
-        value_format: None,
-        value_parse: None,
-        heap_init: false,
-    };
+    let mut parsed = ParamsStructAttrs::default();
     for attr in attrs {
         if !attr.path().is_ident("params") {
             continue;
@@ -851,24 +729,15 @@ pub(crate) fn parse_params_struct_attrs(
 }
 
 /// Deterministic FNV-1a hash of a field name, masked into the
-/// historical 24-bit auto-ID space. Pure integer arithmetic
-/// over the name bytes, so the value is identical across toolchains,
-/// targets, and runs - the property a persisted parameter id needs.
+/// historical 24-bit auto-ID space.
 pub(crate) fn name_hash_id(name: &str) -> u32 {
-    const FNV_OFFSET: u32 = 0x811c_9dc5;
-    const FNV_PRIME: u32 = 0x0100_0193;
-    let mut h = FNV_OFFSET;
-    for b in name.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h & AUTO_PARAM_ID_MASK
+    state_field_hash(name) & AUTO_PARAM_ID_MASK
 }
 
-/// Full 32-bit FNV-1a of a field name - the keyed `#[derive(State)]`
-/// codec's per-field key. Unmasked (unlike [`name_hash_id`], which folds
-/// into the param-id space) to minimize collisions; the derive rejects a
-/// same-hash pair at compile time.
+/// Full 32-bit FNV-1a of a field name - pure integer arithmetic over
+/// the name bytes so the value is identical across toolchains, targets,
+/// and runs. Used unmasked for `#[derive(State)]` keys and masked into
+/// `AUTO_PARAM_ID_MASK` by [`name_hash_id`].
 pub(crate) fn state_field_hash(name: &str) -> u32 {
     const FNV_OFFSET: u32 = 0x811c_9dc5;
     const FNV_PRIME: u32 = 0x0100_0193;
@@ -974,41 +843,61 @@ pub(crate) fn std_f64_const(path: &syn::Path) -> Option<f64> {
         .map(|(value, _)| *value)
 }
 
-/// Collect parameter fields, nested fields, and meter fields from a struct.
-pub(crate) type CollectedFields = (
-    Vec<ParamField>,
-    Vec<NestedField>,
-    Vec<MeterField>,
-    Vec<syn::Ident>,
-);
+/// A `#[skip]` or `#[persist]` field (`Default`-initialized in `new()`,
+/// excluded from host params).
+pub(crate) struct SkipField {
+    pub(crate) ident: syn::Ident,
+    pub(crate) ty: syn::Type,
+}
+
+/// A `#[persist]` field saved alongside param values.
+pub(crate) struct PersistField {
+    pub(crate) ident: syn::Ident,
+    pub(crate) key: String,
+    pub(crate) missing: bool,
+}
+
+/// Categorized fields of a `#[derive(Params)]` struct.
+#[derive(Default)]
+pub(crate) struct CollectedFields {
+    pub(crate) params: Vec<ParamField>,
+    pub(crate) nested: Vec<NestedField>,
+    pub(crate) meters: Vec<MeterField>,
+    pub(crate) skipped: Vec<SkipField>,
+    pub(crate) persist: Vec<PersistField>,
+}
 
 pub(crate) fn collect_fields(fields: &Fields) -> syn::Result<CollectedFields> {
+    let mut out = CollectedFields::default();
     let Fields::Named(named) = fields else {
-        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        return Ok(out);
     };
-
-    let mut params = Vec::new();
-    let mut nested = Vec::new();
-    let mut meters = Vec::new();
-    let mut skipped = Vec::new();
 
     for f in &named.named {
         let Some(ident) = f.ident.clone() else {
             continue;
         };
 
-        // Checked first: an explicit `#[skip]` opt-out (or a
-        // `#[persist]` saved-config field) always wins over whatever the
-        // field's type would otherwise classify as. Both are non-params,
-        // `Default`-initialized in `new()`; `#[persist]` fields are also
-        // collected separately for the serialize/load-persist codegen.
-        if has_skip_attr(f) || has_persist_attr(f) {
-            skipped.push(ident);
+        // Checked first: `#[skip]` / `#[persist]` always win over whatever the
+        // field's type would otherwise classify as.
+        let is_persist = has_attr(f, "persist");
+        if is_persist {
+            out.persist.push(PersistField {
+                ident: ident.clone(),
+                key: persist_key(f),
+                missing: has_attr(f, "persist_missing"),
+            });
+        }
+        if has_attr(f, "skip") || is_persist {
+            out.skipped.push(SkipField {
+                ident,
+                ty: f.ty.clone(),
+            });
             continue;
         }
 
-        if has_nested_attr(f) {
-            nested.push(NestedField {
+        if has_attr(f, "nested") {
+            out.nested.push(NestedField {
                 ident,
                 ty: f.ty.clone(),
                 base: nested_base(f)?,
@@ -1016,8 +905,8 @@ pub(crate) fn collect_fields(fields: &Fields) -> syn::Result<CollectedFields> {
             continue;
         }
 
-        if has_meter_attr(f) || is_meter_slot(&f.ty) {
-            meters.push(MeterField { ident, id: None });
+        if has_attr(f, "meter") || is_meter_slot(&f.ty) {
+            out.meters.push(MeterField { ident, id: None });
             continue;
         }
 
@@ -1027,18 +916,17 @@ pub(crate) fn collect_fields(fields: &Fields) -> syn::Result<CollectedFields> {
             let enum_type = (kind == ParamKind::Enum)
                 .then(|| extract_enum_type_arg(&array.elem))
                 .flatten();
-            params.extend(array_elements(f, ident, kind, enum_type, array));
+            out.params
+                .extend(array_elements(f, ident, kind, enum_type, array));
             continue;
         }
 
         if let Some(kind) = classify_param_type(&f.ty) {
             let attrs = parse_param_attrs(f);
-            let enum_type = if kind == ParamKind::Enum {
-                extract_enum_type_arg(&f.ty)
-            } else {
-                None
-            };
-            params.push(ParamField {
+            let enum_type = (kind == ParamKind::Enum)
+                .then(|| extract_enum_type_arg(&f.ty))
+                .flatten();
+            out.params.push(ParamField {
                 ident,
                 kind,
                 attrs,
@@ -1048,7 +936,7 @@ pub(crate) fn collect_fields(fields: &Fields) -> syn::Result<CollectedFields> {
         }
     }
 
-    Ok((params, nested, meters, skipped))
+    Ok(out)
 }
 
 /// An array field's elements, one [`ParamField`] each. They share the

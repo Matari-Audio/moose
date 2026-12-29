@@ -16,6 +16,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::lock_recover;
 use super::{DiagnosticsReport, ReportKind};
 
 /// Default maximum number of pending non-fatal jobs buffered in memory.
@@ -262,10 +263,7 @@ impl AsyncDiagWriter {
                 shared.has_started.store(true, Ordering::Release);
                 Some(h)
             } else {
-                let mut st = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = lock_recover(&shared.state);
                 st.stopped = true;
                 shared.done_cv.notify_all();
                 None
@@ -285,10 +283,7 @@ impl AsyncDiagWriter {
     fn worker_loop(shared: &std::sync::Arc<Shared>, executor: impl Fn(DiagIoJob)) {
         loop {
             let job = {
-                let mut st = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = lock_recover(&shared.state);
                 while st.queue.is_empty() && !st.shutdown {
                     st = shared
                         .work_cv
@@ -309,10 +304,7 @@ impl AsyncDiagWriter {
             if let Some(job) = job {
                 executor(job);
                 shared.written.fetch_add(1, Ordering::Relaxed);
-                let mut st = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = lock_recover(&shared.state);
                 st.in_flight_seq = None;
                 if st.flush_waiters > 0 || st.queue.is_empty() {
                     shared.done_cv.notify_all();
@@ -331,11 +323,7 @@ impl AsyncDiagWriter {
             return SubmitOutcome::Dropped;
         }
         let outcome = {
-            let mut st = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.shared.state);
             if st.shutdown || st.stopped {
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                 return SubmitOutcome::Dropped;
@@ -471,11 +459,7 @@ impl AsyncDiagWriter {
             return true;
         }
         let deadline = Instant::now() + timeout;
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = lock_recover(&self.shared.state);
         let target = st.enqueued_seq;
         st.flush_waiters = st.flush_waiters.saturating_add(1);
         let flushed = loop {

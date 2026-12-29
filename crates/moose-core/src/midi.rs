@@ -40,53 +40,51 @@ use crate::events::EventBody;
 /// by [`EventBody`]; wrappers that care must inspect raw bytes).
 #[must_use]
 pub fn decode_short_message(status: u8, data1: u8, data2: u8) -> Option<EventBody> {
+    decode_midi1(0, status, data1, data2)
+}
+
+fn decode_midi1(group: u8, status: u8, data1: u8, data2: u8) -> Option<EventBody> {
     let channel = status & 0x0F;
     let d1 = data1 & 0x7F;
     let d2 = data2 & 0x7F;
     match status & 0xF0 {
         0x90 if d2 > 0 => Some(EventBody::NoteOn {
-            group: 0,
+            group,
             channel,
             note: d1,
             velocity: d2,
         }),
         // MIDI 1.0 quirk: NoteOn with velocity 0 is a NoteOff.
-        0x90 => Some(EventBody::NoteOff {
-            group: 0,
-            channel,
-            note: d1,
-            velocity: 0,
-        }),
-        0x80 => Some(EventBody::NoteOff {
-            group: 0,
+        0x90 | 0x80 => Some(EventBody::NoteOff {
+            group,
             channel,
             note: d1,
             velocity: d2,
         }),
         0xA0 => Some(EventBody::Aftertouch {
-            group: 0,
+            group,
             channel,
             note: d1,
             pressure: d2,
         }),
         0xB0 => Some(EventBody::ControlChange {
-            group: 0,
+            group,
             channel,
             cc: d1,
             value: d2,
         }),
         0xC0 => Some(EventBody::ProgramChange {
-            group: 0,
+            group,
             channel,
             program: d1,
         }),
         0xD0 => Some(EventBody::ChannelPressure {
-            group: 0,
+            group,
             channel,
             pressure: d1,
         }),
         0xE0 => Some(EventBody::PitchBend {
-            group: 0,
+            group,
             channel,
             value: pitch_bend_from_bytes(d1, d2),
         }),
@@ -106,36 +104,14 @@ pub fn decode_short_message(status: u8, data1: u8, data2: u8) -> Option<EventBod
 /// truncated buffers, and for malformed encodings.
 #[must_use]
 pub fn parse_midi1(group: u8, bytes: &[u8]) -> Option<EventBody> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let status = bytes[0];
-    // Two-byte messages (`ProgramChange`, `ChannelPressure`) need
-    // only `bytes[1]`; three-byte messages need both. `data2` is
-    // unread for two-byte forms, so a zero fill is sound.
-    let (data1, data2) = match status & 0xF0 {
-        0xC0 | 0xD0 if bytes.len() >= 2 => (bytes[1], 0),
-        0x80..=0xB0 | 0xE0 if bytes.len() >= 3 => (bytes[1], bytes[2]),
-        _ => return None,
+    let (&status, data) = bytes.split_first()?;
+    let data1 = *data.first()?;
+    // Program change and channel pressure have no second data byte.
+    let data2 = match status & 0xF0 {
+        0xC0 | 0xD0 => 0,
+        _ => *data.get(1)?,
     };
-    let mut event = decode_short_message(status, data1, data2)?;
-    // `decode_short_message` always fills `group = 0`; rewrite if
-    // the caller supplied a UMP group.
-    rewrite_group(&mut event, group);
-    Some(event)
-}
-
-fn rewrite_group(event: &mut EventBody, new_group: u8) {
-    match event {
-        EventBody::NoteOn { group, .. }
-        | EventBody::NoteOff { group, .. }
-        | EventBody::Aftertouch { group, .. }
-        | EventBody::ChannelPressure { group, .. }
-        | EventBody::ControlChange { group, .. }
-        | EventBody::PitchBend { group, .. }
-        | EventBody::ProgramChange { group, .. } => *group = new_group,
-        _ => {}
-    }
+    decode_midi1(group, status, data1, data2)
 }
 
 /// Encode an [`EventBody`] into a MIDI 1.0 byte stream.

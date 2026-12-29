@@ -3,7 +3,7 @@
 use crate::catalog_sync;
 use crate::copy_str_to_buf;
 use crate::data::ClapPluginData;
-use crate::try_data_from_plugin;
+use crate::plugin::ClapCallback;
 
 use clap_sys::ext::remote_controls::{
     CLAP_REMOTE_CONTROLS_COUNT, clap_plugin_remote_controls, clap_remote_controls_page,
@@ -13,9 +13,17 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use moose_core::cast::len_u32;
 use moose_core::export::PluginExport;
-use moose_core::wrapper::run_extern_callback_with;
 use moose_params::Params;
 use moose_params::{ParamFlags, ParamInfo};
+use std::sync::{MutexGuard, PoisonError};
+
+fn lock_remote_pages<P: PluginExport>(
+    data: &ClapPluginData<P>,
+) -> MutexGuard<'_, Vec<(String, Vec<u32>)>> {
+    data.remote_pages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 // ---------------------------------------------------------------------------
 // Extension: remote_controls
@@ -110,10 +118,7 @@ pub(crate) unsafe fn refresh_remote_control_pages<P: PluginExport>(
         data.params_arc.parameter_presentation(id)
     });
     drop(exposed);
-    let mut current = data
-        .remote_pages
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut current = lock_remote_pages(data);
     if *current == pages {
         return;
     }
@@ -146,16 +151,8 @@ pub(crate) unsafe extern "C" fn remote_controls_count<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> u32 {
     // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return 0;
-    };
-    run_extern_callback_with::<P, u32>("CLAP", "remote_controls_count", 0, || {
-        len_u32(
-            data.remote_pages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-        )
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("remote_controls_count", 0, |data| {
+        len_u32(lock_remote_pages(data).len())
     })
 }
 
@@ -168,48 +165,44 @@ pub(crate) unsafe extern "C" fn remote_controls_get<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or the live `clap_plugin` from `create_plugin_instance`.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "remote_controls_get", false, || {
-        let pages = data
-            .remote_pages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let page_index = page_index as usize;
-        if page_index >= pages.len() {
-            return false;
-        }
-        let group: &str = &pages[page_index].0;
-        let ids: &[u32] = &pages[page_index].1;
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "remote_controls_get",
+        false,
+        |data| {
+            let pages = lock_remote_pages(data);
+            let page_index = page_index as usize;
+            let Some((group, ids)) = pages.get(page_index) else {
+                return false;
+            };
 
-        // Chunk index among pages sharing this group name, so two pages
-        // from the same >8-param group get distinct, stable ids.
-        let chunk_index = pages[..page_index]
-            .iter()
-            .filter(|page| page.0 == group)
-            .count();
+            // Chunk index among pages sharing this group name, so two pages
+            // from the same >8-param group get distinct, stable ids.
+            let chunk_index = pages[..page_index]
+                .iter()
+                .filter(|page| page.0 == *group)
+                .count();
 
-        let (section_name, page_name) = split_group(group);
+            let (section_name, page_name) = split_group(group);
 
-        let mut page = clap_remote_controls_page {
-            section_name: [0; CLAP_NAME_SIZE],
-            page_id: remote_controls_page_id(group, chunk_index),
-            page_name: [0; CLAP_NAME_SIZE],
-            param_ids: [CLAP_INVALID_ID; CLAP_REMOTE_CONTROLS_COUNT],
-            is_for_preset: false,
-        };
-        copy_str_to_buf(&mut page.section_name, section_name);
-        copy_str_to_buf(&mut page.page_name, page_name);
-        for (slot, &id) in page.param_ids.iter_mut().zip(ids.iter()) {
-            *slot = id;
-        }
-        // SAFETY: `out` is non-null (checked on entry) and aligned/writable per CLAP;
-        // `ptr::write` avoids forming `&mut` over potentially uninitialized host memory.
-        unsafe { std::ptr::write(out, page) };
+            let mut page = clap_remote_controls_page {
+                section_name: [0; CLAP_NAME_SIZE],
+                page_id: remote_controls_page_id(group, chunk_index),
+                page_name: [0; CLAP_NAME_SIZE],
+                param_ids: [CLAP_INVALID_ID; CLAP_REMOTE_CONTROLS_COUNT],
+                is_for_preset: false,
+            };
+            copy_str_to_buf(&mut page.section_name, section_name);
+            copy_str_to_buf(&mut page.page_name, page_name);
+            for (slot, &id) in page.param_ids.iter_mut().zip(ids.iter()) {
+                *slot = id;
+            }
+            // SAFETY: `out` is non-null (checked on entry) and aligned/writable per CLAP;
+            // `ptr::write` avoids forming `&mut` over potentially uninitialized host memory.
+            unsafe { std::ptr::write(out, page) };
 
-        true
-    })
+            true
+        },
+    )
 }
 
 pub(crate) fn make_remote_controls_extension<P: PluginExport>() -> clap_plugin_remote_controls {

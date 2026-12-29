@@ -21,7 +21,7 @@ use moose_core::c_abi_driver::{
 use moose_core::cast::sample_pos_i64;
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::delay::ReportedDelay;
-use moose_core::editor::{RawWindowHandle, fit_logical_size};
+use moose_core::editor::{Editor, RawWindowHandle, fit_logical_size};
 use moose_core::events::{
     Event, EventBody, ExactEvent, ExactEventBody, LosslessEventCursor, LosslessEventRef,
     OutputEventStatus, RawMidi1, TransportInfo,
@@ -37,9 +37,9 @@ use moose_core::state::{self, PluginFormat, StateLoadQueue};
 use moose_core::tasks::InstanceContext;
 use moose_core::thread::MainThreadCell;
 use moose_core::wrapper::{
-    PanicLatch, PluginCell, apply_or_queue_state, apply_or_queue_state_with_context,
-    apply_queued_state, copy_c_str, enter_plugin, run_audio_block_latched_for_mode,
-    run_extern_callback_latched, run_extern_callback_with,
+    PanicLatch, PluginCell, apply_or_queue_state_with_context, apply_queued_state, copy_c_str,
+    enter_plugin, run_audio_block_latched_for_mode, run_extern_callback_latched,
+    run_extern_callback_with,
 };
 use moose_params::{
     CatalogChange, CatalogSignal, ParamFlags, ParamRange, ParameterPresentation, Params,
@@ -156,9 +156,23 @@ fn build_transport(snap: &MooseAaxTransportSnapshot) -> Option<TransportInfo> {
     Some(info)
 }
 
-fn format_fourcc_key(chunk_id: u32) -> Option<String> {
-    let bytes = chunk_id.to_be_bytes();
-    std::str::from_utf8(&bytes).ok().map(ToOwned::to_owned)
+/// Run an unlatched AAX instance callback, returning `fallback` on null `ctx` or panic.
+///
+/// # Safety
+/// `ctx` is null or a live `AaxInstance<P>` returned by `cb_create_with_sink`.
+unsafe fn unlatched<P: PluginExport, R>(
+    ctx: *mut c_void,
+    action: &str,
+    fallback: R,
+    body: impl FnOnce(&AaxInstance<P>) -> R,
+) -> R {
+    if ctx.is_null() {
+        return fallback;
+    }
+    // SAFETY: Non-null, so by the caller's contract it is the shim's live instance; only a shared
+    // reference is formed.
+    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+    run_extern_callback_with::<P, R>("aax", action, fallback, || body(inst))
 }
 
 /// Run a non-audio AAX instance callback behind the instance's [`PanicLatch`].
@@ -188,16 +202,26 @@ fn run_latched_callback<P: PluginExport, R>(
 ///
 /// Performs no allocations or stderr reporting; any newly latched panic is
 /// flushed on the next host UI-thread `drain_host_queue`.
-fn run_latched_audio_callback<P: PluginExport, R>(
-    inst: &AaxInstance<P>,
+///
+/// # Safety
+/// `ctx` is null or a live `AaxInstance<P>` returned by `cb_create_with_sink`.
+unsafe fn latched_audio<P: PluginExport, R>(
+    ctx: *mut c_void,
     action: &str,
     fallback: R,
-    body: impl FnOnce() -> R,
+    body: impl FnOnce(&AaxInstance<P>) -> R,
 ) -> R {
+    if ctx.is_null() {
+        return fallback;
+    }
+    // SAFETY: Non-null, so by the caller's contract it is the shim's live instance; only a shared
+    // reference is formed.
+    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
     if inst.panic_latch.is_failed() {
         return fallback;
     }
-    run_extern_callback_latched::<P, R>(&inst.panic_latch, "aax", action, body).unwrap_or(fallback)
+    run_extern_callback_latched::<P, R>(&inst.panic_latch, "aax", action, || body(inst))
+        .unwrap_or(fallback)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,19 +463,17 @@ pub unsafe fn reset_checked<P: PluginExport>(
 }
 
 pub(crate) unsafe extern "C" fn cb_set_render_mode<P: PluginExport>(ctx: *mut c_void, mode: u32) {
-    if ctx.is_null() {
-        return;
+    // SAFETY: `latched_audio` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        latched_audio::<P, ()>(ctx, "set_render_mode", (), |inst| {
+            let clamped = match mode {
+                1 => ProcessMode::Buffered.as_u8(),
+                2 => ProcessMode::Offline.as_u8(),
+                _ => ProcessMode::Realtime.as_u8(),
+            };
+            inst.render_mode.store(clamped, Ordering::Release);
+        });
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only an atomic is stored.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_latched_audio_callback::<P, ()>(inst, "set_render_mode", (), || {
-        let clamped = match mode {
-            1 => ProcessMode::Buffered.as_u8(),
-            2 => ProcessMode::Offline.as_u8(),
-            _ => ProcessMode::Realtime.as_u8(),
-        };
-        inst.render_mode.store(clamped, Ordering::Release);
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -512,13 +534,11 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
     let process_mode = load_render_mode(&inst.render_mode);
     let result =
         run_audio_block_latched_for_mode::<P, u32>(&inst.panic_latch, "aax", process_mode, || {
-            let Some(mut plugin) = inst.plugin.try_enter() else {
-                // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
-                // samples long.
-                unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
-                return MOOSE_AAX_EVENT_INVALID;
-            };
-            let Some(mut audio) = inst.audio.try_enter() else {
+            let Some((mut plugin, mut audio)) = inst
+                .plugin
+                .try_enter()
+                .and_then(|plugin| Some((plugin, inst.audio.try_enter()?)))
+            else {
                 // SAFETY: The shim passes `num_output_channels` channel pointers, each null or `nf`
                 // samples long.
                 unsafe { zero_raw_outputs(outputs, num_output_channels, nf) };
@@ -818,33 +838,56 @@ pub(crate) unsafe extern "C" fn cb_begin_output_events<P: PluginExport>(
     ctx: *mut c_void,
     num_frames: u32,
 ) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; state goes through `try_enter`.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_latched_audio_callback::<P, ()>(inst, "begin_output_events", (), || {
-        let Some(mut audio) = inst.audio.try_enter() else {
-            return;
-        };
-        let preflight_error = preflight_aax_output(&audio, num_frames);
-        audio.output_tx = Some(OutputTransaction {
-            cursor: LosslessEventCursor::default(),
-            preflight_error,
+    // SAFETY: `latched_audio` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        latched_audio::<P, ()>(ctx, "begin_output_events", (), |inst| {
+            let Some(mut audio) = inst.audio.try_enter() else {
+                return;
+            };
+            let preflight_error = preflight_aax_output(&audio, num_frames);
+            audio.output_tx = Some(OutputTransaction {
+                cursor: LosslessEventCursor::default(),
+                preflight_error,
+            });
         });
-    });
+    }
+}
+
+fn native_midi1_event(sample_offset: u32, bytes: &[u8]) -> MooseAaxNativeEvent {
+    let mut ev = MooseAaxNativeEvent {
+        sample_offset,
+        kind: MOOSE_AAX_NATIVE_EVENT_MIDI1,
+        data_len: u32::try_from(bytes.len()).unwrap_or(0),
+        ..MooseAaxNativeEvent::default()
+    };
+    ev.midi[..bytes.len()].copy_from_slice(bytes);
+    ev
+}
+
+fn native_sysex_event(sample_offset: u32, payload: &[u8]) -> MooseAaxNativeEvent {
+    #[allow(clippy::cast_possible_truncation)]
+    let data_len = payload.len() as u32;
+    MooseAaxNativeEvent {
+        sample_offset,
+        kind: MOOSE_AAX_NATIVE_EVENT_SYSEX,
+        data_len,
+        sysex: if payload.is_empty() {
+            std::ptr::null()
+        } else {
+            payload.as_ptr()
+        },
+        ..MooseAaxNativeEvent::default()
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
     ctx: *mut c_void,
     out_event: *mut MooseAaxNativeEvent,
 ) -> u32 {
-    if ctx.is_null() || out_event.is_null() {
+    if out_event.is_null() {
         return MOOSE_AAX_EVENT_INVALID;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; state goes through `try_enter`.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_latched_audio_callback::<P, u32>(inst, "next_output_event", MOOSE_AAX_EVENT_INVALID, || {
+    let body = |inst: &AaxInstance<P>| {
         let Some(mut audio) = inst.audio.try_enter() else {
             return MOOSE_AAX_EVENT_INVALID;
         };
@@ -862,66 +905,36 @@ pub(crate) unsafe extern "C" fn cb_next_output_event<P: PluginExport>(
         let Some(item) = output_events.lossless_next(&mut tx.cursor) else {
             return MOOSE_AAX_EVENT_END;
         };
-        let sample_offset = match item {
-            LosslessEventRef::Typed(ev) => ev.sample_offset,
-            LosslessEventRef::Exact(exact) => exact.sample_offset(),
-        };
-        let mut ev = MooseAaxNativeEvent {
-            sample_offset,
-            ..MooseAaxNativeEvent::default()
-        };
-        match item {
+        let ev = match item {
             LosslessEventRef::Typed(typed) => {
                 if let EventBody::SysEx { .. } = &typed.body {
-                    let payload = output_events.sysex_bytes(&typed.body);
-                    ev.kind = MOOSE_AAX_NATIVE_EVENT_SYSEX;
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        ev.data_len = payload.len() as u32;
-                    }
-                    ev.sysex = if payload.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        payload.as_ptr()
-                    };
+                    native_sysex_event(typed.sample_offset, output_events.sysex_bytes(&typed.body))
                 } else {
                     let Some((len, bytes)) = event_to_midi1(&typed.body) else {
                         return MOOSE_AAX_EVENT_UNSUPPORTED;
                     };
-                    ev.kind = MOOSE_AAX_NATIVE_EVENT_MIDI1;
-                    ev.data_len = u32::try_from(len).unwrap_or(0);
-                    ev.midi[..len].copy_from_slice(&bytes[..len]);
+                    native_midi1_event(typed.sample_offset, &bytes[..len])
                 }
             }
             LosslessEventRef::Exact(exact) => match exact.body() {
                 ExactEventBody::Midi1 { message, .. } => {
-                    let len = message.len();
-                    ev.kind = MOOSE_AAX_NATIVE_EVENT_MIDI1;
-                    ev.data_len = u32::try_from(len).unwrap_or(0);
-                    ev.midi[..len].copy_from_slice(&message.storage()[..len]);
+                    native_midi1_event(exact.sample_offset(), &message.storage()[..message.len()])
                 }
-                ExactEventBody::SysEx { .. } => {
-                    let payload = exact.sysex_bytes_checked().unwrap_or(&[]);
-                    ev.kind = MOOSE_AAX_NATIVE_EVENT_SYSEX;
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        ev.data_len = payload.len() as u32;
-                    }
-                    ev.sysex = if payload.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        payload.as_ptr()
-                    };
-                }
+                ExactEventBody::SysEx { .. } => native_sysex_event(
+                    exact.sample_offset(),
+                    exact.sysex_bytes_checked().unwrap_or(&[]),
+                ),
                 _ => return MOOSE_AAX_EVENT_UNSUPPORTED,
             },
-        }
+        };
         // SAFETY: `out_event` is non-null (checked on entry) and is the shim's event slot. Using
         // `write` avoids reading an uninitialized slot. Any `sysex` pointer borrows
         // `output_events`, which stays untouched until `finish_output_events`.
         unsafe { out_event.write(ev) };
         MOOSE_AAX_EVENT_EMITTED
-    })
+    };
+    // SAFETY: `latched_audio` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { latched_audio::<P, u32>(ctx, "next_output_event", MOOSE_AAX_EVENT_INVALID, body) }
 }
 
 pub(crate) unsafe extern "C" fn cb_finish_output_events<P: PluginExport>(
@@ -963,16 +976,12 @@ pub(crate) unsafe extern "C" fn cb_finish_output_events<P: PluginExport>(
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn cb_param_count<P: PluginExport>(ctx: *mut c_void) -> u32 {
-    if ctx.is_null() {
-        return 0;
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        unlatched::<P, u32>(ctx, "param_count", 0, |inst| {
+            u32::try_from(inst.catalog_snapshot().len()).unwrap_or(u32::MAX)
+        })
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, u32>("aax", "param_count", 0, || {
-        let catalog = inst.catalog_snapshot();
-        u32::try_from(catalog.len()).unwrap_or(u32::MAX)
-    })
 }
 
 pub(crate) unsafe extern "C" fn cb_param_ids<P: PluginExport>(
@@ -980,13 +989,7 @@ pub(crate) unsafe extern "C" fn cb_param_ids<P: PluginExport>(
     out_ids: *mut u32,
     cap: u32,
 ) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, u32>("aax", "param_ids", 0, || {
+    let body = |inst: &AaxInstance<P>| {
         let catalog = inst.catalog_snapshot();
         let total = u32::try_from(catalog.len()).unwrap_or(u32::MAX);
         if out_ids.is_null() || cap == 0 {
@@ -1000,7 +1003,9 @@ pub(crate) unsafe extern "C" fn cb_param_ids<P: PluginExport>(
             *dst = info.id;
         }
         total
-    })
+    };
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { unlatched::<P, u32>(ctx, "param_ids", 0, body) }
 }
 
 pub(crate) unsafe extern "C" fn cb_param_info_by_id<P: PluginExport>(
@@ -1008,13 +1013,10 @@ pub(crate) unsafe extern "C" fn cb_param_info_by_id<P: PluginExport>(
     param_id: u32,
     out_info: *mut MooseAaxParamInfo,
 ) -> i32 {
-    if ctx.is_null() || out_info.is_null() {
+    if out_info.is_null() {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, i32>("aax", "param_info_by_id", 0, || {
+    let body = |inst: &AaxInstance<P>| {
         let catalog = inst.catalog_snapshot();
         let Some(info) = catalog.by_id(param_id) else {
             return 0;
@@ -1022,26 +1024,25 @@ pub(crate) unsafe extern "C" fn cb_param_info_by_id<P: PluginExport>(
         let presentation = inst.params_arc.parameter_presentation(param_id);
         let mut local = MooseAaxParamInfo::default();
         fill_param_info(info, presentation.as_ref(), &mut local);
-        // SAFETY: `out_info` is non-null (checked on entry) and is the shim's
-        // `MooseAaxParamInfo` slot. `write` never reads or drops whatever the
-        // host left there, so an uninitialized slot is fine.
+        // SAFETY: `out_info` is non-null (checked on entry) and is the shim's `MooseAaxParamInfo`
+        // slot. `write` never reads or drops whatever the host left there.
         unsafe { out_info.write(local) };
         1
-    })
+    };
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { unlatched::<P, i32>(ctx, "param_info_by_id", 0, body) }
 }
 
 pub(crate) unsafe extern "C" fn cb_param_get<P: PluginExport>(
     ctx: *mut c_void,
     param_id: u32,
 ) -> f64 {
-    if ctx.is_null() {
-        return 0.0;
+    // SAFETY: `unlatched` null-checks `ctx`; parameter reads are atomic.
+    unsafe {
+        unlatched::<P, f64>(ctx, "param_get", 0.0, |inst| {
+            inst.params_arc.get_plain(param_id).unwrap_or(0.0)
+        })
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; parameter reads are atomic.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, f64>("aax", "param_get", 0.0, || {
-        inst.params_arc.get_plain(param_id).unwrap_or(0.0)
-    })
 }
 
 pub(crate) unsafe extern "C" fn cb_param_set<P: PluginExport>(
@@ -1049,17 +1050,18 @@ pub(crate) unsafe extern "C" fn cb_param_set<P: PluginExport>(
     param_id: u32,
     value: f64,
 ) {
-    if ctx.is_null() || !value.is_finite() {
+    if !value.is_finite() {
         return;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; parameter writes are atomic.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_latched_audio_callback::<P, ()>(inst, "param_set", (), || {
-        inst.params_arc.set_plain(param_id, value);
-        if inst.params_arc.parameter_affects_presentation(param_id) {
-            inst.host_queue.signal_no_wake(HostSignal::PRESENTATION);
-        }
-    });
+    // SAFETY: `latched_audio` null-checks `ctx`; parameter writes are atomic.
+    unsafe {
+        latched_audio::<P, ()>(ctx, "param_set", (), |inst| {
+            inst.params_arc.set_plain(param_id, value);
+            if inst.params_arc.parameter_affects_presentation(param_id) {
+                inst.host_queue.signal_no_wake(HostSignal::PRESENTATION);
+            }
+        });
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_param_format<P: PluginExport>(
@@ -1069,17 +1071,16 @@ pub(crate) unsafe extern "C" fn cb_param_format<P: PluginExport>(
     out: *mut c_char,
     out_len: u32,
 ) -> u32 {
-    if ctx.is_null() || out.is_null() || out_len == 0 {
+    if out.is_null() || out_len == 0 {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, u32>("aax", "param_format", 0, || {
+    let body = |inst: &AaxInstance<P>| {
         // SAFETY: `out` is non-null with `out_len > 0` (checked on entry) and holds `out_len`
         // writable bytes for this call.
         unsafe { format_param_to_c_buf(inst.params_arc.as_ref(), param_id, value, out, out_len) }
-    })
+    };
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { unlatched::<P, u32>(ctx, "param_format", 0, body) }
 }
 
 pub(crate) unsafe extern "C" fn cb_param_parse<P: PluginExport>(
@@ -1088,17 +1089,16 @@ pub(crate) unsafe extern "C" fn cb_param_parse<P: PluginExport>(
     text: *const c_char,
     out_plain: *mut f64,
 ) -> i32 {
-    if ctx.is_null() || text.is_null() || out_plain.is_null() {
+    if text.is_null() || out_plain.is_null() {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, i32>("aax", "param_parse", 0, || {
-        // SAFETY: `text` and `out_plain` are non-null (checked on entry); `text` is
-        // NUL-terminated and `out_plain` is the shim's out slot.
+    let body = |inst: &AaxInstance<P>| {
+        // SAFETY: `text` and `out_plain` are non-null (checked on entry); `text` is NUL-terminated
+        // and `out_plain` is the shim's writable out slot.
         unsafe { parse_param_from_c_str(inst.params_arc.as_ref(), param_id, text, out_plain) }
-    })
+    };
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { unlatched::<P, i32>(ctx, "param_parse", 0, body) }
 }
 
 pub(crate) unsafe extern "C" fn cb_param_normalize<P: PluginExport>(
@@ -1106,17 +1106,18 @@ pub(crate) unsafe extern "C" fn cb_param_normalize<P: PluginExport>(
     param_id: u32,
     plain: f64,
 ) -> f64 {
-    if ctx.is_null() || !plain.is_finite() {
+    if !plain.is_finite() {
         return 0.0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, f64>("aax", "param_normalize", 0.0, || {
-        inst.catalog_snapshot()
-            .by_id(param_id)
-            .map_or(0.0, |info| info.range.normalize(plain))
-            .clamp(0.0, 1.0)
-    })
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        unlatched::<P, f64>(ctx, "param_normalize", 0.0, |inst| {
+            inst.catalog_snapshot()
+                .by_id(param_id)
+                .map_or(0.0, |info| info.range.normalize(plain))
+                .clamp(0.0, 1.0)
+        })
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_param_denormalize<P: PluginExport>(
@@ -1124,16 +1125,17 @@ pub(crate) unsafe extern "C" fn cb_param_denormalize<P: PluginExport>(
     param_id: u32,
     normalized: f64,
 ) -> f64 {
-    if ctx.is_null() || !normalized.is_finite() {
+    if !normalized.is_finite() {
         return 0.0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, f64>("aax", "param_denormalize", 0.0, || {
-        inst.catalog_snapshot().by_id(param_id).map_or(0.0, |info| {
-            info.range.denormalize(normalized.clamp(0.0, 1.0))
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        unlatched::<P, f64>(ctx, "param_denormalize", 0.0, |inst| {
+            inst.catalog_snapshot().by_id(param_id).map_or(0.0, |info| {
+                info.range.denormalize(normalized.clamp(0.0, 1.0))
+            })
         })
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,23 +1146,17 @@ pub(crate) unsafe extern "C" fn cb_state_save<P: PluginExport>(
     ctx: *mut c_void,
     out_data: *mut *mut u8,
 ) -> u32 {
-    if !out_data.is_null() {
-        // Always initialize the caller's out pointer up front so a null `ctx`
-        // or panic never leaves a dangling pointer behind.
-        // SAFETY: `out_data` is non-null (checked above) and writable.
-        unsafe { out_data.write(std::ptr::null_mut()) };
-    }
-    if ctx.is_null() || out_data.is_null() {
+    if out_data.is_null() {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+    // Always initialize the caller's out pointer up front so a null `ctx`
+    // or panic never leaves a dangling pointer behind.
+    // SAFETY: `out_data` is non-null (checked above) and writable.
+    unsafe { out_data.write(std::ptr::null_mut()) };
     // Never short-circuit state save on `panic_latch`: a `process()` panic must
     // never lose the user's project state.
-    run_extern_callback_with::<P, u32>("aax", "state_save", 0, || {
-        // SAFETY: `malloc`/`free` are the C allocator pair the shim uses to release the buffer
-        // through `state_free`.
+    let body = |inst: &AaxInstance<P>| {
+        // SAFETY: `malloc`/`free` are the C allocator pair the shim releases via `state_free`.
         let Some((ptr, len)) = (unsafe {
             save_state_to_host_buf(
                 &inst.plugin,
@@ -1175,15 +1171,22 @@ pub(crate) unsafe extern "C" fn cb_state_save<P: PluginExport>(
         }) else {
             return 0;
         };
-        // SAFETY: `out_data` is non-null (checked on entry); ownership of the `malloc` buffer moves
+        // SAFETY: `out_data` is non-null (checked on entry) and writable; buffer ownership moves
         // to the shim, which frees it with `state_free`.
         unsafe { out_data.write(ptr) };
         len
-    })
+    };
+    // SAFETY: `unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { unlatched::<P, u32>(ctx, "state_save", 0, body) }
 }
 
-pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
+/// # Safety
+/// `ctx` is null or a live `AaxInstance<P>`; when `data` is non-null it points
+/// to `len` readable bytes for the duration of this call.
+unsafe fn load_state_chunk<P: PluginExport>(
     ctx: *mut c_void,
+    action: &str,
+    foreign_chunk_id: Option<u32>,
     data: *const u8,
     len: u32,
 ) -> i32 {
@@ -1198,21 +1201,34 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
     // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
     // formed.
     let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_latched_callback::<P, i32>(inst, "state_load", 0, || {
+    run_latched_callback::<P, i32>(inst, action, 0, || {
         // SAFETY: `data` is non-null, `len > 0`, and `len` is bounded by `isize::MAX` and
         // `P::max_host_state_bytes()` (checked on entry); `data` points to `len` bytes for this
         // call.
         let blob = unsafe { slice::from_raw_parts(data, len as usize) };
-        let Some((deserialized, backup, context)) = load_state_from_host_slice_with_context::<P>(
-            blob,
-            inst.plugin_id_hash,
-            PluginFormat::Aax,
-            None,
-            inst.params_arc.as_ref(),
-        ) else {
+        let Some((deserialized, backup, context)) = (match foreign_chunk_id {
+            None => load_state_from_host_slice_with_context::<P>(
+                blob,
+                inst.plugin_id_hash,
+                PluginFormat::Aax,
+                None,
+                inst.params_arc.as_ref(),
+            ),
+            Some(chunk_id) => {
+                let fourcc = chunk_id.to_be_bytes();
+                let key = std::str::from_utf8(&fourcc).ok();
+                load_foreign_state_from_host_slice::<P>(
+                    PluginFormat::Aax,
+                    key,
+                    blob,
+                    inst.params_arc.as_ref(),
+                )
+                .map(|(deserialized, backup)| (deserialized, backup, state::StateContext::Unknown))
+            }
+        }) else {
             return 0;
         };
-        let ok = apply_or_queue_state_with_context(
+        if apply_or_queue_state_with_context(
             &inst.plugin,
             inst.params_arc.as_ref(),
             &inst.snapshot,
@@ -1222,21 +1238,29 @@ pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
             true,
             context,
         )
-        .is_ok();
-        if ok {
-            let changes = inst.sync_catalog();
-            if changes
-                .flags
-                .intersects(CatalogChange::INFO | CatalogChange::STRUCTURE)
-            {
-                inst.host_queue.signal(HostSignal::PRESENTATION);
-            }
-            inst.host_queue.signal(HostSignal::PARAM_RESCAN);
-            1
-        } else {
-            0
+        .is_err()
+        {
+            return 0;
         }
+        let changes = inst.sync_catalog();
+        if changes
+            .flags
+            .intersects(CatalogChange::INFO | CatalogChange::STRUCTURE)
+        {
+            inst.host_queue.signal(HostSignal::PRESENTATION);
+        }
+        inst.host_queue.signal(HostSignal::PARAM_RESCAN);
+        1
     })
+}
+
+pub(crate) unsafe extern "C" fn cb_state_load<P: PluginExport>(
+    ctx: *mut c_void,
+    data: *const u8,
+    len: u32,
+) -> i32 {
+    // SAFETY: `ctx`, `data`, and `len` satisfy `load_state_chunk`'s contract.
+    unsafe { load_state_chunk::<P>(ctx, "state_load", None, data, len) }
 }
 
 pub(crate) unsafe extern "C" fn cb_state_load_foreign<P: PluginExport>(
@@ -1245,55 +1269,8 @@ pub(crate) unsafe extern "C" fn cb_state_load_foreign<P: PluginExport>(
     data: *const u8,
     len: u32,
 ) -> i32 {
-    if ctx.is_null()
-        || data.is_null()
-        || len == 0
-        || isize::try_from(len).is_err()
-        || (len as usize) > P::max_host_state_bytes()
-    {
-        return 0;
-    }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only a shared reference is
-    // formed.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_latched_callback::<P, i32>(inst, "state_load_foreign", 0, || {
-        // SAFETY: `data` is non-null, `len > 0`, and `len` is bounded by `isize::MAX` and
-        // `P::max_host_state_bytes()` (checked on entry); `data` points to `len` bytes for this
-        // call.
-        let bytes = unsafe { slice::from_raw_parts(data, len as usize) };
-        let key = format_fourcc_key(chunk_id);
-        let Some((deserialized, backup)) = load_foreign_state_from_host_slice::<P>(
-            PluginFormat::Aax,
-            key.as_deref(),
-            bytes,
-            inst.params_arc.as_ref(),
-        ) else {
-            return 0;
-        };
-        let ok = apply_or_queue_state(
-            &inst.plugin,
-            inst.params_arc.as_ref(),
-            &inst.snapshot,
-            &inst.pending_state,
-            deserialized,
-            &backup,
-            true,
-        )
-        .is_ok();
-        if ok {
-            let changes = inst.sync_catalog();
-            if changes
-                .flags
-                .intersects(CatalogChange::INFO | CatalogChange::STRUCTURE)
-            {
-                inst.host_queue.signal(HostSignal::PRESENTATION);
-            }
-            inst.host_queue.signal(HostSignal::PARAM_RESCAN);
-            1
-        } else {
-            0
-        }
-    })
+    // SAFETY: `ctx`, `data`, and `len` satisfy `load_state_chunk`'s contract.
+    unsafe { load_state_chunk::<P>(ctx, "state_load_foreign", Some(chunk_id), data, len) }
 }
 
 pub(crate) unsafe extern "C" fn cb_state_free(data: *mut u8, _len: u32) {
@@ -1311,21 +1288,13 @@ pub(crate) unsafe extern "C" fn cb_state_free(data: *mut u8, _len: u32) {
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn cb_latency_samples<P: PluginExport>(ctx: *mut c_void) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only an atomic is read.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, u32>("aax", "latency_samples", 0, || inst.delay.latency())
+    // SAFETY: `unlatched` null-checks `ctx`; only an atomic is read.
+    unsafe { unlatched::<P, u32>(ctx, "latency_samples", 0, |inst| inst.delay.latency()) }
 }
 
 pub(crate) unsafe extern "C" fn cb_tail_samples<P: PluginExport>(ctx: *mut c_void) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; only an atomic is read.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_extern_callback_with::<P, u32>("aax", "tail_samples", 0, || inst.delay.tail())
+    // SAFETY: `unlatched` null-checks `ctx`; only an atomic is read.
+    unsafe { unlatched::<P, u32>(ctx, "tail_samples", 0, |inst| inst.delay.tail()) }
 }
 
 /// # Safety
@@ -1422,6 +1391,23 @@ fn run_gui_callback<P: PluginExport, R: Copy>(
     result
 }
 
+/// # Safety
+/// `ctx` is null or a live `AaxInstance<P>` returned by `cb_create_with_sink`.
+unsafe fn gui_callback<P: PluginExport, R: Copy>(
+    ctx: *mut c_void,
+    action: &str,
+    fallback: R,
+    body: impl FnOnce(&AaxInstance<P>) -> R,
+) -> R {
+    if ctx.is_null() {
+        return fallback;
+    }
+    // SAFETY: Non-null, so by the caller's contract it is the shim's live instance; only a shared
+    // reference is formed.
+    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
+    run_gui_callback(inst, action, fallback, || body(inst))
+}
+
 pub(crate) unsafe extern "C" fn cb_drain_host_queue<P: PluginExport>(ctx: *mut c_void) {
     let drain = |inst: &AaxInstance<P>| {
         if inst.panic_latch.is_failed() {
@@ -1441,6 +1427,39 @@ pub(crate) unsafe extern "C" fn cb_drain_host_queue<P: PluginExport>(ctx: *mut c
 // Editor callbacks
 // ---------------------------------------------------------------------------
 
+fn apply_editor_scale<P: PluginExport>(inst: &AaxInstance<P>, editor: &mut dyn Editor, scale: f64) {
+    editor.set_scale_factor(scale);
+    inst.scale.set_applied_host_scale(scale);
+}
+
+fn sync_editor_host_scale<P: PluginExport>(inst: &AaxInstance<P>, editor: &mut dyn Editor) {
+    if let Some(scale) = inst.scale.host()
+        && inst.scale.applied_host_scale() != Some(scale)
+    {
+        apply_editor_scale(inst, editor, scale);
+    }
+}
+
+fn apply_stashed_phys_resize<P: PluginExport>(inst: &AaxInstance<P>, editor: &mut dyn Editor) {
+    if let Some((pw, ph)) = inst.scale.take_pending_resize()
+        && editor.can_resize()
+    {
+        let (lw, lh) = inst.view_to_logical(pw, ph);
+        let (cw, ch) = fit_logical_size(lw, lh, editor);
+        let _ = editor.set_size(cw, ch);
+    }
+}
+
+fn store_editor_phys_size<P: PluginExport>(
+    inst: &AaxInstance<P>,
+    editor: &dyn Editor,
+) -> (u32, u32) {
+    let (lw, lh) = editor.size();
+    let (pw, ph) = inst.logical_to_view(lw, lh);
+    inst.scale.store_last_phys_size(pw, ph);
+    (pw, ph)
+}
+
 fn ensure_editor<P: PluginExport>(inst: &AaxInstance<P>, gui: &mut AaxGui) -> bool {
     if gui.editor.is_some() {
         return true;
@@ -1449,12 +1468,9 @@ fn ensure_editor<P: PluginExport>(inst: &AaxInstance<P>, gui: &mut AaxGui) -> bo
     if let Some(editor) = gui.editor.as_mut() {
         inst.scale.set_can_resize(editor.can_resize());
         if let Some(scale) = inst.scale.host() {
-            editor.set_scale_factor(scale);
-            inst.scale.set_applied_host_scale(scale);
+            apply_editor_scale(inst, editor.as_mut(), scale);
         }
-        let (lw, lh) = editor.size();
-        let (pw, ph) = inst.logical_to_view(lw, lh);
-        inst.scale.store_last_phys_size(pw, ph);
+        let _ = store_editor_phys_size(inst, editor.as_ref());
         true
     } else {
         false
@@ -1462,18 +1478,62 @@ fn ensure_editor<P: PluginExport>(inst: &AaxInstance<P>, gui: &mut AaxGui) -> bo
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_has<P: PluginExport>(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return 0;
+    // SAFETY: `gui_callback` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        gui_callback::<P, i32>(ctx, "editor_has", 0, |inst| {
+            let Some(mut gui) = inst.gui.try_enter() else {
+                return 0;
+            };
+            i32::from(ensure_editor(inst, &mut gui))
+        })
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; the editor slot goes through
-    // `try_enter`.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, i32>(inst, "editor_has", 0, || {
-        let Some(mut gui) = inst.gui.try_enter() else {
-            return 0;
+}
+
+fn editor_view_size<P: PluginExport>(inst: &AaxInstance<P>) -> Option<(u32, u32)> {
+    let Some(mut gui) = inst.gui.try_enter() else {
+        // Re-entered while `gui` is held: prefer any host-stashed physical
+        // resize or in-flight `SetViewSize` physical target, then a
+        // plugin-queued logical `pending_resize`, then the last cached
+        // physical size.
+        return inst
+            .scale
+            .peek_pending_resize()
+            .or_else(|| inst.scale.in_flight_request_phys())
+            .or_else(|| {
+                let (lw, lh) = inst.pending_resize.peek()?;
+                Some(inst.logical_to_view(lw, lh))
+            })
+            .or_else(|| inst.scale.last_phys_size());
+    };
+    if !ensure_editor(inst, &mut gui) {
+        return None;
+    }
+    let editor = gui.editor.as_mut()?;
+    sync_editor_host_scale(inst, editor.as_mut());
+    if !inst.is_macos_view() {
+        inst.scale.note_window(editor.as_ref());
+    }
+    inst.scale.set_can_resize(editor.can_resize());
+    // Drain any host-initiated physical resize stashed during a
+    // re-entrant `cb_editor_set_size`.
+    apply_stashed_phys_resize(inst, editor.as_mut());
+    // Peek (never swap/consume!) plugin-initiated `pending_resize` so a
+    // `GetViewSize` query before `TimerWakeup` never drops the pending
+    // `AAX_IViewContainer::SetViewSize` call in `apply_pending_resize`.
+    if let Some((rw, rh)) = inst.pending_resize.peek() {
+        let (lw, lh) = if editor.can_resize() {
+            fit_logical_size(rw, rh, editor.as_ref())
+        } else {
+            (rw, rh)
         };
-        i32::from(ensure_editor(inst, &mut gui))
-    })
+        return Some(inst.logical_to_view(lw, lh));
+    }
+    // If a synchronous `GetViewSize` runs inside `SetViewSize` while `gui`
+    // was released for the host call, report the in-flight physical target.
+    if let Some(in_flight) = inst.scale.in_flight_request_phys() {
+        return Some(in_flight);
+    }
+    Some(store_editor_phys_size(inst, editor.as_ref()))
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
@@ -1481,121 +1541,38 @@ pub(crate) unsafe extern "C" fn cb_editor_get_size<P: PluginExport>(
     width: *mut u32,
     height: *mut u32,
 ) -> i32 {
-    if ctx.is_null() || width.is_null() || height.is_null() {
+    if width.is_null() || height.is_null() {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; the editor slot goes through
-    // `try_enter`.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, i32>(inst, "editor_get_size", 0, || {
-        let Some(mut gui) = inst.gui.try_enter() else {
-            // Re-entered while `gui` is held: prefer any host-stashed physical
-            // resize or in-flight `SetViewSize` physical target, then a
-            // plugin-queued logical `pending_resize`, then the last cached
-            // physical size.
-            let busy_size = inst
-                .scale
-                .peek_pending_resize()
-                .or_else(|| inst.scale.in_flight_request_phys())
-                .or_else(|| {
-                    let (lw, lh) = inst.pending_resize.peek()?;
-                    Some(inst.logical_to_view(lw, lh))
-                })
-                .or_else(|| inst.scale.last_phys_size());
-            let Some((pw, ph)) = busy_size else {
+    // SAFETY: gui_callback checks ctx. The shim provides two writable out slots.
+    // Write before the callback handles any reentrant close, as on the legacy path.
+    unsafe {
+        gui_callback::<P, i32>(ctx, "editor_get_size", 0, |inst| {
+            let Some((pw, ph)) = editor_view_size(inst) else {
                 return 0;
             };
-            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
-            unsafe {
-                width.write(pw);
-                height.write(ph);
-            }
-            return 1;
-        };
-        if !ensure_editor(inst, &mut gui) {
-            return 0;
-        }
-        if let Some(editor) = gui.editor.as_mut() {
-            if let Some(scale) = inst.scale.host()
-                && inst.scale.applied_host_scale() != Some(scale)
-            {
-                editor.set_scale_factor(scale);
-                inst.scale.set_applied_host_scale(scale);
-            }
-            if !inst.is_macos_view() {
-                inst.scale.note_window(editor.as_ref());
-            }
-            inst.scale.set_can_resize(editor.can_resize());
-            // Drain any host-initiated physical resize stashed during a
-            // re-entrant `cb_editor_set_size`.
-            if let Some((pw, ph)) = inst.scale.take_pending_resize()
-                && editor.can_resize()
-            {
-                let (lw, lh) = inst.view_to_logical(pw, ph);
-                let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
-                let _ = editor.set_size(cw, ch);
-            }
-        }
-        let Some(editor) = gui.editor.as_ref() else {
-            return 0;
-        };
-        // Peek (never swap/consume!) plugin-initiated `pending_resize` so a
-        // `GetViewSize` query before `TimerWakeup` never drops the pending
-        // `AAX_IViewContainer::SetViewSize` call in `apply_pending_resize`.
-        if let Some((rw, rh)) = inst.pending_resize.peek() {
-            let (lw, lh) = if editor.can_resize() {
-                fit_logical_size(rw, rh, editor.as_ref())
-            } else {
-                (rw, rh)
-            };
-            let (pw, ph) = inst.logical_to_view(lw, lh);
-            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
-            unsafe {
-                width.write(pw);
-                height.write(ph);
-            }
-            return 1;
-        }
-        // If a synchronous `GetViewSize` runs inside `SetViewSize` while `gui`
-        // was released for the host call, report the in-flight physical target.
-        if let Some((ipw, iph)) = inst.scale.in_flight_request_phys() {
-            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
-            unsafe {
-                width.write(ipw);
-                height.write(iph);
-            }
-            return 1;
-        }
-        let (lw, lh) = editor.size();
-        let (pw, ph) = inst.logical_to_view(lw, lh);
-        inst.scale.store_last_phys_size(pw, ph);
-        // SAFETY: `width` and `height` are non-null (checked on entry) and are the shim's out
-        // slots.
-        unsafe {
             width.write(pw);
             height.write(ph);
-        }
-        1
-    })
+            1
+        })
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_can_resize<P: PluginExport>(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return 0;
+    // SAFETY: `gui_callback` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        gui_callback::<P, i32>(ctx, "editor_can_resize", 0, |inst| {
+            let Some(mut gui) = inst.gui.try_enter() else {
+                return i32::from(inst.scale.can_resize());
+            };
+            if !ensure_editor(inst, &mut gui) {
+                return 0;
+            }
+            let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
+            inst.scale.set_can_resize(can);
+            i32::from(can)
+        })
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, i32>(inst, "editor_can_resize", 0, || {
-        let Some(mut gui) = inst.gui.try_enter() else {
-            return i32::from(inst.scale.can_resize());
-        };
-        if !ensure_editor(inst, &mut gui) {
-            return 0;
-        }
-        let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
-        inst.scale.set_can_resize(can);
-        i32::from(can)
-    })
 }
 
 /// Host-initiated AAX editor resize (in host view-rect units: Win32 physical
@@ -1608,47 +1585,41 @@ pub(crate) unsafe extern "C" fn cb_editor_set_size<P: PluginExport>(
     width: u32,
     height: u32,
 ) -> i32 {
-    if ctx.is_null() || width == 0 || height == 0 {
+    if width == 0 || height == 0 {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, i32>(inst, "editor_set_size", 0, || {
-        inst.scale.bump_set_size_seq();
-        inst.scale.clear_in_flight_request();
-        let Some(mut gui) = inst.gui.try_enter() else {
-            inst.scale.stash_pending_resize(width, height);
-            return 1;
-        };
-        inst.scale.clear_pending_resize();
-        if !ensure_editor(inst, &mut gui) {
-            return 0;
-        }
-        let Some(editor) = gui.editor.as_mut() else {
-            return 0;
-        };
-        if let Some(scale) = inst.scale.host()
-            && inst.scale.applied_host_scale() != Some(scale)
-        {
-            editor.set_scale_factor(scale);
-            inst.scale.set_applied_host_scale(scale);
-        }
-        if !inst.is_macos_view() {
-            inst.scale.note_window(editor.as_ref());
-        }
-        if !editor.can_resize() {
-            let (ew, eh) = editor.size();
-            return i32::from(inst.logical_to_view(ew, eh) == (width, height));
-        }
-        inst.pending_resize.clear();
-        let (lw, lh) = inst.view_to_logical(width, height);
-        let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
-        let accepted = editor.set_size(cw, ch);
-        let (aw, ah) = editor.size();
-        let (apw, aph) = inst.logical_to_view(aw, ah);
-        inst.scale.store_last_phys_size(apw, aph);
-        i32::from(accepted)
-    })
+    // SAFETY: `gui_callback` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        gui_callback::<P, i32>(ctx, "editor_set_size", 0, |inst| {
+            inst.scale.bump_set_size_seq();
+            inst.scale.clear_in_flight_request();
+            let Some(mut gui) = inst.gui.try_enter() else {
+                inst.scale.stash_pending_resize(width, height);
+                return 1;
+            };
+            inst.scale.clear_pending_resize();
+            if !ensure_editor(inst, &mut gui) {
+                return 0;
+            }
+            let Some(editor) = gui.editor.as_mut() else {
+                return 0;
+            };
+            sync_editor_host_scale(inst, editor.as_mut());
+            if !inst.is_macos_view() {
+                inst.scale.note_window(editor.as_ref());
+            }
+            if !editor.can_resize() {
+                let (ew, eh) = editor.size();
+                return i32::from(inst.logical_to_view(ew, eh) == (width, height));
+            }
+            inst.pending_resize.clear();
+            let (lw, lh) = inst.view_to_logical(width, height);
+            let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
+            let accepted = editor.set_size(cw, ch);
+            let _ = store_editor_phys_size(inst, editor.as_ref());
+            i32::from(accepted)
+        })
+    }
 }
 
 /// Largest logical dimension whose physical extent at `scale` fits within `phys`.
@@ -1703,8 +1674,7 @@ pub(crate) fn apply_host_scale_change<P: PluginExport>(inst: &AaxInstance<P>, sc
 
     if !open {
         inst.scale.set_host(scale);
-        editor.set_scale_factor(scale);
-        inst.scale.set_applied_host_scale(scale);
+        apply_editor_scale(inst, editor.as_mut(), scale);
         inst.scale.store_last_phys_size(target_width, target_height);
         return true;
     }
@@ -1715,8 +1685,7 @@ pub(crate) fn apply_host_scale_change<P: PluginExport>(inst: &AaxInstance<P>, sc
 
     if target_width == 0 || target_height == 0 || (target_width, target_height) == prev_phys {
         inst.scale.set_host(scale);
-        editor.set_scale_factor(scale);
-        inst.scale.set_applied_host_scale(scale);
+        apply_editor_scale(inst, editor.as_mut(), scale);
         inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
         return true;
     }
@@ -1748,8 +1717,7 @@ pub(crate) fn apply_host_scale_change<P: PluginExport>(inst: &AaxInstance<P>, sc
         if let Some(mut gui) = inst.gui.try_enter()
             && let Some(editor) = gui.editor.as_mut()
         {
-            editor.set_scale_factor(scale);
-            inst.scale.set_applied_host_scale(scale);
+            apply_editor_scale(inst, editor.as_mut(), scale);
         }
         inst.scale.store_last_phys_size(target_width, target_height);
         return true;
@@ -1762,25 +1730,21 @@ pub(crate) fn apply_host_scale_change<P: PluginExport>(inst: &AaxInstance<P>, sc
     // unaccepted size.
     if let Some(mut gui) = inst.gui.try_enter()
         && let Some(editor) = gui.editor.as_mut()
+        && editor.can_resize()
+        && prev_phys.0 > 0
+        && prev_phys.1 > 0
     {
-        if editor.can_resize() && prev_phys.0 > 0 && prev_phys.1 > 0 {
-            editor.set_scale_factor(scale);
-            inst.scale.set_applied_host_scale(scale);
-            let max_width = floor_phys_to_logical(prev_phys.0, scale);
-            let max_height = floor_phys_to_logical(prev_phys.1, scale);
-            let (fit_width, fit_height) = fit_logical_size(max_width, max_height, editor.as_ref());
-            let _ = editor.set_size(fit_width, fit_height);
-        } else {
-            match prev_applied_scale {
-                Some(prev) => inst.scale.set_host(prev),
-                None => inst.scale.clear_host(),
-            }
-        }
+        apply_editor_scale(inst, editor.as_mut(), scale);
+        let (fit_width, fit_height) = fit_logical_size(
+            floor_phys_to_logical(prev_phys.0, scale),
+            floor_phys_to_logical(prev_phys.1, scale),
+            editor.as_ref(),
+        );
+        let _ = editor.set_size(fit_width, fit_height);
+    } else if let Some(prev) = prev_applied_scale {
+        inst.scale.set_host(prev);
     } else {
-        match prev_applied_scale {
-            Some(prev) => inst.scale.set_host(prev),
-            None => inst.scale.clear_host(),
-        }
+        inst.scale.clear_host();
     }
     inst.scale.store_last_phys_size(prev_phys.0, prev_phys.1);
     false
@@ -1802,14 +1766,15 @@ pub(crate) unsafe extern "C" fn cb_editor_set_scale<P: PluginExport>(
     ctx: *mut c_void,
     scale: f64,
 ) -> i32 {
-    if ctx.is_null() || !scale.is_finite() || scale <= 0.0 {
+    if !scale.is_finite() || scale <= 0.0 {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, i32>(inst, "editor_set_scale", 0, || {
-        i32::from(apply_host_scale_change(inst, scale))
-    })
+    // SAFETY: `gui_callback` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        gui_callback::<P, i32>(ctx, "editor_set_scale", 0, |inst| {
+            i32::from(apply_host_scale_change(inst, scale))
+        })
+    }
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
@@ -1817,13 +1782,10 @@ pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
     parent_view: *mut c_void,
     platform: i32,
 ) -> i32 {
-    if ctx.is_null() || parent_view.is_null() {
+    if parent_view.is_null() {
         return 0;
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; the editor slot goes through
-    // `try_enter`.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, i32>(inst, "editor_open", 0, || {
+    let body = |inst: &AaxInstance<P>| {
         inst.record_ui_thread();
         let handle = match platform {
             MOOSE_AAX_VIEW_NSVIEW => RawWindowHandle::AppKit(parent_view),
@@ -1846,69 +1808,56 @@ pub(crate) unsafe extern "C" fn cb_editor_open<P: PluginExport>(
             editor: editor_slot,
             open: gui_open,
         } = &mut *gui;
-        if let Some(editor) = editor_slot.as_mut() {
-            if !inst.is_macos_view()
-                && let Some(scale) = inst.scale.host()
-            {
-                editor.set_scale_factor(scale);
-                inst.scale.set_applied_host_scale(scale);
-            }
-            // SAFETY: `ctx` is the live instance; the editor context only dereferences it later
-            // inside `with_open`.
-            let context = unsafe { editor_context::<P>(ctx) };
-            let diag = inst.diagnostics.handle();
-            inst.diagnostics
-                .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "aax");
-            moose_core::diagnostics::with_active_session(&diag, || {
-                editor.open(handle, context);
-            });
-            let opened = editor.is_open();
-            *gui_open = opened;
-            if !opened {
-                return 0;
-            }
-            inst.scale.set_can_resize(editor.can_resize());
-            if !inst.is_macos_view() {
-                if let Some(scale) = inst.scale.host()
-                    && inst.scale.applied_host_scale() != Some(scale)
-                {
-                    editor.set_scale_factor(scale);
-                    inst.scale.set_applied_host_scale(scale);
-                }
-                inst.scale.note_window(editor.as_ref());
-            }
-            if let Some((pw, ph)) = inst.scale.take_pending_resize()
-                && editor.can_resize()
-            {
-                let (lw, lh) = inst.view_to_logical(pw, ph);
-                let (cw, ch) = fit_logical_size(lw, lh, editor.as_ref());
-                let _ = editor.set_size(cw, ch);
-            }
-            let (lw, lh) = editor.size();
-            let (pw, ph) = inst.logical_to_view(lw, lh);
-            inst.scale.store_last_phys_size(pw, ph);
-            let win_dpi_needs_resize = platform == MOOSE_AAX_VIEW_HWND
-                && (inst.view_rect_scale() - 1.0).abs() > f64::EPSILON;
-            drop(gui);
-            if inst.close_pending.load(Ordering::Acquire) {
-                return 0;
-            }
-            if inst.pending_resize.peek().is_some() {
-                crate::host_sink::apply_pending_resize(inst);
-            } else if win_dpi_needs_resize && pw > 0 && ph > 0 {
-                // SAFETY: UI thread on live instance; `gui` is dropped above.
-                let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
-            }
-            // SetViewSize may have synchronously removed the view.
-            i32::from(
-                inst.gui
-                    .enter_unless_reentrant()
-                    .is_some_and(|gui| gui.open),
-            )
-        } else {
-            0
+        let Some(editor) = editor_slot.as_mut() else {
+            return 0;
+        };
+        if !inst.is_macos_view()
+            && let Some(scale) = inst.scale.host()
+        {
+            apply_editor_scale(inst, editor.as_mut(), scale);
         }
-    })
+        // SAFETY: `ctx` is the live instance; the editor context only dereferences it later inside
+        // `with_open`.
+        let context = unsafe { editor_context::<P>(ctx) };
+        let diag = inst.diagnostics.handle();
+        inst.diagnostics
+            .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "aax");
+        moose_core::diagnostics::with_active_session(&diag, || {
+            editor.open(handle, context);
+        });
+        let opened = editor.is_open();
+        *gui_open = opened;
+        if !opened {
+            return 0;
+        }
+        inst.scale.set_can_resize(editor.can_resize());
+        if !inst.is_macos_view() {
+            sync_editor_host_scale(inst, editor.as_mut());
+            inst.scale.note_window(editor.as_ref());
+        }
+        apply_stashed_phys_resize(inst, editor.as_mut());
+        let (pw, ph) = store_editor_phys_size(inst, editor.as_ref());
+        let win_dpi_needs_resize =
+            platform == MOOSE_AAX_VIEW_HWND && (inst.view_rect_scale() - 1.0).abs() > f64::EPSILON;
+        drop(gui);
+        if inst.close_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        if inst.pending_resize.peek().is_some() {
+            crate::host_sink::apply_pending_resize(inst);
+        } else if win_dpi_needs_resize && pw > 0 && ph > 0 {
+            // SAFETY: UI thread on live instance; `gui` is dropped above.
+            let _ = unsafe { inst.host_sink.request_resize(pw, ph) };
+        }
+        // SetViewSize may have synchronously removed the view.
+        i32::from(
+            inst.gui
+                .enter_unless_reentrant()
+                .is_some_and(|gui| gui.open),
+        )
+    };
+    // SAFETY: `gui_callback` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe { gui_callback::<P, i32>(ctx, "editor_open", 0, body) }
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_close<P: PluginExport>(ctx: *mut c_void) {
@@ -1947,20 +1896,17 @@ fn close_editor<P: PluginExport>(inst: &AaxInstance<P>) {
 }
 
 pub(crate) unsafe extern "C" fn cb_editor_idle<P: PluginExport>(ctx: *mut c_void) {
-    if ctx.is_null() {
-        return;
+    // SAFETY: `gui_callback` null-checks `ctx` and otherwise borrows the shim's live instance.
+    unsafe {
+        gui_callback::<P, ()>(ctx, "editor_idle", (), |inst| {
+            if let Some(mut gui) = inst.gui.try_enter()
+                && gui.open
+                && let Some(editor) = gui.editor.as_mut()
+            {
+                editor.idle();
+            }
+        });
     }
-    // SAFETY: `ctx` is non-null and is the shim's live instance; the editor slot goes through
-    // `try_enter`.
-    let inst = unsafe { &*ctx.cast::<AaxInstance<P>>() };
-    run_gui_callback::<P, ()>(inst, "editor_idle", (), || {
-        if let Some(mut gui) = inst.gui.try_enter()
-            && gui.open
-            && let Some(editor) = gui.editor.as_mut()
-        {
-            editor.idle();
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------

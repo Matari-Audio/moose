@@ -27,7 +27,7 @@ use moose_core::thread::MainThread;
 
 use crate::data::ClapPluginData;
 use crate::host_handle::{Any, HostHandle};
-use crate::{run_latched_main_callback, try_data_from_plugin};
+use crate::plugin::ClapCallback;
 
 pub(crate) fn make_extension<P: PluginExport>() -> clap_plugin_context_menu {
     clap_plugin_context_menu {
@@ -133,12 +133,8 @@ unsafe extern "C" fn populate<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or the live instance created for `P`.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "context_menu_populate", false, || {
-        // SAFETY: `clap_plugin_context_menu.populate` is [main-thread]
-        // (context-menu.h).
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("context_menu_populate", false, |data| {
+        // SAFETY: `clap_plugin_context_menu.populate` is [main-thread] (context-menu.h).
         let main = unsafe { MainThread::assume() };
         // SAFETY: the host passes null or a valid target.
         let target = unsafe { menu_target(target) };
@@ -156,12 +152,8 @@ unsafe extern "C" fn perform<P: PluginExport>(
     action_id: clap_id,
 ) -> bool {
     // SAFETY: `plugin` is null or the live instance created for `P`.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "context_menu_perform", false, || {
-        // SAFETY: `clap_plugin_context_menu.perform` is [main-thread]
-        // (context-menu.h).
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("context_menu_perform", false, |data| {
+        // SAFETY: `clap_plugin_context_menu.perform` is [main-thread] (context-menu.h).
         let main = unsafe { MainThread::assume() };
         // SAFETY: the host passes null or a valid target.
         let target = unsafe { menu_target(target) };

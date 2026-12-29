@@ -5,9 +5,9 @@
 //! and the Windows Inno Setup pipeline (`windows.rs`).
 
 use crate::CargoMooseError;
-#[cfg(target_os = "macos")]
-use crate::PluginDef;
 use crate::Res;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::{Config, PluginDef};
 
 pub(crate) mod stage;
 pub(crate) mod verify;
@@ -90,19 +90,37 @@ impl SuiteSelection {
         };
         Err(format!("--suite: no suite matches {unknown:?}. Available suites: {available}").into())
     }
+
+    /// Resolve suites to build for desktop installers. `-p <crate>` narrows to
+    /// a single plugin, which can't satisfy a multi-member suite, so suite
+    /// installers are skipped when a plugin filter is active.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn resolve_suites<'a>(
+        &self,
+        config: &'a Config,
+        plugin_filtered: bool,
+    ) -> Result<Vec<crate::config::ResolvedSuite<'a>>, CargoMooseError> {
+        if plugin_filtered {
+            if !config.suites.is_empty() {
+                eprintln!(
+                    "(-p set; skipping suite installers - they need every member plugin staged)"
+                );
+            }
+            return Ok(Vec::new());
+        }
+        config
+            .suites
+            .iter()
+            .filter(|s| self.want_suite(&s.name, &s.bundle_id))
+            .map(|s| s.resolve(&config.plugin))
+            .collect()
+    }
 }
 
-/// Strip the suite-selection flags out of `args` before the
-/// per-platform parser sees them. Returns the parsed selection plus a
-/// new `args` vector with those flags removed.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-/// Pull `--features <list>` occurrences out of the package args and
-/// return `(features, remaining_args)`. Kept separate from the per-OS
-/// arg parsers so they never see the flag; the features flow to the
-/// builds via the invocation global instead.
 /// Pull the invocation-global feature flags out of the raw args: the
 /// `--features` list and whether `--no-default-features` was passed.
-/// Returns them plus the remaining args for the per-OS parsers.
+/// Kept separate from the per-OS arg parsers so they never see the flags;
+/// the features flow to the builds via the invocation global instead.
 fn extract_features_arg(
     args: &[String],
 ) -> Result<(Vec<String>, bool, Vec<String>), CargoMooseError> {
@@ -124,6 +142,9 @@ fn extract_features_arg(
     Ok((features, no_default_features, rest))
 }
 
+/// Strip the suite-selection flags out of `args` before the
+/// per-platform parser sees them. Returns the parsed selection plus a
+/// new `args` vector with those flags removed.
 pub(crate) fn extract_suite_selection(
     args: &[String],
 ) -> Result<(SuiteSelection, Vec<String>), CargoMooseError> {
@@ -150,6 +171,158 @@ pub(crate) fn extract_suite_selection(
         return Err("--no-suite and --no-per-plugin together produce no output".into());
     }
     Ok((sel, remaining))
+}
+
+/// Resolve a plugin's standalone `[[bin]]` stem from its `Cargo.toml`,
+/// falling back to the `{crate_name}-standalone` scaffold convention when the
+/// manifest cannot be parsed.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn standalone_bin_stem(p: &PluginDef) -> String {
+    crate::read_standalone_bin_name(&p.crate_name)
+        .unwrap_or_else(|| format!("{}-standalone", p.crate_name))
+}
+
+/// Parsed CLI flags shared by the macOS and Windows desktop packagers.
+/// Foreign-platform flags (`--no-notarize` on Windows; `--no-sign`,
+/// `--no-installer` on macOS; `--universal` on both) are accepted and left
+/// inert so cross-platform scripts keep working.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+// Sparse independent CLI flags; bitflags would just add ceremony.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Default)]
+pub(crate) struct DesktopPackageArgs {
+    pub(crate) plugin_filter: Option<String>,
+    pub(crate) format_str: Option<String>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) no_notarize: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) no_sign: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) no_installer: bool,
+    /// Build only the host arch. Default is universal; `--host-only` opts
+    /// out for faster dev iteration.
+    pub(crate) host_only: bool,
+    /// Install scope the resulting installer targets (`--user`, `--system`,
+    /// or `--ask`).
+    pub(crate) cli_scope: Option<crate::install_scope::PkgScope>,
+    /// Raw `--target-cpu` value (parsed into `TargetCpu` via
+    /// `parse_target_cpu_arg`). `None` keeps the per-arch default.
+    pub(crate) target_cpu_arg: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl DesktopPackageArgs {
+    pub(crate) fn parse(args: &[String]) -> Result<Self, CargoMooseError> {
+        use crate::install_scope::PkgScope;
+
+        let mut parsed = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-p" => {
+                    parsed.plugin_filter =
+                        Some(crate::util::arg_value(args, &mut i, "-p")?.to_string());
+                }
+                "--formats" => {
+                    parsed.format_str =
+                        Some(crate::util::arg_value(args, &mut i, "--formats")?.to_string());
+                }
+                "--no-notarize" => parsed.no_notarize = true,
+                "--no-sign" => parsed.no_sign = true,
+                "--no-installer" => parsed.no_installer = true,
+                "--user" => set_cli_scope(&mut parsed.cli_scope, PkgScope::User)?,
+                "--system" => set_cli_scope(&mut parsed.cli_scope, PkgScope::System)?,
+                "--ask" => set_cli_scope(&mut parsed.cli_scope, PkgScope::Ask)?,
+                // Universal is the default; accepted explicitly as a no-op so
+                // cross-platform scripts keep working.
+                "--universal" => {}
+                "--host-only" => parsed.host_only = true,
+                "--target-cpu" => {
+                    parsed.target_cpu_arg =
+                        Some(crate::util::arg_value(args, &mut i, "--target-cpu")?.to_string());
+                }
+                other => return Err(format!("unknown flag: {other}").into()),
+            }
+            i += 1;
+        }
+        Ok(parsed)
+    }
+
+    pub(crate) fn apply_target_cpu(&self) {
+        let target_cpu = self
+            .target_cpu_arg
+            .as_deref()
+            .map_or_else(Default::default, crate::util::parse_target_cpu_arg);
+        crate::set_target_cpu(target_cpu);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn set_cli_scope(
+    slot: &mut Option<crate::install_scope::PkgScope>,
+    want: crate::install_scope::PkgScope,
+) -> Res {
+    if let Some(prev) = *slot
+        && prev != want
+    {
+        return Err("--user, --system, and --ask are mutually exclusive".into());
+    }
+    *slot = Some(want);
+    Ok(())
+}
+
+/// Scope resolution: CLI > `moose.toml [packaging] preferred_scope` >
+/// OS default (`--ask`). `cargo moose install` has no toml override -
+/// the install scope is a per-invocation developer choice, not a
+/// project-wide one.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn resolve_pkg_scope(
+    cli: Option<crate::install_scope::PkgScope>,
+    config: &Config,
+) -> Result<crate::install_scope::PkgScope, CargoMooseError> {
+    if let Some(s) = cli {
+        return Ok(s);
+    }
+    if let Some(ref raw) = config.packaging.preferred_scope {
+        return raw.parse().map_err(Into::into);
+    }
+    Ok(crate::install_scope::PkgScope::os_default())
+}
+
+/// Resolve desktop formats from CLI > `moose.toml` > feature detection.
+/// Only detected AAX checks for SDK availability; explicit CLI/config lists
+/// are parsed verbatim so platform packagers can apply their own filtering.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn resolve_desktop_formats(
+    format_str: Option<&str>,
+    config: &Config,
+) -> Result<Vec<PkgFormat>, CargoMooseError> {
+    if let Some(s) = format_str {
+        return PkgFormat::parse_list(s);
+    }
+    if !config.packaging.formats.is_empty() {
+        return PkgFormat::parse_list(&config.packaging.formats.join(","));
+    }
+    let available = crate::detect_default_features();
+    let mut fmts = Vec::new();
+    if available.contains("clap") {
+        fmts.push(PkgFormat::Clap);
+    }
+    if available.contains("vst3") {
+        fmts.push(PkgFormat::Vst3);
+    }
+    if available.contains("au") {
+        fmts.push(PkgFormat::Au2);
+        fmts.push(PkgFormat::Au3);
+    }
+    if available.contains("aax") && crate::commands::install::aax::resolve_aax_sdk_path().is_some()
+    {
+        fmts.push(PkgFormat::Aax);
+    }
+    if available.contains("standalone") {
+        fmts.push(PkgFormat::Standalone);
+    }
+    Ok(fmts)
 }
 
 /// Parsed format flags for the package command.

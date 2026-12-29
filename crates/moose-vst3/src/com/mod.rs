@@ -32,9 +32,11 @@ mod wayland;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{OnceLock, Weak};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-use vst3::Steinberg::{IBStream, IBStreamTrait, kResultFalse, kResultOk};
+use vst3::Steinberg::{
+    IBStream, IBStreamTrait, kInternalError, kResultFalse, kResultOk, kResultTrue, tresult,
+};
 use vst3::{ComPtr, ComRef};
 
 use crate::backend::{ParamDescriptor, PluginDescriptor, Vst3FactoryBackend};
@@ -77,6 +79,26 @@ impl ComLatch {
     fn trip(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
+
+    pub(crate) fn guard_result(&self, what: &str, body: impl FnOnce() -> tresult) -> tresult {
+        com_guard(self, what, kInternalError, body)
+    }
+
+    pub(crate) fn guard_default<R: Default>(&self, what: &str, body: impl FnOnce() -> R) -> R {
+        com_guard(self, what, R::default(), body)
+    }
+}
+
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) const fn result_ok(ok: bool) -> tresult {
+    if ok { kResultOk } else { kResultFalse }
+}
+
+pub(super) const fn result_true(ok: bool) -> tresult {
+    if ok { kResultTrue } else { kResultFalse }
 }
 
 /// The factory's latch (`IPluginFactory*`, `IPluginCompatibility`).
@@ -346,39 +368,32 @@ pub(crate) fn write_state_chunk(stream: ComRef<'_, IBStream>, src: &[u8]) -> i64
 // pins the host for its own duration. No registry and no lock: a call after
 // teardown finds nothing to upgrade.
 
+fn submit(host: &Weak<Host>, op: component::EditOp) -> bool {
+    host.upgrade().is_some_and(|host| host.submit(op) != 0)
+}
+
 pub(crate) fn begin_edit(host: &Weak<Host>, id: u32) {
-    if let Some(host) = host.upgrade() {
-        host.submit(component::EditOp::Begin(id));
-    }
+    submit(host, component::EditOp::Begin(id));
 }
 
 pub(crate) fn perform_edit(host: &Weak<Host>, id: u32, normalized: f64) {
-    if let Some(host) = host.upgrade() {
-        host.submit(component::EditOp::Perform(id, normalized));
-    }
+    submit(host, component::EditOp::Perform(id, normalized));
 }
 
 pub(crate) fn end_edit(host: &Weak<Host>, id: u32) {
-    if let Some(host) = host.upgrade() {
-        host.submit(component::EditOp::End(id));
-    }
+    submit(host, component::EditOp::End(id));
 }
 
 pub(crate) fn request_resize(host: &Weak<Host>, w: u32, h: u32) -> bool {
-    host.upgrade()
-        .is_some_and(|host| host.submit(component::EditOp::Resize(w, h)) != 0)
+    submit(host, component::EditOp::Resize(w, h))
 }
 
 pub(crate) fn mark_dirty(host: &Weak<Host>) {
-    if let Some(host) = host.upgrade() {
-        host.submit(component::EditOp::Dirty);
-    }
+    submit(host, component::EditOp::Dirty);
 }
 
 pub(crate) fn group_edit(host: &Weak<Host>, edge: moose_core::editor::EditGroup) {
-    if let Some(host) = host.upgrade() {
-        host.submit(component::EditOp::Group(edge));
-    }
+    submit(host, component::EditOp::Group(edge));
 }
 
 pub(crate) fn mark_restart(host: &Weak<Host>, flags: i32) {

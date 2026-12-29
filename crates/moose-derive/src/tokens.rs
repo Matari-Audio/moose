@@ -55,26 +55,70 @@ pub(crate) fn usize_lit(v: usize) -> proc_macro2::TokenStream {
     quote! { #lit }
 }
 
+/// Strip `<name>(...)` and return the inner argument slice.
+fn strip_call<'a>(input: &'a str, name: &str) -> Option<&'a str> {
+    input
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
+fn compile_err(msg: &str) -> proc_macro2::TokenStream {
+    quote! { compile_error!(#msg) }
+}
+
+/// Parse `N` comma-separated arguments of a range constructor, preserving
+/// exact arity and per-argument diagnostic messages.
+fn parse_named_args<T: std::str::FromStr, const N: usize>(
+    kind: &str,
+    inner: &str,
+    labels: [&str; N],
+    noun: &str,
+) -> Result<[T; N], String> {
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != N {
+        let count = match N {
+            2 => "two",
+            3 => "three",
+            4 => "four",
+            _ => unreachable!("only 2..=4 argument ranges exist"),
+        };
+        let sig = labels.join(", ");
+        return Err(format!(
+            "{kind} range needs {count} arguments `{kind}({sig})`, got `{kind}({inner})`"
+        ));
+    }
+    let mut parsed = Vec::with_capacity(N);
+    for (raw, label) in parts.iter().zip(labels) {
+        let value = raw
+            .parse::<T>()
+            .map_err(|_| format!("{kind} range {label} `{raw}` is not {noun}"))?;
+        parsed.push(value);
+    }
+    Ok(parsed.try_into().unwrap_or_else(|_| unreachable!()))
+}
+
+fn parse_three_f64(range: &str, name: &str, sig: &str) -> Option<Result<[f64; 3], String>> {
+    let inner = strip_call(range, name)?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let nums: Vec<f64> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+    if parts.len() != 3 || nums.len() != 3 {
+        return Some(Err(format!(
+            "{name} range needs three numbers `{name}({sig})`, got `{range}`"
+        )));
+    }
+    Some(Ok([nums[0], nums[1], nums[2]]))
+}
+
 /// Parse `offset_log(min, max, offset)` and `pivoted_log(min, max, mid)`.
 /// `None` when neither prefix matches; `Some(compile_error!)` on a
 /// malformed match.
 pub(crate) fn parse_log_range(range: &str) -> Option<proc_macro2::TokenStream> {
-    let bad = |msg: String| quote! { compile_error!(#msg) };
-    let args = |prefix: &str| -> Option<Vec<String>> {
-        range
-            .strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(')'))
-            .map(|inner| inner.split(',').map(|p| p.trim().to_owned()).collect())
-    };
-
-    if let Some(parts) = args("offset_log(") {
-        let nums: Vec<f64> = parts.iter().filter_map(|p| p.parse().ok()).collect();
-        if parts.len() != 3 || nums.len() != 3 {
-            return Some(bad(format!(
-                "offset_log range needs three numbers `offset_log(min, max, offset)`, got `{range}`"
-            )));
-        }
-        let (min, max, offset) = (nums[0], nums[1], nums[2]);
+    if let Some(res) = parse_three_f64(range, "offset_log", "min, max, offset") {
+        let [min, max, offset] = match res {
+            Ok(v) => v,
+            Err(msg) => return Some(compile_err(&msg)),
+        };
         if !min.is_finite()
             || !max.is_finite()
             || !offset.is_finite()
@@ -83,7 +127,7 @@ pub(crate) fn parse_log_range(range: &str) -> Option<proc_macro2::TokenStream> {
             || !(min + offset).is_finite()
             || !(max + offset).is_finite()
         {
-            return Some(bad(format!(
+            return Some(compile_err(&format!(
                 "offset_log range needs finite min < max and finite shifted bounds with min + offset > 0, got `{range}`"
             )));
         }
@@ -92,14 +136,11 @@ pub(crate) fn parse_log_range(range: &str) -> Option<proc_macro2::TokenStream> {
             ::moose::params::ParamRange::OffsetLog { min: #min, max: #max, offset: #offset }
         });
     }
-    if let Some(parts) = args("pivoted_log(") {
-        let nums: Vec<f64> = parts.iter().filter_map(|p| p.parse().ok()).collect();
-        if parts.len() != 3 || nums.len() != 3 {
-            return Some(bad(format!(
-                "pivoted_log range needs three numbers `pivoted_log(min, max, mid)`, got `{range}`"
-            )));
-        }
-        let (min, max, mid) = (nums[0], nums[1], nums[2]);
+    if let Some(res) = parse_three_f64(range, "pivoted_log", "min, max, mid") {
+        let [min, max, mid] = match res {
+            Ok(v) => v,
+            Err(msg) => return Some(compile_err(&msg)),
+        };
         if !min.is_finite()
             || !max.is_finite()
             || !mid.is_finite()
@@ -107,7 +148,7 @@ pub(crate) fn parse_log_range(range: &str) -> Option<proc_macro2::TokenStream> {
             || mid <= min
             || max <= mid
         {
-            return Some(bad(format!(
+            return Some(compile_err(&format!(
                 "pivoted_log range needs finite 0 < min < mid < max, got `{range}`"
             )));
         }
@@ -121,104 +162,50 @@ pub(crate) fn parse_log_range(range: &str) -> Option<proc_macro2::TokenStream> {
 
 /// Parse the two power-law taper shapes (`skewed(min, max, factor)` and
 /// `sym_skewed(min, max, factor, center)`). `None` when neither prefix
-/// matches; `Some(compile_error!)` on a malformed match. Split out of
-/// [`parse_range_tokens`] to keep that function under the line-length lint.
+/// matches; `Some(compile_error!)` on a malformed match.
 pub(crate) fn parse_skew_range(range: &str) -> Option<proc_macro2::TokenStream> {
-    let bad = |msg: String| quote! { compile_error!(#msg) };
-    // Reject non-positive and non-finite factors without a `!(x > 0.0)`
-    // (which clippy flags on partially-ordered floats).
-    let bad_factor = |factor: f64| factor <= 0.0 || !factor.is_finite();
+    let (kind, parsed) = if let Some(inner) = strip_call(range, "skewed") {
+        (
+            "skewed",
+            parse_named_args::<f64, 3>("skewed", inner, ["min", "max", "factor"], "a number")
+                .map(|[min, max, factor]| (min, max, factor, None)),
+        )
+    } else {
+        let inner = strip_call(range, "sym_skewed")?;
+        (
+            "sym_skewed",
+            parse_named_args::<f64, 4>(
+                "sym_skewed",
+                inner,
+                ["min", "max", "factor", "center"],
+                "a number",
+            )
+            .map(|[min, max, factor, center]| (min, max, factor, Some(center))),
+        )
+    };
 
-    if let Some(inner) = range
-        .strip_prefix("skewed(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() != 3 {
-            return Some(bad(format!(
-                "skewed range needs three arguments `skewed(min, max, factor)`, got `skewed({inner})`"
-            )));
-        }
-        let Ok(min) = parts[0].parse::<f64>() else {
-            return Some(bad(format!(
-                "skewed range min `{}` is not a number",
-                parts[0]
-            )));
+    let (min, max, factor, center) = match parsed {
+        Ok(v) => v,
+        Err(msg) => return Some(compile_err(&msg)),
+    };
+    if !min.is_finite() || !max.is_finite() || min >= max {
+        let got = match center {
+            Some(c) => format!("{min}, {max}, {factor}, {c}"),
+            None => format!("{min}, {max}, {factor}"),
         };
-        let Ok(max) = parts[1].parse::<f64>() else {
-            return Some(bad(format!(
-                "skewed range max `{}` is not a number",
-                parts[1]
-            )));
-        };
-        let Ok(factor) = parts[2].parse::<f64>() else {
-            return Some(bad(format!(
-                "skewed range factor `{}` is not a number",
-                parts[2]
-            )));
-        };
-        if !min.is_finite() || !max.is_finite() || min >= max {
-            return Some(bad(format!(
-                "skewed range needs finite min < max, got `skewed({min}, {max}, {factor})`"
-            )));
-        }
-        if bad_factor(factor) {
-            return Some(bad(format!(
-                "skewed range needs a finite, strictly positive factor, got `{factor}`"
-            )));
-        }
-        let (min, max, factor) = (f64_lit(min), f64_lit(max), f64_lit(factor));
-        return Some(quote! {
-            ::moose::params::ParamRange::Skewed { min: #min, max: #max, factor: #factor }
-        });
+        return Some(compile_err(&format!(
+            "{kind} range needs finite min < max, got `{kind}({got})`"
+        )));
     }
-    if let Some(inner) = range
-        .strip_prefix("sym_skewed(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() != 4 {
-            return Some(bad(format!(
-                "sym_skewed range needs four arguments `sym_skewed(min, max, factor, center)`, \
-                 got `sym_skewed({inner})`"
-            )));
-        }
-        let Ok(min) = parts[0].parse::<f64>() else {
-            return Some(bad(format!(
-                "sym_skewed range min `{}` is not a number",
-                parts[0]
-            )));
-        };
-        let Ok(max) = parts[1].parse::<f64>() else {
-            return Some(bad(format!(
-                "sym_skewed range max `{}` is not a number",
-                parts[1]
-            )));
-        };
-        let Ok(factor) = parts[2].parse::<f64>() else {
-            return Some(bad(format!(
-                "sym_skewed range factor `{}` is not a number",
-                parts[2]
-            )));
-        };
-        let Ok(center) = parts[3].parse::<f64>() else {
-            return Some(bad(format!(
-                "sym_skewed range center `{}` is not a number",
-                parts[3]
-            )));
-        };
-        if !min.is_finite() || !max.is_finite() || min >= max {
-            return Some(bad(format!(
-                "sym_skewed range needs finite min < max, got `sym_skewed({min}, {max}, {factor}, {center})`"
-            )));
-        }
-        if bad_factor(factor) {
-            return Some(bad(format!(
-                "sym_skewed range needs a finite, strictly positive factor, got `{factor}`"
-            )));
-        }
+    // Reject non-positive and non-finite factors without `!(x > 0.0)`.
+    if factor <= 0.0 || !factor.is_finite() {
+        return Some(compile_err(&format!(
+            "{kind} range needs a finite, strictly positive factor, got `{factor}`"
+        )));
+    }
+    if let Some(center) = center {
         if !center.is_finite() || center <= min || center >= max {
-            return Some(bad(format!(
+            return Some(compile_err(&format!(
                 "sym_skewed center must be finite and strictly between min and max, got center={center} \
                  for [{min}, {max}]"
             )));
@@ -231,131 +218,83 @@ pub(crate) fn parse_skew_range(range: &str) -> Option<proc_macro2::TokenStream> 
             }
         });
     }
-    None
+    let (min, max, factor) = (f64_lit(min), f64_lit(max), f64_lit(factor));
+    Some(quote! {
+        ::moose::params::ParamRange::Skewed { min: #min, max: #max, factor: #factor }
+    })
 }
 
 pub(crate) fn parse_range_tokens(range: &str) -> proc_macro2::TokenStream {
-    let bad = |msg: String| quote! { compile_error!(#msg) };
-
-    if let Some(inner) = range
-        .strip_prefix("linear(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() != 2 {
-            return bad(format!(
-                "linear range needs two arguments `linear(min, max)`, got `linear({inner})`"
-            ));
-        }
-        let Ok(min) = parts[0].parse::<f64>() else {
-            return bad(format!("linear range min `{}` is not a number", parts[0]));
-        };
-        let Ok(max) = parts[1].parse::<f64>() else {
-            return bad(format!("linear range max `{}` is not a number", parts[1]));
-        };
+    if let Some(inner) = strip_call(range, "linear") {
+        let [min, max]: [f64; 2] =
+            match parse_named_args("linear", inner, ["min", "max"], "a number") {
+                Ok(v) => v,
+                Err(msg) => return compile_err(&msg),
+            };
         if !min.is_finite() || !max.is_finite() || min >= max {
-            return bad(format!(
+            return compile_err(&format!(
                 "linear range needs finite min < max, got `linear({min}, {max})`"
             ));
         }
         let (min, max) = (f64_lit(min), f64_lit(max));
         return quote! { ::moose::params::ParamRange::Linear { min: #min, max: #max } };
     }
-    if let Some(inner) = range
-        .strip_prefix("stepped(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() != 3 {
-            return bad(format!(
-                "stepped range needs three arguments `stepped(min, max, step)`, got `stepped({inner})`"
-            ));
-        }
-        let Ok(min) = parts[0].parse::<f64>() else {
-            return bad(format!("stepped range min `{}` is not a number", parts[0]));
-        };
-        let Ok(max) = parts[1].parse::<f64>() else {
-            return bad(format!("stepped range max `{}` is not a number", parts[1]));
-        };
-        let Ok(step) = parts[2].parse::<f64>() else {
-            return bad(format!("stepped range step `{}` is not a number", parts[2]));
-        };
+    if let Some(inner) = strip_call(range, "stepped") {
+        let [min, max, step]: [f64; 3] =
+            match parse_named_args("stepped", inner, ["min", "max", "step"], "a number") {
+                Ok(v) => v,
+                Err(msg) => return compile_err(&msg),
+            };
         if !min.is_finite() || !max.is_finite() || !step.is_finite() || min >= max || step <= 0.0 {
-            return bad(format!(
+            return compile_err(&format!(
                 "stepped range needs finite min < max and step > 0, got `stepped({min}, {max}, {step})`"
             ));
         }
         let (min, max, step) = (f64_lit(min), f64_lit(max), f64_lit(step));
         return quote! { ::moose::params::ParamRange::Stepped { min: #min, max: #max, step: #step } };
     }
-    if let Some(inner) = range.strip_prefix("log(").and_then(|s| s.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() != 2 {
-            return bad(format!(
-                "log range needs two arguments `log(min, max)`, got `log({inner})`"
-            ));
-        }
-        let Ok(min) = parts[0].parse::<f64>() else {
-            return bad(format!("log range min `{}` is not a number", parts[0]));
-        };
-        let Ok(max) = parts[1].parse::<f64>() else {
-            return bad(format!("log range max `{}` is not a number", parts[1]));
+    if let Some(inner) = strip_call(range, "log") {
+        let [min, max]: [f64; 2] = match parse_named_args("log", inner, ["min", "max"], "a number")
+        {
+            Ok(v) => v,
+            Err(msg) => return compile_err(&msg),
         };
         if !min.is_finite() || !max.is_finite() || min <= 0.0 || max <= 0.0 {
-            return bad(format!(
+            return compile_err(&format!(
                 "log range needs finite, strictly positive bounds, got `log({min}, {max})`"
             ));
         }
         if min >= max {
-            return bad(format!(
+            return compile_err(&format!(
                 "log range needs min < max, got `log({min}, {max})`"
             ));
         }
         let (min, max) = (f64_lit(min), f64_lit(max));
         return quote! { ::moose::params::ParamRange::Logarithmic { min: #min, max: #max } };
     }
-    if let Some(inner) = range
-        .strip_prefix("discrete(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() != 2 {
-            return bad(format!(
-                "discrete range needs two arguments `discrete(min, max)`, got `discrete({inner})`"
-            ));
-        }
-        let Ok(min) = parts[0].parse::<i64>() else {
-            return bad(format!(
-                "discrete range min `{}` is not an integer",
-                parts[0]
-            ));
-        };
-        let Ok(max) = parts[1].parse::<i64>() else {
-            return bad(format!(
-                "discrete range max `{}` is not an integer",
-                parts[1]
-            ));
-        };
+    if let Some(inner) = strip_call(range, "discrete") {
+        let [min, max]: [i64; 2] =
+            match parse_named_args("discrete", inner, ["min", "max"], "an integer") {
+                Ok(v) => v,
+                Err(msg) => return compile_err(&msg),
+            };
         if min >= max {
-            return bad(format!(
+            return compile_err(&format!(
                 "discrete range needs min < max, got `discrete({min}, {max})`"
             ));
         }
         let (min, max) = (i64_lit(min), i64_lit(max));
         return quote! { ::moose::params::ParamRange::Discrete { min: #min, max: #max } };
     }
-    if let Some(inner) = range
-        .strip_prefix("enum(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
+    if let Some(inner) = strip_call(range, "enum") {
         let Ok(count) = inner.trim().parse::<usize>() else {
-            return bad(format!(
+            return compile_err(&format!(
                 "enum count `{}` is not a non-negative integer",
                 inner.trim()
             ));
         };
         if count < 2 {
-            return bad(format!(
+            return compile_err(&format!(
                 "enum range needs at least 2 variants, got `enum({count})`"
             ));
         }
@@ -368,17 +307,14 @@ pub(crate) fn parse_range_tokens(range: &str) -> proc_macro2::TokenStream {
     if let Some(tokens) = parse_skew_range(range) {
         return tokens;
     }
-    if let Some(inner) = range
-        .strip_prefix("reversed(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
+    if let Some(inner) = strip_call(range, "reversed") {
         // Recursively parse the wrapped shape and flip it. The inner is a
         // const expression, so `&` promotes it to the `&'static` the
         // `Reversed` variant holds.
         let inner_tokens = parse_range_tokens(inner.trim());
         return quote! { ::moose::params::ParamRange::Reversed(&#inner_tokens) };
     }
-    bad(format!(
+    compile_err(&format!(
         "unknown range `{range}` - supported: linear(min, max), log(min, max), \
          stepped(min, max, step), offset_log(min, max, offset), pivoted_log(min, max, mid), skewed(min, max, factor), sym_skewed(min, max, factor, center), \
          discrete(min, max), enum(count), reversed(<range>)"
@@ -391,46 +327,34 @@ pub(crate) fn parse_range_tokens(range: &str) -> proc_macro2::TokenStream {
 /// cross-crate sidecar rather than a literal.
 pub(crate) fn range_bounds(range: &str) -> Option<(f64, f64)> {
     let range = range.trim();
-    if let Some(inner) = range
-        .strip_prefix("reversed(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
+    if let Some(inner) = strip_call(range, "reversed") {
         // Reversal flips only the mapping; the numeric bounds are the same.
         return range_bounds(inner);
     }
-    let leading_pair = |inner: &str| -> Option<(f64, f64)> {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        let lo = parts.first()?.parse::<f64>().ok()?;
-        let hi = parts.get(1)?.parse::<f64>().ok()?;
-        (lo.is_finite() && hi.is_finite()).then(|| (lo.min(hi), lo.max(hi)))
-    };
-    for prefix in [
-        "linear(",
-        "stepped(",
-        "log(",
-        "offset_log(",
-        "pivoted_log(",
-        "skewed(",
-        "sym_skewed(",
+    for name in [
+        "linear",
+        "stepped",
+        "log",
+        "offset_log",
+        "pivoted_log",
+        "skewed",
+        "sym_skewed",
     ] {
-        if let Some(inner) = range.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
-            return leading_pair(inner);
+        if let Some(inner) = strip_call(range, name) {
+            let mut parts = inner.split(',').map(str::trim);
+            let lo = parts.next()?.parse::<f64>().ok()?;
+            let hi = parts.next()?.parse::<f64>().ok()?;
+            return (lo.is_finite() && hi.is_finite()).then(|| (lo.min(hi), lo.max(hi)));
         }
     }
-    if let Some(inner) = range
-        .strip_prefix("discrete(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        let lo = parts.first()?.parse::<i64>().ok()?;
-        let hi = parts.get(1)?.parse::<i64>().ok()?;
+    if let Some(inner) = strip_call(range, "discrete") {
+        let mut parts = inner.split(',').map(str::trim);
+        let lo = parts.next()?.parse::<i64>().ok()?;
+        let hi = parts.next()?.parse::<i64>().ok()?;
         #[allow(clippy::cast_precision_loss)]
         return Some((lo.min(hi) as f64, lo.max(hi) as f64));
     }
-    if let Some(inner) = range
-        .strip_prefix("enum(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
+    if let Some(inner) = strip_call(range, "enum") {
         let count = inner.trim().parse::<u32>().ok()?;
         return (count >= 1).then(|| (0.0, f64::from(count - 1)));
     }
@@ -466,27 +390,28 @@ pub(crate) fn parse_unit_tokens(unit: &str) -> proc_macro2::TokenStream {
     if let Some(suffix) = unit.strip_prefix("custom:") {
         return quote! { ::moose::params::ParamUnit::Custom(#suffix) };
     }
-    match unit {
-        "dB" | "Db" | "db" => quote! { ::moose::params::ParamUnit::Db },
-        "Hz" | "hz" => quote! { ::moose::params::ParamUnit::Hz },
-        "ms" => quote! { ::moose::params::ParamUnit::Milliseconds },
-        "s" => quote! { ::moose::params::ParamUnit::Seconds },
-        "%" => quote! { ::moose::params::ParamUnit::Percent },
-        "st" => quote! { ::moose::params::ParamUnit::Semitones },
-        "pan" => quote! { ::moose::params::ParamUnit::Pan },
-        "deg" | "°" => quote! { ::moose::params::ParamUnit::Degrees },
-        "" | "none" => quote! { ::moose::params::ParamUnit::None },
+    let variant = match unit {
+        "dB" | "Db" | "db" => "Db",
+        "Hz" | "hz" => "Hz",
+        "ms" => "Milliseconds",
+        "s" => "Seconds",
+        "%" => "Percent",
+        "st" => "Semitones",
+        "pan" => "Pan",
+        "deg" | "°" => "Degrees",
+        "" | "none" => "None",
         // Loud compile-error rather than silent fallback - typos like
         // `"hz "` (trailing space) or `"DB"` (uppercase) shouldn't map
         // to `ParamUnit::None` and surface only as "0.5" instead of
         // "0.5 Hz" in the host.
         other => {
-            let msg = format!(
+            return compile_err(&format!(
                 "unknown unit `{other}` - supported: dB, Hz, ms, s, %, st, pan, deg, none, custom:<suffix>"
-            );
-            quote! { compile_error!(#msg) }
+            ));
         }
-    }
+    };
+    let ident = syn::Ident::new(variant, proc_macro2::Span::call_site());
+    quote! { ::moose::params::ParamUnit::#ident }
 }
 
 /// Parse a flags string into `ParamFlags` tokens.
@@ -512,11 +437,10 @@ pub(crate) fn parse_flags_tokens(flags: &str) -> proc_macro2::TokenStream {
             // slip can't silently ship an automatable "read-only" param.
             "" => {}
             other => {
-                let msg = format!(
+                return compile_err(&format!(
                     "unknown param flag `{other}` - supported: none, automatable, non_automatable, hidden, \
                      readonly, bypass, modulatable, modulatable_per_note",
-                );
-                return quote! { compile_error!(#msg) };
+                ));
             }
         }
     }
@@ -532,47 +456,31 @@ pub(crate) fn parse_flags_tokens(flags: &str) -> proc_macro2::TokenStream {
 /// `parse_range_tokens`: every typo emits a `compile_error!` instead
 /// of silently swallowing the bad value.
 pub(crate) fn parse_smooth_tokens(smooth: &str) -> proc_macro2::TokenStream {
-    let bad = |msg: String| quote! { compile_error!(#msg) };
     if smooth == "none" {
         return quote! { ::moose::params::SmoothingStyle::None };
     }
-    if let Some(inner) = smooth
-        .strip_prefix("linear(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return match inner.trim().parse::<f64>() {
-            Ok(ms) => quote! { ::moose::params::SmoothingStyle::Linear(#ms) },
-            Err(_) => bad(format!(
-                "smooth = \"linear({inner})\" expects a numeric milliseconds value \
-                 (e.g. `smooth = \"linear(20)\"`)",
-            )),
-        };
+    for (name, variant, example) in [
+        ("linear", "Linear", "e.g. `smooth = \"linear(20)\"`"),
+        ("exp", "Exponential", "e.g. `smooth = \"exp(5)\"`"),
+        (
+            "log",
+            "Logarithmic",
+            "e.g. `smooth = \"log(20)\"` for multiplicative smoothing",
+        ),
+    ] {
+        if let Some(inner) = strip_call(smooth, name) {
+            return match inner.trim().parse::<f64>() {
+                Ok(ms) => {
+                    let variant = syn::Ident::new(variant, proc_macro2::Span::call_site());
+                    quote! { ::moose::params::SmoothingStyle::#variant(#ms) }
+                }
+                Err(_) => compile_err(&format!(
+                    "smooth = \"{name}({inner})\" expects a numeric milliseconds value ({example})",
+                )),
+            };
+        }
     }
-    if let Some(inner) = smooth
-        .strip_prefix("exp(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return match inner.trim().parse::<f64>() {
-            Ok(ms) => quote! { ::moose::params::SmoothingStyle::Exponential(#ms) },
-            Err(_) => bad(format!(
-                "smooth = \"exp({inner})\" expects a numeric milliseconds value \
-                 (e.g. `smooth = \"exp(5)\"`)",
-            )),
-        };
-    }
-    if let Some(inner) = smooth
-        .strip_prefix("log(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return match inner.trim().parse::<f64>() {
-            Ok(ms) => quote! { ::moose::params::SmoothingStyle::Logarithmic(#ms) },
-            Err(_) => bad(format!(
-                "smooth = \"log({inner})\" expects a numeric milliseconds value \
-                 (e.g. `smooth = \"log(20)\"` for multiplicative smoothing)",
-            )),
-        };
-    }
-    bad(format!(
+    compile_err(&format!(
         "unknown smoothing style `{smooth}` - supported: \"none\", \"linear(<ms>)\", \
          \"exp(<ms>)\", \"log(<ms>)\"",
     ))
@@ -606,6 +514,43 @@ pub(crate) fn gen_param_hints_literal(f: &ParamField) -> Option<proc_macro2::Tok
     })
 }
 
+/// Validate a field's `default = ...` against its parameter kind. Shared
+/// between [`gen_param_info_literal`] and [`gen_field_constructor`] so
+/// the two checks can never diverge.
+fn default_value_error(f: &ParamField) -> Option<String> {
+    let d = f.attrs.default.as_ref()?.value;
+    let name = f.attrs.name.as_deref().unwrap_or("Unnamed");
+    // Integer round-trip exactness checks - an epsilon-based
+    // comparison would silently accept fractional defaults like
+    // `2.5` for an `Int` / `Enum` param. The `as i64` / `as u32`
+    // truncations are the round-trip's whole point.
+    #[allow(
+        clippy::float_cmp,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    match f.kind {
+        ParamKind::Bool if d != 0.0 && d != 1.0 => {
+            Some(format!("BoolParam default {name} must be 0 or 1; got {d}"))
+        }
+        ParamKind::Int if !d.is_finite() || (d as i64 as f64) != d => Some(format!(
+            "IntParam '{name}' default must be an integer literal; got {d}"
+        )),
+        ParamKind::Enum | ParamKind::ValueList
+            if !d.is_finite() || d < 0.0 || f64::from(d as u32) != d =>
+        {
+            Some(format!(
+                "EnumParam/ValueListParam '{name}' default must be a non-negative integer (variant index); got {d}"
+            ))
+        }
+        ParamKind::Float if !d.is_finite() => Some(format!(
+            "FloatParam '{name}' default must be finite; got {d}"
+        )),
+        _ => None,
+    }
+}
+
 /// Build the `ParamInfo { ... }` literal for a `#[param(...)]` field.
 ///
 /// Shared between [`gen_field_constructor`] (which wraps it in a
@@ -618,35 +563,14 @@ pub(crate) fn gen_param_hints_literal(f: &ParamField) -> Option<proc_macro2::Tok
 /// (default-out-of-range etc.) failed; the caller's `compile_error!`
 /// path handles that branch.
 pub(crate) fn gen_param_info_literal(f: &ParamField) -> Option<proc_macro2::TokenStream> {
+    if default_value_error(f).is_some() {
+        return None;
+    }
     let a = &f.attrs;
     let id = f.id();
     let name = a.name.as_deref().unwrap_or("Unnamed");
     let short_name = a.short_name.as_deref().unwrap_or(name);
     let group = a.group.as_deref().unwrap_or("");
-
-    if let Some(d) = a.default.as_ref().map(|d| d.value) {
-        // Integer round-trip exactness checks - an epsilon-based
-        // comparison would silently accept fractional defaults like
-        // `2.5` for an `Int` / `Enum` param. The `as i64` / `as u32`
-        // truncations are the round-trip's whole point.
-        #[allow(
-            clippy::float_cmp,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let invalid = match f.kind {
-            ParamKind::Bool => d != 0.0 && d != 1.0,
-            ParamKind::Int => !d.is_finite() || (d as i64 as f64) != d,
-            ParamKind::Enum | ParamKind::ValueList => {
-                !d.is_finite() || d < 0.0 || f64::from(d as u32) != d
-            }
-            ParamKind::Float => !d.is_finite(),
-        };
-        if invalid {
-            return None;
-        }
-    }
 
     let default_plain = a
         .default
@@ -669,11 +593,10 @@ pub(crate) fn gen_param_info_literal(f: &ParamField) -> Option<proc_macro2::Toke
         },
     };
 
-    let unit = if let Some(u) = &a.unit {
-        parse_unit_tokens(u)
-    } else {
-        quote! { ::moose::params::ParamUnit::None }
-    };
+    let unit = a.unit.as_deref().map_or_else(
+        || quote! { ::moose::params::ParamUnit::None },
+        parse_unit_tokens,
+    );
 
     // The explicit-flags path lets a plugin pass `flags = "hidden |
     // bypass"` to override AUTOMATABLE; OR in CHUNKED on the default
@@ -681,11 +604,10 @@ pub(crate) fn gen_param_info_literal(f: &ParamField) -> Option<proc_macro2::Toke
     // `chunk = false`) so the wrapper-side chunker treats every param
     // as a split point by default. See the
     // `parameter-dependent-chunking.md` design doc.
-    let base_flags = if let Some(fl) = &a.flags {
-        parse_flags_tokens(fl)
-    } else {
-        quote! { ::moose::params::ParamFlags::AUTOMATABLE }
-    };
+    let base_flags = a.flags.as_deref().map_or_else(
+        || quote! { ::moose::params::ParamFlags::AUTOMATABLE },
+        parse_flags_tokens,
+    );
     let flags = if a.chunk.unwrap_or(true) {
         quote! { (#base_flags).union(::moose::params::ParamFlags::CHUNKED) }
     } else {
@@ -741,76 +663,22 @@ pub(crate) fn gen_param_info_literal(f: &ParamField) -> Option<proc_macro2::Toke
 /// refactor that calls `gen_field_constructor` out of order panics
 /// with a precise message rather than producing colliding id=0 params.
 pub(crate) fn gen_field_constructor(f: &ParamField, slot: usize) -> proc_macro2::TokenStream {
-    let a = &f.attrs;
-    let name = a.name.as_deref().unwrap_or("Unnamed");
-
-    // Compile-time sanity check on `default = ...`. Surfaces user
-    // errors that would otherwise silently saturate at runtime (`as
-    // u32` on a negative `default_plain`, `as i64` on a fractional
-    // value). The variant-count range check for `EnumParam` still
-    // runs at construction time because `variant_count()` isn't
-    // visible to the macro at expansion time without per-call
-    // const-eval plumbing.
-    if let Some(d) = a.default.as_ref().map(|d| d.value) {
-        // Integer round-trip exactness checks - an epsilon-based
-        // comparison would silently accept fractional defaults like
-        // `2.5` for an `Int` / `Enum` param. The `as i64` / `as u32`
-        // truncations are the round-trip's whole point.
-        #[allow(
-            clippy::float_cmp,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let err = match f.kind {
-            ParamKind::Bool if d != 0.0 && d != 1.0 => {
-                Some(format!("BoolParam default {name} must be 0 or 1; got {d}"))
-            }
-            ParamKind::Int if !d.is_finite() || (d as i64 as f64) != d => Some(format!(
-                "IntParam '{name}' default must be an integer literal; got {d}"
-            )),
-            ParamKind::Enum | ParamKind::ValueList
-                if !d.is_finite() || d < 0.0 || f64::from(d as u32) != d =>
-            {
-                Some(format!(
-                    "EnumParam/ValueListParam '{name}' default must be a non-negative integer (variant index); got {d}"
-                ))
-            }
-            ParamKind::Float if !d.is_finite() => Some(format!(
-                "FloatParam '{name}' default must be finite; got {d}"
-            )),
-            _ => None,
-        };
-        if let Some(msg) = err {
-            return quote! { compile_error!(#msg) };
-        }
+    // Compile-time sanity check on `default = ...` and range containment.
+    // Lands in `field: <expr>` position, so no trailing `;`.
+    if let Some(msg) = default_value_error(f).or_else(|| default_range_error(f)) {
+        return compile_err(&msg);
     }
-
-    // Range containment - lands in `field: <expr>` position, so no `;`.
-    if let Some(msg) = default_range_error(f) {
-        return quote! { compile_error!(#msg) };
-    }
-
-    if gen_param_info_literal(f).is_none() {
-        // Validation block above already returned a `compile_error!`
-        // for every shape that `gen_param_info_literal` rejects.
-        // Surface a fallback diagnostic so a future divergence
-        // between the two checks fails loudly instead of silently
-        // emitting bad code.
-        let msg = format!("invalid `#[param]` attributes on field `{name}`");
-        return quote! { compile_error!(#msg) };
-    }
+    let _ = f.id();
     // The metadata lives in the struct's static table (see `new()`);
     // the param borrows its slot and carries only its id.
     let info = quote! { &__MOOSE_PARAM_INFOS[#slot] };
 
     match f.kind {
         ParamKind::Float => {
-            let smooth = if let Some(s) = &a.smooth {
-                parse_smooth_tokens(s)
-            } else {
-                quote! { ::moose::params::SmoothingStyle::None }
-            };
+            let smooth = f.attrs.smooth.as_deref().map_or_else(
+                || quote! { ::moose::params::SmoothingStyle::None },
+                parse_smooth_tokens,
+            );
             quote! { ::moose::params::FloatParam::new(#info, #smooth) }
         }
         ParamKind::Bool => quote! { ::moose::params::BoolParam::new(#info) },

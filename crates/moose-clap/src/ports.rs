@@ -2,7 +2,7 @@
 
 use crate::copy_str_to_buf;
 use crate::data::ClapPluginData;
-use crate::{run_latched_main_callback, try_data_from_plugin};
+use crate::plugin::ClapCallback;
 
 use clap_sys::ext::ambisonic::{
     CLAP_AMBISONIC_NORMALIZATION_SN3D, CLAP_AMBISONIC_ORDERING_ACN, CLAP_PORT_AMBISONIC,
@@ -32,7 +32,6 @@ use moose_core::cast::len_u32;
 use moose_core::export::PluginExport;
 use moose_core::info::MidiDialect;
 use moose_core::plugin::PluginRuntime;
-use moose_core::wrapper::run_extern_callback_with;
 use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -65,25 +64,68 @@ pub(crate) fn clap_port_type_ptr(channels: ChannelConfig) -> *const c_char {
     }
 }
 
+fn direction_buses(layout: &BusLayout, is_input: bool) -> &[BusConfig] {
+    if is_input {
+        &layout.inputs
+    } else {
+        &layout.outputs
+    }
+}
+
+fn enabled_bus_count(buses: &[BusConfig]) -> usize {
+    buses.iter().filter(|bus| bus.enabled).count()
+}
+
+fn enabled_bus(layout: &BusLayout, is_input: bool, index: u32) -> Option<&BusConfig> {
+    direction_buses(layout, is_input)
+        .iter()
+        .filter(|bus| bus.enabled)
+        .nth(index as usize)
+}
+
+fn with_selected_layout<P: PluginExport, R>(
+    data: &ClapPluginData<P>,
+    default: R,
+    f: impl FnOnce(&BusLayout) -> R,
+) -> R {
+    let layouts = P::bus_layouts();
+    let idx = selected_layout_index::<P>(data, layouts.len());
+    layouts.get(idx).map_or(default, f)
+}
+
+fn with_selected_bus<P: PluginExport, R: Copy>(
+    data: &ClapPluginData<P>,
+    is_input: bool,
+    index: u32,
+    default: R,
+    f: impl FnOnce(&BusConfig) -> R,
+) -> R {
+    with_selected_layout(data, default, |layout| {
+        enabled_bus(layout, is_input, index).map_or(default, f)
+    })
+}
+
+fn select_layout<P: PluginExport>(data: &ClapPluginData<P>, index: u32) {
+    // Per `clap.audio-ports-activation`, selecting a config invalidates
+    // the cached port activation state and resets ports to active.
+    data.selected_config.store(index, Ordering::Relaxed);
+    clear_ports_inactive(data);
+}
+
+fn is_canonical_ambisonic(cfg: clap_ambisonic_config) -> bool {
+    cfg.ordering == CANONICAL_AMBISONIC_CONFIG.ordering
+        && cfg.normalization == CANONICAL_AMBISONIC_CONFIG.normalization
+}
+
 pub(crate) unsafe extern "C" fn audio_ports_count<P: PluginExport>(
     plugin: *const clap_plugin,
     is_input: bool,
 ) -> u32 {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return 0;
-    };
-    run_extern_callback_with::<P, u32>("CLAP", "audio_ports_count", 0, || {
-        let layouts = P::bus_layouts();
-        let idx = selected_layout_index::<P>(data, layouts.len());
-        let Some(layout) = layouts.get(idx) else {
-            return 0;
-        };
-        if is_input {
-            len_u32(layout.inputs.iter().filter(|bus| bus.enabled).count())
-        } else {
-            len_u32(layout.outputs.iter().filter(|bus| bus.enabled).count())
-        }
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("audio_ports_count", 0, |data| {
+        with_selected_layout(data, 0, |layout| {
+            len_u32(enabled_bus_count(direction_buses(layout, is_input)))
+        })
     })
 }
 
@@ -108,46 +150,28 @@ pub(crate) unsafe extern "C" fn audio_ports_get<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "audio_ports_get", false, || {
-        let layouts = P::bus_layouts();
-        let idx = selected_layout_index::<P>(data, layouts.len());
-        let Some(layout) = layouts.get(idx) else {
-            return false;
-        };
-
-        let buses = if is_input {
-            &layout.inputs
-        } else {
-            &layout.outputs
-        };
-
-        let Some(bus) = buses.iter().filter(|bus| bus.enabled).nth(index as usize) else {
-            return false;
-        };
-
-        let mut flags = audio_port_main_flag(index, bus.kind);
-        // f64 plugins take the host's 64-bit wire directly (zero
-        // copy, no precision loss at the boundary); the process loop
-        // reads whichever of data32/data64 the host picked per port.
-        if <P as PluginRuntime>::Sample::IS_F64 {
-            flags |= CLAP_AUDIO_PORT_SUPPORTS_64BITS | CLAP_AUDIO_PORT_PREFERS_64BITS;
-        }
-        let mut out = clap_audio_port_info {
-            id: index,
-            name: [0; CLAP_NAME_SIZE],
-            flags,
-            channel_count: bus.channels.channel_count(),
-            port_type: clap_port_type_ptr(bus.channels),
-            in_place_pair: CLAP_INVALID_ID,
-        };
-        copy_str_to_buf(&mut out.name, bus.name);
-        // SAFETY: `info` is non-null (checked on entry) and writable per CLAP.
-        unsafe { ptr::write(info, out) };
-
-        true
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("audio_ports_get", false, |data| {
+        with_selected_bus(data, is_input, index, false, |bus| {
+            let mut flags = audio_port_main_flag(index, bus.kind);
+            // f64 plugins take the host's 64-bit wire directly (zero
+            // copy, no precision loss at the boundary); the process loop
+            // reads whichever of data32/data64 the host picked per port.
+            if <P as PluginRuntime>::Sample::IS_F64 {
+                flags |= CLAP_AUDIO_PORT_SUPPORTS_64BITS | CLAP_AUDIO_PORT_PREFERS_64BITS;
+            }
+            let mut out = clap_audio_port_info {
+                id: index,
+                name: [0; CLAP_NAME_SIZE],
+                flags,
+                channel_count: bus.channels.channel_count(),
+                port_type: clap_port_type_ptr(bus.channels),
+                in_place_pair: CLAP_INVALID_ID,
+            };
+            copy_str_to_buf(&mut out.name, bus.name);
+            // SAFETY: `info` is non-null (checked on entry) and writable per CLAP.
+            unsafe { ptr::write(info, out) };
+            true
+        })
     })
 }
 
@@ -166,10 +190,7 @@ pub(crate) unsafe extern "C" fn surround_mask<P: PluginExport>(
     mask: u64,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(_data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "surround_mask", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("surround_mask", false, |_| {
         P::bus_layouts()
             .iter()
             .flat_map(|layout| layout.inputs.iter().chain(&layout.outputs))
@@ -196,33 +217,17 @@ pub(crate) unsafe extern "C" fn surround_map<P: PluginExport>(
         return 0;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return 0;
-    };
-    run_extern_callback_with::<P, u32>("CLAP", "surround_map", 0, || {
-        let layouts = P::bus_layouts();
-        let index = selected_layout_index::<P>(data, layouts.len());
-        let Some(layout) = layouts.get(index) else {
-            return 0;
-        };
-        let buses = if is_input {
-            &layout.inputs
-        } else {
-            &layout.outputs
-        };
-        let Some(bus) = buses.iter().filter(|bus| bus.enabled).nth(port as usize) else {
-            return 0;
-        };
-        let channels = surround_channels(bus.channels);
-        if channels.is_empty() || (capacity as usize) < channels.len() {
-            return 0;
-        }
-        // SAFETY: `destination` is non-null (checked on entry) and holds at least
-        // `capacity >= channels.len()` writable bytes per CLAP.
-        unsafe {
-            ptr::copy_nonoverlapping(channels.as_ptr(), destination, channels.len());
-        }
-        len_u32(channels.len())
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("surround_map", 0, |data| {
+        with_selected_bus(data, is_input, port, 0, |bus| {
+            let channels = surround_channels(bus.channels);
+            if channels.is_empty() || (capacity as usize) < channels.len() {
+                return 0;
+            }
+            // SAFETY: `destination` is non-null (checked on entry) and holds at least
+            // `capacity >= channels.len()` writable bytes per CLAP.
+            unsafe { ptr::copy_nonoverlapping(channels.as_ptr(), destination, channels.len()) };
+            len_u32(channels.len())
+        })
     })
 }
 
@@ -252,19 +257,15 @@ pub(crate) unsafe extern "C" fn ambisonic_is_config_supported<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(_data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "ambisonic_is_config_supported", false, || {
-        if !has_ambisonic_bus::<P>() {
-            return false;
-        }
-        // SAFETY: `config` is non-null (checked above) and points to a readable
-        // `clap_ambisonic_config` per CLAP.
-        let cfg = unsafe { *config };
-        cfg.ordering == CANONICAL_AMBISONIC_CONFIG.ordering
-            && cfg.normalization == CANONICAL_AMBISONIC_CONFIG.normalization
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "ambisonic_is_config_supported",
+        false,
+        |_| {
+            // SAFETY: `config` is non-null (checked above) and points to a readable
+            // `clap_ambisonic_config` per CLAP.
+            has_ambisonic_bus::<P>() && is_canonical_ambisonic(unsafe { *config })
+        },
+    )
 }
 
 pub(crate) unsafe extern "C" fn ambisonic_get_config<P: PluginExport>(
@@ -277,36 +278,20 @@ pub(crate) unsafe extern "C" fn ambisonic_get_config<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "ambisonic_get_config", false, || {
-        let layouts = P::bus_layouts();
-        let index = selected_layout_index::<P>(data, layouts.len());
-        let Some(layout) = layouts.get(index) else {
-            return false;
-        };
-        let buses = if is_input {
-            &layout.inputs
-        } else {
-            &layout.outputs
-        };
-        let Some(bus) = buses
-            .iter()
-            .filter(|bus| bus.enabled)
-            .nth(port_index as usize)
-        else {
-            return false;
-        };
-        if !matches!(bus.channels, ChannelConfig::Ambisonic { .. }) {
-            return false;
-        }
-        // SAFETY: `info` is non-null (checked on entry) and writable per CLAP.
-        unsafe {
-            ptr::write(info, CANONICAL_AMBISONIC_CONFIG);
-        }
-        true
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "ambisonic_get_config",
+        false,
+        |data| {
+            with_selected_bus(data, is_input, port_index, false, |bus| {
+                if !matches!(bus.channels, ChannelConfig::Ambisonic { .. }) {
+                    return false;
+                }
+                // SAFETY: `info` is non-null (checked on entry) and writable per CLAP.
+                unsafe { ptr::write(info, CANONICAL_AMBISONIC_CONFIG) };
+                true
+            })
+        },
+    )
 }
 
 pub(crate) fn make_audio_ports_extension<P: PluginExport>() -> clap_plugin_audio_ports {
@@ -324,12 +309,11 @@ pub(crate) unsafe extern "C" fn audio_ports_config_count<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> u32 {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(_data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return 0;
-    };
-    run_extern_callback_with::<P, u32>("CLAP", "audio_ports_config_count", 0, || {
-        len_u32(P::bus_layouts().len())
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "audio_ports_config_count",
+        0,
+        |_| len_u32(P::bus_layouts().len()),
+    )
 }
 
 pub(crate) fn main_bus(buses: &[BusConfig]) -> Option<&BusConfig> {
@@ -348,42 +332,43 @@ pub(crate) unsafe extern "C" fn audio_ports_config_get<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(_data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "audio_ports_config_get", false, || {
-        let layouts = P::bus_layouts();
-        let Some(layout) = layouts.get(index as usize) else {
-            return false;
-        };
-        let name = format!(
-            "{} in / {} out",
-            layout.total_input_channels(),
-            layout.total_output_channels()
-        );
-        // The main port is the first enabled bus, and only if it is Main.
-        let main_input = main_bus(&layout.inputs);
-        let main_output = main_bus(&layout.outputs);
-        let mut out = clap_audio_ports_config {
-            // Config id == index into `bus_layouts()`; `select` maps back.
-            id: index,
-            name: [0; CLAP_NAME_SIZE],
-            input_port_count: len_u32(layout.inputs.iter().filter(|bus| bus.enabled).count()),
-            output_port_count: len_u32(layout.outputs.iter().filter(|bus| bus.enabled).count()),
-            has_main_input: main_input.is_some(),
-            main_input_channel_count: main_input.map_or(0, |b| b.channels.channel_count()),
-            main_input_port_type: main_input
-                .map_or(ptr::null(), |b| clap_port_type_ptr(b.channels)),
-            has_main_output: main_output.is_some(),
-            main_output_channel_count: main_output.map_or(0, |b| b.channels.channel_count()),
-            main_output_port_type: main_output
-                .map_or(ptr::null(), |b| clap_port_type_ptr(b.channels)),
-        };
-        copy_str_to_buf(&mut out.name, layout.name.unwrap_or(&name));
-        // SAFETY: `config` is non-null (checked on entry) and writable per CLAP.
-        unsafe { ptr::write(config, out) };
-        true
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "audio_ports_config_get",
+        false,
+        |_| {
+            let layouts = P::bus_layouts();
+            let Some(layout) = layouts.get(index as usize) else {
+                return false;
+            };
+            let name = format!(
+                "{} in / {} out",
+                layout.total_input_channels(),
+                layout.total_output_channels()
+            );
+            // The main port is the first enabled bus, and only if it is Main.
+            let main_input = main_bus(&layout.inputs);
+            let main_output = main_bus(&layout.outputs);
+            let mut out = clap_audio_ports_config {
+                // Config id == index into `bus_layouts()`; `select` maps back.
+                id: index,
+                name: [0; CLAP_NAME_SIZE],
+                input_port_count: len_u32(enabled_bus_count(&layout.inputs)),
+                output_port_count: len_u32(enabled_bus_count(&layout.outputs)),
+                has_main_input: main_input.is_some(),
+                main_input_channel_count: main_input.map_or(0, |b| b.channels.channel_count()),
+                main_input_port_type: main_input
+                    .map_or(ptr::null(), |b| clap_port_type_ptr(b.channels)),
+                has_main_output: main_output.is_some(),
+                main_output_channel_count: main_output.map_or(0, |b| b.channels.channel_count()),
+                main_output_port_type: main_output
+                    .map_or(ptr::null(), |b| clap_port_type_ptr(b.channels)),
+            };
+            copy_str_to_buf(&mut out.name, layout.name.unwrap_or(&name));
+            // SAFETY: `config` is non-null (checked on entry) and writable per CLAP.
+            unsafe { ptr::write(config, out) };
+            true
+        },
+    )
 }
 
 pub(crate) fn clear_ports_inactive<P: PluginExport>(data: &ClapPluginData<P>) {
@@ -397,25 +382,21 @@ pub(crate) unsafe extern "C" fn audio_ports_config_select<P: PluginExport>(
     config_id: clap_id,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "audio_ports_config_select", false, || {
-        // CLAP `audio_ports_config.select` is `[main-thread & !active]`:
-        // enforce that contract at runtime so a hostile host cannot mutate
-        // the selected layout while processing is active.
-        if data.active.load(Ordering::Acquire) {
-            return false;
-        }
-        if (config_id as usize) >= P::bus_layouts().len() {
-            return false;
-        }
-        // Per `clap.audio-ports-activation`, selecting a config invalidates
-        // the cached port activation state and resets ports to active.
-        data.selected_config.store(config_id, Ordering::Relaxed);
-        clear_ports_inactive(data);
-        true
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main(
+        "audio_ports_config_select",
+        false,
+        |data| {
+            // CLAP `audio_ports_config.select` is `[main-thread & !active]`:
+            // enforce that contract at runtime so a hostile host cannot mutate
+            // the selected layout while processing is active.
+            if data.active.load(Ordering::Acquire) || (config_id as usize) >= P::bus_layouts().len()
+            {
+                return false;
+            }
+            select_layout(data, config_id);
+            true
+        },
+    )
 }
 
 /// Ask the host to re-read the whole port list. Inactive, main thread.
@@ -468,16 +449,7 @@ pub(crate) unsafe fn layout_for_requests<P: PluginExport>(
     let selected = selected_layout_index::<P>(data, layouts.len());
     let fits = |layout: &BusLayout| {
         requests.iter().all(|request| {
-            let buses = if request.is_input {
-                &layout.inputs
-            } else {
-                &layout.outputs
-            };
-            let Some(bus) = buses
-                .iter()
-                .filter(|bus| bus.enabled)
-                .nth(request.port_index as usize)
-            else {
+            let Some(bus) = enabled_bus(layout, request.is_input, request.port_index) else {
                 return false;
             };
             if bus.channels.channel_count() != request.channel_count {
@@ -515,9 +487,9 @@ pub(crate) unsafe fn layout_for_requests<P: PluginExport>(
                     && {
                         // SAFETY: `port_details` is non-null and an ambisonic request's details
                         // point to a `clap_ambisonic_config` per CLAP.
-                        let cfg = unsafe { *request.port_details.cast::<clap_ambisonic_config>() };
-                        cfg.ordering == CANONICAL_AMBISONIC_CONFIG.ordering
-                            && cfg.normalization == CANONICAL_AMBISONIC_CONFIG.normalization
+                        is_canonical_ambisonic(unsafe {
+                            *request.port_details.cast::<clap_ambisonic_config>()
+                        })
                     });
             type_fits && details_fit
         })
@@ -533,13 +505,14 @@ pub(crate) unsafe extern "C" fn configurable_ports_can_apply<P: PluginExport>(
     count: u32,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "configurable_ports_can_apply", false, || {
-        // SAFETY: caller contract for `requests` / `count`.
-        unsafe { layout_for_requests::<P>(data, requests, count) }.is_some()
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "configurable_ports_can_apply",
+        false,
+        |data| {
+            // SAFETY: caller contract for `requests` / `count`.
+            unsafe { layout_for_requests::<P>(data, requests, count) }.is_some()
+        },
+    )
 }
 
 pub(crate) unsafe extern "C" fn configurable_ports_apply<P: PluginExport>(
@@ -548,22 +521,17 @@ pub(crate) unsafe extern "C" fn configurable_ports_apply<P: PluginExport>(
     count: u32,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "configurable_ports_apply", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("configurable_ports_apply", false, |data| {
         if data.active.load(Ordering::Acquire) {
             return false;
         }
         // SAFETY: caller contract for `requests` / `count`.
-        let Some(index) = (unsafe { layout_for_requests::<P>(data, requests, count) }) else {
+        let Some(index) = (unsafe { layout_for_requests::<P>(data, requests, count) })
+            .and_then(|i| u32::try_from(i).ok())
+        else {
             return false;
         };
-        let Ok(index) = u32::try_from(index) else {
-            return false;
-        };
-        data.selected_config.store(index, Ordering::Relaxed);
-        clear_ports_inactive(data);
+        select_layout(data, index);
         true
     })
 }
@@ -584,39 +552,29 @@ pub(crate) unsafe extern "C" fn ports_activation_set_active<P: PluginExport>(
     sample_size: u32,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "ports_activation_set_active", false, || {
-        // Stopping processing does not deactivate the plugin. Accept only
-        // unspecified precision or a wire format advertised by audio_ports_get.
-        if data.active.load(Ordering::Acquire)
-            || !(matches!(sample_size, 0 | 32)
-                || (sample_size == 64 && <P as PluginRuntime>::Sample::IS_F64))
-        {
-            return false;
-        }
-        let layouts = P::bus_layouts();
-        let selected = selected_layout_index::<P>(data, layouts.len());
-        let Some(layout) = layouts.get(selected) else {
-            return false;
-        };
-        let buses = if is_input {
-            &layout.inputs
-        } else {
-            &layout.outputs
-        };
-        if port_index >= 32 || port_index as usize >= buses.iter().filter(|b| b.enabled).count() {
-            return false;
-        }
-        let mask = &data.ports_inactive[usize::from(!is_input)];
-        if is_active {
-            mask.fetch_and(!(1 << port_index), Ordering::Relaxed);
-        } else {
-            mask.fetch_or(1 << port_index, Ordering::Relaxed);
-        }
-        true
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main(
+        "ports_activation_set_active",
+        false,
+        |data| {
+            // Stopping processing does not deactivate the plugin. Accept only
+            // unspecified precision or a wire format advertised by audio_ports_get.
+            if data.active.load(Ordering::Acquire)
+                || !(matches!(sample_size, 0 | 32)
+                    || (sample_size == 64 && <P as PluginRuntime>::Sample::IS_F64))
+                || port_index >= 32
+                || !with_selected_bus(data, is_input, port_index, false, |_| true)
+            {
+                return false;
+            }
+            let mask = &data.ports_inactive[usize::from(!is_input)];
+            if is_active {
+                mask.fetch_and(!(1 << port_index), Ordering::Relaxed);
+            } else {
+                mask.fetch_or(1 << port_index, Ordering::Relaxed);
+            }
+            true
+        },
+    )
 }
 
 /// Write the host's port activation onto the routing built for `layout`.
@@ -662,22 +620,18 @@ pub(crate) unsafe extern "C" fn note_ports_count<P: PluginExport>(
     plugin: *const clap_plugin,
     is_input: bool,
 ) -> u32 {
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(_data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return 0;
-    };
     // Declare the plugin's MIDI ports for this direction. Count comes
     // from `PluginInfo` (category default of 0-or-1, raised by
     // `midi_input_ports` / `midi_output_ports`). A plain audio effect
     // declares neither direction.
-    run_extern_callback_with::<P, u32>("CLAP", "note_ports_count", 0, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("note_ports_count", 0, |_| {
         let info = P::info();
-        let ports = if is_input {
+        u32::from(if is_input {
             info.midi_input_ports
         } else {
             info.midi_output_ports
-        };
-        u32::from(ports)
+        })
     })
 }
 
@@ -691,16 +645,13 @@ pub(crate) unsafe extern "C" fn note_ports_get<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(_data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "note_ports_get", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("note_ports_get", false, |_| {
         let plugin_info = P::info();
-        let ports = if is_input {
-            u32::from(plugin_info.midi_input_ports)
+        let ports = u32::from(if is_input {
+            plugin_info.midi_input_ports
         } else {
-            u32::from(plugin_info.midi_output_ports)
-        };
+            plugin_info.midi_output_ports
+        });
         if index >= ports {
             return false;
         }
@@ -742,7 +693,6 @@ pub(crate) unsafe extern "C" fn note_ports_get<P: PluginExport>(
         copy_str_to_buf(&mut out.name, &name);
         // SAFETY: `info` is non-null (checked on entry) and writable per CLAP.
         unsafe { ptr::write(info, out) };
-
         true
     })
 }

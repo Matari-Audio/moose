@@ -8,14 +8,14 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use clap_sys::ext::params::{CLAP_PARAM_RESCAN_VALUES, clap_host_params};
+use clap_sys::host::clap_host;
 use clap_sys::id::{CLAP_INVALID_ID, clap_id};
 use clap_sys::plugin::clap_plugin;
 use moose_core::editor::EditGroup;
 use moose_core::export::PluginExport;
-use moose_core::wrapper::run_extern_callback_with;
 use moose_params::{ParamCatalog, ParamFunction, Params};
 
 #[cfg(test)]
@@ -25,7 +25,7 @@ use crate::draft::{
     clap_plugin_params_origin, clap_plugin_undo_context,
 };
 use crate::host_handle::{HostHandle, MainThread};
-use crate::{run_latched_main_callback, try_data_from_plugin};
+use crate::plugin::ClapCallback;
 
 /// Host-supplied undo context state delivered through `clap.undo_context/4`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,10 +45,7 @@ unsafe extern "C" fn params_origin_get<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_extern_callback_with::<P, bool>("CLAP", "params_origin_get", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with("params_origin_get", false, |data| {
         let Some(origin) = data.params_arc.param_origin(param_id) else {
             return false;
         };
@@ -106,30 +103,31 @@ unsafe extern "C" fn gain_adjustment_metering_get<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> f64 {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return 0.0;
-    };
-    run_extern_callback_with::<P, f64>("CLAP", "gain_adjustment_metering_get", 0.0, || {
-        let encoded = data.gain_reduction_param.load(Ordering::Acquire);
-        if encoded == 0 {
-            return 0.0;
-        }
-        let negate = (encoded & GAIN_REDUCTION_NEGATE_BIT) != 0;
-        let Ok(param_id) = u32::try_from((encoded & !GAIN_REDUCTION_NEGATE_BIT) - 1) else {
-            return 0.0;
-        };
-        let Some(plain) = data.params_arc.get_plain(param_id) else {
-            return 0.0;
-        };
-        if !plain.is_finite() {
-            return 0.0;
-        }
-        if negate {
-            if plain == 0.0 { 0.0 } else { -plain }
-        } else {
-            plain
-        }
-    })
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "gain_adjustment_metering_get",
+        0.0,
+        |data| {
+            let encoded = data.gain_reduction_param.load(Ordering::Acquire);
+            if encoded == 0 {
+                return 0.0;
+            }
+            let negate = (encoded & GAIN_REDUCTION_NEGATE_BIT) != 0;
+            let Ok(param_id) = u32::try_from((encoded & !GAIN_REDUCTION_NEGATE_BIT) - 1) else {
+                return 0.0;
+            };
+            let Some(plain) = data.params_arc.get_plain(param_id) else {
+                return 0.0;
+            };
+            if !plain.is_finite() {
+                return 0.0;
+            }
+            if negate {
+                if plain == 0.0 { 0.0 } else { -plain }
+            } else {
+                plain
+            }
+        },
+    )
 }
 
 pub(crate) fn make_gain_adjustment_metering_extension<P: PluginExport>()
@@ -139,20 +137,47 @@ pub(crate) fn make_gain_adjustment_metering_extension<P: PluginExport>()
     }
 }
 
+/// # Safety
+/// `plugin` is null or our live instance.
+unsafe fn set_undo_context<P: PluginExport>(
+    plugin: *const clap_plugin,
+    action: &str,
+    update: impl FnOnce(&mut UndoContextState),
+) {
+    // SAFETY: caller contract.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main(action, (), |data| {
+        update(
+            &mut data
+                .undo_context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    });
+}
+
+/// # Safety
+/// `name` is null or a NUL-terminated UTF-8 string per CLAP.
+unsafe fn optional_c_string(name: *const c_char) -> String {
+    if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: caller contract.
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 unsafe extern "C" fn undo_context_set_can_undo<P: PluginExport>(
     plugin: *const clap_plugin,
     can_undo: bool,
 ) {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
-    run_latched_main_callback::<P, ()>(data, "undo_context_set_can_undo", (), || {
-        data.undo_context
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .can_undo = can_undo;
-    });
+    unsafe {
+        set_undo_context::<P>(plugin, "undo_context_set_can_undo", |ctx| {
+            ctx.can_undo = can_undo;
+        });
+    }
 }
 
 unsafe extern "C" fn undo_context_set_can_redo<P: PluginExport>(
@@ -160,15 +185,11 @@ unsafe extern "C" fn undo_context_set_can_redo<P: PluginExport>(
     can_redo: bool,
 ) {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
-    run_latched_main_callback::<P, ()>(data, "undo_context_set_can_redo", (), || {
-        data.undo_context
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .can_redo = can_redo;
-    });
+    unsafe {
+        set_undo_context::<P>(plugin, "undo_context_set_can_redo", |ctx| {
+            ctx.can_redo = can_redo;
+        });
+    }
 }
 
 unsafe extern "C" fn undo_context_set_undo_name<P: PluginExport>(
@@ -176,18 +197,9 @@ unsafe extern "C" fn undo_context_set_undo_name<P: PluginExport>(
     name: *const c_char,
 ) {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
-    run_latched_main_callback::<P, ()>(data, "undo_context_set_undo_name", (), || {
-        let text = if name.is_null() {
-            String::new()
-        } else {
-            // SAFETY: `name` is non-null (checked above) and NUL-terminated UTF-8 per CLAP.
-            unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned()
-        };
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("undo_context_set_undo_name", (), |data| {
+        // SAFETY: `name` is null or NUL-terminated UTF-8 per CLAP.
+        let text = unsafe { optional_c_string(name) };
         data.undo_context
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -200,18 +212,9 @@ unsafe extern "C" fn undo_context_set_redo_name<P: PluginExport>(
     name: *const c_char,
 ) {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
-    run_latched_main_callback::<P, ()>(data, "undo_context_set_redo_name", (), || {
-        let text = if name.is_null() {
-            String::new()
-        } else {
-            // SAFETY: `name` is non-null (checked above) and NUL-terminated UTF-8 per CLAP.
-            unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned()
-        };
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("undo_context_set_redo_name", (), |data| {
+        // SAFETY: `name` is null or NUL-terminated UTF-8 per CLAP.
+        let text = unsafe { optional_c_string(name) };
         data.undo_context
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -344,6 +347,33 @@ struct UndoGroupInner {
     open_label: Option<CString>,
 }
 
+impl UndoGroupInner {
+    fn has_live_group(&self) -> bool {
+        !self.pending.is_empty() || self.delivering.is_some() || self.host_open_depth > 0
+    }
+
+    fn push_edge(
+        &mut self,
+        op: UndoOp,
+        gui_seq: u64,
+        staged: bool,
+        snapshot: Option<UndoSnapshot>,
+        label: Option<CString>,
+    ) -> u64 {
+        self.last_enqueued_edge_id = self.last_enqueued_edge_id.wrapping_add(1);
+        let edge_id = self.last_enqueued_edge_id;
+        self.pending.push_back(QueuedEdge {
+            op,
+            gui_seq,
+            edge_id,
+            staged,
+            snapshot,
+            label,
+        });
+        edge_id
+    }
+}
+
 /// Result of pushing a GUI parameter event through [`UndoGroupQueue::push_gui`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GuiPushStatus {
@@ -437,6 +467,10 @@ impl UndoGroupQueue {
         staged.push_back((epoch, change));
     }
 
+    fn lock_inner(&self) -> MutexGuard<'_, UndoGroupInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Serialize editor producers with group edges. The audio consumer never locks.
     ///
     /// When an enclosing edit group was suppressed at capacity
@@ -452,7 +486,7 @@ impl UndoGroupQueue {
         gui_changes: &crate::data::GuiChangeQueue,
         make_change: impl FnOnce() -> crate::data::GuiParamChange,
     ) -> (GuiPushStatus, Option<crate::gesture_queue::EnqueueOutcome>) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock_inner();
         if inner.open_suppressed > 0 {
             return (GuiPushStatus::Suppressed, None);
         }
@@ -463,11 +497,7 @@ impl UndoGroupQueue {
                 Self::stage_gui_change(&mut inner.staged_gui_ops, wait_edge_id, change);
                 return (GuiPushStatus::Queued, None);
             }
-        } else if !inner.pending.is_empty()
-            || inner.delivering.is_some()
-            || inner.host_open_depth > 0
-            || !inner.staged_gui_ops.is_empty()
-        {
+        } else if inner.has_live_group() || !inner.staged_gui_ops.is_empty() {
             let wait_edge_id = inner.last_enqueued_edge_id;
             Self::stage_gui_change(&mut inner.staged_gui_ops, wait_edge_id, change);
             return (GuiPushStatus::Queued, None);
@@ -477,10 +507,7 @@ impl UndoGroupQueue {
             self.gui_pushed.fetch_add(1, Ordering::Release);
             (GuiPushStatus::Queued, Some(outcome))
         } else {
-            let in_undo_group = inner.open_admitted > 0
-                || !inner.pending.is_empty()
-                || inner.delivering.is_some()
-                || inner.host_open_depth > 0;
+            let in_undo_group = inner.open_admitted > 0 || inner.has_live_group();
             (GuiPushStatus::Overflow { in_undo_group }, Some(outcome))
         }
     }
@@ -488,7 +515,7 @@ impl UndoGroupQueue {
     /// Test-only helper matching direct FIFO pushes inside undo groups.
     #[cfg(test)]
     pub(crate) fn push_gui(&self, push: impl FnOnce() -> bool) -> GuiPushStatus {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = self.lock_inner();
         if inner.open_suppressed > 0 {
             return GuiPushStatus::Suppressed;
         }
@@ -496,10 +523,7 @@ impl UndoGroupQueue {
             self.gui_pushed.fetch_add(1, Ordering::Release);
             GuiPushStatus::Queued
         } else {
-            let in_undo_group = inner.open_admitted > 0
-                || !inner.pending.is_empty()
-                || inner.delivering.is_some()
-                || inner.host_open_depth > 0;
+            let in_undo_group = inner.open_admitted > 0 || inner.has_live_group();
             GuiPushStatus::Overflow { in_undo_group }
         }
     }
@@ -552,12 +576,7 @@ impl UndoGroupQueue {
     /// Returns `true` if there is any queued undo operation awaiting main-thread
     /// delivery.
     pub(crate) fn has_pending(&self) -> bool {
-        !self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .is_empty()
+        !self.lock_inner().pending.is_empty()
     }
 
     /// Record custom-state bytes written while an admitted edit group is open
@@ -565,7 +584,7 @@ impl UndoGroupQueue {
     /// Suppressed groups drop their custom-state writes atomically so nothing
     /// leaks outside the suppressed group.
     pub(crate) fn push_custom_state(&self, data: Vec<u8>, push: impl FnOnce(Vec<u8>)) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock_inner();
         if inner.open_suppressed > 0 {
             return;
         }
@@ -584,7 +603,7 @@ impl UndoGroupQueue {
         gui_changes: &crate::data::GuiChangeQueue,
         capture: impl FnOnce(Option<Vec<u8>>) -> UndoSnapshot,
     ) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock_inner();
         let seq = self.gui_pushed.load(Ordering::Acquire);
         match op {
             UndoOp::Begin => {
@@ -600,38 +619,23 @@ impl UndoGroupQueue {
                 }
                 // Keep room for both edges (`Begin` + reserved `End`) of this
                 // top-level group.
-                let needed = inner.pending.len() + 2;
-                if needed > MAX_PENDING_GROUPS * 2 {
+                if inner.pending.len() + 2 > MAX_PENDING_GROUPS * 2 {
                     inner.open_suppressed += 1;
                     return false;
                 }
-                inner.last_enqueued_edge_id = inner.last_enqueued_edge_id.wrapping_add(1);
-                let edge_id = inner.last_enqueued_edge_id;
-                let prior_group_live = !inner.pending.is_empty()
-                    || inner.delivering.is_some()
-                    || inner.host_open_depth > 0;
                 // Unconditionally stage this group whenever any earlier edge is
                 // still live, any overflow is pending, or prior ops are staged,
                 // so neither exact-capacity groups nor overflowing groups can
                 // ever leak events across group boundaries.
-                let stage_this_group = prior_group_live
+                let stage_this_group = inner.has_live_group()
                     || gui_changes.has_pending_overflow()
                     || !inner.staged_gui_ops.is_empty();
+                let edge_id = inner.push_edge(UndoOp::Begin, seq, stage_this_group, None, None);
                 inner.explicit_reporting = true;
                 inner.open_admitted = 1;
                 inner.current_group_begin_edge_id = edge_id;
                 inner.current_group_staged = stage_this_group;
                 inner.open_label = undo_label(label);
-                inner.pending.push_back(QueuedEdge {
-                    op: UndoOp::Begin,
-                    gui_seq: seq,
-                    edge_id,
-                    staged: stage_this_group,
-                    snapshot: None,
-                    label: None,
-                });
-                self.refresh_state(&inner);
-                true
             }
             UndoOp::End => {
                 if inner.open_suppressed > 0 {
@@ -648,47 +652,26 @@ impl UndoGroupQueue {
                     // Inner nested group ended; outer group remains open.
                     return false;
                 }
-                inner.last_enqueued_edge_id = inner.last_enqueued_edge_id.wrapping_add(1);
-                let edge_id = inner.last_enqueued_edge_id;
                 inner.current_group_begin_edge_id = 0;
                 inner.current_group_staged = false;
                 let snapshot = Some(capture(inner.staged_custom_state.take()));
                 let label = undo_label(label).or_else(|| inner.open_label.take());
                 inner.open_label = None;
-                inner.pending.push_back(QueuedEdge {
-                    op: UndoOp::End,
-                    gui_seq: seq,
-                    edge_id,
-                    staged: false,
-                    snapshot,
-                    label,
-                });
-                self.refresh_state(&inner);
-                true
+                inner.push_edge(UndoOp::End, seq, false, snapshot, label);
             }
             UndoOp::RequestUndo | UndoOp::RequestRedo => {
                 if !inner.explicit_reporting || inner.open_suppressed > 0 {
                     return false;
                 }
                 let reserved = usize::from(inner.open_admitted > 0);
-                let needed = inner.pending.len() + reserved + 1;
-                if needed > MAX_PENDING_GROUPS * 2 {
+                if inner.pending.len() + reserved + 1 > MAX_PENDING_GROUPS * 2 {
                     return false;
                 }
-                inner.last_enqueued_edge_id = inner.last_enqueued_edge_id.wrapping_add(1);
-                let edge_id = inner.last_enqueued_edge_id;
-                inner.pending.push_back(QueuedEdge {
-                    op,
-                    gui_seq: seq,
-                    edge_id,
-                    staged: false,
-                    snapshot: None,
-                    label: None,
-                });
-                self.refresh_state(&inner);
-                true
+                inner.push_edge(op, seq, false, None, None);
             }
         }
+        self.refresh_state(&inner);
+        true
     }
 
     fn refresh_state(&self, inner: &UndoGroupInner) {
@@ -700,11 +683,8 @@ impl UndoGroupQueue {
                 .map(|item| (item.gui_seq, item.op == UndoOp::Begin && !item.staged))
         });
         self.gui_gate.store(pack_gate(gate), Ordering::Release);
-        let active = inner.open_admitted > 0
-            || !inner.pending.is_empty()
-            || inner.delivering.is_some()
-            || inner.host_open_depth > 0
-            || !inner.staged_gui_ops.is_empty();
+        let active =
+            inner.open_admitted > 0 || inner.has_live_group() || !inner.staged_gui_ops.is_empty();
         self.has_group_activity.store(active, Ordering::Release);
     }
 
@@ -783,8 +763,8 @@ impl UndoGroupQueue {
 
         let mut request_flush = false;
         loop {
-            let next = {
-                let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let (op, notify_host, edge_id, snapshot, label) = {
+                let mut inner = self.lock_inner();
                 if inner.delivering.is_some() {
                     break;
                 }
@@ -793,48 +773,44 @@ impl UndoGroupQueue {
                     self.refresh_state(&inner);
                     break;
                 };
-                let wait_seq = front.gui_seq;
-                let op = front.op;
-                let edge_id = front.edge_id;
-                let staged = front.staged;
+                let (wait_seq, op, edge_id, staged) =
+                    (front.gui_seq, front.op, front.edge_id, front.staged);
                 // Only wait for overflow/retry when the FIFO has no newer
                 // events queued ahead of `wait_seq` (`gui_pushed <= wait_seq`),
                 // preventing circular deadlock when later FIFO ops precede
                 // overflow behind an earlier boundary.
                 let edge_waits_for_overflow = !matches!(op, UndoOp::Begin) || staged;
-                let wait_for_overflow = edge_waits_for_overflow
-                    && self.gui_pushed.load(Ordering::Acquire) <= wait_seq
-                    && (gui_changes.has_pending_overflow() || gui_changes.has_pending_retry());
-                if self.gui_drained.load(Ordering::Acquire) < wait_seq || wait_for_overflow {
-                    // Publish the wait target, then re-check so a concurrent
-                    // flush cannot miss our wait store.
-                    self.undo_wait_seq.store(wait_seq, Ordering::Release);
-                    let still_waiting = self.gui_drained.load(Ordering::Acquire) < wait_seq
+                let needs_wait = || {
+                    self.gui_drained.load(Ordering::Acquire) < wait_seq
                         || (edge_waits_for_overflow
                             && self.gui_pushed.load(Ordering::Acquire) <= wait_seq
                             && (gui_changes.has_pending_overflow()
-                                || gui_changes.has_pending_retry()));
-                    if still_waiting {
+                                || gui_changes.has_pending_retry()))
+                };
+                if needs_wait() {
+                    // Publish the wait target, then re-check so a concurrent
+                    // flush cannot miss our wait store.
+                    self.undo_wait_seq.store(wait_seq, Ordering::Release);
+                    if needs_wait() {
                         request_flush = true;
                         break;
                     }
                 }
                 inner.delivering = Some((wait_seq, op == UndoOp::Begin));
+                let edge = inner.pending.pop_front();
                 match op {
                     UndoOp::Begin => {
-                        let _ = inner.pending.pop_front();
                         inner.host_open_depth += 1;
                         self.refresh_state(&inner);
-                        Some((
+                        (
                             UndoOp::Begin,
                             inner.host_open_depth == 1,
                             edge_id,
                             None,
                             None,
-                        ))
+                        )
                     }
                     UndoOp::End => {
-                        let edge = inner.pending.pop_front();
                         self.undo_wait_seq.store(u64::MAX, Ordering::Release);
                         let close_host = if inner.host_open_depth > 0 {
                             inner.host_open_depth -= 1;
@@ -844,69 +820,55 @@ impl UndoGroupQueue {
                         };
                         let (snapshot, label) =
                             edge.map_or((None, None), |item| (item.snapshot, item.label));
-                        Some((UndoOp::End, close_host, edge_id, snapshot, label))
+                        (UndoOp::End, close_host, edge_id, snapshot, label)
                     }
-                    UndoOp::RequestUndo | UndoOp::RequestRedo => {
-                        let _ = inner.pending.pop_front();
-                        Some((op, true, edge_id, None, None))
-                    }
+                    UndoOp::RequestUndo | UndoOp::RequestRedo => (op, true, edge_id, None, None),
                 }
             };
-            let mut delivered_edge = None;
-            if let Some((op, notify_host, edge_id, snapshot, label)) = next {
-                delivered_edge = Some((op, edge_id));
-                if notify_host {
-                    match op {
-                        UndoOp::Begin => {
-                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                            unsafe { notify_edit_group(host, ext, EditGroup::Begin, None) };
-                        }
-                        UndoOp::End => {
-                            // If `gui_changes` overflowed during this group, emit the
-                            // fallback `RESCAN_VALUES` strictly inside `begin_change`
-                            // .. `change_made` once all FIFO + overflow events have drained.
-                            if !gui_changes.has_pending_overflow()
-                                && !gui_changes.has_pending_retry()
-                                && gui_overflow.swap(false, Ordering::AcqRel)
-                            {
-                                // SAFETY: `host` and `host_params` are live on the host main thread.
-                                unsafe {
-                                    host.params_rescan(host_params, CLAP_PARAM_RESCAN_VALUES);
-                                };
-                            }
-                            let _guard = snapshot.map(|bytes| {
-                                *save_override.borrow_mut(main) = Some(bytes);
-                                OverrideGuard {
-                                    slot: save_override,
-                                    main,
-                                }
-                            });
-                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+            if notify_host {
+                match op {
+                    UndoOp::Begin => {
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_edit_group(host, ext, EditGroup::Begin, None) };
+                    }
+                    UndoOp::End => {
+                        // If `gui_changes` overflowed during this group, emit the
+                        // fallback `RESCAN_VALUES` strictly inside `begin_change`
+                        // .. `change_made` once all FIFO + overflow events have drained.
+                        if !gui_changes.has_pending_overflow()
+                            && !gui_changes.has_pending_retry()
+                            && gui_overflow.swap(false, Ordering::AcqRel)
+                        {
+                            // SAFETY: `host` and `host_params` are live on the host main thread.
                             unsafe {
-                                notify_edit_group(host, ext, EditGroup::End, label.as_deref());
+                                host.params_rescan(host_params, CLAP_PARAM_RESCAN_VALUES);
                             };
                         }
-                        UndoOp::RequestUndo => {
-                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                            unsafe { notify_request_undo(host, ext) };
-                        }
-                        UndoOp::RequestRedo => {
-                            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
-                            unsafe { notify_request_redo(host, ext) };
-                        }
+                        let _guard = snapshot.map(|bytes| {
+                            *save_override.borrow_mut(main) = Some(bytes);
+                            OverrideGuard {
+                                slot: save_override,
+                                main,
+                            }
+                        });
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe {
+                            notify_edit_group(host, ext, EditGroup::End, label.as_deref());
+                        };
+                    }
+                    UndoOp::RequestUndo => {
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_request_undo(host, ext) };
+                    }
+                    UndoOp::RequestRedo => {
+                        // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+                        unsafe { notify_request_redo(host, ext) };
                     }
                 }
             }
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((delivered_op, delivered_edge_id)) = delivered_edge {
-                request_flush |= self.replay_staged_for_edge(
-                    &mut inner,
-                    delivered_op,
-                    delivered_edge_id,
-                    gui_changes,
-                    gui_overflow,
-                );
-            }
+            let mut inner = self.lock_inner();
+            request_flush |=
+                self.replay_staged_for_edge(&mut inner, op, edge_id, gui_changes, gui_overflow);
             inner.delivering = None;
             self.refresh_state(&inner);
             request_flush |= self.gui_pushed.load(Ordering::Acquire) > self.gui_drained()
@@ -936,7 +898,7 @@ impl UndoGroupQueue {
         ext: *const clap_host_undo,
     ) {
         let was_open = {
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = self.lock_inner();
             inner.pending.clear();
             inner.staged_gui_ops.clear();
             inner.open_admitted = 0;
@@ -952,15 +914,30 @@ impl UndoGroupQueue {
             open
         };
         if was_open {
-            let raw = host.as_raw();
-            if !raw.is_null() && !ext.is_null() {
-                // SAFETY: `ext` is non-null (checked above) and live per caller contract.
-                if let Some(cancel) = unsafe { (*ext).cancel_change } {
-                    // SAFETY: `raw` is the live host pointer on the host main thread.
-                    unsafe { cancel(raw) };
-                }
-            }
+            // SAFETY: `host` and `ext` are live on the host main thread per caller contract.
+            unsafe { call_host_undo(host, ext, |undo| undo.cancel_change) };
         }
+    }
+}
+
+/// Invoke a zero-argument `[main-thread]` callback on `clap_host_undo` when
+/// both `host` and `ext` are non-null and the slot is populated.
+///
+/// # Safety
+/// `host` and `ext` (if non-null) must still be alive on the host main thread.
+unsafe fn call_host_undo(
+    host: HostHandle<MainThread>,
+    ext: *const clap_host_undo,
+    select: fn(&clap_host_undo) -> Option<unsafe extern "C" fn(*const clap_host)>,
+) {
+    let raw = host.as_raw();
+    if raw.is_null() || ext.is_null() {
+        return;
+    }
+    // SAFETY: `ext` is non-null (checked above) and live per caller contract.
+    if let Some(callback) = select(unsafe { &*ext }) {
+        // SAFETY: `raw` is the live host pointer on the host main thread.
+        unsafe { callback(raw) };
     }
 }
 
@@ -975,19 +952,16 @@ pub(crate) unsafe fn notify_edit_group(
     edge: EditGroup,
     name: Option<&CStr>,
 ) {
-    let raw = host.as_raw();
-    if raw.is_null() || ext.is_null() {
-        return;
-    }
     match edge {
         EditGroup::Begin => {
-            // SAFETY: `ext` is non-null (checked above) and live per caller contract.
-            if let Some(begin) = unsafe { (*ext).begin_change } {
-                // SAFETY: `raw` is the live host pointer on the host main thread.
-                unsafe { begin(raw) };
-            }
+            // SAFETY: caller contract.
+            unsafe { call_host_undo(host, ext, |undo| undo.begin_change) };
         }
         EditGroup::End => {
+            let raw = host.as_raw();
+            if raw.is_null() || ext.is_null() {
+                return;
+            }
             // SAFETY: `ext` is non-null (checked above) and live per caller contract.
             if let Some(done) = unsafe { (*ext).change_made } {
                 // `clap/ext/draft/undo.h` requires a non-null UTF-8 name string
@@ -1007,15 +981,8 @@ pub(crate) unsafe fn notify_edit_group(
 /// # Safety
 /// `host` and `ext` (if non-null) must still be alive.
 pub(crate) unsafe fn notify_request_undo(host: HostHandle<MainThread>, ext: *const clap_host_undo) {
-    let raw = host.as_raw();
-    if raw.is_null() || ext.is_null() {
-        return;
-    }
-    // SAFETY: `ext` is non-null (checked above) and live per caller contract.
-    if let Some(req) = unsafe { (*ext).request_undo } {
-        // SAFETY: `raw` is the live host pointer on the host main thread.
-        unsafe { req(raw) };
-    }
+    // SAFETY: caller contract.
+    unsafe { call_host_undo(host, ext, |undo| undo.request_undo) };
 }
 
 /// `[main-thread]` Forward a redo request to `clap.undo/4`.
@@ -1023,15 +990,8 @@ pub(crate) unsafe fn notify_request_undo(host: HostHandle<MainThread>, ext: *con
 /// # Safety
 /// `host` and `ext` (if non-null) must still be alive.
 pub(crate) unsafe fn notify_request_redo(host: HostHandle<MainThread>, ext: *const clap_host_undo) {
-    let raw = host.as_raw();
-    if raw.is_null() || ext.is_null() {
-        return;
-    }
-    // SAFETY: `ext` is non-null (checked above) and live per caller contract.
-    if let Some(req) = unsafe { (*ext).request_redo } {
-        // SAFETY: `raw` is the live host pointer on the host main thread.
-        unsafe { req(raw) };
-    }
+    // SAFETY: caller contract.
+    unsafe { call_host_undo(host, ext, |undo| undo.request_redo) };
 }
 
 #[cfg(test)]

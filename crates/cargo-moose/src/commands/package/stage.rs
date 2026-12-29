@@ -250,6 +250,83 @@ pub(crate) fn render_au2_info_plist(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum MacosBundlePlist {
+    Standard,
+    Au2,
+}
+
+/// Shared macOS bundle staging sequence: verify the built binary exists,
+/// render and write `Contents/Info.plist`, copy the binary into
+/// `Contents/MacOS/<exec_name>`, run the format-specific sealed-resources
+/// step, then codesign last (or note an unsigned cross-build off macOS).
+#[allow(clippy::too_many_arguments)]
+fn stage_macos_bundle(
+    root: &Path,
+    p: &PluginDef,
+    config: &Config,
+    dylib: &Path,
+    bundle: &Path,
+    plist_kind: MacosBundlePlist,
+    identity: Option<&str>,
+    stage_resources: impl FnOnce(&Path, &str) -> Res,
+) -> Res {
+    if !dylib.exists() {
+        return Err(format!("Missing: {}", dylib.display()).into());
+    }
+    let version = crate::resolve_plugin_version(root, p)?;
+    let exec_name = p.file_stem();
+    let plist = match plist_kind {
+        MacosBundlePlist::Standard => render_bundle_info_plist(p, config, &exec_name, &version),
+        MacosBundlePlist::Au2 => render_au2_info_plist(p, config, &exec_name, &version)?,
+    };
+    let macos_dir = bundle.join("Contents/MacOS");
+    fs::create_dir_all(&macos_dir)?;
+    let exec_dst = macos_dir.join(&exec_name);
+    fs::copy(dylib, &exec_dst)?;
+    fs::write(bundle.join("Contents/Info.plist"), &plist)?;
+    stage_resources(&exec_dst, &exec_name)?;
+    #[cfg(target_os = "macos")]
+    {
+        let owned;
+        let id = if let Some(id) = identity {
+            id
+        } else {
+            owned = crate::application_identity();
+            &owned
+        };
+        codesign_bundle(bundle.to_str().unwrap(), id, false)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = identity;
+        crate::vprintln!(
+            "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
+        );
+    }
+    Ok(())
+}
+
+/// Emit factory presets into a macOS bundle's sealed `Contents/Resources/Presets`
+/// directory (called before codesigning so the signature covers them).
+fn emit_macos_bundle_presets(
+    root: &Path,
+    p: &PluginDef,
+    config: &Config,
+    bundle: &Path,
+    tag_suffix: &str,
+) -> Res {
+    if let Some(fp) = presets::load_factory_presets(root, p, config)? {
+        presets::emit_native_preset_tree(
+            &fp,
+            &bundle.join("Contents/Resources/Presets"),
+            false,
+            &format!("{}-{tag_suffix}", p.bundle_id),
+        )?;
+    }
+    Ok(())
+}
+
 /// macOS `.clap`: an `MH_BUNDLE` under `Contents/MacOS` + plist + sealed
 /// factory presets + codesign (skipped on cross-host builds, which emit an
 /// unsigned bundle ready to sign on macOS).
@@ -262,37 +339,16 @@ fn stage_clap_macos(
     target: Option<&str>,
 ) -> Res {
     let dylib = crate::release_bundle_bin_for_target(root, &p.dylib_stem(), "_clap", target);
-    if !dylib.exists() {
-        return Err(format!("Missing: {}", dylib.display()).into());
-    }
-    let version = crate::resolve_plugin_version(root, p)?;
-    let macos_dir = bundle.join("Contents/MacOS");
-    fs::create_dir_all(&macos_dir)?;
-    let exec_name = p.file_stem();
-    fs::copy(&dylib, macos_dir.join(&exec_name))?;
-
-    let plist = render_bundle_info_plist(p, config, &exec_name, &version);
-    fs::write(bundle.join("Contents/Info.plist"), &plist)?;
-    // Presets are part of the bundle's sealed Resources - emit before
-    // codesign so the signature covers them.
-    if let Some(fp) = presets::load_factory_presets(root, p, config)? {
-        presets::emit_native_preset_tree(
-            &fp,
-            &bundle.join("Contents/Resources/Presets"),
-            false,
-            &format!("{}-clap", p.bundle_id),
-        )?;
-    }
-    #[cfg(target_os = "macos")]
-    codesign_bundle(bundle.to_str().unwrap(), identity, false)?;
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = identity;
-        crate::vprintln!(
-            "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
-        );
-    }
-    Ok(())
+    stage_macos_bundle(
+        root,
+        p,
+        config,
+        &dylib,
+        bundle,
+        MacosBundlePlist::Standard,
+        Some(identity),
+        |_, _| emit_macos_bundle_presets(root, p, config, bundle, "clap"),
+    )
 }
 
 /// Single-file `.clap` for Linux / Windows: the cdylib renamed to
@@ -360,37 +416,25 @@ fn stage_vst3_macos(
     target: Option<&str>,
 ) -> Res {
     let dylib = crate::release_bundle_bin_for_target(root, &p.dylib_stem(), "_vst3", target);
-    if !dylib.exists() {
-        return Err(format!("Missing: {}", dylib.display()).into());
-    }
-    let version = crate::resolve_plugin_version(root, p)?;
-    let macos_dir = bundle.join("Contents/MacOS");
-    fs::create_dir_all(&macos_dir)?;
-    let exec_name = p.file_stem();
-    fs::copy(&dylib, macos_dir.join(&exec_name))?;
-
-    let plist = render_bundle_info_plist(p, config, &exec_name, &version);
-    fs::write(bundle.join("Contents/Info.plist"), &plist)?;
-    // Before signing: the seal covers Contents/Resources. Only a native
-    // macOS host-arch binary can be dlopened to query moduleinfo.json.
-    let host_arch =
-        cfg!(target_os = "macos") && target.is_none_or(|t| t == moose_build::host_triple());
-    if let Some(json) =
-        crate::vst3_moduleinfo::generate(&macos_dir.join(&exec_name), &exec_name, host_arch)
-    {
-        crate::vst3_moduleinfo::write(bundle, &json)?;
-    }
-    #[cfg(target_os = "macos")]
-    codesign_bundle(
-        bundle.to_str().unwrap(),
-        &crate::application_identity(),
-        false,
-    )?;
-    #[cfg(not(target_os = "macos"))]
-    crate::vprintln!(
-        "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
-    );
-    Ok(())
+    stage_macos_bundle(
+        root,
+        p,
+        config,
+        &dylib,
+        bundle,
+        MacosBundlePlist::Standard,
+        None,
+        |exec_dst, exec_name| {
+            // Before signing: the seal covers Contents/Resources. Only a native
+            // macOS host-arch binary can be dlopened to query moduleinfo.json.
+            let host_arch =
+                cfg!(target_os = "macos") && target.is_none_or(|t| t == moose_build::host_triple());
+            if let Some(json) = crate::vst3_moduleinfo::generate(exec_dst, exec_name, host_arch) {
+                crate::vst3_moduleinfo::write(bundle, &json)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Linux / Windows `.vst3`: the cdylib into
@@ -458,38 +502,21 @@ pub(crate) fn stage_au2(
     target: Option<&str>,
 ) -> Res {
     let dylib = crate::release_lib_for_target(root, &format!("{}_au", p.dylib_stem()), target);
-    if !dylib.exists() {
-        return Err(format!("Missing: {}", dylib.display()).into());
-    }
-    let version = crate::resolve_plugin_version(root, p)?;
-    let exec_name = p.file_stem();
-    let plist = render_au2_info_plist(p, config, &exec_name, &version)?;
     let bundle = staging.join(format!("{}.component", p.file_stem()));
-    let macos_dir = bundle.join("Contents/MacOS");
-    fs::create_dir_all(&macos_dir)?;
-    fs::copy(&dylib, macos_dir.join(&exec_name))?;
-    fs::write(bundle.join("Contents/Info.plist"), &plist)?;
-    // The shim's kAudioUnitProperty_FactoryPresets handler enumerates
-    // these from the sealed bundle - emit before codesign.
-    if let Some(fp) = presets::load_factory_presets(root, p, config)? {
-        presets::emit_native_preset_tree(
-            &fp,
-            &bundle.join("Contents/Resources/Presets"),
-            false,
-            &format!("{}-au-bundle", p.bundle_id),
-        )?;
-    }
-    #[cfg(target_os = "macos")]
-    codesign_bundle(
-        bundle.to_str().unwrap(),
-        &crate::application_identity(),
-        false,
-    )?;
-    #[cfg(not(target_os = "macos"))]
-    crate::vprintln!(
-        "  Note: cross-built macOS bundle is unsigned; sign on macOS before distribution"
-    );
-    Ok(())
+    stage_macos_bundle(
+        root,
+        p,
+        config,
+        &dylib,
+        &bundle,
+        MacosBundlePlist::Au2,
+        None,
+        |_, _| {
+            // The shim's kAudioUnitProperty_FactoryPresets handler enumerates
+            // these from the sealed bundle - emit before codesign.
+            emit_macos_bundle_presets(root, p, config, &bundle, "au-bundle")
+        },
+    )
 }
 
 /// Stage an AU v3 `.app` bundle into the staging directory for pkgbuild.
@@ -563,8 +590,7 @@ pub(crate) fn stage_aax(
 pub(crate) fn stage_standalone(root: &Path, p: &PluginDef, config: &Config, staging: &Path) -> Res {
     use std::os::unix::fs::PermissionsExt;
 
-    let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-        .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+    let bin_stem = super::standalone_bin_stem(p);
 
     // Universal output written by `build_and_lipo_standalone` to
     // `target/release/<bin_stem>` (single-arch falls through to the
@@ -741,102 +767,108 @@ pub(crate) struct ExtraComponent {
     pub parent: PkgFormat,
 }
 
+/// Append one format's `<choice>` and top-level `<pkg-ref>` entries (plus any
+/// out-of-bundle [`ExtraComponent`] entries riding inside that choice) to a
+/// macOS `distribution.xml`.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_distribution_xml(
-    plugin_name: &str,
+pub(crate) fn write_format_choice_and_refs(
+    choices: &mut String,
+    pkg_refs: &mut String,
+    choice_id: &str,
+    file_stem: &str,
     vendor_id: &str,
     bundle_id: &str,
-    formats: &[PkgFormat],
+    fmt: &PkgFormat,
     extras: &[ExtraComponent],
     version: &str,
-    resources: Option<&MacosPackagingConfig>,
     scope: PkgScope,
     au3_is_standalone_host: bool,
-) -> String {
-    let mut choices_outline = String::new();
-    let mut choices = String::new();
-    let mut pkg_refs = String::new();
+) {
+    let pkg_id = format!("{vendor_id}.{bundle_id}.{}", fmt.pkg_id_suffix());
+    let label = fmt.label();
+    // AU v3's app *is* the standalone host when the plugin ships a
+    // standalone bin (we drop the separate Standalone format then), so
+    // surface that the one app does both. `label` stays the format
+    // label for the component filename; only the choice text changes.
+    let (title, desc): (&str, &str) = if *fmt == PkgFormat::Au3 && au3_is_standalone_host {
+        ("AU3 + Standalone", "Audio Unit v3 (appex) + standalone app")
+    } else {
+        (label, fmt.choice_description())
+    };
+    let component_file = format!("{file_stem}-{label}.pkg");
 
-    for fmt in formats {
-        let id = fmt.pkg_id_suffix();
-        let pkg_id = format!("{vendor_id}.{bundle_id}.{id}");
-        let label = fmt.label();
-        // AU v3's app *is* the standalone host when the plugin ships a
-        // standalone bin (we drop the separate Standalone format then), so
-        // surface that the one app does both. `label` stays the format
-        // label for the component filename; only the choice text changes.
-        let (title, desc): (&str, &str) = if *fmt == PkgFormat::Au3 && au3_is_standalone_host {
-            ("AU3 + Standalone", "Audio Unit v3 (appex) + standalone app")
-        } else {
-            (label, fmt.choice_description())
-        };
-        let component_file = format!("{plugin_name}-{label}.pkg");
+    // Per-choice auth override. pkgbuild stamps every component
+    // with `auth="root"` because the install-location sits under
+    // `/Library/...` or `/Applications/`; left as-is the
+    // installer's `shove` step tries to chown the payload to
+    // `root:wheel` even when "Install for me only" relocated the
+    // destination to the user's home, and fails with EACCES.
+    //
+    // - `--user` (explicit): user-viable formats (CLAP, VST3,
+    //   AU v2) override to `auth="None"` so the relocated
+    //   `~/Library/Audio/Plug-Ins/...` install runs as the
+    //   current user with no chown. System-only formats (AU v3,
+    //   standalone) keep `auth="Root"` so they escalate
+    //   for `/Library/...` / `/Applications/`.
+    // - `--ask` (default): leave user-viable formats at the
+    //   component default - the user might pick "System" at
+    //   install time, which needs root either way. System-only
+    //   formats still get `auth="Root"` so they always escalate.
+    // - `--system`: leave defaults; admin is needed regardless.
+    let pkg_ref_auth = match (scope, fmt.is_system_only_on_macos()) {
+        (PkgScope::User | PkgScope::Ask, true) => " auth=\"Root\"",
+        (PkgScope::User, false) => " auth=\"None\"",
+        (PkgScope::Ask | PkgScope::System, _) => "",
+    };
 
-        // Every format ships checked by default.
-        let enabled_attr = "";
+    // Out-of-bundle components ride inside this format's choice
+    // rather than as their own: VST3 presets install whenever VST3
+    // does. They stay a separate *pkg* (their install-location is
+    // the OS preset folder, not the bundle) but not a separate
+    // user-facing choice. Same auth as the parent format.
+    let mut extra_refs = String::new();
+    for ec in extras.iter().filter(|e| e.parent == *fmt) {
+        let ex_id = format!("{vendor_id}.{bundle_id}.{}", ec.suffix);
+        let _ = writeln!(
+            extra_refs,
+            "        <pkg-ref id=\"{ex_id}\"{pkg_ref_auth}/>"
+        );
+    }
 
-        // Per-choice auth override. pkgbuild stamps every component
-        // with `auth="root"` because the install-location sits under
-        // `/Library/...` or `/Applications/`; left as-is the
-        // installer's `shove` step tries to chown the payload to
-        // `root:wheel` even when "Install for me only" relocated the
-        // destination to the user's home, and fails with EACCES.
-        //
-        // - `--user` (explicit): user-viable formats (CLAP, VST3,
-        //   AU v2) override to `auth="None"` so the relocated
-        //   `~/Library/Audio/Plug-Ins/...` install runs as the
-        //   current user with no chown. System-only formats (AU v3,
-        //   standalone) keep `auth="Root"` so they escalate
-        //   for `/Library/...` / `/Applications/`.
-        // - `--ask` (default): leave user-viable formats at the
-        //   component default - the user might pick "System" at
-        //   install time, which needs root either way. System-only
-        //   formats still get `auth="Root"` so they always escalate.
-        // - `--system`: leave defaults; admin is needed regardless.
-        let pkg_ref_auth = match (scope, fmt.is_system_only_on_macos()) {
-            (PkgScope::User | PkgScope::Ask, true) => " auth=\"Root\"",
-            (PkgScope::User, false) => " auth=\"None\"",
-            (PkgScope::Ask | PkgScope::System, _) => "",
-        };
-
-        // Out-of-bundle components ride inside this format's choice
-        // rather than as their own: VST3 presets install whenever VST3
-        // does. They stay a separate *pkg* (their install-location is
-        // the OS preset folder, not the bundle) but not a separate
-        // user-facing choice. Same auth as the parent format.
-        let mut extra_refs = String::new();
-        for ec in extras.iter().filter(|e| e.parent == *fmt) {
-            let ex_id = format!("{vendor_id}.{bundle_id}.{}", ec.suffix);
-            let _ = writeln!(
-                extra_refs,
-                "        <pkg-ref id=\"{ex_id}\"{pkg_ref_auth}/>"
-            );
-        }
-
-        let _ = writeln!(choices_outline, "        <line choice=\"{id}\"/>");
-        let _ = write!(
-            choices,
-            r#"
-    <choice id="{id}" title="{title}" description="{desc}"{enabled_attr}>
+    // Every format ships checked by default.
+    let _ = write!(
+        choices,
+        r#"    <choice id="{choice_id}" title="{title}" description="{desc}">
         <pkg-ref id="{pkg_id}"{pkg_ref_auth}/>
 {extra_refs}    </choice>
 "#
-        );
+    );
+    let _ = writeln!(
+        pkg_refs,
+        "    <pkg-ref id=\"{pkg_id}\" version=\"{version}\">{component_file}</pkg-ref>"
+    );
+    for ec in extras.iter().filter(|e| e.parent == *fmt) {
+        let ex_id = format!("{vendor_id}.{bundle_id}.{}", ec.suffix);
+        let ex_file = format!("{file_stem}-{}.pkg", ec.label);
         let _ = writeln!(
             pkg_refs,
-            "    <pkg-ref id=\"{pkg_id}\" version=\"{version}\">{component_file}</pkg-ref>"
+            "    <pkg-ref id=\"{ex_id}\" version=\"{version}\">{ex_file}</pkg-ref>"
         );
-        for ec in extras.iter().filter(|e| e.parent == *fmt) {
-            let ex_id = format!("{vendor_id}.{bundle_id}.{}", ec.suffix);
-            let ex_file = format!("{plugin_name}-{}.pkg", ec.label);
-            let _ = writeln!(
-                pkg_refs,
-                "    <pkg-ref id=\"{ex_id}\" version=\"{version}\">{ex_file}</pkg-ref>"
-            );
-        }
     }
+}
 
+/// Wrap rendered outline, choices, and pkg-refs in the macOS
+/// `installer-gui-script` XML envelope.
+#[cfg(target_os = "macos")]
+pub(crate) fn render_distribution_envelope(
+    title: &str,
+    resources: Option<&MacosPackagingConfig>,
+    scope: PkgScope,
+    outline: &str,
+    choices: &str,
+    pkg_refs: &str,
+) -> String {
     let welcome = resources
         .and_then(|r| r.welcome_html.as_deref())
         .map_or("", |_| "    <welcome file=\"welcome.html\"/>\n");
@@ -862,20 +894,64 @@ pub(crate) fn generate_distribution_xml(
         }
     };
 
-    // Escape only now: the loop above used the raw name for `.pkg`
-    // component filenames; the `<title>` needs it XML-safe.
-    let plugin_name = xml_escape(plugin_name);
+    let title = xml_escape(title);
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>{plugin_name}</title>
+    <title>{title}</title>
 {welcome}{license}{domains}    <options customize="always" require-scripts="false"/>
 
     <choices-outline>
-{choices_outline}    </choices-outline>
+{outline}    </choices-outline>
 {choices}
 {pkg_refs}</installer-gui-script>
 "#
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_distribution_xml(
+    plugin_name: &str,
+    vendor_id: &str,
+    bundle_id: &str,
+    formats: &[PkgFormat],
+    extras: &[ExtraComponent],
+    version: &str,
+    resources: Option<&MacosPackagingConfig>,
+    scope: PkgScope,
+    au3_is_standalone_host: bool,
+) -> String {
+    let mut choices_outline = String::new();
+    let mut choices = String::new();
+    let mut pkg_refs = String::new();
+
+    for fmt in formats {
+        let id = fmt.pkg_id_suffix();
+        let _ = writeln!(choices_outline, "        <line choice=\"{id}\"/>");
+        choices.push('\n');
+        write_format_choice_and_refs(
+            &mut choices,
+            &mut pkg_refs,
+            id,
+            plugin_name,
+            vendor_id,
+            bundle_id,
+            fmt,
+            extras,
+            version,
+            scope,
+            au3_is_standalone_host,
+        );
+    }
+
+    render_distribution_envelope(
+        plugin_name,
+        resources,
+        scope,
+        &choices_outline,
+        &choices,
+        &pkg_refs,
     )
 }
 

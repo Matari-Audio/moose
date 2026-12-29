@@ -48,32 +48,24 @@ pub(crate) fn find_plugin<'a>(config: &'a Config, pkg_name: &str) -> &'a PluginD
 }
 
 /// Resolve the plugin's MIDI wiring and per-direction 2.0 dialects,
-/// or the `compile_error!` tokens for a contradictory moose.toml
-/// (capability vs port count, or a `midi2*` opt-in on a port-less
-/// direction).
+/// or an error message for a contradictory moose.toml (capability vs
+/// port count, or a `midi2*` opt-in on a port-less direction).
 pub(crate) fn resolve_midi(
     plugin: &moose_build::PluginDef,
-) -> Result<(moose_build::MidiWiring, bool, bool), TokenStream> {
-    let to_tokens = |msg: String| -> TokenStream {
-        syn::Error::new(proc_macro2::Span::call_site(), msg)
-            .to_compile_error()
-            .into()
-    };
+) -> Result<(moose_build::MidiWiring, bool, bool), String> {
     let wiring = moose_build::midi_wiring(
         &plugin.category,
         plugin.midi_input,
         plugin.midi_output,
         plugin.midi_input_ports,
         plugin.midi_output_ports,
-    )
-    .map_err(to_tokens)?;
+    )?;
     let (midi2_in, midi2_out) = moose_build::midi2_dialects(
         &wiring,
         plugin.midi2,
         plugin.midi2_input,
         plugin.midi2_output,
-    )
-    .map_err(to_tokens)?;
+    )?;
     Ok((wiring, midi2_in, midi2_out))
 }
 
@@ -94,36 +86,34 @@ pub(crate) fn fourcc_error(codes: &[(&str, &str)]) -> Option<String> {
     None
 }
 
+fn finish(res: Result<proc_macro2::TokenStream, String>) -> TokenStream {
+    match res {
+        Ok(tokens) => tokens.into(),
+        Err(msg) => syn::Error::new(proc_macro2::Span::call_site(), msg)
+            .to_compile_error()
+            .into(),
+    }
+}
+
+pub(crate) fn plugin_info() -> TokenStream {
+    finish(plugin_info_impl())
+}
+
 // `au_name` / `au3_name` mirror the user-facing moose.toml keys;
 // renaming would break the 1:1 with the TOML schema.
 // Linear metadata assembly: one `let` per moose.toml field feeding a
 // single `PluginInfo` literal - splitting it would just thread the same
 // locals through helpers without aiding clarity.
 #[allow(clippy::similar_names, clippy::too_many_lines)]
-pub(crate) fn plugin_info() -> TokenStream {
-    let (config, pkg_name, moose_toml_path) = match try_resolve_plugin() {
-        Ok(v) => v,
-        Err(msg) => {
-            // Surface the problem as a compile_error with a span at
-            // the macro call-site instead of an opaque proc-macro
-            // `panic!` (which renders as `error: proc macro panicked`
-            // followed by a multi-line backtrace and no source span).
-            return syn::Error::new(proc_macro2::Span::call_site(), msg)
-                .to_compile_error()
-                .into();
-        }
-    };
+fn plugin_info_impl() -> Result<proc_macro2::TokenStream, String> {
+    let (config, pkg_name, moose_toml_path) = try_resolve_plugin()?;
     let plugin = find_plugin(&config, &pkg_name);
 
     let name = &plugin.name;
     let bundle_id = &plugin.bundle_id;
     // The identity key feeds `plugin_id` (host-facing ids) and every
     // bundle/install path; a malformed one is a compile error.
-    if let Err(msg) = moose_build::validate_bundle_id(bundle_id) {
-        return syn::Error::new(proc_macro2::Span::call_site(), msg)
-            .to_compile_error()
-            .into();
-    }
+    moose_build::validate_bundle_id(bundle_id)?;
     let vendor = &config.vendor.name;
     let url = &config.vendor.url;
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
@@ -132,14 +122,8 @@ pub(crate) fn plugin_info() -> TokenStream {
         .as_deref()
         .unwrap_or(&pkg_version)
         .to_string();
-    if let Err(err) = moose_utils::version::try_pack_semver(&version) {
-        return syn::Error::new(
-            proc_macro2::Span::call_site(),
-            format!("invalid plugin version {version:?}: {err}"),
-        )
-        .to_compile_error()
-        .into();
-    }
+    moose_utils::version::try_pack_semver(&version)
+        .map_err(|err| format!("invalid plugin version {version:?}: {err}"))?;
 
     // Category-string vocabulary parsed by every consumer that reads
     // `moose.toml`. Note-effect plugins (`midi` / `note_effect`) map to
@@ -155,10 +139,7 @@ pub(crate) fn plugin_info() -> TokenStream {
     // `count > 0`; a port-less direction can't be 2.0) so every format
     // wrapper reads one coherent declaration. A contradictory
     // moose.toml is a compile error.
-    let (wiring, midi2_in, midi2_out) = match resolve_midi(plugin) {
-        Ok(v) => v,
-        Err(tokens) => return tokens,
-    };
+    let (wiring, midi2_in, midi2_out) = resolve_midi(plugin)?;
     let (accepts_midi_in, emits_midi) = (wiring.accepts_midi_in, wiring.emits_midi);
     let (midi_input_ports, midi_output_ports) = (wiring.input_ports, wiring.output_ports);
     let dialect_tokens = |on: bool| {
@@ -192,42 +173,40 @@ pub(crate) fn plugin_info() -> TokenStream {
 
     let plugin_id = moose_build::plugin_id(&config.vendor.id, &plugin.bundle_id);
 
-    let Some(resolved_fourcc) = plugin.fourcc.as_ref().or(plugin.au_subtype.as_ref()) else {
-        return syn::Error::new(
-            proc_macro2::Span::call_site(),
+    let resolved_fourcc = plugin
+        .fourcc
+        .as_ref()
+        .or(plugin.au_subtype.as_ref())
+        .ok_or_else(|| {
             format!(
                 "moose.toml: [[plugin]] entry `{}` requires `fourcc` or `au_subtype`",
                 plugin.crate_name
-            ),
-        )
-        .to_compile_error()
-        .into();
-    };
+            )
+        })?;
     let au_manufacturer = &config.vendor.au_manufacturer;
 
-    let vst3_subcategory = if let Some(sub) = &plugin.vst3_subcategory {
-        quote! { Some(#sub) }
-    } else {
-        quote! { None }
-    };
+    let vst3_subcategory = plugin
+        .vst3_subcategory
+        .as_deref()
+        .map_or_else(|| quote! { None }, |sub| quote! { Some(#sub) });
 
     // Per-format display-name overrides. Empty strings are normalized
     // to `None` here so format wrappers don't need to repeat the
     // empty-vs-unset distinction at every call site.
-    let opt_str = |s: &Option<String>| -> proc_macro2::TokenStream {
-        match s.as_deref() {
+    let opt_str = |s: Option<&str>| -> proc_macro2::TokenStream {
+        match s {
             Some(v) if !v.is_empty() => quote! { Some(#v) },
             _ => quote! { None },
         }
     };
-    let preset_user_dir = opt_str(&plugin.presets.as_ref().and_then(|c| c.user_dir.clone()));
-    let description = opt_str(&plugin.description);
-    let clap_manual_url = opt_str(&plugin.clap_manual_url);
-    let clap_support_url = opt_str(&plugin.clap_support_url);
-    let vst3_name = opt_str(&plugin.vst3_name);
-    let clap_name = opt_str(&plugin.clap_name);
-    let au_name = opt_str(&plugin.au_name);
-    let au3_name = opt_str(&plugin.au3_name);
+    let preset_user_dir = opt_str(plugin.presets.as_ref().and_then(|c| c.user_dir.as_deref()));
+    let description = opt_str(plugin.description.as_deref());
+    let clap_manual_url = opt_str(plugin.clap_manual_url.as_deref());
+    let clap_support_url = opt_str(plugin.clap_support_url.as_deref());
+    let vst3_name = opt_str(plugin.vst3_name.as_deref());
+    let clap_name = opt_str(plugin.clap_name.as_deref());
+    let au_name = opt_str(plugin.au_name.as_deref());
+    let au3_name = opt_str(plugin.au3_name.as_deref());
     let clap_features = &plugin.clap_features;
     let clap_features = quote! { &[#(#clap_features),*] };
     let preset_extension = moose_build::preset_extension(plugin);
@@ -235,11 +214,10 @@ pub(crate) fn plugin_info() -> TokenStream {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        let msg = format!(
+        return Err(format!(
             "moose.toml: [plugin.presets] extension {preset_extension:?} must be ASCII \
              letters, digits, `_` or `-` (no dot)"
-        );
-        return quote! { compile_error!(#msg); }.into();
+        ));
     }
     let mute_preview_output = plugin.mute_preview_output;
     let automation = match config.automation.mode {
@@ -265,7 +243,7 @@ pub(crate) fn plugin_info() -> TokenStream {
         .map_or(&[][..], |l| &l.aax_chunks[..]);
     for chunk in raw_aax_chunks {
         if let Some(msg) = fourcc_error(&[("legacy_state.aax_chunks", chunk.as_str())]) {
-            return quote! { compile_error!(#msg); }.into();
+            return Err(msg);
         }
     }
     let legacy_aax_chunks = raw_aax_chunks.iter().map(|chunk| {
@@ -290,11 +268,11 @@ pub(crate) fn plugin_info() -> TokenStream {
         ("au_type", au_type),
         ("vendor au_manufacturer", au_manufacturer.as_str()),
     ]) {
-        return quote! { compile_error!(#msg); }.into();
+        return Err(msg);
     }
 
     let moose_toml_lit = moose_toml_path.to_string_lossy().into_owned();
-    let expanded = quote! {
+    Ok(quote! {
         {
             const _MOOSE_TOML_DEP: &[u8] = include_bytes!(#moose_toml_lit);
             ::moose::core::PluginInfo {
@@ -332,31 +310,23 @@ pub(crate) fn plugin_info() -> TokenStream {
                 legacy_aax_chunks: #legacy_aax_chunks,
             }
         }
-    };
-
-    expanded.into()
+    })
 }
 
 pub(crate) fn plugin_vst3_class_id() -> TokenStream {
-    let (config, pkg_name, moose_toml_path) = match try_resolve_plugin() {
-        Ok(value) => value,
-        Err(msg) => {
-            return syn::Error::new(proc_macro2::Span::call_site(), msg)
-                .to_compile_error()
-                .into();
-        }
-    };
-    let plugin_crate = &find_plugin(&config, &pkg_name).crate_name;
-    match moose_build::load_vst3_class_ids(&moose_toml_path) {
-        Ok(ids) => match ids
-            .into_iter()
-            .find(|(crate_name, _)| crate_name == plugin_crate)
-        {
-            Some((_, bytes)) => quote! { Some([#(#bytes),*]) }.into(),
-            None => quote! { None }.into(),
-        },
-        Err(msg) => syn::Error::new(proc_macro2::Span::call_site(), msg)
-            .to_compile_error()
-            .into(),
-    }
+    finish((|| {
+        let (config, pkg_name, moose_toml_path) = try_resolve_plugin()?;
+        let plugin_crate = &find_plugin(&config, &pkg_name).crate_name;
+        let ids = moose_build::load_vst3_class_ids(&moose_toml_path)?;
+        Ok(
+            if let Some((_, bytes)) = ids
+                .into_iter()
+                .find(|(crate_name, _)| crate_name == plugin_crate)
+            {
+                quote! { Some([#(#bytes),*]) }
+            } else {
+                quote! { None }
+            },
+        )
+    })())
 }

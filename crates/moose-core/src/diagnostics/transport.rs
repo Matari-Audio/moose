@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(miri))]
 use std::time::{Duration, SystemTime};
 
+use super::lock_recover;
 use super::{DiagnosticsReport, ReportKind};
 
 /// Maximum serialized report JSON payload accepted by the server (64 KiB).
@@ -108,10 +109,7 @@ impl AutoUploadPrefCache {
     fn set_memory_only(&self, base_dir: &Path, enabled: bool) {
         #[cfg(miri)]
         let _ = base_dir;
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AutoUploadCacheEntry {
+        *lock_recover(&self.0) = Some(AutoUploadCacheEntry {
             #[cfg(not(miri))]
             base_dir: base_dir.to_path_buf(),
             #[cfg(not(miri))]
@@ -127,10 +125,7 @@ impl AutoUploadPrefCache {
         #[cfg(miri)]
         {
             let _ = base_dir;
-            let guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = lock_recover(&self.0);
             guard.as_ref().is_none_or(|entry| entry.enabled)
         }
         #[cfg(not(miri))]
@@ -138,10 +133,7 @@ impl AutoUploadPrefCache {
             let config_path = base_dir.join(CONFIG_FILENAME);
             let current_stamp = ConfigFileStamp::for_path(&config_path);
             {
-                let guard = self
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let guard = lock_recover(&self.0);
                 if let Some(entry) = guard.as_ref()
                     && entry.base_dir == base_dir
                     && entry.stamp == current_stamp
@@ -175,10 +167,7 @@ impl AutoUploadPrefCache {
         after_stamp: Option<ConfigFileStamp>,
         loaded: bool,
     ) {
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_recover(&self.0);
         if before_stamp == after_stamp.as_ref() {
             *guard = Some(AutoUploadCacheEntry {
                 base_dir: base_dir.to_path_buf(),
@@ -204,10 +193,7 @@ impl AutoUploadPrefCache {
             write_auto_upload_config_in(base_dir, enabled)?;
             // Invalidate rather than stamping `enabled` with a post-write `stat`,
             // so a racing peer dylib's update can never be poisoned with our value.
-            *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *lock_recover(&self.0) = None;
             AUTO_UPLOAD_GENERATION.fetch_add(1, Ordering::Release);
             Ok(())
         }
@@ -224,10 +210,7 @@ impl AutoUploadPrefCache {
     #[cfg(not(miri))]
     fn memory_override_in(&self, base_dir: &Path) -> Option<bool> {
         let current_stamp = ConfigFileStamp::for_path(&base_dir.join(CONFIG_FILENAME));
-        let guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = lock_recover(&self.0);
         let entry = guard.as_ref()?;
         if entry.in_memory_override && entry.base_dir == base_dir && entry.stamp == current_stamp {
             Some(entry.enabled)
@@ -295,9 +278,7 @@ pub(crate) fn ui_health_opt_out_watermark_in(base_dir: &Path) -> u64 {
     }
     #[cfg(not(miri))]
     {
-        let mem = opt_out_watermarks()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let mem = lock_recover(opt_out_watermarks())
             .get(base_dir)
             .copied()
             .unwrap_or(0);
@@ -326,9 +307,7 @@ fn record_ui_health_opt_out_in(base_dir: &Path, now_ms: u64) -> u64 {
     }
     #[cfg(not(miri))]
     {
-        let mut map = opt_out_watermarks()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = lock_recover(opt_out_watermarks());
         let entry = map.entry(base_dir.to_path_buf()).or_insert(0);
         *entry = (*entry).max(watermark);
     }
@@ -969,28 +948,9 @@ pub(crate) fn build_v2_envelope(report: &DiagnosticsReport) -> Option<(String, S
     envelope.push_str(r#"{"schema":2,"report_id":""#);
     envelope.push_str(&report_id);
     envelope.push_str(r#"","report_json":"#);
-    push_json_escaped(&mut envelope, &report_json);
+    super::json::push_quoted(&mut envelope, &report_json);
     envelope.push('}');
     Some((report_id, envelope))
-}
-
-fn push_json_escaped(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex.

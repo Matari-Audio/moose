@@ -1,32 +1,27 @@
 //! Extension: `clap.gui`, plus the editor context and instance accessors.
 
 use crate::context_menu;
-use crate::data::GuiMode;
+use crate::data::{ClapPluginData, GuiMode};
 use crate::note_name;
 use crate::param_indication;
 use crate::params_ext::make_params_extension;
-use crate::ports::configurable_ports_apply;
-use crate::ports::configurable_ports_can_apply;
-use crate::ports::make_audio_ports_config_extension;
-use crate::ports::make_audio_ports_extension;
-use crate::ports::make_note_ports_extension;
-use crate::ports::ports_activation_set_active;
-use crate::ports::ports_activation_while_processing;
+use crate::plugin::ClapCallback;
 use crate::ports::{
-    ambisonic_get_config, ambisonic_is_config_supported, has_ambisonic_bus, surround_map,
-    surround_mask,
+    ambisonic_get_config, ambisonic_is_config_supported, configurable_ports_apply,
+    configurable_ports_can_apply, has_ambisonic_bus, make_audio_ports_config_extension,
+    make_audio_ports_extension, make_note_ports_extension, ports_activation_set_active,
+    ports_activation_while_processing, surround_map, surround_mask,
 };
 use crate::remote_controls::make_remote_controls_extension;
 use crate::resolved_name;
-use crate::state_ext::make_preset_load_extension;
-use crate::state_ext::make_state_extension;
-use crate::state_ext::state_context_load;
-use crate::state_ext::state_context_save;
+use crate::state_ext::{
+    make_preset_load_extension, make_state_extension, state_context_load, state_context_save,
+};
 use crate::track_info;
+use crate::try_data_from_plugin;
 use crate::voice_info;
 #[cfg(all(target_os = "linux", feature = "clap-draft"))]
 use crate::wayland_nested;
-use crate::{run_latched_main_callback, try_data_from_plugin};
 
 pub(crate) use crate::host_context::editor_context;
 use clap_sys::ext::ambisonic::{
@@ -85,7 +80,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -138,12 +133,22 @@ impl DeferredOffThreadResize {
         }
     }
 
+    fn lock_inner(&self) -> MutexGuard<'_, DeferredResizeInner> {
+        self.state.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn clear_pending(&self, inner: &mut DeferredResizeInner) {
+        inner.pending = None;
+        inner.wake_queue = None;
+        self.state.1.notify_all();
+    }
+
     /// Record the latest off-main-thread accepted physical `(pw, ph)` and arm
     /// a single coalescing timer to wake the host main thread if no
     /// `gui_set_size` arrives before [`OFF_THREAD_RESIZE_FALLBACK_DELAY`].
     pub(crate) fn arm(&self, pw: u32, ph: u32, seq_at_request: u64, host_queue: Arc<HostQueue>) {
         let should_spawn = {
-            let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = self.lock_inner();
             if inner.closed {
                 return;
             }
@@ -208,7 +213,7 @@ impl DeferredOffThreadResize {
             // Thread spawn failed (OS resource limit): fall back to waking
             // the main thread directly once without blocking.
             let wake = {
-                let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut inner = self.lock_inner();
                 inner.waiter_active = false;
                 inner.wake_queue.take()
             };
@@ -221,11 +226,9 @@ impl DeferredOffThreadResize {
     /// Cancel any pending off-thread fallback (e.g. once the host delivers
     /// `gui_set_size` or the editor closes).
     pub(crate) fn cancel(&self) {
-        let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock_inner();
         if inner.pending.is_some() || inner.wake_queue.is_some() {
-            inner.pending = None;
-            inner.wake_queue = None;
-            self.state.1.notify_all();
+            self.clear_pending(&mut inner);
         }
     }
 
@@ -233,11 +236,9 @@ impl DeferredOffThreadResize {
     /// teardown so no thread outlives the instance or module.
     pub(crate) fn close(&self) {
         {
-            let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = self.lock_inner();
             inner.closed = true;
-            inner.pending = None;
-            inner.wake_queue = None;
-            self.state.1.notify_all();
+            self.clear_pending(&mut inner);
         }
         let handle = self
             .worker
@@ -253,8 +254,7 @@ impl DeferredOffThreadResize {
     /// with no intervening host `gui_set_size`.
     #[must_use]
     pub(crate) fn has_due(&self, current_seq: u64) -> bool {
-        let inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
-        inner
+        self.lock_inner()
             .pending
             .is_some_and(|p| p.seq_at_request == current_seq && Instant::now() >= p.deadline)
     }
@@ -263,20 +263,16 @@ impl DeferredOffThreadResize {
     /// and no host `gui_set_size` arrived in the meantime.
     #[must_use]
     pub(crate) fn take_if_due(&self, current_seq: u64) -> Option<(u32, u32)> {
-        let mut inner = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock_inner();
         let pending = inner.pending?;
         if pending.seq_at_request != current_seq {
-            inner.pending = None;
-            inner.wake_queue = None;
-            self.state.1.notify_all();
+            self.clear_pending(&mut inner);
             return None;
         }
         if Instant::now() < pending.deadline {
             return None;
         }
-        inner.pending = None;
-        inner.wake_queue = None;
-        self.state.1.notify_all();
+        self.clear_pending(&mut inner);
         Some((pending.pw, pending.ph))
     }
 }
@@ -301,6 +297,106 @@ use clap_sys::ext::gui::{
 #[cfg(target_os = "linux")]
 use clap_sys::ext::gui::{CLAP_WINDOW_API_WAYLAND, CLAP_WINDOW_API_X11};
 
+#[cfg(target_os = "linux")]
+fn editor_supports<P: PluginExport>(
+    data: &ClapPluginData<P>,
+    check: impl FnOnce(&dyn Editor) -> bool,
+) -> bool {
+    let mut gui = data.gui.enter();
+    if gui.editor.is_none() {
+        gui.editor = (data.editor_builder)(data.params_arc.clone());
+    }
+    gui.editor.as_deref().is_some_and(check)
+}
+
+fn replay_pending_host_scale<P: PluginExport>(
+    data: &ClapPluginData<P>,
+    editor: &mut dyn Editor,
+) -> bool {
+    if let Some(scale) = data.scale.host()
+        && data.scale.applied_host_scale() != Some(scale)
+    {
+        editor.set_scale_factor(scale);
+        data.scale.set_applied_host_scale(scale);
+        true
+    } else {
+        false
+    }
+}
+
+/// Read `editor.size()`, convert to physical pixels, and cache in `data.scale`.
+fn sync_last_phys_size<P: PluginExport>(
+    data: &ClapPluginData<P>,
+    editor: &dyn Editor,
+) -> ((u32, u32), (u32, u32)) {
+    let logical = editor.size();
+    let phys = data.scale.logical_to_phys(logical.0, logical.1);
+    data.scale.store_last_phys_size(phys.0, phys.1);
+    (logical, phys)
+}
+
+fn close_editor_with_diag<P: PluginExport>(data: &ClapPluginData<P>, editor: &mut dyn Editor) {
+    let diag = data.diagnostics.handle();
+    moose_core::diagnostics::with_active_session(&diag, || {
+        editor.close();
+    });
+    data.diagnostics.record_editor_close_ok();
+}
+
+/// Query the plugin's current physical size when no `data.gui` borrow is held.
+///
+/// # Safety
+/// `plugin` is null or a live `clap_plugin` created for `P`.
+unsafe fn current_gui_size<P: PluginExport>(plugin: *const clap_plugin) -> Option<(u32, u32)> {
+    let (mut w, mut h) = (0, 0);
+    // SAFETY: `plugin` is live and `w`/`h` are local out slots.
+    unsafe { gui_get_size::<P>(plugin, &raw mut w, &raw mut h) }.then_some((w, h))
+}
+
+/// Extract a non-null native window pointer and [`RawWindowHandle`] for the
+/// current platform's embedded/transient window API (Cocoa / Win32 / X11).
+///
+/// # Safety
+/// `win.api` is null or NUL-terminated, and the active union field matches `win.api`.
+unsafe fn native_window_handle(win: &clap_window) -> Option<(*mut c_void, RawWindowHandle)> {
+    if win.api.is_null() {
+        return None;
+    }
+    // SAFETY: `win.api` is non-null and NUL-terminated per CLAP.
+    let api = unsafe { CStr::from_ptr(win.api) };
+    #[cfg(target_os = "macos")]
+    {
+        if api == CLAP_WINDOW_API_COCOA {
+            // SAFETY: `api` matched Cocoa, so `specific.cocoa` is the active union field.
+            let ptr = unsafe { win.specific.cocoa };
+            return (!ptr.is_null()).then_some((ptr, RawWindowHandle::AppKit(ptr)));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if api == CLAP_WINDOW_API_WIN32 {
+            // SAFETY: `api` matched Win32, so `specific.win32` is the active union field.
+            let ptr = unsafe { win.specific.win32 };
+            return (!ptr.is_null()).then_some((ptr, RawWindowHandle::Win32(ptr)));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if api == CLAP_WINDOW_API_X11 {
+            // SAFETY: `api` matched X11, so reading the pointer-sized union slot yields
+            // the X11 Window ID without relying on target-dependent `c_ulong` width.
+            let ptr = unsafe { win.specific.ptr };
+            return (!ptr.is_null()).then_some((ptr, RawWindowHandle::X11(ptr as u64)));
+        }
+        // CLAP's `wayland` API carries a foreign `wl_surface*` on the host's
+        // connection; refuse it here (xdg-foreign uses `clap.gui-xdg-foreign-v2`).
+        let _ = CLAP_WINDOW_API_WAYLAND;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = api;
+    None
+}
+
 pub(crate) unsafe extern "C" fn gui_is_api_supported<P: PluginExport>(
     plugin: *const clap_plugin,
     api: *const c_char,
@@ -310,54 +406,26 @@ pub(crate) unsafe extern "C" fn gui_is_api_supported<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "gui_is_api_supported", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_is_api_supported", false, |data| {
         // SAFETY: `api` is non-null (checked above) and NUL-terminated per CLAP.
         let api = unsafe { CStr::from_ptr(api) };
         #[cfg(not(target_os = "linux"))]
         let _ = data;
         #[cfg(target_os = "linux")]
         if api == CLAP_WINDOW_API_WAYLAND {
-            if !is_floating {
-                return false;
-            }
-            let mut gui = data.gui.enter();
-            if gui.editor.is_none() {
-                gui.editor = (data.editor_builder)(data.params_arc.clone());
-            }
-            return gui
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.supports_floating_wayland());
+            return is_floating && editor_supports(data, |e| e.supports_floating_wayland());
         }
         #[cfg(target_os = "linux")]
         if api == CLAP_WINDOW_API_X11 && is_floating {
-            let mut gui = data.gui.enter();
-            if gui.editor.is_none() {
-                gui.editor = (data.editor_builder)(data.params_arc.clone());
-            }
-            return gui
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.supports_floating_x11());
+            return editor_supports(data, |e| e.supports_floating_x11());
         }
         #[cfg(all(target_os = "linux", feature = "clap-draft"))]
         if api == wayland_nested::API {
             // SAFETY: `data.host` is live for the instance's lifetime.
             let supported = unsafe { wayland_nested::host_supports(data.host.as_ptr()) };
-            if is_floating || !supported {
-                return false;
-            }
-            let mut gui = data.gui.enter();
-            if gui.editor.is_none() {
-                gui.editor = (data.editor_builder)(data.params_arc.clone());
-            }
-            return gui
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.supports_wayland_embedding());
+            return !is_floating
+                && supported
+                && editor_supports(data, |e| e.supports_wayland_embedding());
         }
         if is_floating {
             return false;
@@ -387,57 +455,46 @@ pub(crate) unsafe extern "C" fn gui_get_preferred_api<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "gui_get_preferred_api", false, || {
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
-            unsafe {
-                *api = CLAP_WINDOW_API_COCOA.as_ptr();
-                *is_floating = false;
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_get_preferred_api", false, |_| {
+        let (preferred_api, floating) = {
+            #[cfg(target_os = "macos")]
+            {
+                (CLAP_WINDOW_API_COCOA.as_ptr(), false)
             }
-            return true;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
-            unsafe {
-                *api = CLAP_WINDOW_API_WIN32.as_ptr();
-                *is_floating = false;
+            #[cfg(target_os = "windows")]
+            {
+                (CLAP_WINDOW_API_WIN32.as_ptr(), false)
             }
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            // Embedded X11 whenever an X server (incl. XWayland) is reachable:
-            // embedding hosts such as Bitwig follow this preference and never
-            // show a floating window. Floating Wayland stays available to
-            // hosts that request it, and is preferred only when no X11 server
-            // is reachable.
-            if wayland_display_present() && cached_x11_reachability() == Some(false) {
-                // SAFETY: `plugin` is live and `CLAP_WINDOW_API_WAYLAND` is a static CStr.
-                if unsafe {
-                    gui_is_api_supported::<P>(plugin, CLAP_WINDOW_API_WAYLAND.as_ptr(), true)
-                } {
-                    // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
-                    unsafe {
-                        *api = CLAP_WINDOW_API_WAYLAND.as_ptr();
-                        *is_floating = true;
+            #[cfg(target_os = "linux")]
+            {
+                // Embedded X11 whenever an X server (incl. XWayland) is reachable:
+                // embedding hosts such as Bitwig follow this preference and never
+                // show a floating window. Floating Wayland stays available to
+                // hosts that request it, and is preferred only when no X11 server
+                // is reachable.
+                if wayland_display_present()
+                    && cached_x11_reachability() == Some(false)
+                    // SAFETY: `plugin` is live and `CLAP_WINDOW_API_WAYLAND` is a static CStr.
+                    && unsafe {
+                        gui_is_api_supported::<P>(plugin, CLAP_WINDOW_API_WAYLAND.as_ptr(), true)
                     }
-                    return true;
+                {
+                    (CLAP_WINDOW_API_WAYLAND.as_ptr(), true)
+                } else {
+                    (CLAP_WINDOW_API_X11.as_ptr(), false)
                 }
             }
-            // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
-            unsafe {
-                *api = CLAP_WINDOW_API_X11.as_ptr();
-                *is_floating = false;
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            {
+                return false;
             }
-            return true;
+        };
+        // SAFETY: `api` and `is_floating` are non-null writable out-pointers.
+        unsafe {
+            *api = preferred_api;
+            *is_floating = floating;
         }
-        #[allow(unreachable_code)]
-        false
+        true
     })
 }
 
@@ -464,7 +521,7 @@ unsafe fn resolve_create_api<P: PluginExport>(
     // `try_data_from_plugin` yields its `ClapPluginData<P>`; `api` is null here, and each
     // candidate is a static C string.
     unsafe {
-        let candidates = if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        let candidates = if wayland_display_present() {
             [
                 CLAP_WINDOW_API_WAYLAND.as_ptr(),
                 CLAP_WINDOW_API_X11.as_ptr(),
@@ -491,13 +548,10 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
     api: *const c_char,
     is_floating: bool,
 ) -> bool {
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // The editor builder is author code; firewall and latch its construction so
     // a panic can't unwind across the C ABI (false = "no editor created").
-    run_latched_main_callback::<P, bool>(data, "gui_create", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_create", false, |data| {
         data.scale.record_ui_thread();
         // SAFETY: `plugin` is live and `api` is null or NUL-terminated per CLAP.
         let Some(api) = (unsafe { resolve_create_api::<P>(plugin, api, is_floating) }) else {
@@ -549,9 +603,7 @@ pub(crate) unsafe extern "C" fn gui_create<P: PluginExport>(
             data.scale.set_applied_host_scale(scale);
         }
         if let Some(ref editor) = gui.editor {
-            let (lw, lh) = editor.size();
-            let (pw, ph) = data.scale.logical_to_phys(lw, lh);
-            data.scale.store_last_phys_size(pw, ph);
+            sync_last_phys_size(data, editor.as_ref());
         }
         gui.gui_created = gui.editor.is_some();
         // SAFETY: `clap_plugin_gui.create` is `[main-thread]`.
@@ -594,15 +646,11 @@ pub(crate) unsafe extern "C" fn gui_destroy<P: PluginExport>(plugin: *const clap
             gui.editor.take()
         };
         if let Some(mut editor) = editor {
-            let diag = data.diagnostics.handle();
-            moose_core::diagnostics::with_active_session(&diag, || {
-                editor.close();
-            });
+            close_editor_with_diag(data, editor.as_mut());
             // Cancel again after `editor.close()` so an in-flight off-thread resize
             // emitted while the editor was tearing down cannot arm a fallback for a
             // subsequent editor reopen.
             data.deferred_offthread_resize.cancel();
-            data.diagnostics.record_editor_close_ok();
         }
     })
     .is_none()
@@ -622,13 +670,10 @@ pub(crate) unsafe extern "C" fn gui_set_scale<P: PluginExport>(
     if cfg!(target_os = "macos") || !scale.is_finite() || scale <= 0.0 {
         return false;
     }
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `Editor::set_scale_factor` is author code; firewall and latch it so a
     // panic can't unwind across the C ABI (false = "scale not applied").
-    run_latched_main_callback::<P, bool>(data, "gui_set_scale", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_set_scale", false, |data| {
         data.scale.record_ui_thread();
         if data.floating_mode.load(Ordering::Acquire) {
             return false;
@@ -657,9 +702,7 @@ pub(crate) unsafe extern "C" fn gui_set_scale<P: PluginExport>(
         data.scale.set_applied_host_scale(scale);
         // An open window's physical size follows the scale; tell the host so
         // its frame matches (it need not re-query `get_size` on its own).
-        let (lw, lh) = editor.size();
-        let (pw, ph) = data.scale.logical_to_phys(lw, lh);
-        data.scale.store_last_phys_size(pw, ph);
+        let ((lw, lh), _) = sync_last_phys_size(data, editor.as_ref());
         let open = editor.is_open() && gui.gui_created;
         let view_scale = data.scale.view_rect_scale();
         drop(gui);
@@ -679,13 +722,10 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
     if width.is_null() || height.is_null() {
         return false;
     }
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `Editor::size` is author code; firewall and latch it so a panic can't
     // unwind across the C ABI (false = "size unavailable").
-    run_latched_main_callback::<P, bool>(data, "gui_get_size", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_get_size", false, |data| {
         data.scale.record_ui_thread();
         // Re-entered while an outer GUI callback holds the cell (mid-resize):
         // report the size the plugin just requested through `request_resize`
@@ -712,58 +752,41 @@ pub(crate) unsafe extern "C" fn gui_get_size<P: PluginExport>(
         } else {
             None
         };
-        if let Some(editor) = gui.editor.as_mut() {
-            if let Some(scale) = data.scale.host()
-                && data.scale.applied_host_scale() != Some(scale)
-            {
-                editor.set_scale_factor(scale);
-                data.scale.set_applied_host_scale(scale);
-            }
-            data.scale.note_window(editor.as_ref());
-            if let Some((pw, ph)) = pending {
-                apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
-            } else if let Some((pw, ph)) = overdue_fallback {
-                apply_physical_resize_if_changed(
-                    editor.as_mut(),
-                    pw,
-                    ph,
-                    data.scale.view_rect_scale(),
-                );
-            }
+        let Some(editor) = gui.editor.as_mut() else {
+            return false;
+        };
+        replay_pending_host_scale(data, editor.as_mut());
+        data.scale.note_window(editor.as_ref());
+        if let Some((pw, ph)) = pending {
+            apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
+        } else if let Some((pw, ph)) = overdue_fallback {
+            apply_physical_resize_if_changed(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
         }
-        if let Some(ref editor) = gui.editor {
-            data.scale.note_window(editor.as_ref());
-            let (w, h) = editor.size();
-            // Like VST3, the CLAP spec describes gui size as pixels, but
-            // macOS AppKit handles Retina backing automatically. On macOS
-            // `view_rect_scale()` is always 1.0 (logical points); on
-            // Windows/Linux it uses `effective()` (default 1.0 if the host
-            // never called `gui.set_scale`).
-            let (pw, ph) = data.scale.logical_to_phys(w, h);
-            data.scale.store_last_phys_size(pw, ph);
-            // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
-            unsafe {
-                *width = pw;
-                *height = ph;
-            }
-            return true;
+        data.scale.note_window(editor.as_ref());
+        // Like VST3, the CLAP spec describes gui size as pixels, but
+        // macOS AppKit handles Retina backing automatically. On macOS
+        // `view_rect_scale()` is always 1.0 (logical points); on
+        // Windows/Linux it uses `effective()` (default 1.0 if the host
+        // never called `gui.set_scale`).
+        let (_, (pw, ph)) = sync_last_phys_size(data, editor.as_ref());
+        // SAFETY: `width` and `height` are non-null (checked on entry) and writable.
+        unsafe {
+            *width = pw;
+            *height = ph;
         }
-        false
+        true
     })
 }
 
 pub(crate) unsafe extern "C" fn gui_can_resize<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> bool {
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `Editor::can_resize` is author code; firewall and latch it (false = "not resizable").
     // Hosts on Windows/macOS (e.g. PreSonus Studio Pro) can synchronously re-enter
     // `gui_can_resize` while `gui_set_parent` or `on_timer` already holds `data.gui`;
     // answer from the cached atomic instead of panicking on `PluginCell::enter()`.
-    run_latched_main_callback::<P, bool>(data, "gui_can_resize", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_can_resize", false, |data| {
         if let Some(gui) = data.gui.try_enter() {
             let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
             data.scale.set_can_resize(can);
@@ -781,13 +804,10 @@ pub(crate) unsafe extern "C" fn gui_set_parent<P: PluginExport>(
     if window.is_null() {
         return false;
     }
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `editor.open` is author GUI-construction code; firewall and latch it so a
     // panic can't unwind across the C ABI (false = "parenting failed").
-    run_latched_main_callback::<P, bool>(data, "gui_set_parent", false, || {
+    // SAFETY: `plugin` is null or our live instance; `window` is non-null.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_set_parent", false, |data| {
         // SAFETY: `plugin` is live and `window` is non-null (checked above).
         unsafe { gui_set_parent_inner::<P>(plugin, data, window) }
     })
@@ -815,26 +835,10 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
         let Some(editor) = gui.editor.as_mut() else {
             return false;
         };
-
-        #[cfg(target_os = "macos")]
-        let parent_ptr = (*window).specific.cocoa;
-        #[cfg(target_os = "windows")]
-        let parent_ptr = (*window).specific.win32;
-        #[cfg(target_os = "linux")]
-        let parent_ptr = (*window).specific.ptr;
-
-        if parent_ptr.is_null() {
+        let Some((parent_ptr, handle)) = native_window_handle(&*window) else {
             return false;
-        }
-
+        };
         let context = editor_context::<P>(plugin);
-
-        #[cfg(target_os = "macos")]
-        let handle = RawWindowHandle::AppKit(parent_ptr);
-        #[cfg(target_os = "windows")]
-        let handle = RawWindowHandle::Win32(parent_ptr);
-        #[cfg(target_os = "linux")]
-        let handle = RawWindowHandle::X11(parent_ptr as u64);
 
         let diag = data.diagnostics.handle();
         data.diagnostics.milestone(
@@ -863,9 +867,7 @@ pub(crate) unsafe fn gui_set_parent_inner<P: PluginExport>(
             apply_physical_resize(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
             drained_pending_resize = true;
         }
-        let (lw, lh) = editor.size();
-        let (pw, ph) = data.scale.logical_to_phys(lw, lh);
-        data.scale.store_last_phys_size(pw, ph);
+        let ((lw, lh), _) = sync_last_phys_size(data, editor.as_ref());
         let view_scale = data.scale.view_rect_scale();
         gui.visible = true;
         gui.editor_timer.set_parent_view(parent_ptr as usize);
@@ -1015,10 +1017,7 @@ pub(crate) unsafe fn anchor_child_to_top(parent: *mut c_void) {
 
 pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_plugin) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "gui_show", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_show", false, |data| {
         data.scale.record_ui_thread();
         let Some(mut gui) = data.gui.try_enter() else {
             return false;
@@ -1093,10 +1092,7 @@ pub(crate) unsafe extern "C" fn gui_show<P: PluginExport>(plugin: *const clap_pl
 
 pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_plugin) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "gui_hide", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_hide", false, |data| {
         let Some(mut gui) = data.gui.try_enter() else {
             return false;
         };
@@ -1114,11 +1110,7 @@ pub(crate) unsafe extern "C" fn gui_hide<P: PluginExport>(plugin: *const clap_pl
         {
             // Legacy floating editors that do not implement native `set_visible`
             // only support closing on hide and reopening on show.
-            let diag = data.diagnostics.handle();
-            moose_core::diagnostics::with_active_session(&diag, || {
-                editor.close();
-            });
-            data.diagnostics.record_editor_close_ok();
+            close_editor_with_diag(data, editor.as_mut());
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if gui.mode == GuiMode::Embedded {
@@ -1142,13 +1134,10 @@ pub(crate) unsafe extern "C" fn gui_get_resize_hints<P: PluginExport>(
     if hints.is_null() {
         return false;
     }
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `Editor::can_resize` / `aspect_ratio` are author code; firewall and latch
     // them (false = "no hints").
-    run_latched_main_callback::<P, bool>(data, "gui_get_resize_hints", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_get_resize_hints", false, |data| {
         let Some(gui) = data.gui.try_enter() else {
             return false;
         };
@@ -1186,61 +1175,9 @@ pub(crate) unsafe extern "C" fn gui_set_transient<P: PluginExport>(
         return false;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "gui_set_transient", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_set_transient", false, |data| {
         // SAFETY: `window` was checked non-null above and is live for this call per CLAP.
-        let win = unsafe { &*window };
-        if win.api.is_null() {
-            return false;
-        }
-        // SAFETY: `win.api` is non-null and NUL-terminated per CLAP.
-        let api = unsafe { CStr::from_ptr(win.api) };
-
-        let handle = {
-            #[cfg(target_os = "macos")]
-            {
-                if api == CLAP_WINDOW_API_COCOA {
-                    // SAFETY: `api` matched Cocoa, so `specific.cocoa` is the active union field.
-                    let ptr = unsafe { win.specific.cocoa };
-                    (!ptr.is_null()).then_some(RawWindowHandle::AppKit(ptr))
-                } else {
-                    None
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                if api == CLAP_WINDOW_API_WIN32 {
-                    // SAFETY: `api` matched Win32, so `specific.win32` is the active union field.
-                    let ptr = unsafe { win.specific.win32 };
-                    (!ptr.is_null()).then_some(RawWindowHandle::Win32(ptr))
-                } else {
-                    None
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                if api == CLAP_WINDOW_API_X11 {
-                    // SAFETY: `api` matched X11, so reading the pointer-sized union slot yields
-                    // the X11 Window ID without relying on target-dependent `c_ulong` width.
-                    let ptr = unsafe { win.specific.ptr };
-                    (!ptr.is_null()).then_some(RawWindowHandle::X11(ptr as u64))
-                } else {
-                    // CLAP's `wayland` API carries a foreign `wl_surface*` on the host's
-                    // connection; refuse it here (xdg-foreign uses `clap.gui-xdg-foreign-v2`).
-                    let _ = CLAP_WINDOW_API_WAYLAND;
-                    None
-                }
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-            {
-                let _ = api;
-                None
-            }
-        };
-
-        let Some(handle) = handle else {
+        let Some((_, handle)) = (unsafe { native_window_handle(&*window) }) else {
             return false;
         };
         let Some(mut gui) = data.gui.try_enter() else {
@@ -1264,10 +1201,7 @@ pub(crate) unsafe extern "C" fn gui_suggest_title<P: PluginExport>(
         return;
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
-    run_latched_main_callback::<P, ()>(data, "gui_suggest_title", (), || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_suggest_title", (), |data| {
         let Some(mut gui) = data.gui.try_enter() else {
             return;
         };
@@ -1306,14 +1240,7 @@ pub(crate) fn drain_pending_viewport<P: PluginExport>(data: &crate::data::ClapPl
     let Some(editor) = gui.editor.as_mut() else {
         return;
     };
-    let mut scale_changed = false;
-    if let Some(scale) = data.scale.host()
-        && data.scale.applied_host_scale() != Some(scale)
-    {
-        editor.set_scale_factor(scale);
-        data.scale.set_applied_host_scale(scale);
-        scale_changed = true;
-    }
+    let scale_changed = replay_pending_host_scale(data, editor.as_mut());
     data.scale.note_window(editor.as_ref());
     let mut drained_resize = false;
     if let Some((pw, ph)) = data.scale.take_pending_resize() {
@@ -1327,9 +1254,7 @@ pub(crate) fn drain_pending_viewport<P: PluginExport>(data: &crate::data::ClapPl
         apply_physical_resize_if_changed(editor.as_mut(), pw, ph, data.scale.view_rect_scale());
         drained_resize = true;
     }
-    let (lw, lh) = editor.size();
-    let (pw, ph) = data.scale.logical_to_phys(lw, lh);
-    data.scale.store_last_phys_size(pw, ph);
+    let ((lw, lh), _) = sync_last_phys_size(data, editor.as_ref());
     let open = editor.is_open() && gui.gui_created && gui.mode == GuiMode::Embedded;
     let view_scale = data.scale.view_rect_scale();
     drop(gui);
@@ -1413,12 +1338,7 @@ pub(crate) unsafe fn request_host_resize_for_data<P: PluginExport>(
                     data.scale.clear_pending_resize();
                     data.deferred_offthread_resize.cancel();
                     if let Some(editor) = gui.editor.as_mut() {
-                        if let Some(scale) = data.scale.host()
-                            && data.scale.applied_host_scale() != Some(scale)
-                        {
-                            editor.set_scale_factor(scale);
-                            data.scale.set_applied_host_scale(scale);
-                        }
+                        replay_pending_host_scale(data, editor.as_mut());
                         data.scale.note_window(editor.as_ref());
                         apply_physical_resize(
                             editor.as_mut(),
@@ -1426,9 +1346,7 @@ pub(crate) unsafe fn request_host_resize_for_data<P: PluginExport>(
                             ph,
                             data.scale.view_rect_scale(),
                         );
-                        let adopted = editor.size();
-                        let phys = data.scale.logical_to_phys(adopted.0, adopted.1);
-                        data.scale.store_last_phys_size(phys.0, phys.1);
+                        sync_last_phys_size(data, editor.as_ref());
                     }
                 }
             } else if data.scale.set_size_seq() == seq_before {
@@ -1453,13 +1371,10 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
     width: u32,
     height: u32,
 ) -> bool {
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `Editor::set_size` / `can_resize` / `size` are author code; firewall and
     // latch them (false = "size rejected").
-    run_latched_main_callback::<P, bool>(data, "gui_set_size", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_set_size", false, |data| {
         data.scale.record_ui_thread();
         data.scale.bump_set_size_seq();
         data.deferred_offthread_resize.cancel();
@@ -1483,12 +1398,7 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
         let Some(editor) = editor.as_mut() else {
             return false;
         };
-        if let Some(scale) = data.scale.host()
-            && data.scale.applied_host_scale() != Some(scale)
-        {
-            editor.set_scale_factor(scale);
-            data.scale.set_applied_host_scale(scale);
-        }
+        replay_pending_host_scale(data, editor.as_mut());
         data.scale.note_window(editor.as_ref());
         let view_scale = data.scale.view_rect_scale();
         if editor.can_resize() {
@@ -1515,9 +1425,7 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
                 true
             };
             let accepted = editor.set_size(lw, lh);
-            let adopted = editor.size();
-            let (pw, ph) = data.scale.logical_to_phys(adopted.0, adopted.1);
-            data.scale.store_last_phys_size(pw, ph);
+            let (adopted, _) = sync_last_phys_size(data, editor.as_ref());
             drop(gui);
             if accepted && should_push_back && adopted != req {
                 // SAFETY: `data` belongs to a live instance for its lifetime.
@@ -1528,13 +1436,8 @@ pub(crate) unsafe extern "C" fn gui_set_size<P: PluginExport>(
         } else {
             // Drop the editor borrow before `gui_get_size` re-enters the cell.
             drop(gui);
-            let mut current_w: u32 = 0;
-            let mut current_h: u32 = 0;
-            // SAFETY: `plugin` is live and `current_w`/`current_h` are local out slots.
-            if !unsafe { gui_get_size::<P>(plugin, &raw mut current_w, &raw mut current_h) } {
-                return false;
-            }
-            width == current_w && height == current_h
+            // SAFETY: `plugin` is live.
+            unsafe { current_gui_size::<P>(plugin) == Some((width, height)) }
         }
     })
 }
@@ -1551,13 +1454,10 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
     if width.is_null() || height.is_null() {
         return false;
     }
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
     // `Editor::can_resize` / `size` are author code; firewall and latch them
     // (false = "no adjustment").
-    run_latched_main_callback::<P, bool>(data, "gui_adjust_size", false, || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("gui_adjust_size", false, |data| {
         // `try_enter`, not `enter`: a host may query the nearest valid size
         // while an outer GUI callback holds the cell mid resize round-trip
         // (same hazard the `gui_set_size` / `gui_get_size` siblings guard).
@@ -1571,32 +1471,25 @@ pub(crate) unsafe extern "C" fn gui_adjust_size<P: PluginExport>(
         };
         data.scale.note_window(editor.as_ref());
         let view_scale = data.scale.view_rect_scale();
-        if editor.can_resize() {
+        let (pw, ph) = if editor.can_resize() {
             // SAFETY: `width` and `height` are non-null readable/writable in/out pointers.
             let (in_w, in_h) = unsafe { (*width, *height) };
-            let (pw, ph) = fit_physical_size(in_w, in_h, view_scale, editor.as_ref());
-            // SAFETY: `width` and `height` are non-null writable out-pointers.
-            unsafe {
-                *width = pw;
-                *height = ph;
-            }
-            true
+            fit_physical_size(in_w, in_h, view_scale, editor.as_ref())
         } else {
             // Drop the editor borrow before `gui_get_size` re-enters the cell.
             drop(gui);
-            let mut current_w: u32 = 0;
-            let mut current_h: u32 = 0;
-            // SAFETY: `plugin` is live and `current_w`/`current_h` are local out slots.
-            if !unsafe { gui_get_size::<P>(plugin, &raw mut current_w, &raw mut current_h) } {
+            // SAFETY: `plugin` is live.
+            let Some(current) = (unsafe { current_gui_size::<P>(plugin) }) else {
                 return false;
-            }
-            // SAFETY: `width` and `height` are non-null writable out-pointers.
-            unsafe {
-                *width = current_w;
-                *height = current_h;
-            }
-            true
+            };
+            current
+        };
+        // SAFETY: `width` and `height` are non-null writable out-pointers.
+        unsafe {
+            *width = pw;
+            *height = ph;
         }
+        true
     })
 }
 
@@ -1715,10 +1608,7 @@ pub(crate) unsafe extern "C" fn render_set<P: PluginExport>(
     mode: clap_plugin_render_mode,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_main_callback::<P, bool>(data, "render_set", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.main("render_set", false, |data| {
         let pm = if mode == CLAP_RENDER_OFFLINE {
             ProcessMode::Offline
         } else {
@@ -1795,143 +1685,116 @@ pub(crate) unsafe extern "C" fn clap_plugin_get_extension<P: PluginExport>(
     plugin: *const clap_plugin,
     id: *const c_char,
 ) -> *const c_void {
+    macro_rules! dispatch_ext {
+        (
+            $ext_id:expr, $extensions:expr;
+            $( $(#[$meta:meta])* $($id:path)|+ => $field:ident ),* $(,)?
+        ) => {
+            $(
+                $(#[$meta])*
+                if $( $ext_id == $id )||+ {
+                    return (&raw const $extensions.$field).cast::<c_void>();
+                }
+            )*
+        };
+    }
+
     if id.is_null() {
         return ptr::null();
     }
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return ptr::null();
-    };
-    run_extern_callback_with::<P, *const c_void>("CLAP", "get_extension", ptr::null(), || {
-        // SAFETY: `id` is non-null (checked above) and NUL-terminated per CLAP.
-        let ext_id = unsafe { CStr::from_ptr(id) };
-        let extensions = &data.extensions;
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.extern_with(
+        "get_extension",
+        ptr::null(),
+        |data| {
+            // SAFETY: `id` is non-null (checked above) and NUL-terminated per CLAP.
+            let ext_id = unsafe { CStr::from_ptr(id) };
+            let extensions = &data.extensions;
 
-        if ext_id == CLAP_EXT_PARAMS {
-            return (&raw const extensions.params).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_REMOTE_CONTROLS || ext_id == CLAP_EXT_REMOTE_CONTROLS_COMPAT {
-            let generated = (&raw const extensions.remote_controls).cast::<c_void>();
-            return run_extern_callback_with::<P, *const c_void>(
-                "CLAP",
-                "remote controls",
-                generated,
-                || {
-                    P::clap_extension(CLAP_EXT_REMOTE_CONTROLS)
-                        .map_or(generated, moose_core::export::CustomClapExtension::as_ptr)
-                },
+            dispatch_ext!(
+                ext_id, extensions;
+                CLAP_EXT_PARAMS => params,
+                CLAP_EXT_STATE => state,
+                CLAP_EXT_STATE_CONTEXT => state_context,
+                CLAP_EXT_PRESET_LOAD | CLAP_EXT_PRESET_LOAD_COMPAT => preset_load,
+                CLAP_EXT_AUDIO_PORTS => audio_ports,
+                CLAP_EXT_CONFIGURABLE_AUDIO_PORTS | CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT => configurable_audio_ports,
+                CLAP_EXT_AUDIO_PORTS_ACTIVATION | CLAP_EXT_AUDIO_PORTS_ACTIVATION_COMPAT => audio_ports_activation,
+                CLAP_EXT_SURROUND | CLAP_EXT_SURROUND_COMPAT => surround,
+                CLAP_EXT_NOTE_PORTS => note_ports,
+                CLAP_EXT_GUI => gui,
+                CLAP_EXT_TIMER_SUPPORT => timer_support,
+                CLAP_EXT_LATENCY => latency,
+                CLAP_EXT_TAIL => tail,
+                CLAP_EXT_THREAD_POOL => thread_pool,
+                CLAP_EXT_RENDER => render,
+                CLAP_EXT_TRACK_INFO | CLAP_EXT_TRACK_INFO_COMPAT => track_info,
+                CLAP_EXT_NOTE_NAME => note_name,
+                CLAP_EXT_PARAM_INDICATION | CLAP_EXT_PARAM_INDICATION_COMPAT => param_indication,
+                CLAP_EXT_CONTEXT_MENU | CLAP_EXT_CONTEXT_MENU_COMPAT => context_menu,
+                #[cfg(feature = "clap-draft")]
+                crate::draft::CLAP_EXT_PARAMS_ORIGIN => params_origin,
+                #[cfg(feature = "clap-draft")]
+                crate::draft::CLAP_EXT_UNDO_CONTEXT => undo_context,
             );
-        }
-        if ext_id == CLAP_EXT_STATE {
-            return (&raw const extensions.state).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_STATE_CONTEXT {
-            return (&raw const extensions.state_context).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_PRESET_LOAD || ext_id == CLAP_EXT_PRESET_LOAD_COMPAT {
-            return (&raw const extensions.preset_load).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_AUDIO_PORTS {
-            return (&raw const extensions.audio_ports).cast::<c_void>();
-        }
-        // Only advertise config switching when there's more than one
-        // layout to switch between; a single-layout plugin is fully
-        // described by `audio_ports` alone.
-        if ext_id == CLAP_EXT_AUDIO_PORTS_CONFIG {
-            return if P::bus_layouts().len() > 1 {
-                (&raw const extensions.audio_ports_config).cast::<c_void>()
-            } else {
-                ptr::null()
-            };
-        }
-        if ext_id == CLAP_EXT_CONFIGURABLE_AUDIO_PORTS
-            || ext_id == CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT
-        {
-            return (&raw const extensions.configurable_audio_ports).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_AUDIO_PORTS_ACTIVATION
-            || ext_id == CLAP_EXT_AUDIO_PORTS_ACTIVATION_COMPAT
-        {
-            return (&raw const extensions.audio_ports_activation).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_SURROUND || ext_id == CLAP_EXT_SURROUND_COMPAT {
-            return (&raw const extensions.surround).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_AMBISONIC || ext_id == CLAP_EXT_AMBISONIC_COMPAT {
-            return if has_ambisonic_bus::<P>() {
-                (&raw const extensions.ambisonic).cast::<c_void>()
-            } else {
-                ptr::null()
-            };
-        }
-        if ext_id == CLAP_EXT_NOTE_PORTS {
-            return (&raw const extensions.note_ports).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_GUI {
-            return (&raw const extensions.gui).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_TIMER_SUPPORT {
-            return (&raw const extensions.timer_support).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_LATENCY {
-            return (&raw const extensions.latency).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_TAIL {
-            return (&raw const extensions.tail).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_THREAD_POOL {
-            return (&raw const extensions.thread_pool).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_RENDER {
-            return (&raw const extensions.render).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_TRACK_INFO || ext_id == CLAP_EXT_TRACK_INFO_COMPAT {
-            return (&raw const extensions.track_info).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_NOTE_NAME {
-            return (&raw const extensions.note_name).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_VOICE_INFO {
-            return if data.voice_info_supported.load(Ordering::Relaxed) {
-                (&raw const extensions.voice_info).cast::<c_void>()
-            } else {
-                ptr::null()
-            };
-        }
-        if ext_id == CLAP_EXT_PARAM_INDICATION || ext_id == CLAP_EXT_PARAM_INDICATION_COMPAT {
-            return (&raw const extensions.param_indication).cast::<c_void>();
-        }
-        if ext_id == CLAP_EXT_CONTEXT_MENU || ext_id == CLAP_EXT_CONTEXT_MENU_COMPAT {
-            return (&raw const extensions.context_menu).cast::<c_void>();
-        }
-        #[cfg(feature = "clap-draft")]
-        if ext_id == crate::draft::CLAP_EXT_PARAMS_ORIGIN {
-            return (&raw const extensions.params_origin).cast::<c_void>();
-        }
-        #[cfg(feature = "clap-draft")]
-        if ext_id == crate::draft::CLAP_EXT_UNDO_CONTEXT {
-            return (&raw const extensions.undo_context).cast::<c_void>();
-        }
-        #[cfg(feature = "clap-draft")]
-        if ext_id == crate::draft::CLAP_EXT_GAIN_ADJUSTMENT_METERING
-            && data.gain_reduction_param.load(Ordering::Acquire) != 0
-        {
-            return (&raw const extensions.gain_adjustment_metering).cast::<c_void>();
-        }
-        #[cfg(all(target_os = "linux", feature = "clap-draft"))]
-        if let Some(ext) = wayland_nested::extension::<P>(ext_id) {
-            return ext;
-        }
-        run_extern_callback_with::<P, *const c_void>(
-            "CLAP",
-            "custom extension",
-            ptr::null(),
-            || {
-                P::clap_extension(ext_id)
-                    .map_or(ptr::null(), moose_core::export::CustomClapExtension::as_ptr)
-            },
-        )
-    })
+
+            if ext_id == CLAP_EXT_REMOTE_CONTROLS || ext_id == CLAP_EXT_REMOTE_CONTROLS_COMPAT {
+                let generated = (&raw const extensions.remote_controls).cast::<c_void>();
+                return run_extern_callback_with::<P, *const c_void>(
+                    "CLAP",
+                    "remote controls",
+                    generated,
+                    || {
+                        P::clap_extension(CLAP_EXT_REMOTE_CONTROLS)
+                            .map_or(generated, moose_core::export::CustomClapExtension::as_ptr)
+                    },
+                );
+            }
+            // Only advertise config switching when there's more than one
+            // layout to switch between; a single-layout plugin is fully
+            // described by `audio_ports` alone.
+            if ext_id == CLAP_EXT_AUDIO_PORTS_CONFIG {
+                return if P::bus_layouts().len() > 1 {
+                    (&raw const extensions.audio_ports_config).cast::<c_void>()
+                } else {
+                    ptr::null()
+                };
+            }
+            if ext_id == CLAP_EXT_AMBISONIC || ext_id == CLAP_EXT_AMBISONIC_COMPAT {
+                return if has_ambisonic_bus::<P>() {
+                    (&raw const extensions.ambisonic).cast::<c_void>()
+                } else {
+                    ptr::null()
+                };
+            }
+            if ext_id == CLAP_EXT_VOICE_INFO {
+                return if data.voice_info_supported.load(Ordering::Relaxed) {
+                    (&raw const extensions.voice_info).cast::<c_void>()
+                } else {
+                    ptr::null()
+                };
+            }
+            #[cfg(feature = "clap-draft")]
+            if ext_id == crate::draft::CLAP_EXT_GAIN_ADJUSTMENT_METERING
+                && data.gain_reduction_param.load(Ordering::Acquire) != 0
+            {
+                return (&raw const extensions.gain_adjustment_metering).cast::<c_void>();
+            }
+            #[cfg(all(target_os = "linux", feature = "clap-draft"))]
+            if let Some(ext) = wayland_nested::extension::<P>(ext_id) {
+                return ext;
+            }
+            run_extern_callback_with::<P, *const c_void>(
+                "CLAP",
+                "custom extension",
+                ptr::null(),
+                || {
+                    P::clap_extension(ext_id)
+                        .map_or(ptr::null(), moose_core::export::CustomClapExtension::as_ptr)
+                },
+            )
+        },
+    )
 }
 
 /// Read an instance's shared parameter store without taking the DSP cell.

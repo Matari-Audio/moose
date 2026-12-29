@@ -60,58 +60,83 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldInitMode> {
             continue;
         }
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("with") {
-                let expr: Expr = meta.value()?.parse()?;
-                if mode.is_some() {
-                    return Err(meta.error("duplicate #[heap_init(...)] directive on field"));
-                }
-                mode = Some(FieldInitMode::With(expr));
-                Ok(())
+            let next = if meta.path.is_ident("with") {
+                FieldInitMode::With(meta.value()?.parse()?)
             } else if meta.path.is_ident("default") {
-                if mode.is_some() {
-                    return Err(meta.error("duplicate #[heap_init(...)] directive on field"));
-                }
-                mode = Some(FieldInitMode::Default);
-                Ok(())
+                FieldInitMode::Default
             } else if meta.path.is_ident("some") {
-                if mode.is_some() {
-                    return Err(meta.error("duplicate #[heap_init(...)] directive on field"));
-                }
-                mode = Some(FieldInitMode::SomeBox);
-                Ok(())
+                FieldInitMode::SomeBox
             } else {
-                Err(meta.error(
+                return Err(meta.error(
                     "unsupported #[heap_init(...)] field attribute; expected `with = <expr>`, `default`, or `some`",
-                ))
+                ));
+            };
+            if mode.is_some() {
+                return Err(meta.error("duplicate #[heap_init(...)] directive on field"));
             }
+            mode = Some(next);
+            Ok(())
         })?;
     }
     Ok(mode.unwrap_or(FieldInitMode::Auto))
 }
 
-fn extract_option_box_inner(ty: &Type) -> Option<&Type> {
+/// Extract the first generic type argument when `ty`'s last path segment
+/// matches `expected_ident` (e.g. `Option<T>`, `Box<T>`, `EnumParam<T>`).
+pub(crate) fn extract_single_type_arg<'a>(ty: &'a Type, expected_ident: &str) -> Option<&'a Type> {
     let Type::Path(tp) = ty else { return None };
     let seg = tp.path.segments.last()?;
-    if seg.ident != "Option" {
+    if seg.ident != expected_ident {
         return None;
     }
-    let PathArguments::AngleBracketed(opt_args) = &seg.arguments else {
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
         return None;
     };
-    let GenericArgument::Type(Type::Path(box_tp)) = opt_args.args.first()? else {
-        return None;
-    };
-    let box_seg = box_tp.path.segments.last()?;
-    if box_seg.ident != "Box" {
-        return None;
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
     }
-    let PathArguments::AngleBracketed(box_args) = &box_seg.arguments else {
-        return None;
+}
+
+fn extract_option_box_inner(ty: &Type) -> Option<&Type> {
+    extract_single_type_arg(ty, "Option").and_then(|t| extract_single_type_arg(t, "Box"))
+}
+
+/// Autoref-dispatched in-place initialization into `__field_ptr` for any
+/// field type (prefers `HeapInit`, falls back to `Default`).
+pub(crate) fn auto_init_expr(crate_path: &TokenStream2, field_ty: &Type) -> TokenStream2 {
+    quote! {
+        {
+            #[allow(unused_imports)]
+            use #crate_path::__private::{Tag, ViaDefault as _, ViaHeapInit as _};
+            let __tag = &Tag::<#field_ty>::NEW;
+            __tag.__moose_heap_init(__field_ptr);
+        }
+    }
+}
+
+/// Emit a drop-guarded field write into `(*__dst).#member` plus its
+/// corresponding `mem::forget` disarm statement.
+pub(crate) fn guarded_field_write(
+    crate_path: &TokenStream2,
+    cfgs: &[&Attribute],
+    guard_ident: &Ident,
+    member: &TokenStream2,
+    init_expr: &TokenStream2,
+) -> (TokenStream2, TokenStream2) {
+    let init = quote! {
+        #(#cfgs)*
+        let #guard_ident = {
+            let __field_ptr = ::core::ptr::addr_of_mut!((*__dst).#member);
+            #init_expr
+            #crate_path::__private::FieldDropGuard::new(__field_ptr)
+        };
     };
-    let GenericArgument::Type(inner) = box_args.args.first()? else {
-        return None;
+    let disarm = quote! {
+        #(#cfgs)*
+        ::core::mem::forget(#guard_ident);
     };
-    Some(inner)
+    (init, disarm)
 }
 
 fn collect_type_params(
@@ -174,20 +199,26 @@ fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
     attrs.iter().filter(|a| a.path().is_ident("cfg")).collect()
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn derive_heap_init(input: TokenStream) -> TokenStream {
     let ast: DeriveInput = syn::parse(input).expect("Failed to parse input for HeapInit derive");
-    let struct_attrs = match parse_struct_attrs(&ast.attrs) {
-        Ok(a) => a,
-        Err(e) => return e.to_compile_error().into(),
-    };
+    match heap_init_impl(&ast) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn heap_init_impl(ast: &DeriveInput) -> syn::Result<TokenStream2> {
+    let struct_attrs = parse_struct_attrs(&ast.attrs)?;
     let crate_path = &struct_attrs.crate_path;
+    let crate_path_tokens = quote! { #crate_path };
     let name = &ast.ident;
 
     let Data::Struct(data_struct) = &ast.data else {
-        return syn::Error::new_spanned(&ast, "HeapInit can only be derived on structs")
-            .to_compile_error()
-            .into();
+        return Err(syn::Error::new_spanned(
+            ast,
+            "HeapInit can only be derived on structs",
+        ));
     };
 
     let declared_type_params: HashSet<Ident> = ast
@@ -202,44 +233,27 @@ pub(crate) fn derive_heap_init(input: TokenStream) -> TokenStream {
 
     let mut heap_init_bound_params: Vec<Ident> = Vec::new();
     let mut default_bound_params: Vec<Ident> = Vec::new();
-
     let mut completeness_fields: Vec<TokenStream2> = Vec::new();
     let mut init_stmts: Vec<TokenStream2> = Vec::new();
     let mut disarm_stmts: Vec<TokenStream2> = Vec::new();
 
-    let is_named = matches!(&data_struct.fields, Fields::Named(_));
-    let is_unit = matches!(&data_struct.fields, Fields::Unit);
-
     for (idx, field) in data_struct.fields.iter().enumerate() {
-        let mode = match parse_field_attrs(&field.attrs) {
-            Ok(m) => m,
-            Err(e) => return e.to_compile_error().into(),
-        };
+        let mode = parse_field_attrs(&field.attrs)?;
         let cfgs = cfg_attrs(&field.attrs);
         let field_ty = &field.ty;
         let guard_ident = format_ident!("__moose_heap_init_guard_{idx}");
 
         let member = if let Some(ident) = &field.ident {
-            completeness_fields.push(quote! {
-                #(#cfgs)*
-                #ident: ::core::unreachable!()
-            });
+            completeness_fields.push(quote! { #(#cfgs)* #ident: ::core::unreachable!() });
             quote! { #ident }
         } else {
             let index = syn::Index::from(idx);
-            completeness_fields.push(quote! {
-                #(#cfgs)*
-                ::core::unreachable!()
-            });
+            completeness_fields.push(quote! { #(#cfgs)* ::core::unreachable!() });
             quote! { #index }
         };
 
         let init_expr = match mode {
-            FieldInitMode::With(expr) => {
-                quote! {
-                    ::core::ptr::write(__field_ptr, #expr);
-                }
-            }
+            FieldInitMode::With(expr) => quote! { ::core::ptr::write(__field_ptr, #expr); },
             FieldInitMode::Default => {
                 if cfgs.is_empty() {
                     collect_type_params(
@@ -254,14 +268,12 @@ pub(crate) fn derive_heap_init(input: TokenStream) -> TokenStream {
                 }
             }
             FieldInitMode::SomeBox => {
-                let Some(inner_ty) = extract_option_box_inner(field_ty) else {
-                    return syn::Error::new_spanned(
+                let inner_ty = extract_option_box_inner(field_ty).ok_or_else(|| {
+                    syn::Error::new_spanned(
                         field_ty,
                         "#[heap_init(some)] requires a field of type `Option<Box<T>>`",
                     )
-                    .to_compile_error()
-                    .into();
-                };
+                })?;
                 if cfgs.is_empty() {
                     collect_type_params(
                         inner_ty,
@@ -288,55 +300,25 @@ pub(crate) fn derive_heap_init(input: TokenStream) -> TokenStream {
                         &mut heap_init_bound_params,
                     );
                 }
-                quote! {
-                    {
-                        #[allow(unused_imports)]
-                        use #crate_path::__private::{Tag, ViaDefault as _, ViaHeapInit as _};
-                        let __tag = &Tag::<#field_ty>::NEW;
-                        __tag.__moose_heap_init(__field_ptr);
-                    }
-                }
+                auto_init_expr(&crate_path_tokens, field_ty)
             }
         };
 
-        init_stmts.push(quote! {
-            #(#cfgs)*
-            let #guard_ident = {
-                let __field_ptr = ::core::ptr::addr_of_mut!((*__dst).#member);
-                #init_expr
-                #crate_path::__private::FieldDropGuard::new(__field_ptr)
-            };
-        });
-        disarm_stmts.push(quote! {
-            #(#cfgs)*
-            ::core::mem::forget(#guard_ident);
-        });
+        let (init, disarm) =
+            guarded_field_write(&crate_path_tokens, &cfgs, &guard_ident, &member, &init_expr);
+        init_stmts.push(init);
+        disarm_stmts.push(disarm);
     }
 
-    let completeness_check = if is_unit {
-        quote! {
-            #[allow(unreachable_code, clippy::diverging_sub_expression, unused_variables)]
-            if false {
-                let _: Self = Self;
-            }
-        }
-    } else if is_named {
-        quote! {
-            #[allow(unreachable_code, clippy::diverging_sub_expression, unused_variables)]
-            if false {
-                let _: Self = Self {
-                    #(#completeness_fields,)*
-                };
-            }
-        }
-    } else {
-        quote! {
-            #[allow(unreachable_code, clippy::diverging_sub_expression, unused_variables)]
-            if false {
-                let _: Self = Self(
-                    #(#completeness_fields,)*
-                );
-            }
+    let ctor = match &data_struct.fields {
+        Fields::Unit => quote! { Self },
+        Fields::Named(_) => quote! { Self { #(#completeness_fields,)* } },
+        Fields::Unnamed(_) => quote! { Self(#(#completeness_fields,)*) },
+    };
+    let completeness_check = quote! {
+        #[allow(unreachable_code, clippy::diverging_sub_expression, unused_variables)]
+        if false {
+            let _: Self = #ctor;
         }
     };
 
@@ -354,7 +336,7 @@ pub(crate) fn derive_heap_init(input: TokenStream) -> TokenStream {
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
-    let expanded = quote! {
+    Ok(quote! {
         #[allow(
             unsafe_code,
             clippy::undocumented_unsafe_blocks,
@@ -372,7 +354,5 @@ pub(crate) fn derive_heap_init(input: TokenStream) -> TokenStream {
                 }
             }
         }
-    };
-
-    expanded.into()
+    })
 }

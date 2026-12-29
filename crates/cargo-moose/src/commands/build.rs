@@ -5,10 +5,12 @@
 //! `target/bundles/`; `cargo moose install` then copies those bundles
 //! to system paths.
 
-use super::build_dylibs::{BuildFormat, build_format_dylibs, build_logic_dylibs};
+use super::CommonBuildArgs;
+use super::build_dylibs::build_logic_dylibs;
 use crate::commands::package::stage::{stage_au2, stage_clap, stage_vst3};
-use crate::util::{fs_ctx, parse_target_cpu_arg};
-use crate::{Res, deployment_target, detect_default_features, load_config, project_root};
+use crate::format::Format;
+use crate::util::fs_ctx;
+use crate::{Res, deployment_target, load_config, project_root};
 use moose_build::{BundleEntry, BundleManifest};
 use std::path::PathBuf;
 
@@ -22,80 +24,21 @@ struct TargetPlan<'a> {
 pub(crate) fn cmd_build(args: &[String]) -> Res {
     let config = load_config()?;
 
-    let mut clap = false;
-    let mut vst3 = false;
-    let mut au2 = false;
-    let mut au3 = false;
-    let mut aax = false;
-    let mut shell_mode = false;
-    let mut debug = false;
-    let mut fast = false;
-    let mut custom_profile: Option<String> = None;
-    let mut target_cpu_arg: Option<String> = None;
-    let mut plugin_filter: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
-    let mut user_features: Vec<String> = Vec::new();
-    let mut no_default_features = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--clap" => clap = true,
-            "--vst3" => vst3 = true,
-            "--au2" => au2 = true,
-            "--au3" => au3 = true,
-            "--aax" => aax = true,
-            "--shell" => shell_mode = true,
-            "--debug" => debug = true,
-            "--fast" => fast = true,
-            "--profile" => {
-                custom_profile =
-                    Some(crate::util::arg_value(args, &mut i, "--profile")?.to_string());
-            }
-            "--target-cpu" => {
-                target_cpu_arg =
-                    Some(crate::util::arg_value(args, &mut i, "--target-cpu")?.to_string());
-            }
-            "-p" => plugin_filter = Some(crate::util::arg_value(args, &mut i, "-p")?.to_string()),
-            "--target" => {
-                targets.push(crate::util::arg_value(args, &mut i, "--target")?.to_string());
-            }
-            "--features" => {
-                user_features.extend(crate::parse_extra_features(crate::util::arg_value(
-                    args,
-                    &mut i,
-                    "--features",
-                )?)?);
-            }
-            "--no-default-features" => no_default_features = true,
-            "--help" | "-h" => {
-                print_help();
-                return Ok(());
-            }
-            other => return Err(format!("unknown flag: {other}").into()),
+    let Some(mut opts) = CommonBuildArgs::parse(args, print_help, |flag, args, i| match flag {
+        "--target" => {
+            targets.push(crate::util::arg_value(args, i, "--target")?.to_string());
+            Ok(())
         }
-        i += 1;
-    }
+        other => Err(format!("unknown flag: {other}").into()),
+    })?
+    else {
+        return Ok(());
+    };
 
-    let target_cpu = target_cpu_arg
-        .as_deref()
-        .map_or_else(Default::default, parse_target_cpu_arg);
+    opts.resolve_defaults();
 
-    // No format flags → enable every format in the project's default
-    // features, mirroring `install`'s discovery rule.
-    if !clap && !vst3 && !au2 && !au3 && !aax {
-        let available = detect_default_features();
-        clap = available.contains("clap");
-        vst3 = available.contains("vst3");
-        // AU is macOS-only at runtime, but flip the flags on every platform
-        // so the build path can emit per-plugin skip lines for Linux /
-        // Windows users with `"au"` in their `[features].default`.
-        au2 = available.contains("au");
-        au3 = available.contains("au");
-        aax = available.contains("aax");
-    }
-
-    let plugins = super::pick_plugins(&config, plugin_filter.as_deref())?;
+    let plugins = super::pick_plugins(&config, opts.plugin_filter.as_deref())?;
     if plugins.is_empty() {
         return Err("no matching plugins".into());
     }
@@ -104,41 +47,20 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
     // the shell dlopens at runtime). The shell itself goes to
     // `target/shell/` via the custom `[profile.shell]`; default logic
     // profile is release for better DSP perf, debug for fast iteration.
-    if usize::from(debug) + usize::from(fast) + usize::from(custom_profile.is_some()) > 1 {
-        return Err("`--debug`, `--fast`, and `--profile` are mutually exclusive".into());
-    }
-    let logic_profile_owned = custom_profile.clone().unwrap_or_else(|| {
-        if debug {
-            "debug"
-        } else if fast {
-            "fast"
-        } else {
-            "release"
-        }
-        .into()
-    });
-    let logic_profile = logic_profile_owned.as_str();
-
-    if shell_mode {
+    opts.logic_profile()?;
+    if opts.shell_mode {
         // Bail early if the user's Cargo.toml is missing
         // `[profile.shell]` - clearer than cargo's downstream
         // "profile `shell` is not declared" message.
         crate::verify_shell_profile_declared()?;
-        crate::set_build_profile("shell");
-    } else {
-        crate::set_build_profile(logic_profile);
     }
-    crate::set_target_cpu(target_cpu);
-    // Extra Cargo features apply to every underlying build in this
-    // invocation via the global read by `apply_extra_features`.
-    crate::set_extra_features(user_features);
-    // `--no-default-features` opts out of re-adding each plugin's
-    // non-format default features (e.g. `ara`) to the per-format builds.
-    crate::set_no_default_features(no_default_features);
+    opts.apply_feature_globals();
+    let logic_profile = opts.apply_profile_and_cpu()?;
+    let formats = &opts.formats;
 
     // AU v3 + shell is unreliable due to the appex sandbox. Same
     // warning as `cargo moose install --shell --au3`.
-    if shell_mode && au3 && cfg!(target_os = "macos") {
+    if opts.shell_mode && formats.contains(&Format::Au3) && cfg!(target_os = "macos") {
         eprintln!(
             "note: AU v3 + --shell is unreliable. The appex sandbox blocks dlopen of \
              target/<profile>/lib<crate>.dylib, so hot-reload won't fire. Use --au2 \
@@ -150,8 +72,6 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
     let dt = &deployment_target();
     let bundles_dir = moose_build::target_dir(&root).join("bundles");
     fs_ctx::create_dir_all(&bundles_dir)?;
-
-    let extra_features: Vec<&str> = if shell_mode { vec!["shell"] } else { vec![] };
 
     // Per-target staging plan. When the user passes one or more
     // `--target <triple>` flags, each target builds + stages into
@@ -176,42 +96,18 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
             .collect()
     };
 
-    // --- Build dylibs per format ---
-    //
-    // Each format gets its own cargo build with `--features {format}`.
-    // Because every build overwrites `target/<triple>/release/lib{stem}.dylib`,
-    // the helper immediately copies the output to a format-suffixed
-    // path (`_clap`, `_vst3`, `_au`) that the stage/install steps read
-    // from. The platform gate (AU is macOS-only) lives inside the helper.
-    let format_selection: &[(bool, BuildFormat)] = &[
-        (clap, BuildFormat::Clap),
-        (vst3, BuildFormat::Vst3),
-        (au2, BuildFormat::Au2),
-        (aax, BuildFormat::Aax),
-    ];
-
     let identity = crate::application_identity();
-    let entry = |p: &crate::PluginDef, format: &str, filename: String| BundleEntry {
-        plugin_crate: p.crate_name.clone(),
-        plugin_name: p.name.clone(),
-        plugin_bundle_id: p.bundle_id.clone(),
-        format: format.to_string(),
-        filename,
-    };
 
     for plan in &target_plans {
         fs_ctx::create_dir_all(&plan.stage_dir)?;
 
-        for &(selected, format) in format_selection {
-            if selected {
-                build_format_dylibs(format, &plugins, &extra_features, &root, dt, plan.target)?;
-            }
-        }
+        // --- Build dylibs per format ---
+        opts.build_dylibs(&plugins, &root, dt, plan.target)?;
 
         // Shell mode: also build the per-plugin logic dylibs the shells
         // dlopen at runtime. Host-only - shell relies on dlopen of a
         // freshly built binary.
-        if shell_mode && plan.target.is_none() {
+        if opts.shell_mode && plan.target.is_none() {
             build_logic_dylibs(&plugins, logic_profile, dt)?;
         }
 
@@ -222,39 +118,38 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
         // the end so `cargo moose package` has an explicit list of
         // what to ship.
         let mut produced: Vec<BundleEntry> = Vec::new();
+        let mut record = |p: &crate::PluginDef, prefix: &str, format: &str, filename: String| {
+            crate::log_output(format!(
+                "{prefix} {}",
+                plan.stage_dir.join(&filename).display()
+            ));
+            produced.push(BundleEntry {
+                plugin_crate: p.crate_name.clone(),
+                plugin_name: p.name.clone(),
+                plugin_bundle_id: p.bundle_id.clone(),
+                format: format.to_string(),
+                filename,
+            });
+        };
+
         for p in &plugins {
-            if clap {
+            if formats.contains(&Format::Clap) {
                 stage_clap(&root, p, &config, &plan.stage_dir, &identity, plan.target)?;
-                let filename = format!("{}.clap", p.file_stem());
-                crate::log_output(format!(
-                    "CLAP: {}",
-                    plan.stage_dir.join(&filename).display()
-                ));
-                produced.push(entry(p, "clap", filename));
+                record(p, "CLAP:", "clap", format!("{}.clap", p.file_stem()));
             }
-            if vst3 {
+            if formats.contains(&Format::Vst3) {
                 stage_vst3(&root, p, &config, &plan.stage_dir, plan.target)?;
-                let filename = format!("{}.vst3", p.file_stem());
-                crate::log_output(format!(
-                    "VST3: {}",
-                    plan.stage_dir.join(&filename).display()
-                ));
-                produced.push(entry(p, "vst3", filename));
+                record(p, "VST3:", "vst3", format!("{}.vst3", p.file_stem()));
             }
-            if au2 && crate::target_os_of(&plan.triple) == "macos" {
+            if formats.contains(&Format::Au2) && crate::target_os_of(&plan.triple) == "macos" {
                 // AU v2 is macOS-only by *target* OS: native macOS builds
                 // sign the bundle; cross-host builds produce an unsigned
                 // `.component` ready for macOS signing/validation.
                 // Non-macOS targets already emitted `log_skip` above.
                 stage_au2(&root, p, &config, &plan.stage_dir, plan.target)?;
-                let filename = format!("{}.component", p.file_stem());
-                crate::log_output(format!(
-                    "AU:   {}",
-                    plan.stage_dir.join(&filename).display()
-                ));
-                produced.push(entry(p, "au2", filename));
+                record(p, "AU:  ", "au2", format!("{}.component", p.file_stem()));
             }
-            if aax {
+            if formats.contains(&Format::Aax) {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
                     crate::commands::install::aax::emit_aax_bundle(
@@ -265,12 +160,7 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
                         plan.target,
                         &[],
                     )?;
-                    let filename = format!("{}.aaxplugin", p.file_stem());
-                    crate::log_output(format!(
-                        "AAX:  {}",
-                        plan.stage_dir.join(&filename).display()
-                    ));
-                    produced.push(entry(p, "aax", filename));
+                    record(p, "AAX: ", "aax", format!("{}.aaxplugin", p.file_stem()));
                 }
             }
         }
@@ -281,7 +171,7 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
         // makes sense when this plan is the host build (no --target),
         // so we gate on `plan.target.is_none()`. Cross-target users
         // get a clear log_skip line per target.
-        if au3 {
+        if formats.contains(&Format::Au3) {
             if plan.target.is_some() {
                 crate::log_skip(format!(
                     "AU v3 ({}): cross-target builds are unsupported (AU v3 wraps a \
@@ -317,12 +207,7 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
                             false,
                         )?;
                         for p in &plugins {
-                            let filename = format!("{}.app", p.au3_app_name());
-                            crate::log_output(format!(
-                                "AU3:  {}",
-                                plan.stage_dir.join(&filename).display()
-                            ));
-                            produced.push(entry(p, "au3", filename));
+                            record(p, "AU3: ", "au3", format!("{}.app", p.au3_app_name()));
                         }
                     }
                 }
@@ -337,23 +222,16 @@ pub(crate) fn cmd_build(args: &[String]) -> Res {
         // summaries so a post-build `cargo moose package` always sees
         // the latest entries. Merge with any existing manifest in the
         // same dir so partial builds (`--clap` then `--vst3`) accumulate.
-        write_bundle_manifest(&plan.stage_dir, &plan.triple, shell_mode, debug, &produced)?;
+        write_bundle_manifest(
+            &plan.stage_dir,
+            &plan.triple,
+            opts.shell_mode,
+            opts.debug,
+            &produced,
+        )?;
     }
 
-    let outputs = crate::take_outputs();
-    if !outputs.is_empty() {
-        eprintln!("\nBuilt:");
-        for line in outputs {
-            eprintln!("  {line}");
-        }
-    }
-    let skipped = crate::take_skipped();
-    if !skipped.is_empty() {
-        eprintln!("\nSkipped:");
-        for line in skipped {
-            eprintln!("  {line}");
-        }
-    }
+    super::print_command_summary("Built:");
     eprintln!("\nBundles in {}", bundles_dir.display());
     Ok(())
 }
@@ -375,13 +253,12 @@ fn write_bundle_manifest(
     let mut next = BundleManifest::new(target_triple, profile);
     next.bundles = produced.to_vec();
 
-    // Missing manifest is the common case (first build); start empty.
-    // Corrupt/incompatible is treated the same - the manifest is a
-    // derived artifact, not user data, so replacing beats failing.
-    let mut manifest = match BundleManifest::load_if_present(bundles_dir) {
-        Ok(Some(existing)) => existing,
-        Ok(None) | Err(_) => BundleManifest::new(target_triple, profile),
-    };
+    // Missing or corrupt manifest starts empty - the manifest is a derived
+    // artifact, not user data, so replacing beats failing.
+    let mut manifest = BundleManifest::load_if_present(bundles_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| BundleManifest::new(target_triple, profile));
     manifest.merge(next);
     manifest.save(bundles_dir)?;
     Ok(())

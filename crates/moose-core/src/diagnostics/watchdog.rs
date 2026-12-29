@@ -16,6 +16,7 @@
 //! Synchronous modal OS dialogs invoked by plugin code (for example file pickers) can hold a
 //! [`SuspendScope`] from [`HangProbe::suspend`] to pause hang counting until they return.
 
+use super::lock_recover;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -320,10 +321,7 @@ impl HangProbe {
     /// `PROCESS_ACTIVE_SESSION`).
     #[cfg(not(miri))]
     pub(crate) fn bound_session(&self) -> Option<super::SessionHandle> {
-        self.0
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.0.session)
             .as_ref()
             .and_then(Weak::upgrade)
             .map(super::SessionHandle)
@@ -343,11 +341,7 @@ impl HangProbe {
 
     /// Binds (or rebinds) this probe to its owning diagnostics session. Cold path only.
     pub fn bind_session(&self, session: &super::SessionHandle) {
-        *self
-            .0
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&session.0));
+        *lock_recover(&self.0.session) = Some(Arc::downgrade(&session.0));
     }
 
     /// Explicitly registers the calling thread as this probe's active UI/host thread for
@@ -522,10 +516,7 @@ impl ProbeInner {
             if let Some(handle) = handle {
                 // Swap under the lock and drop any superseded handle AFTER releasing the lock.
                 let old = {
-                    let mut slot = self
-                        .owner_thread
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut slot = lock_recover(&self.owner_thread);
                     self.owner_tid
                         .store(u64::from(opened_tid), Ordering::Release);
                     slot.replace(handle)
@@ -553,10 +544,7 @@ impl ProbeInner {
         self.capture_attempts.fetch_add(1, Ordering::Relaxed);
         #[cfg(all(target_os = "windows", not(miri)))]
         {
-            let guard = self
-                .owner_thread
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = lock_recover(&self.owner_thread);
             let Some(handle) = guard.as_ref() else {
                 return Vec::new();
             };
@@ -581,10 +569,7 @@ impl ProbeInner {
                 return Some(stage.as_str());
             }
             if id == CUSTOM_STAGE_ID {
-                let label = self
-                    .custom_stages
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)[slot];
+                let label = lock_recover(&self.custom_stages)[slot];
                 if !label.is_empty() {
                     return Some(label);
                 }
@@ -597,9 +582,7 @@ impl ProbeInner {
     }
 
     fn bound_session(&self) -> Option<super::SessionHandle> {
-        self.session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.session)
             .as_ref()
             .and_then(Weak::upgrade)
             .map(super::SessionHandle)
@@ -633,14 +616,11 @@ fn registry() -> &'static Mutex<Vec<Tracked>> {
 }
 
 fn register(probe: &Arc<ProbeInner>) {
-    registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Tracked {
-            probe: Arc::downgrade(probe),
-            last_seq: probe.seq.load(Ordering::Relaxed),
-            stalled_ms: 0,
-        });
+    lock_recover(registry()).push(Tracked {
+        probe: Arc::downgrade(probe),
+        last_seq: probe.seq.load(Ordering::Relaxed),
+        stalled_ms: 0,
+    });
     ensure_thread();
 }
 
@@ -709,9 +689,7 @@ fn run() {
 /// cleanly (signaled wait-free from the audio thread via [`super::AudioPerfTracker`]).
 pub(crate) fn drain_audio_process_ok() {
     let sessions: Vec<super::SessionHandle> = {
-        let reg = registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reg = lock_recover(registry());
         reg.iter()
             .filter_map(|t| t.probe.upgrade())
             .filter_map(|p| {
@@ -774,9 +752,7 @@ pub(crate) fn scan_entries_with_recovery(
     // `SuspendThread` / `GetThreadContext`).
     let mut newly_stalled: Vec<(Arc<ProbeInner>, u64)> = Vec::new();
     {
-        let mut reg = registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reg = lock_recover(registry());
         reg.retain_mut(|t| {
             let Some(p) = t.probe.upgrade() else {
                 return false;

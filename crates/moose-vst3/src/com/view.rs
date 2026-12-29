@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use moose_core::{HostKeyEvent, HostKeyModifiers, HostViewEvent, HostVirtualKey};
 use vst3::Steinberg::IPlugViewContentScaleSupport_::ScaleFactor;
@@ -15,7 +15,7 @@ use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper};
 
 use super::component::Host;
-use super::{com_guard, com_teardown, retain};
+use super::{com_teardown, lock, result_ok, result_true, retain};
 
 pub(super) struct View {
     host: Arc<Host>,
@@ -114,7 +114,7 @@ fn view_rect_extent(r: &ViewRect) -> ViewRectExtent {
     )
 }
 
-fn view_rect_from_size(w: u32, h: u32) -> ViewRect {
+pub(super) fn view_rect_from_size(w: u32, h: u32) -> ViewRect {
     ViewRect {
         left: 0,
         top: 0,
@@ -124,10 +124,9 @@ fn view_rect_from_size(w: u32, h: u32) -> ViewRect {
 }
 
 fn apply_constrained_extent(r: &mut ViewRect, w: u32, h: u32) {
-    let right = (i64::from(r.left) + i64::from(w)).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-    let bottom = (i64::from(r.top) + i64::from(h)).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-    r.right = i32::try_from(right).unwrap_or(i32::MAX);
-    r.bottom = i32::try_from(bottom).unwrap_or(i32::MAX);
+    // `origin >= i32::MIN` and `extent >= 0`, so the sum can only overflow above `i32::MAX`.
+    r.right = i32::try_from(i64::from(r.left) + i64::from(w)).unwrap_or(i32::MAX);
+    r.bottom = i32::try_from(i64::from(r.top) + i64::from(h)).unwrap_or(i32::MAX);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,15 +186,19 @@ impl View {
         ptr.into_raw()
     }
 
+    fn guard_result(&self, what: &str, body: impl FnOnce() -> tresult) -> tresult {
+        self.host.com_latch.guard_result(what, body)
+    }
+
+    fn is_active_view(&self) -> bool {
+        self.attached.load(Ordering::Acquire) && self.host.is_current_view(self.id())
+    }
+
     fn make_current(&self) {
         if self.host.is_current_view(self.id()) {
             return;
         }
-        let frame = self
-            .frame
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let frame = lock(&self.frame).clone();
         self.host
             .set_current_view(self.ptr.load(Ordering::Relaxed), frame.clone());
         // SAFETY: the local strong reference retains the frame across registration.
@@ -227,11 +230,7 @@ impl View {
             fn drop(&mut self) {
                 if !self.committed {
                     self.view.wayland_attached.store(false, Ordering::Release);
-                    let mut state = self
-                        .view
-                        .wayland
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut state = lock(&self.view.wayland);
                     if matches!(*state, WaylandState::Attaching) {
                         *state = WaylandState::Detached;
                     }
@@ -240,7 +239,7 @@ impl View {
         }
 
         {
-            let mut state = self.wayland.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = lock(&self.wayland);
             if !matches!(*state, WaylandState::Detached) {
                 return false;
             }
@@ -258,7 +257,7 @@ impl View {
             return false;
         };
         let (run_loop, wayland_frame) = {
-            let guard = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            let guard = lock(&self.frame);
             let Some(frame) = guard.as_ref() else {
                 return false;
             };
@@ -303,7 +302,7 @@ impl View {
             backend.gui_close();
             return false;
         };
-        let mut state = self.wayland.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock(&self.wayland);
         if !matches!(*state, WaylandState::Attaching) {
             drop(state);
             drop(hooks);
@@ -330,11 +329,7 @@ impl View {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     unsafe fn start_editor_timer(&self, parent: *mut c_void) {
-        let frame = self
-            .frame
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let frame = lock(&self.frame).clone();
         let host = Arc::downgrade(&self.host);
         #[cfg(target_os = "macos")]
         let timer = if self.host.backend().gui_uses_native_view() {
@@ -350,10 +345,7 @@ impl View {
             super::wake::EditorTimer::start(frame.as_ref(), host)
         };
         let old = {
-            let mut slot = self
-                .editor_timer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut slot = lock(&self.editor_timer);
             if self.attached.load(Ordering::Acquire) {
                 std::mem::replace(&mut *slot, timer)
             } else {
@@ -376,7 +368,7 @@ impl View {
     }
 
     fn set_frame(&self, frame: Option<ComPtr<IPlugFrame>>) {
-        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = lock(&self.frame);
         if slot.as_ref().map(ComPtr::as_ptr) == frame.as_ref().map(ComPtr::as_ptr) {
             return;
         }
@@ -408,20 +400,15 @@ impl View {
     fn detach(&self) {
         self.attached.store(false, Ordering::Release);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let editor_timer = self
-            .editor_timer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        drop(editor_timer);
+        {
+            // Teardown can re-enter setFrame or removed. Unlock before dropping the timer.
+            let timer = lock(&self.editor_timer).take();
+            drop(timer);
+        }
         #[cfg(target_os = "linux")]
         let (hooks, connection) = {
             self.wayland_attached.store(false, Ordering::Release);
-            let prev = std::mem::replace(
-                &mut *self.wayland.lock().unwrap_or_else(PoisonError::into_inner),
-                WaylandState::Detached,
-            );
+            let prev = std::mem::replace(&mut *lock(&self.wayland), WaylandState::Detached);
             match prev {
                 WaylandState::Attached(e) => (Some(e.hooks), Some(e.connection)),
                 WaylandState::Detached | WaylandState::Attaching => (None, None),
@@ -441,11 +428,7 @@ impl View {
         if self.host.com_latch.is_failed() {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             super::wake::EditorTimer::drop_host_run_loop(&self.editor_timer);
-            let old = self
-                .frame
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let old = lock(&self.frame).take();
             self.host.drop_frame_latched(self.id());
             drop(old);
         } else {
@@ -466,24 +449,19 @@ impl Drop for View {
 
 impl IPlugViewTrait for View {
     unsafe fn isPlatformTypeSupported(&self, kind: FIDString) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "isPlatformTypeSupported",
-            kInternalError,
-            || {
-                let ok = match platform(kind) {
-                    Some(Platform::Native) => true,
-                    #[cfg(target_os = "linux")]
-                    Some(Platform::Wayland) => self.supports_wayland(),
-                    None => false,
-                };
-                if ok { kResultOk } else { kResultFalse }
-            },
-        )
+        self.guard_result("isPlatformTypeSupported", || {
+            let ok = match platform(kind) {
+                Some(Platform::Native) => true,
+                #[cfg(target_os = "linux")]
+                Some(Platform::Wayland) => self.supports_wayland(),
+                None => false,
+            };
+            result_ok(ok)
+        })
     }
 
     unsafe fn attached(&self, parent: *mut c_void, kind: FIDString) -> tresult {
-        com_guard(&self.host.com_latch, "attached", kInternalError, || {
+        self.guard_result("attached", || {
             let Some(platform) = platform(kind) else {
                 return kResultFalse;
             };
@@ -508,13 +486,7 @@ impl IPlugViewTrait for View {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                Platform::Wayland => {
-                    return if self.attach_wayland(parent) {
-                        kResultOk
-                    } else {
-                        kResultFalse
-                    };
-                }
+                Platform::Wayland => return result_ok(self.attach_wayland(parent)),
             }
             self.host.attach_view(self.id());
             self.make_current();
@@ -556,55 +528,50 @@ impl IPlugViewTrait for View {
     }
 
     unsafe fn onWheel(&self, distance: f32) -> tresult {
-        com_guard(&self.host.com_latch, "onWheel", kInternalError, || {
+        self.guard_result("onWheel", || {
             // `IPlugView::onWheel` carries no pointer coordinates. Only return
             // `kResultTrue` when the editor explicitly reports consuming the
             // wheel over an active scrollable target; returning `kResultFalse`
             // lets the host scroll and prevents double delivery with native
             // window scroll events.
-            if distance.is_finite()
-                && distance != 0.0
-                && self.attached.load(Ordering::Acquire)
-                && self.host.is_current_view(self.id())
-                && self
-                    .host
-                    .backend()
-                    .gui_view_event(HostViewEvent::Wheel(distance))
-            {
-                kResultTrue
-            } else {
-                kResultFalse
-            }
+            result_true(
+                distance.is_finite()
+                    && distance != 0.0
+                    && self.is_active_view()
+                    && self
+                        .host
+                        .backend()
+                        .gui_view_event(HostViewEvent::Wheel(distance)),
+            )
         })
     }
 
     unsafe fn onKeyDown(&self, key: char16, code: int16, modifiers: int16) -> tresult {
-        com_guard(&self.host.com_latch, "onKeyDown", kInternalError, || {
+        self.guard_result("onKeyDown", || {
             self.dispatch_host_key(key, code, modifiers, true)
         })
     }
 
     unsafe fn onKeyUp(&self, key: char16, code: int16, modifiers: int16) -> tresult {
-        com_guard(&self.host.com_latch, "onKeyUp", kInternalError, || {
+        self.guard_result("onKeyUp", || {
             self.dispatch_host_key(key, code, modifiers, false)
         })
     }
 
     unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
-        com_guard(&self.host.com_latch, "getSize", kInternalError, || {
-            // SAFETY: The host passes `size` as null or a writable `ViewRect`; `as_mut` maps null to
-            // `None`.
-            let Some(r) = (unsafe { size.as_mut() }) else {
+        self.guard_result("getSize", || {
+            if size.is_null() {
                 return kResultFalse;
-            };
+            }
             let (w, h) = self.host.backend().gui_get_size();
-            *r = view_rect_from_size(w, h);
+            // SAFETY: The host supplies a writable, possibly uninitialized out slot.
+            unsafe { size.write(view_rect_from_size(w, h)) };
             kResultOk
         })
     }
 
     unsafe fn onSize(&self, size: *mut ViewRect) -> tresult {
-        com_guard(&self.host.com_latch, "onSize", kInternalError, || {
+        self.guard_result("onSize", || {
             // SAFETY: The host passes `size` as null or a readable `ViewRect`; `as_ref` maps null to
             // `None`.
             if let Some(r) = unsafe { size.as_ref() } {
@@ -633,8 +600,8 @@ impl IPlugViewTrait for View {
     }
 
     unsafe fn onFocus(&self, state: TBool) -> tresult {
-        com_guard(&self.host.com_latch, "onFocus", kInternalError, || {
-            if self.attached.load(Ordering::Acquire) && self.host.is_current_view(self.id()) {
+        self.guard_result("onFocus", || {
+            if self.is_active_view() {
                 let _ = self
                     .host
                     .backend()
@@ -653,7 +620,7 @@ impl IPlugViewTrait for View {
                 kResultOk
             });
         }
-        com_guard(&self.host.com_latch, "setFrame", kInternalError, || {
+        self.guard_result("setFrame", || {
             // SAFETY: The host passes `frame` as a live `IPlugFrame`; `retain` takes our own
             // reference.
             self.set_frame(unsafe { retain(frame) });
@@ -662,61 +629,47 @@ impl IPlugViewTrait for View {
     }
 
     unsafe fn canResize(&self) -> tresult {
-        com_guard(&self.host.com_latch, "canResize", kInternalError, || {
-            if self.host.backend().gui_can_resize() {
-                kResultOk
-            } else {
-                kResultFalse
-            }
+        self.guard_result("canResize", || {
+            result_ok(self.host.backend().gui_can_resize())
         })
     }
 
     unsafe fn checkSizeConstraint(&self, rect: *mut ViewRect) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "checkSizeConstraint",
-            kInternalError,
-            || {
-                // SAFETY: The host passes `rect` as null or a read-write `ViewRect`; `as_mut` maps null to
-                // `None`.
-                if let Some(r) = unsafe { rect.as_mut() } {
-                    match view_rect_extent(r) {
-                        ViewRectExtent::Inverted => return kInvalidArgument,
-                        ViewRectExtent::Empty => {}
-                        ViewRectExtent::Positive(w, h) => {
-                            let (cw, ch) = self.host.backend().gui_check_size_constraint(w, h);
-                            apply_constrained_extent(r, cw, ch);
-                        }
+        self.guard_result("checkSizeConstraint", || {
+            // SAFETY: The host passes `rect` as null or a read-write `ViewRect`; `as_mut` maps null to
+            // `None`.
+            if let Some(r) = unsafe { rect.as_mut() } {
+                match view_rect_extent(r) {
+                    ViewRectExtent::Inverted => return kInvalidArgument,
+                    ViewRectExtent::Empty => {}
+                    ViewRectExtent::Positive(w, h) => {
+                        let (cw, ch) = self.host.backend().gui_check_size_constraint(w, h);
+                        apply_constrained_extent(r, cw, ch);
                     }
                 }
-                kResultOk
-            },
-        )
+            }
+            kResultOk
+        })
     }
 }
 
 impl IPlugViewContentScaleSupportTrait for View {
     unsafe fn setContentScaleFactor(&self, factor: ScaleFactor) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setContentScaleFactor",
-            kInternalError,
-            || {
-                if cfg!(target_os = "macos") {
-                    return kResultFalse;
-                }
-                #[cfg(target_os = "linux")]
-                if self.is_wayland_attached() {
-                    return kResultFalse;
-                }
-                let factor = f64::from(factor);
-                if !factor.is_finite() || factor <= 0.0 {
-                    return kInvalidArgument;
-                }
-                self.host.backend().gui_set_content_scale(factor);
-                kResultOk
-            },
-        )
+        self.guard_result("setContentScaleFactor", || {
+            if cfg!(target_os = "macos") {
+                return kResultFalse;
+            }
+            #[cfg(target_os = "linux")]
+            if self.is_wayland_attached() {
+                return kResultFalse;
+            }
+            let factor = f64::from(factor);
+            if !factor.is_finite() || factor <= 0.0 {
+                return kInvalidArgument;
+            }
+            self.host.backend().gui_set_content_scale(factor);
+            kResultOk
+        })
     }
 }
 
@@ -727,24 +680,18 @@ impl IParameterFinderTrait for View {
         y_pos: int32,
         result_tag: *mut ParamID,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "findParameter",
-            kInternalError,
-            || {
-                // SAFETY: The host passes `result_tag` as null or a writable `ParamID`; `as_mut` maps null
-                // to `None`.
-                let Some(out) = (unsafe { result_tag.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                if let Some(id) = self.host.backend().gui_param_at(x_pos, y_pos) {
-                    *out = id;
-                    kResultOk
-                } else {
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("findParameter", || {
+            if result_tag.is_null() {
+                return kInvalidArgument;
+            }
+            if let Some(id) = self.host.backend().gui_param_at(x_pos, y_pos) {
+                // SAFETY: The host supplies a writable, possibly uninitialized out slot.
+                unsafe { result_tag.write(id) };
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        })
     }
 }
 
@@ -756,15 +703,11 @@ impl View {
         modifiers: int16,
         pressed: bool,
     ) -> tresult {
-        if !self.attached.load(Ordering::Acquire) || !self.host.is_current_view(self.id()) {
+        if !self.is_active_view() {
             return kResultFalse;
         }
         let event = vst3_key_to_host_event(key, code, modifiers, pressed);
-        if self.host.backend().gui_on_key(event) {
-            kResultOk
-        } else {
-            kResultFalse
-        }
+        result_ok(self.host.backend().gui_on_key(event))
     }
 }
 

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::install_scope::InstallScope;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Format {
     Clap,
     Vst3,

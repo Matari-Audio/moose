@@ -1,11 +1,12 @@
 //! `cargo moose install` - build per-format dylibs and install into the
 //! standard plug-in directories.
 
+use super::CommonBuildArgs;
 use crate::format::Format;
 use crate::install_scope::{InstallScope, effective_scope, note_once, set_cli_install_scope};
-use crate::util::{fs_ctx, parse_target_cpu_arg};
+use crate::util::fs_ctx;
 use crate::{
-    Config, PluginDef, Res, deployment_target, detect_default_features, load_config, project_root,
+    CargoMooseError, Config, PluginDef, Res, deployment_target, load_config, project_root,
 };
 // `run_sudo` shells out to `/usr/bin/sudo` and is therefore macOS-only.
 // Windows admin elevation is per-process; the non-macOS install branches
@@ -30,7 +31,7 @@ use crate::{codesign_bundle, dirs};
 use std::ffi::OsStr;
 #[cfg(target_os = "macos")]
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // AAX build & install driver (macOS / Windows; skips cleanly on Linux).
 pub(crate) mod aax;
@@ -48,42 +49,11 @@ use au_v3::build_and_install_au_v3;
 pub(crate) fn cmd_install(args: &[String]) -> Res {
     let config = load_config()?;
 
-    let mut clap = false;
-    let mut vst3 = false;
-    let mut au2 = false;
-    let mut au3 = false;
-    let mut aax = false;
     let mut no_build = false;
-    let mut shell_mode = false;
-    let mut debug = false;
-    let mut fast = false;
-    let mut custom_profile: Option<String> = None;
-    let mut target_cpu_arg: Option<String> = None;
-    let mut plugin_filter: Option<String> = None;
     let mut cli_scope: Option<InstallScope> = None;
-    let mut user_features: Vec<String> = Vec::new();
-    let mut no_default_features = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--clap" => clap = true,
-            "--vst3" => vst3 = true,
-            "--au2" => au2 = true,
-            "--au3" => au3 = true,
-            "--aax" => aax = true,
+    let Some(mut opts) = CommonBuildArgs::parse(args, print_help, |flag, _args, _i| {
+        match flag {
             "--no-build" => no_build = true,
-            "--shell" => shell_mode = true,
-            "--debug" => debug = true,
-            "--fast" => fast = true,
-            "--profile" => {
-                custom_profile =
-                    Some(crate::util::arg_value(args, &mut i, "--profile")?.to_string());
-            }
-            "--target-cpu" => {
-                target_cpu_arg =
-                    Some(crate::util::arg_value(args, &mut i, "--target-cpu")?.to_string());
-            }
             "--user" => set_cli_install_scope(&mut cli_scope, InstallScope::User)?,
             "--system" => set_cli_install_scope(&mut cli_scope, InstallScope::System)?,
             "--ask" => {
@@ -93,64 +63,30 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
                         .into(),
                 );
             }
-            "-p" => {
-                plugin_filter = Some(crate::util::arg_value(args, &mut i, "-p")?.to_string());
-            }
-            "--features" => {
-                user_features.extend(crate::parse_extra_features(crate::util::arg_value(
-                    args,
-                    &mut i,
-                    "--features",
-                )?)?);
-            }
-            "--no-default-features" => no_default_features = true,
-            "--help" | "-h" => {
-                print_help();
-                return Ok(());
-            }
             other => return Err(format!("Unknown flag: {other}").into()),
         }
-        i += 1;
-    }
+        Ok(())
+    })?
+    else {
+        return Ok(());
+    };
 
-    // Extra Cargo features apply to every underlying build (desktop
-    // formats, shell logic) via the global read by
-    // `apply_extra_features`.
-    crate::set_extra_features(user_features);
-    // `--no-default-features` opts out of re-adding each plugin's
-    // non-format default features (e.g. `ara`) to the per-format builds.
-    crate::set_no_default_features(no_default_features);
+    // Extra Cargo features and `--no-default-features` apply to every
+    // underlying build (desktop formats, shell logic) via globals.
+    opts.apply_feature_globals();
 
     // Scope is resolved per-format inside `scope_for` / `effective_scope`:
     // - explicit `--user` / `--system` wins (subject to hard upgrades);
     // - no flag falls back to the per-(format, OS) default (user
     //   everywhere except VST3 on Windows, which defaults to system).
 
-    // In shell mode, `--debug` selects the *logic* profile. The
-    // shell binary itself is always built into `target/shell/` via a
-    // custom cargo profile; the second build (the logic dylib the
-    // shell dlopens at runtime) defaults to release for better DSP
-    // perf, with `--debug` flipping it to debug for fast iteration.
-
-    if !clap && !vst3 && !au2 && !au3 && !aax {
-        // No format flags specified - enable all formats that the project supports.
-        // Check which features are defined in the first plugin's Cargo.toml.
-        let available = detect_default_features();
-        clap = available.contains("clap");
-        vst3 = available.contains("vst3");
-        // AU is macOS-only at runtime, but flip the flags on every platform
-        // so the build/install paths can emit per-plugin skip lines for
-        // Linux / Windows users with `"au"` in their `[features].default`.
-        au2 = available.contains("au");
-        au3 = available.contains("au");
-        aax = available.contains("aax");
-    }
+    opts.resolve_defaults();
 
     // Shell-mode preflight: bail early if the user's Cargo.toml is
     // missing `[profile.shell]`. Catching this here gives a one-line
     // copy-paste fix instead of cargo's terser "profile `shell` is not
     // declared" downstream.
-    if shell_mode {
+    if opts.shell_mode {
         crate::verify_shell_profile_declared()?;
     }
 
@@ -158,7 +94,7 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     // `dlopen` of arbitrary `target/` paths. Until the entitlement
     // workaround lands, warn and let the build proceed; the user
     // might still want the bundle for non-hot-reload smoke testing.
-    if shell_mode && au3 && cfg!(target_os = "macos") {
+    if opts.shell_mode && opts.formats.contains(&Format::Au3) && cfg!(target_os = "macos") {
         eprintln!(
             "note: AU v3 + --shell is unreliable. The appex sandbox blocks dlopen of \
              target/<profile>/lib<crate>.dylib, so hot-reload won't fire. Use --au2 \
@@ -168,74 +104,26 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     }
 
     // Filter plugins if -p specified
-    let plugins: Vec<&PluginDef> = super::pick_plugins(&config, plugin_filter.as_deref())?;
+    let plugins: Vec<&PluginDef> = super::pick_plugins(&config, opts.plugin_filter.as_deref())?;
 
     // Profile of the logic dylib that the shell dlopens at runtime.
-    // Only meaningful when `shell_mode` is on.
-    if usize::from(debug) + usize::from(fast) + usize::from(custom_profile.is_some()) > 1 {
-        return Err("`--debug`, `--fast`, and `--profile` are mutually exclusive".into());
-    }
-    let logic_profile_owned = custom_profile.clone().unwrap_or_else(|| {
-        if debug {
-            "debug"
-        } else if fast {
-            "fast"
-        } else {
-            "release"
-        }
-        .into()
-    });
-    let logic_profile = logic_profile_owned.as_str();
-
     // For shell-mode builds the per-format cargo invocation uses the
-    // custom `[profile.shell]` (defined in the user's Cargo.toml,
-    // inherits from "release"). Output lands in `target/shell/`,
-    // independent of `target/release/` and `target/debug/`. For the
-    // non-shell case we honor `--debug` / `--fast` / `--profile` directly.
-    if shell_mode {
-        crate::set_build_profile("shell");
-    } else {
-        crate::set_build_profile(logic_profile);
-    }
-    let target_cpu = target_cpu_arg
-        .as_deref()
-        .map_or_else(Default::default, parse_target_cpu_arg);
-    crate::set_target_cpu(target_cpu);
+    // custom `[profile.shell]`; non-shell builds honor `--debug` /
+    // `--fast` / `--profile` directly.
+    let logic_profile = opts.apply_profile_and_cpu()?;
+    let formats = &opts.formats;
 
     let root = project_root();
     let dt = &deployment_target();
 
-    let mut extra_features = Vec::new();
-    if shell_mode {
-        extra_features.push("shell");
-    }
-
     // --- Build ---
-    //
-    // One cargo invocation per (plugin, format) pair so the
-    // name-override env vars can be applied per-plugin. The platform
-    // gate (AU is macOS-only) and the format-suffix copy live inside
-    // `build_format_dylibs`; the
-    // shared target cache absorbs the cost of one cargo invocation
-    // per format.
     if !no_build {
-        use super::build_dylibs::{BuildFormat, build_format_dylibs, build_logic_dylibs};
-        let format_selection: &[(bool, BuildFormat)] = &[
-            (clap, BuildFormat::Clap),
-            (vst3, BuildFormat::Vst3),
-            (au2, BuildFormat::Au2),
-            (aax, BuildFormat::Aax),
-        ];
-        for &(selected, format) in format_selection {
-            if selected {
-                build_format_dylibs(format, &plugins, &extra_features, &root, dt, None)?;
-            }
-        }
+        opts.build_dylibs(&plugins, &root, dt, None)?;
 
         // Shell mode: also build the logic dylibs the installed shells
         // dlopen at runtime. Profile follows `--debug` (release otherwise).
-        if shell_mode {
-            build_logic_dylibs(&plugins, logic_profile, dt)?;
+        if opts.shell_mode {
+            super::build_dylibs::build_logic_dylibs(&plugins, logic_profile, dt)?;
         }
     }
 
@@ -249,7 +137,9 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     // loads its own (after building its framework, which writes the param
     // index), so an au3-only install must not read the param index here,
     // which for `--au3` after a clean hasn't been written yet.
-    let needs_loop_presets = clap || vst3 || au2;
+    let needs_loop_presets = formats.contains(&Format::Clap)
+        || formats.contains(&Format::Vst3)
+        || formats.contains(&Format::Au2);
 
     for p in &plugins {
         // Parsed once per plugin; each format re-envelopes the same
@@ -260,25 +150,20 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
             None
         };
         let fp = factory_presets.as_ref();
-        if clap {
-            let s = scope_for(Format::Clap, cli_scope);
-            install_clap(&root, p, &config, s, fp)?;
+        if formats.contains(&Format::Clap) {
+            install_clap(&root, p, &config, scope_for(Format::Clap, cli_scope), fp)?;
         }
-        if vst3 {
-            let s = scope_for(Format::Vst3, cli_scope);
-            install_vst3(&root, p, &config, s, fp)?;
+        if formats.contains(&Format::Vst3) {
+            install_vst3(&root, p, &config, scope_for(Format::Vst3, cli_scope), fp)?;
         }
-        if au2 {
+        if formats.contains(&Format::Au2) {
             #[cfg(target_os = "macos")]
-            {
-                let s = scope_for(Format::Au2, cli_scope);
-                install_au(&root, p, &config, s, fp)?;
-            }
+            install_au(&root, p, &config, scope_for(Format::Au2, cli_scope), fp)?;
             // Non-macOS skip line was already pushed in the build phase.
         }
     }
 
-    if aax {
+    if formats.contains(&Format::Aax) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let _ = scope_for(Format::Aax, cli_scope);
@@ -292,10 +177,10 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let _ = (aax, cli_scope);
+        let _ = cli_scope;
     }
 
-    if au3 {
+    if formats.contains(&Format::Au3) {
         #[cfg(target_os = "macos")]
         {
             // AU v3 is always system-scope on macOS - emit the note
@@ -310,26 +195,15 @@ pub(crate) fn cmd_install(args: &[String]) -> Res {
     }
 
     #[cfg(target_os = "macos")]
-    if au2 && let Some(home) = dirs::home_dir() {
+    if formats.contains(&Format::Au2)
+        && let Some(home) = dirs::home_dir()
+    {
         let cache = home.join("Library/Caches/AudioUnitCache");
         let _ = fs::remove_dir_all(&cache);
         crate::vprintln!("Cleared AU cache.");
     }
 
-    let installed = crate::take_outputs();
-    if !installed.is_empty() {
-        eprintln!("\nInstalled:");
-        for line in installed {
-            eprintln!("  {line}");
-        }
-    }
-    let skipped = crate::take_skipped();
-    if !skipped.is_empty() {
-        eprintln!("\nSkipped:");
-        for line in skipped {
-            eprintln!("  {line}");
-        }
-    }
+    super::print_command_summary("Installed:");
     eprintln!("\nDone. Restart your DAW to rescan.");
     Ok(())
 }
@@ -401,6 +275,84 @@ fn scope_for(format: Format, requested: Option<InstallScope>) -> InstallScope {
     effective
 }
 
+fn format_dylib(root: &Path, p: &PluginDef, suffix: &str) -> Result<PathBuf, CargoMooseError> {
+    #[cfg(not(target_os = "macos"))]
+    let dylib = release_lib(root, &format!("{}{suffix}", p.dylib_stem()));
+    #[cfg(target_os = "macos")]
+    let dylib = crate::release_bundle_bin(root, &p.dylib_stem(), suffix);
+    if !dylib.exists() {
+        return Err(format!("Missing: {}", dylib.display()).into());
+    }
+    Ok(dylib)
+}
+
+/// Assemble, populate sealed resources inside, and codesign a macOS plug-in
+/// bundle (`Contents/MacOS/<exec>` + `Contents/Info.plist`).
+#[cfg(target_os = "macos")]
+fn install_macos_bundle(
+    bundle: &Path,
+    dylib: &Path,
+    p: &PluginDef,
+    plist_tag: &str,
+    plist: &str,
+    sudo: bool,
+    write_resources: impl FnOnce(&Path) -> Res,
+) -> Res {
+    let contents = bundle.join("Contents");
+    let macos_dir = contents.join("MacOS");
+    let plist_tmp = tmp_manifests().join(format!("{}_{plist_tag}.plist", p.bundle_id));
+    fs_ctx::write(&plist_tmp, plist)?;
+
+    let dst_dylib = macos_dir.join(p.file_stem());
+    let dst_plist = contents.join("Info.plist");
+    if sudo {
+        run_sudo("mkdir", &[OsStr::new("-p"), macos_dir.as_os_str()])?;
+        run_sudo("cp", &[dylib.as_os_str(), dst_dylib.as_os_str()])?;
+        run_sudo("cp", &[plist_tmp.as_os_str(), dst_plist.as_os_str()])?;
+    } else {
+        fs_ctx::create_dir_all(&macos_dir)?;
+        fs_ctx::copy(dylib, dst_dylib)?;
+        fs_ctx::copy(&plist_tmp, dst_plist)?;
+    }
+
+    // Sealed Resources must land before codesign so the signature covers them.
+    write_resources(&contents)?;
+
+    codesign_bundle(
+        bundle.to_str().unwrap(),
+        &crate::application_identity(),
+        sudo,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn render_standard_plist(
+    root: &Path,
+    p: &PluginDef,
+    config: &Config,
+) -> Result<String, CargoMooseError> {
+    let version = crate::resolve_plugin_version(root, p)?;
+    Ok(crate::commands::package::stage::render_bundle_info_plist(
+        p,
+        config,
+        &p.file_stem(),
+        &version,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn emit_bundle_presets(
+    contents: &Path,
+    factory_presets: Option<&FactoryPresets>,
+    sudo: bool,
+    tag: &str,
+) -> Res {
+    if let Some(fp) = factory_presets {
+        presets::emit_native_preset_tree(fp, &contents.join("Resources/Presets"), sudo, tag)?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub(crate) fn install_clap(
     root: &Path,
@@ -409,13 +361,7 @@ pub(crate) fn install_clap(
     scope: InstallScope,
     factory_presets: Option<&FactoryPresets>,
 ) -> Res {
-    #[cfg(not(target_os = "macos"))]
-    let dylib = release_lib(root, &format!("{}_clap", p.dylib_stem()));
-    #[cfg(target_os = "macos")]
-    let dylib = crate::release_bundle_bin(root, &p.dylib_stem(), "_clap");
-    if !dylib.exists() {
-        return Err(format!("Missing: {}", dylib.display()).into());
-    }
+    let dylib = format_dylib(root, p, "_clap")?;
     let clap_dir = scope.clap_dir();
     let bundle = clap_dir.join(format!("{}.clap", p.file_stem()));
 
@@ -426,54 +372,23 @@ pub(crate) fn install_clap(
         // Earlier moose versions wrote a flat dylib renamed `.clap`;
         // if that's still on disk at `bundle`, clear it before
         // building the directory.
-        let version = crate::resolve_plugin_version(root, p)?;
-        let contents = bundle.join("Contents");
-        let macos_dir = contents.join("MacOS");
-        let exec_name = p.file_stem();
-        let plist = crate::commands::package::stage::render_bundle_info_plist(
-            p, config, &exec_name, &version,
-        );
-        let plist_tmp = tmp_manifests()
-            .join(format!("{}_clap.plist", p.bundle_id))
-            .to_string_lossy()
-            .to_string();
-        fs_ctx::write(&plist_tmp, &plist)?;
-
-        if scope.needs_sudo() {
-            if bundle.exists() && !bundle.is_dir() {
+        let plist = render_standard_plist(root, p, config)?;
+        let sudo = scope.needs_sudo();
+        if bundle.exists() && !bundle.is_dir() {
+            if sudo {
                 run_sudo("rm", &[OsStr::new("-f"), bundle.as_os_str()])?;
-            }
-            run_sudo("mkdir", &[OsStr::new("-p"), macos_dir.as_os_str()])?;
-            let dst_dylib = macos_dir.join(&exec_name);
-            run_sudo("cp", &[dylib.as_os_str(), dst_dylib.as_os_str()])?;
-            let dst_plist = contents.join("Info.plist");
-            run_sudo("cp", &[OsStr::new(&plist_tmp), dst_plist.as_os_str()])?;
-        } else {
-            if bundle.exists() && !bundle.is_dir() {
+            } else {
                 fs::remove_file(&bundle)?;
             }
-            fs_ctx::create_dir_all(&macos_dir)?;
-            fs_ctx::copy(&dylib, macos_dir.join(&exec_name))?;
-            fs_ctx::copy(&plist_tmp, contents.join("Info.plist"))?;
         }
-
-        // Presets are part of the bundle's sealed Resources - they
-        // must land before codesign or the signature won't cover
-        // them.
-        if let Some(fp) = factory_presets {
-            presets::emit_native_preset_tree(
-                fp,
-                &contents.join("Resources/Presets"),
-                scope.needs_sudo(),
+        install_macos_bundle(&bundle, &dylib, p, "clap", &plist, sudo, |contents| {
+            emit_bundle_presets(
+                contents,
+                factory_presets,
+                sudo,
                 &format!("{}-clap", p.bundle_id),
-            )?;
-        }
-
-        codesign_bundle(
-            bundle.to_str().unwrap(),
-            &crate::application_identity(),
-            scope.needs_sudo(),
-        )?;
+            )
+        })?;
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -512,88 +427,48 @@ fn install_vst3(
     scope: InstallScope,
     factory_presets: Option<&FactoryPresets>,
 ) -> Res {
-    #[cfg(not(target_os = "macos"))]
-    let dylib = release_lib(root, &format!("{}_vst3", p.dylib_stem()));
-    #[cfg(target_os = "macos")]
-    let dylib = crate::release_bundle_bin(root, &p.dylib_stem(), "_vst3");
-    if !dylib.exists() {
-        return Err(format!("Missing: {}", dylib.display()).into());
-    }
+    let dylib = format_dylib(root, p, "_vst3")?;
     let bundle = scope.vst3_dir().join(format!("{}.vst3", p.file_stem()));
     let moduleinfo = crate::vst3_moduleinfo::generate(&dylib, &p.file_stem(), true);
 
     #[cfg(target_os = "macos")]
     {
-        let version = crate::resolve_plugin_version(root, p)?;
-        let contents = bundle.join("Contents");
-        let macos_dir = contents.join("MacOS");
-        let exec_name = p.file_stem();
-        let plist = crate::commands::package::stage::render_bundle_info_plist(
-            p, config, &exec_name, &version,
-        );
-        let plist_tmp = tmp_manifests()
-            .join(format!("{}_vst3.plist", p.bundle_id))
-            .to_string_lossy()
-            .to_string();
-        fs_ctx::write(&plist_tmp, &plist)?;
-
-        if scope.needs_sudo() {
-            run_sudo("mkdir", &[OsStr::new("-p"), macos_dir.as_os_str()])?;
-            let dst_dylib = macos_dir.join(&exec_name);
-            run_sudo("cp", &[dylib.as_os_str(), dst_dylib.as_os_str()])?;
-            let dst_plist = contents.join("Info.plist");
-            run_sudo("cp", &[OsStr::new(&plist_tmp), dst_plist.as_os_str()])?;
-        } else {
-            fs_ctx::create_dir_all(&macos_dir)?;
-            fs_ctx::copy(&dylib, macos_dir.join(&exec_name))?;
-            fs_ctx::copy(&plist_tmp, contents.join("Info.plist"))?;
-        }
-        // Before signing: the seal covers Contents/Resources.
-        if let Some(json) = &moduleinfo {
-            if scope.needs_sudo() {
-                let tmp = tmp_manifests().join(format!("{}_moduleinfo.json", p.bundle_id));
-                fs_ctx::write(&tmp, json)?;
-                let dst = bundle.join(crate::vst3_moduleinfo::PATH);
-                let dir = dst.parent().unwrap_or(&contents);
-                run_sudo("mkdir", &[OsStr::new("-p"), dir.as_os_str()])?;
-                run_sudo("cp", &[tmp.as_os_str(), dst.as_os_str()])?;
-            } else {
-                crate::vst3_moduleinfo::write(&bundle, json)?;
+        let plist = render_standard_plist(root, p, config)?;
+        let sudo = scope.needs_sudo();
+        install_macos_bundle(&bundle, &dylib, p, "vst3", &plist, sudo, |contents| {
+            if let Some(json) = &moduleinfo {
+                if sudo {
+                    let tmp = tmp_manifests().join(format!("{}_moduleinfo.json", p.bundle_id));
+                    fs_ctx::write(&tmp, json)?;
+                    let dst = bundle.join(crate::vst3_moduleinfo::PATH);
+                    let dir = dst.parent().unwrap_or(contents);
+                    run_sudo("mkdir", &[OsStr::new("-p"), dir.as_os_str()])?;
+                    run_sudo("cp", &[tmp.as_os_str(), dst.as_os_str()])?;
+                } else {
+                    crate::vst3_moduleinfo::write(&bundle, json)?;
+                }
             }
-        }
-
-        codesign_bundle(
-            bundle.to_str().unwrap(),
-            &crate::application_identity(),
-            scope.needs_sudo(),
-        )?;
-        crate::log_output(format!("VST3: {}", bundle.display()));
+            Ok(())
+        })?;
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        // VST3 on Windows: <vst3_dir>\{name}.vst3\Contents\x86_64-win\{name}.vst3
-        let arch_dir = bundle.join("Contents").join("x86_64-win");
-        let dst = arch_dir.join(format!("{}.vst3", p.file_stem()));
+        let (arch_subdir, ext) = if cfg!(target_os = "windows") {
+            ("x86_64-win", "vst3")
+        } else {
+            ("x86_64-linux", "so")
+        };
+        let arch_dir = bundle.join("Contents").join(arch_subdir);
         fs_ctx::create_dir_all(&arch_dir)?;
-        fs_ctx::copy(&dylib, &dst)?;
+        fs_ctx::copy(&dylib, arch_dir.join(format!("{}.{ext}", p.file_stem())))?;
         if let Some(json) = &moduleinfo {
             crate::vst3_moduleinfo::write(&bundle, json)?;
         }
-        crate::log_output(format!("VST3: {}", bundle.display()));
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let arch_dir = bundle.join("Contents").join("x86_64-linux");
-        let dst = arch_dir.join(format!("{}.so", p.file_stem()));
-        fs_ctx::create_dir_all(&arch_dir)?;
-        fs_ctx::copy(&dylib, &dst)?;
-        if let Some(json) = &moduleinfo {
-            crate::vst3_moduleinfo::write(&bundle, json)?;
-        }
-        crate::log_output(format!("VST3: {}", bundle.display()));
-    }
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    crate::log_output(format!("VST3: {}", bundle.display()));
 
     // The VST3 spec has no in-bundle preset location - hosts scan
     // the per-OS preset directories, so the files land there.
@@ -622,53 +497,30 @@ fn install_au(
     let bundle = scope
         .au_v2_dir()
         .join(format!("{}.component", p.file_stem()));
-    let bundle_str = bundle.to_str().unwrap().to_string();
-    let contents = bundle.join("Contents");
-    let macos_dir = contents.join("MacOS");
     let version = crate::resolve_plugin_version(root, p)?;
-    let exec_name = p.file_stem();
-    let plist =
-        crate::commands::package::stage::render_au2_info_plist(p, config, &exec_name, &version)?;
-
-    if scope.needs_sudo() {
+    let plist = crate::commands::package::stage::render_au2_info_plist(
+        p,
+        config,
+        &p.file_stem(),
+        &version,
+    )?;
+    let sudo = scope.needs_sudo();
+    if sudo {
         let _ = run_sudo("rm", &[OsStr::new("-rf"), bundle.as_os_str()]);
-        run_sudo("mkdir", &[OsStr::new("-p"), macos_dir.as_os_str()])?;
-        let dst_dylib = macos_dir.join(&exec_name);
-        run_sudo("cp", &[dylib.as_os_str(), dst_dylib.as_os_str()])?;
     } else {
         let _ = fs::remove_dir_all(&bundle);
-        fs_ctx::create_dir_all(&macos_dir)?;
-        fs_ctx::copy(&dylib, macos_dir.join(&exec_name))?;
-    }
-    let plist_tmp = tmp_manifests()
-        .join(format!("{}_au.plist", p.bundle_id))
-        .to_string_lossy()
-        .to_string();
-    fs_ctx::write(&plist_tmp, &plist)?;
-    let info_plist = contents.join("Info.plist");
-    if scope.needs_sudo() {
-        run_sudo("cp", &[OsStr::new(&plist_tmp), info_plist.as_os_str()])?;
-    } else {
-        fs_ctx::copy(&plist_tmp, &info_plist)?;
     }
 
-    // The shim's kAudioUnitProperty_FactoryPresets handler enumerates
-    // these at runtime. Part of the sealed bundle - must precede
-    // codesign.
-    if let Some(fp) = factory_presets {
-        presets::emit_native_preset_tree(
-            fp,
-            &contents.join("Resources/Presets"),
-            scope.needs_sudo(),
+    install_macos_bundle(&bundle, &dylib, p, "au", &plist, sudo, |contents| {
+        // The shim's kAudioUnitProperty_FactoryPresets handler enumerates
+        // these at runtime. Part of the sealed bundle - must precede codesign.
+        emit_bundle_presets(
+            contents,
+            factory_presets,
+            sudo,
             &format!("{}-au-bundle", p.bundle_id),
-        )?;
-    }
-
-    codesign_bundle(
-        &bundle_str,
-        &crate::application_identity(),
-        scope.needs_sudo(),
-    )?;
+        )
+    })?;
     crate::log_output(format!("AU:   {}", bundle.display()));
 
     // `.aupreset` files live outside the component bundle (the

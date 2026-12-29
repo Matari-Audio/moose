@@ -13,18 +13,18 @@
 //! the installing machine. Pass `--host-only` to skip the cross-arch build
 //! for faster dev iteration (or use `--universal` explicitly as a no-op).
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::PkgFormat;
+use super::{
+    DesktopPackageArgs, PkgFormat, resolve_desktop_formats, resolve_pkg_scope, standalone_bin_stem,
+};
 use crate::install_scope::PkgScope;
 use crate::{
-    Config, PluginDef, Res, cargo_build, detect_default_features, load_config, project_root,
-    read_workspace_version, release_lib_for_target, rustup_has_target, tag_ok, tag_warn,
-    tmp_manifests,
+    Config, PluginDef, Res, cargo_build, load_config, project_root, read_workspace_version,
+    release_lib_for_target, rustup_has_target, tag_ok, tag_warn, tmp_manifests,
 };
 
 // ---------------------------------------------------------------------------
@@ -91,7 +91,7 @@ impl TargetArch {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelection) -> Res {
-    let opts = parse_args(args)?;
+    let opts = DesktopPackageArgs::parse(args)?;
 
     // Fail fast: `cargo moose package` ends with an Inno Setup run,
     // and dual-arch builds can spend 20+ minutes before reaching it.
@@ -102,11 +102,7 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
         require_iscc()?;
     }
 
-    let target_cpu = opts
-        .target_cpu_arg
-        .as_deref()
-        .map_or_else(Default::default, crate::util::parse_target_cpu_arg);
-    crate::set_target_cpu(target_cpu);
+    opts.apply_target_cpu();
 
     let config = load_config()?;
     let root = project_root();
@@ -116,26 +112,14 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
     });
 
     let formats = resolve_formats(&config, opts.format_str.as_deref())?;
-    let plugins = resolve_plugins(&config, opts.plugin_filter.as_deref())?;
-    let archs = opts.archs();
-
-    // `-p <crate>` narrows the per-plugin loop to one plugin; that
-    // can't satisfy a multi-member suite. Skip suite installers when
-    // -p is active so the run doesn't fail looking for unstaged
-    // siblings at the suite step.
-    let suites: Vec<crate::config::ResolvedSuite<'_>> = if opts.plugin_filter.is_some() {
-        if !config.suites.is_empty() {
-            eprintln!("(-p set; skipping suite installers - they need every member plugin staged)");
-        }
-        Vec::new()
+    let plugins = crate::commands::pick_plugins(&config, opts.plugin_filter.as_deref())?;
+    let archs = if opts.host_only {
+        vec![TargetArch::host()]
     } else {
-        config
-            .suites
-            .iter()
-            .filter(|s| selection.want_suite(&s.name, &s.bundle_id))
-            .map(|s| s.resolve(&config.plugin))
-            .collect::<std::result::Result<_, _>>()?
+        vec![TargetArch::X64, TargetArch::Arm64]
     };
+
+    let suites = selection.resolve_suites(&config, opts.plugin_filter.is_some())?;
     let need_staging_for_suites = !selection.want_per_plugin() && !suites.is_empty();
 
     // Scope resolution: CLI > moose.toml [packaging] preferred_scope >
@@ -203,32 +187,16 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
         let iss = render_iss(
             &config, p, &formats, &archs, &staging, &version, &dist_dir, scope, presets,
         );
-        let iss_path = staging.join("installer.iss");
-        fs::write(&iss_path, &iss)?;
-        run_iscc(&iss_path)?;
-
-        let installer = dist_dir.join(format!(
-            "{}-{}-windows{}.exe",
-            p.crate_name,
-            version,
-            scope.dist_suffix()
-        ));
-        if !installer.exists() {
-            return Err(format!(
-                "ISCC reported success but installer is missing: {}",
-                installer.display()
-            )
-            .into());
-        }
-
-        // Inno Setup's bootstrap is ~700 KB on its own; any installer
-        // with actual payload should be well above the 50 KB floor.
-        // Catches `.iss` regressions that compress to nothing.
-        super::verify::assert_min_size(&installer)?;
-
-        if !opts.no_sign {
-            sign_files(std::slice::from_ref(&installer))?;
-        }
+        let installer = compile_and_sign_installer(
+            &staging,
+            &dist_dir,
+            &p.crate_name,
+            &version,
+            scope,
+            &iss,
+            opts.no_sign,
+            "installer",
+        )?;
         eprintln!("  Installer: {}", installer.display());
     }
 
@@ -260,130 +228,11 @@ fn archs_label(archs: &[TargetArch]) -> String {
     archs.iter().map(|a| a.tag()).collect::<Vec<_>>().join("+")
 }
 
-// ---------------------------------------------------------------------------
-// Argument parsing
-// ---------------------------------------------------------------------------
-
-// Sparse independent CLI flags; bitflags would just add ceremony.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Default)]
-struct Opts {
-    plugin_filter: Option<String>,
-    format_str: Option<String>,
-    no_sign: bool,
-    no_installer: bool,
-    /// Build only the host arch. Default is universal (x64 + ARM64) so a
-    /// single `cargo moose package` run produces the release artefact users
-    /// expect; `--host-only` opts out for dev iteration speed.
-    host_only: bool,
-    /// Install scope the resulting installer targets. `--ask` (the
-    /// default) lets the end user pick at install time via Inno
-    /// Setup's "Choose installation mode" page; `--user` /
-    /// `--system` hard-lock to one mode.
-    cli_scope: Option<PkgScope>,
-    /// Raw `--target-cpu` value (parsed into `TargetCpu` via
-    /// `parse_target_cpu_arg`). `None` keeps the per-arch default.
-    target_cpu_arg: Option<String>,
-}
-
-impl Opts {
-    fn archs(&self) -> Vec<TargetArch> {
-        if self.host_only {
-            vec![TargetArch::host()]
-        } else {
-            vec![TargetArch::X64, TargetArch::Arm64]
-        }
-    }
-}
-
-fn set_cli_scope(slot: &mut Option<PkgScope>, want: PkgScope) -> Res {
-    if let Some(prev) = *slot
-        && prev != want
-    {
-        return Err("--user, --system, and --ask are mutually exclusive".into());
-    }
-    *slot = Some(want);
-    Ok(())
-}
-
-fn resolve_pkg_scope(
-    cli: Option<PkgScope>,
-    config: &Config,
-) -> Result<PkgScope, crate::CargoMooseError> {
-    if let Some(s) = cli {
-        return Ok(s);
-    }
-    if let Some(ref raw) = config.packaging.preferred_scope {
-        return raw.parse::<PkgScope>().map_err(Into::into);
-    }
-    Ok(PkgScope::os_default())
-}
-
-fn parse_args(args: &[String]) -> std::result::Result<Opts, crate::CargoMooseError> {
-    let mut opts = Opts::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-p" => {
-                opts.plugin_filter = Some(crate::util::arg_value(args, &mut i, "-p")?.to_string());
-            }
-            "--formats" => {
-                opts.format_str =
-                    Some(crate::util::arg_value(args, &mut i, "--formats")?.to_string());
-            }
-            "--no-sign" => opts.no_sign = true,
-            "--no-installer" => opts.no_installer = true,
-            "--user" => set_cli_scope(&mut opts.cli_scope, PkgScope::User)?,
-            "--system" => set_cli_scope(&mut opts.cli_scope, PkgScope::System)?,
-            "--ask" => set_cli_scope(&mut opts.cli_scope, PkgScope::Ask)?,
-            // Universal is the default; accepted explicitly as a no-op so
-            // existing CI scripts (and cross-platform invocations) keep working.
-            // Bodies match `--no-notarize` - kept as separate arms so each
-            // flag's rationale stays adjacent to its name.
-            #[allow(clippy::match_same_arms)]
-            "--universal" => {}
-            "--host-only" => opts.host_only = true,
-            "--target-cpu" => {
-                opts.target_cpu_arg =
-                    Some(crate::util::arg_value(args, &mut i, "--target-cpu")?.to_string());
-            }
-            // --no-notarize is a macOS concept; accept and ignore on Windows so
-            // cross-platform CI scripts don't break.
-            "--no-notarize" => {}
-            other => return Err(format!("unknown flag: {other}").into()),
-        }
-        i += 1;
-    }
-    Ok(opts)
-}
-
 fn resolve_formats(
     config: &Config,
     format_str: Option<&str>,
 ) -> std::result::Result<Vec<PkgFormat>, crate::CargoMooseError> {
-    let raw = if let Some(s) = format_str {
-        PkgFormat::parse_list(s)?
-    } else if !config.packaging.formats.is_empty() {
-        PkgFormat::parse_list(&config.packaging.formats.join(","))?
-    } else {
-        let available: HashSet<String> = detect_default_features();
-        let mut fmts = Vec::new();
-        if available.contains("clap") {
-            fmts.push(PkgFormat::Clap);
-        }
-        if available.contains("vst3") {
-            fmts.push(PkgFormat::Vst3);
-        }
-        if available.contains("aax")
-            && crate::commands::install::aax::resolve_aax_sdk_path().is_some()
-        {
-            fmts.push(PkgFormat::Aax);
-        }
-        if available.contains("standalone") {
-            fmts.push(PkgFormat::Standalone);
-        }
-        fmts
-    };
+    let raw = resolve_desktop_formats(format_str, config)?;
 
     // AU v2 / v3 are macOS-only. Drop silently: cross-platform moose.toml
     // files shouldn't error on the Windows runner just because they list
@@ -397,13 +246,6 @@ fn resolve_formats(
         return Err("no Windows-eligible formats selected (AU is macOS-only)".into());
     }
     Ok(formats)
-}
-
-fn resolve_plugins<'a>(
-    config: &'a Config,
-    filter: Option<&str>,
-) -> std::result::Result<Vec<&'a PluginDef>, crate::CargoMooseError> {
-    crate::commands::pick_plugins(config, filter)
 }
 
 // ---------------------------------------------------------------------------
@@ -420,14 +262,48 @@ fn resolve_plugins<'a>(
 /// (`{stem}_clap`, `{stem}_vst3`) after each
 /// build. Archs have separate `target/{triple}/` directories so they don't
 /// clash with each other.
+/// Build one library-backed Windows format (`clap`, `vst3`, or `aax`) for a
+/// single target arch and copy each plugin's artifact to its `_{feature}` path
+/// so later format builds don't clobber it.
+fn build_windows_lib_format(
+    root: &Path,
+    plugins: &[&PluginDef],
+    arch: TargetArch,
+    label: &str,
+    feature: &str,
+    artifact_path: fn(&Path, &str, Option<&str>) -> PathBuf,
+    write_param_index: bool,
+) -> Res {
+    let triple = arch.triple();
+    eprintln!("Building {label} ({})...", arch.tag());
+    let mut build_args: Vec<&str> = Vec::with_capacity(plugins.len() * 2 + 5);
+    build_args.extend_from_slice(&["--target", triple]);
+    for p in plugins {
+        build_args.push("-p");
+        build_args.push(&p.crate_name);
+    }
+    build_args.extend_from_slice(&["--no-default-features", "--features", feature]);
+    // MACOSX_DEPLOYMENT_TARGET is ignored on Windows.
+    cargo_build(&[], &build_args, "")?;
+    for p in plugins {
+        let src = artifact_path(root, &p.dylib_stem(), Some(triple));
+        let saved = artifact_path(root, &format!("{}_{feature}", p.dylib_stem()), Some(triple));
+        if src.exists() {
+            fs::copy(&src, &saved)?;
+            if write_param_index && triple == moose_build::host_triple() {
+                crate::param_index::write_param_index(root, p, &saved)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_all_formats(
     plugins: &[&PluginDef],
     formats: &[PkgFormat],
     archs: &[TargetArch],
     root: &Path,
 ) -> Res {
-    let dt = ""; // MACOSX_DEPLOYMENT_TARGET is ignored on Windows
-
     let has_clap = formats.iter().any(|f| matches!(f, PkgFormat::Clap));
     let has_vst3 = formats.iter().any(|f| matches!(f, PkgFormat::Vst3));
     let has_aax = formats.iter().any(|f| matches!(f, PkgFormat::Aax));
@@ -438,84 +314,39 @@ fn build_all_formats(
         let triple = arch.triple();
 
         if has_clap {
-            eprintln!("Building CLAP ({})...", arch.tag());
-            let mut build_args: Vec<String> = vec!["--target".into(), triple.into()];
-            for p in plugins {
-                build_args.push("-p".into());
-                build_args.push(p.crate_name.clone());
-            }
-            build_args.extend_from_slice(&[
-                "--no-default-features".into(),
-                "--features".into(),
-                "clap".into(),
-            ]);
-            let arg_refs: Vec<&str> = build_args.iter().map(std::string::String::as_str).collect();
-            cargo_build(&[], &arg_refs, dt)?;
-            for p in plugins {
-                let src = release_lib_for_target(root, &p.dylib_stem(), Some(triple));
-                let saved =
-                    release_lib_for_target(root, &format!("{}_clap", p.dylib_stem()), Some(triple));
-                if src.exists() {
-                    fs::copy(&src, &saved)?;
-                    if triple == moose_build::host_triple() {
-                        crate::param_index::write_param_index(root, p, &saved)?;
-                    }
-                }
-            }
+            build_windows_lib_format(
+                root,
+                plugins,
+                arch,
+                "CLAP",
+                "clap",
+                release_lib_for_target,
+                true,
+            )?;
         }
 
         if has_vst3 {
-            eprintln!("Building VST3 ({})...", arch.tag());
-            let mut build_args: Vec<String> = vec!["--target".into(), triple.into()];
-            for p in plugins {
-                build_args.push("-p".into());
-                build_args.push(p.crate_name.clone());
-            }
-            build_args.extend_from_slice(&[
-                "--no-default-features".into(),
-                "--features".into(),
-                "vst3".into(),
-            ]);
-            let arg_refs: Vec<&str> = build_args.iter().map(std::string::String::as_str).collect();
-            cargo_build(&[], &arg_refs, dt)?;
-            for p in plugins {
-                let src = release_lib_for_target(root, &p.dylib_stem(), Some(triple));
-                let saved =
-                    release_lib_for_target(root, &format!("{}_vst3", p.dylib_stem()), Some(triple));
-                if src.exists() {
-                    fs::copy(&src, &saved)?;
-                    if !has_clap && triple == moose_build::host_triple() {
-                        crate::param_index::write_param_index(root, p, &saved)?;
-                    }
-                }
-            }
+            build_windows_lib_format(
+                root,
+                plugins,
+                arch,
+                "VST3",
+                "vst3",
+                release_lib_for_target,
+                !has_clap,
+            )?;
         }
 
         if has_aax {
-            eprintln!("Building AAX ({})...", arch.tag());
-            let mut build_args: Vec<String> = vec!["--target".into(), triple.into()];
-            for p in plugins {
-                build_args.push("-p".into());
-                build_args.push(p.crate_name.clone());
-            }
-            build_args.extend_from_slice(&[
-                "--no-default-features".into(),
-                "--features".into(),
-                "aax".into(),
-            ]);
-            let arg_refs: Vec<&str> = build_args.iter().map(std::string::String::as_str).collect();
-            cargo_build(&[], &arg_refs, dt)?;
-            for p in plugins {
-                let src = crate::release_static_for_target(root, &p.dylib_stem(), Some(triple));
-                let saved = crate::release_static_for_target(
-                    root,
-                    &format!("{}_aax", p.dylib_stem()),
-                    Some(triple),
-                );
-                if src.exists() {
-                    fs::copy(&src, &saved)?;
-                }
-            }
+            build_windows_lib_format(
+                root,
+                plugins,
+                arch,
+                "AAX",
+                "aax",
+                crate::release_static_for_target,
+                false,
+            )?;
         }
 
         if has_standalone {
@@ -563,17 +394,15 @@ fn build_all_formats(
                     "link-arg=/ENTRY:mainCRTStartup",
                 ]
             };
-            let base_args: Vec<String> = vec![
-                "--target".into(),
-                triple.into(),
-                "--no-default-features".into(),
-                "--features".into(),
-                "standalone".into(),
+            let base_refs = [
+                "--target",
+                triple,
+                "--no-default-features",
+                "--features",
+                "standalone",
             ];
-            let base_refs: Vec<&str> = base_args.iter().map(std::string::String::as_str).collect();
             for p in plugins {
-                let bin_name = crate::read_standalone_bin_name(&p.crate_name)
-                    .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+                let bin_name = standalone_bin_stem(p);
                 crate::cargo_rustc_bin(&[], &base_refs, &p.crate_name, &bin_name, link_args)?;
             }
         }
@@ -685,8 +514,7 @@ fn stage_standalone(
     staging: &Path,
     arch: TargetArch,
 ) -> std::result::Result<PathBuf, crate::CargoMooseError> {
-    let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-        .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+    let bin_stem = standalone_bin_stem(p);
     let exe_name = format!("{bin_stem}.exe");
 
     let built = moose_build::target_dir(root)
@@ -814,8 +642,7 @@ fn stage_windows_presets(
         // what `emit_standalone_factory` writes for `cargo moose run`
         // and the macOS bundle - the installer then drops it into
         // `{app}` beside the real `.exe`.
-        let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-            .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+        let bin_stem = standalone_bin_stem(p);
         let placeholder_exe = staging
             .join("standalone-presets")
             .join(format!("{bin_stem}.exe"));
@@ -829,8 +656,7 @@ fn stage_windows_presets(
 /// staging dir (emitted by [`stage_windows_presets`]). Lets the suite
 /// renderer pick them up without threading per-plugin flags through.
 fn detect_windows_presets(p: &PluginDef, staging: &Path) -> WindowsPresets {
-    let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-        .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+    let bin_stem = standalone_bin_stem(p);
     WindowsPresets {
         clap: staging
             .join("clap-presets")
@@ -841,6 +667,13 @@ fn detect_windows_presets(p: &PluginDef, staging: &Path) -> WindowsPresets {
             .join("standalone-presets")
             .join(format!("{bin_stem}.presets"))
             .is_dir(),
+    }
+}
+
+fn qualify_component(prefix: Option<&str>, suffix: &str) -> String {
+    match prefix {
+        Some(prefix) => format!("{prefix}\\{suffix}"),
+        None => suffix.to_string(),
     }
 }
 
@@ -858,12 +691,6 @@ fn iss_preset_files(
     presets: WindowsPresets,
     component_prefix: Option<&str>,
 ) -> String {
-    let comp = |suffix: &str| -> String {
-        match component_prefix {
-            Some(prefix) => format!("{prefix}\\{suffix}"),
-            None => suffix.to_string(),
-        }
-    };
     let mut out = String::new();
     if presets.clap {
         let src = staging
@@ -875,7 +702,7 @@ fn iss_preset_files(
         out.push_str(&iss_dual_dest(
             &iss_escape_path(&src),
             &dest,
-            &comp("clap"),
+            &qualify_component(component_prefix, "clap"),
             None,
             /* is_dir = */ true,
         ));
@@ -892,7 +719,7 @@ fn iss_preset_files(
         out.push_str(&iss_dual_dest(
             &iss_escape_path(&src),
             dest,
-            &comp("vst3"),
+            &qualify_component(component_prefix, "vst3"),
             None,
             /* is_dir = */ true,
         ));
@@ -903,8 +730,7 @@ fn iss_preset_files(
         // standalone resolves at runtime. Gated under the `standalone`
         // component so a custom install that drops the standalone also
         // drops its presets.
-        let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-            .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+        let bin_stem = standalone_bin_stem(p);
         let src = staging
             .join("standalone-presets")
             .join(format!("{bin_stem}.presets"))
@@ -913,7 +739,7 @@ fn iss_preset_files(
         out.push_str(&iss_dual_dest(
             &iss_escape_path(&src),
             &dest,
-            &comp("standalone"),
+            &qualify_component(component_prefix, "standalone"),
             None,
             /* is_dir = */ true,
         ));
@@ -1099,18 +925,29 @@ fn which(name: &str) -> Result<PathBuf, std::io::Error> {
 // Inno Setup
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn render_iss(
-    config: &Config,
-    p: &PluginDef,
-    formats: &[PkgFormat],
-    archs: &[TargetArch],
-    staging: &Path,
-    version: &str,
-    dist_dir: &Path,
+/// Caller-supplied identity, paths, and architecture policy for the shared
+/// Inno Setup `[Setup]` + `[Types]` emitter.
+struct InnoSetupSpec<'a> {
+    app_id: &'a str,
+    app_name: &'a str,
+    default_dir_leaf: &'a str,
+    output_base_slug: &'a str,
+    version: &'a str,
+    dist_dir: &'a Path,
     scope: PkgScope,
-    presets: WindowsPresets,
-) -> String {
+    /// When true, restrict `ArchitecturesAllowed` to
+    /// `x64compatible and not arm64` (single-arch per-plugin installer).
+    exclude_arm64: bool,
+}
+
+// Inno appends .exe. The script and the signing step must agree on the stem.
+fn installer_stem(slug: &str, version: &str, scope: PkgScope) -> String {
+    format!("{slug}-{version}-windows{}", scope.dist_suffix())
+}
+
+/// Emit the `[Setup]` and `[Types]` sections shared by per-plugin and suite
+/// Inno Setup scripts.
+fn write_setup_and_types(setup: &mut String, config: &Config, spec: &InnoSetupSpec<'_>) {
     let publisher = config
         .windows
         .packaging
@@ -1121,48 +958,28 @@ fn render_iss(
         .windows
         .packaging
         .publisher_url
-        .clone()
-        .or_else(|| config.vendor.url.clone())
-        .unwrap_or_default();
-
-    let app_id = config
-        .windows
-        .packaging
-        .app_id
-        .clone()
-        .unwrap_or_else(|| format!("{}.{}", config.vendor.id, p.bundle_id));
+        .as_deref()
+        .or(config.vendor.url.as_deref())
+        .unwrap_or("");
 
     let root = project_root();
+    let existing = |rel: Option<&String>| rel.map(|s| root.join(s)).filter(|p| p.exists());
+    let installer_icon = existing(config.windows.packaging.installer_icon.as_ref());
+    let welcome_bmp = existing(config.windows.packaging.welcome_bmp.as_ref());
+    let license_rtf = existing(config.windows.packaging.license_rtf.as_ref());
 
-    let installer_icon = config
-        .windows
-        .packaging
-        .installer_icon
-        .as_ref()
-        .map(|s| root.join(s))
-        .filter(|p| p.exists());
-    let welcome_bmp = config
-        .windows
-        .packaging
-        .welcome_bmp
-        .as_ref()
-        .map(|s| root.join(s))
-        .filter(|p| p.exists());
-    let license_rtf = config
-        .windows
-        .packaging
-        .license_rtf
-        .as_ref()
-        .map(|s| root.join(s))
-        .filter(|p| p.exists());
-
-    let universal = archs.len() > 1;
-
-    let mut setup = String::new();
     setup.push_str("[Setup]\r\n");
-    let _ = write!(setup, "AppId={{{{{}}}}}\r\n", iss_escape_directive(&app_id));
-    let _ = write!(setup, "AppName={}\r\n", iss_escape_directive(&p.name));
-    let _ = write!(setup, "AppVersion={}\r\n", iss_escape_directive(version));
+    let _ = write!(
+        setup,
+        "AppId={{{{{}}}}}\r\n",
+        iss_escape_directive(spec.app_id)
+    );
+    let _ = write!(setup, "AppName={}\r\n", iss_escape_directive(spec.app_name));
+    let _ = write!(
+        setup,
+        "AppVersion={}\r\n",
+        iss_escape_directive(spec.version)
+    );
     let _ = write!(
         setup,
         "AppPublisher={}\r\n",
@@ -1172,58 +989,53 @@ fn render_iss(
         let _ = write!(
             setup,
             "AppPublisherURL={}\r\n",
-            iss_escape_directive(&publisher_url)
+            iss_escape_directive(publisher_url)
         );
     }
     // `{autopf}` resolves to `{commonpf}` in admin install mode and
     // `{userpf}` (`%LOCALAPPDATA%\Programs`) in non-admin mode - right
     // for `--ask`. `--user` pins to `{userpf}` directly so the
     // standalone .exe never lands system-wide under `--user`.
-    let pf_const = scoped_pf(scope);
-    // `DefaultDirName` is a real path - any `/` in `p.name` would be
-    // parsed as a directory separator by Inno (and downstream Windows
-    // file APIs reject literal `/` in a leaf name), so route through
-    // the same `file_stem` the install side uses. `AppName` /
-    // `UninstallDisplayName` above still show the raw display name.
+    let pf_const = scoped_pf(spec.scope);
     let _ = write!(
         setup,
         "DefaultDirName={}\\{}\\{}\r\n",
         pf_const,
         iss_escape_directive(publisher),
-        iss_escape_directive(&p.file_stem()),
+        iss_escape_directive(spec.default_dir_leaf),
     );
     setup.push_str("DisableDirPage=yes\r\n");
-    let _ = write!(setup, "OutputDir={}\r\n", iss_escape_path(dist_dir));
-    // Output filename uses `crate_name` so plugins-vs-suites + the
-    // three OSes all line up on a single slug-style basename - see
-    // matching note in `macos.rs::run_productbuild` for the
-    // reasoning. The wizard UI still shows the display `p.name`
-    // (set above as the `AppName`); only the .exe filename changes.
+    let _ = write!(setup, "OutputDir={}\r\n", iss_escape_path(spec.dist_dir));
+    // Output filename uses a slug (`crate_name` for plugins, `bundle_id` for
+    // suites) so plugins-vs-suites and all three OSes align. The wizard UI
+    // still shows the display name (`AppName` above).
     let _ = write!(
         setup,
-        "OutputBaseFilename={}-{}-windows\r\n",
-        iss_escape_directive(&p.crate_name),
-        iss_escape_directive(version),
+        "OutputBaseFilename={}\r\n",
+        iss_escape_directive(&installer_stem(
+            spec.output_base_slug,
+            spec.version,
+            spec.scope
+        )),
     );
     setup.push_str("Compression=lzma2\r\n");
     setup.push_str("SolidCompression=yes\r\n");
-    if universal {
-        // x64compatible includes both x64 and ARM64 hosts; that's what we want
-        // for a universal installer. Inno Setup 6.3+ exposes IsArm64 so [Files]
-        // entries can split on arch.
-        setup.push_str("ArchitecturesInstallIn64BitMode=x64compatible\r\n");
-        setup.push_str("ArchitecturesAllowed=x64compatible\r\n");
-    } else {
-        // Single-arch x64 installer. Explicitly rule out ARM64 so the installer
-        // doesn't run on machines where none of its binaries would work.
-        setup.push_str("ArchitecturesInstallIn64BitMode=x64compatible\r\n");
+    // x64compatible includes both x64 and ARM64 hosts (Inno Setup 6.3+ exposes
+    // IsArm64 so [Files] entries can split on arch). Single-arch x64 per-plugin
+    // installers exclude ARM64 so they don't run where none of their binaries work.
+    setup.push_str("ArchitecturesInstallIn64BitMode=x64compatible\r\n");
+    if spec.exclude_arm64 {
         setup.push_str("ArchitecturesAllowed=x64compatible and not arm64\r\n");
+    } else {
+        setup.push_str("ArchitecturesAllowed=x64compatible\r\n");
     }
-    write_privileges_required(&mut setup, scope);
+    write_privileges_required(setup, spec.scope);
     setup.push_str("WizardStyle=modern\r\n");
-    setup.push_str("UninstallDisplayName=");
-    setup.push_str(&iss_escape_directive(&p.name));
-    setup.push_str("\r\n");
+    let _ = write!(
+        setup,
+        "UninstallDisplayName={}\r\n",
+        iss_escape_directive(spec.app_name)
+    );
     if let Some(icon) = &installer_icon {
         let _ = write!(setup, "SetupIconFile={}\r\n", iss_escape_path(icon));
     }
@@ -1240,6 +1052,133 @@ fn render_iss(
     setup.push_str("Name: \"full\"; Description: \"Full installation\"\r\n");
     setup.push_str(
         "Name: \"custom\"; Description: \"Custom installation\"; Flags: iscustom\r\n\r\n",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_plugin_files_block(
+    setup: &mut String,
+    p: &PluginDef,
+    formats: &[PkgFormat],
+    archs: &[TargetArch],
+    staging: &Path,
+    universal: bool,
+    scope: PkgScope,
+    presets: WindowsPresets,
+    component_prefix: Option<&str>,
+) {
+    for fmt in formats {
+        for &arch in archs {
+            setup.push_str(&iss_files_block(
+                fmt,
+                p,
+                staging,
+                arch,
+                universal,
+                scope,
+                component_prefix,
+            ));
+        }
+    }
+    setup.push_str(&iss_preset_files(
+        p,
+        staging,
+        scope,
+        presets,
+        component_prefix,
+    ));
+}
+
+fn write_plugin_uninstall_block(
+    setup: &mut String,
+    p: &PluginDef,
+    formats: &[PkgFormat],
+    scope: PkgScope,
+    component_prefix: Option<&str>,
+) {
+    for fmt in formats {
+        for line in iss_uninstall_lines(fmt, &p.name, scope, component_prefix) {
+            setup.push_str(&line);
+            setup.push_str("\r\n");
+        }
+    }
+}
+
+/// Write `installer.iss`, invoke ISCC, verify the produced `.exe` exists and
+/// clears the minimum payload floor, and Authenticode-sign it unless `no_sign`.
+#[allow(clippy::too_many_arguments)]
+fn compile_and_sign_installer(
+    staging_dir: &Path,
+    dist_dir: &Path,
+    slug: &str,
+    version: &str,
+    scope: PkgScope,
+    iss: &str,
+    no_sign: bool,
+    missing_label: &str,
+) -> Result<PathBuf, crate::CargoMooseError> {
+    let iss_path = staging_dir.join("installer.iss");
+    fs::write(&iss_path, iss)?;
+    run_iscc(&iss_path)?;
+
+    let installer = dist_dir.join(format!("{}.exe", installer_stem(slug, version, scope)));
+    if !installer.exists() {
+        return Err(format!(
+            "ISCC reported success but {missing_label} is missing: {}",
+            installer.display()
+        )
+        .into());
+    }
+
+    // Inno Setup's bootstrap is ~700 KB on its own; any installer
+    // with actual payload should be well above the 50 KB floor.
+    // Catches `.iss` regressions that compress to nothing.
+    super::verify::assert_min_size(&installer)?;
+
+    if !no_sign {
+        sign_files(std::slice::from_ref(&installer))?;
+    }
+    Ok(installer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_iss(
+    config: &Config,
+    p: &PluginDef,
+    formats: &[PkgFormat],
+    archs: &[TargetArch],
+    staging: &Path,
+    version: &str,
+    dist_dir: &Path,
+    scope: PkgScope,
+    presets: WindowsPresets,
+) -> String {
+    let app_id = config
+        .windows
+        .packaging
+        .app_id
+        .clone()
+        .unwrap_or_else(|| format!("{}.{}", config.vendor.id, p.bundle_id));
+    let file_stem = p.file_stem();
+    let universal = archs.len() > 1;
+
+    let mut setup = String::new();
+    // `DefaultDirName` is a real path - route through `file_stem` so any `/`
+    // in `p.name` isn't parsed as a directory separator. `AppName` /
+    // `UninstallDisplayName` keep the raw display name.
+    write_setup_and_types(
+        &mut setup,
+        config,
+        &InnoSetupSpec {
+            app_id: &app_id,
+            app_name: &p.name,
+            default_dir_leaf: &file_stem,
+            output_base_slug: &p.crate_name,
+            version,
+            dist_dir,
+            scope,
+            exclude_arm64: !universal,
+        },
     );
 
     // [Components] - one per format. ExtraDiskSpaceRequired drives the size
@@ -1258,51 +1197,21 @@ fn render_iss(
     }
     setup.push_str("\r\n");
 
-    // [Files] - one block per format × arch.
+    // [Files] - one block per format × arch, plus arch-independent presets.
     setup.push_str("[Files]\r\n");
-    for fmt in formats {
-        for &arch in archs {
-            let block = iss_files_block(
-                fmt, p, staging, arch, universal, scope, /* component_prefix = */ None,
-            );
-            setup.push_str(&block);
-        }
-    }
-    // Factory presets (arch-independent): CLAP sibling + VST3 tree.
-    setup.push_str(&iss_preset_files(
-        p, staging, scope, presets, /* component_prefix = */ None,
-    ));
+    write_plugin_files_block(
+        &mut setup, p, formats, archs, staging, universal, scope, presets, None,
+    );
     setup.push_str("\r\n");
 
-    // [Icons] - Start Menu shortcut for the standalone host. Other
-    // formats install into DAW plug-in directories with no `.exe` to
-    // launch directly, so they don't get an icon. Skip when the
-    // component isn't selected - Inno honours the `Components:` clause
-    // and won't write the shortcut on a custom install that drops it.
+    // [Icons] - Start Menu shortcut for the standalone host.
     if formats.contains(&PkgFormat::Standalone) {
-        let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-            .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
-        // `[Icons] Name:` is a Start Menu path under `{programs}` -
-        // a `/` in `p.name` would split into a "Moose Dry" subfolder
-        // with a "Wet" shortcut inside. Use the sanitised stem to
-        // match the on-disk install layout.
-        write_icons_section(
-            &mut setup,
-            &iss_escape_quoted(&p.file_stem()),
-            &bin_stem,
-            "standalone",
-            scope,
-        );
+        write_icons_section(&mut setup, &[p], false, scope);
     }
 
     // [UninstallDelete] - per-format (bundle dirs get wholesale cleanup).
     setup.push_str("[UninstallDelete]\r\n");
-    for fmt in formats {
-        for line in iss_uninstall_lines(fmt, &p.name, scope, /* component_prefix = */ None) {
-            setup.push_str(&line);
-            setup.push_str("\r\n");
-        }
-    }
+    write_plugin_uninstall_block(&mut setup, p, formats, scope, None);
 
     setup
 }
@@ -1333,25 +1242,35 @@ fn write_privileges_required(setup: &mut String, scope: PkgScope) {
     }
 }
 
-/// Emit an `[Icons]` section with one Start Menu shortcut for the
-/// plugin's standalone host. `component` is the qualified Inno
-/// component name (`"standalone"` per-plugin, `"<plugin>\standalone"`
-/// inside a suite installer) so the shortcut is gated to the same
-/// custom-install slot as the `.exe`.
+/// Emit an `[Icons]` section with one Start Menu shortcut per plugin's
+/// standalone host. When `qualified_components` is true (suite installers),
+/// each shortcut is gated under `<plugin>\standalone`; otherwise `"standalone"`.
 fn write_icons_section(
     setup: &mut String,
-    plugin_name: &str,
-    bin_stem: &str,
-    component: &str,
+    plugins: &[&PluginDef],
+    qualified_components: bool,
     scope: PkgScope,
 ) {
     let programs = scoped_programs(scope);
     setup.push_str("[Icons]\r\n");
-    let _ = write!(
-        setup,
-        "Name: \"{programs}\\{plugin_name}\"; Filename: \"{{app}}\\{bin_stem}.exe\"; \
-         Components: {component}\r\n\r\n"
-    );
+    for plugin in plugins {
+        let bin_stem = standalone_bin_stem(plugin);
+        // `[Icons] Name:` is a Start Menu path under `{programs}` -
+        // a `/` in `p.name` would split into a subfolder. Use the sanitised
+        // stem to match the on-disk install layout.
+        let plugin_name = iss_escape_quoted(&plugin.file_stem());
+        let component = if qualified_components {
+            format!("{}\\standalone", sanitize_component_name(&plugin.name))
+        } else {
+            "standalone".to_string()
+        };
+        let _ = write!(
+            setup,
+            "Name: \"{programs}\\{plugin_name}\"; Filename: \"{{app}}\\{bin_stem}.exe\"; \
+             Components: {component}\r\n"
+        );
+    }
+    setup.push_str("\r\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,29 +1341,16 @@ fn package_one_suite(
         dist_dir,
         scope,
     );
-    let iss_path = suite_staging.join("installer.iss");
-    fs::write(&iss_path, &iss)?;
-    run_iscc(&iss_path)?;
-
-    let installer = dist_dir.join(format!(
-        "{}-{}-windows{}.exe",
-        suite.def.bundle_id,
+    let installer = compile_and_sign_installer(
+        &suite_staging,
+        dist_dir,
+        &suite.def.bundle_id,
         suite_version,
-        scope.dist_suffix()
-    ));
-    if !installer.exists() {
-        return Err(format!(
-            "ISCC reported success but suite installer is missing: {}",
-            installer.display()
-        )
-        .into());
-    }
-
-    super::verify::assert_min_size(&installer)?;
-
-    if !no_sign {
-        sign_files(std::slice::from_ref(&installer))?;
-    }
+        scope,
+        &iss,
+        no_sign,
+        "suite installer",
+    )?;
     eprintln!("    Suite installer: {}", installer.display());
     Ok(())
 }
@@ -1465,15 +1371,24 @@ fn render_suite_iss(
     scope: PkgScope,
 ) -> String {
     let universal = archs.len() > 1;
+    let suite_app_id = format!("{}.{}", config.vendor.id, suite.def.bundle_id);
 
     let mut setup = String::new();
-    write_suite_setup_section(&mut setup, config, suite, version, dist_dir, scope);
-    setup.push_str("\r\n");
-
-    setup.push_str("[Types]\r\n");
-    setup.push_str("Name: \"full\"; Description: \"Full installation\"\r\n");
-    setup.push_str(
-        "Name: \"custom\"; Description: \"Custom installation\"; Flags: iscustom\r\n\r\n",
+    // Suite-specific AppId / OutputBaseFilename / DefaultDirName keep the
+    // suite's upgrade lineage independent of any per-plugin installer.
+    write_setup_and_types(
+        &mut setup,
+        config,
+        &InnoSetupSpec {
+            app_id: &suite_app_id,
+            app_name: &suite.def.name,
+            default_dir_leaf: &suite.def.name,
+            output_base_slug: &suite.def.bundle_id,
+            version,
+            dist_dir,
+            scope,
+            exclude_arm64: false,
+        },
     );
 
     write_suite_components_section(&mut setup, suite, formats, archs, staging_root);
@@ -1485,64 +1400,24 @@ fn render_suite_iss(
     for plugin in &suite.plugins {
         let prefix = sanitize_component_name(&plugin.name);
         let plugin_staging = staging_root.join(&plugin.bundle_id);
-        for fmt in formats {
-            for &arch in archs {
-                let block = iss_files_block(
-                    fmt,
-                    plugin,
-                    &plugin_staging,
-                    arch,
-                    universal,
-                    scope,
-                    Some(&prefix),
-                );
-                setup.push_str(&block);
-            }
-        }
-        // Factory presets staged for this member (CLAP sibling + VST3
-        // tree).
         let presets = detect_windows_presets(plugin, &plugin_staging);
-        setup.push_str(&iss_preset_files(
+        write_plugin_files_block(
+            &mut setup,
             plugin,
+            formats,
+            archs,
             &plugin_staging,
+            universal,
             scope,
             presets,
             Some(&prefix),
-        ));
+        );
     }
     setup.push_str("\r\n");
 
-    // [Icons] - one Start Menu shortcut per member plugin's standalone
-    // host. The component clause keeps each shortcut tied to its
-    // `<plugin>\standalone` component, so a partial install only emits
-    // shortcuts for the plugins the user actually picked.
+    // [Icons] - one Start Menu shortcut per member plugin's standalone host.
     if formats.contains(&PkgFormat::Standalone) {
-        let prefixed_components: Vec<(String, String, String)> = suite
-            .plugins
-            .iter()
-            .map(|plugin| {
-                let prefix = sanitize_component_name(&plugin.name);
-                let bin_stem = crate::read_standalone_bin_name(&plugin.crate_name)
-                    .unwrap_or_else(|| format!("{}-standalone", plugin.crate_name));
-                // Suite-installer Start Menu shortcut: same path-vs-
-                // display split as the per-plugin renderer above.
-                (
-                    iss_escape_quoted(&plugin.file_stem()),
-                    bin_stem,
-                    format!("{prefix}\\standalone"),
-                )
-            })
-            .collect();
-        let programs = scoped_programs(scope);
-        setup.push_str("[Icons]\r\n");
-        for (plugin_name, bin_stem, component) in &prefixed_components {
-            let _ = write!(
-                setup,
-                "Name: \"{programs}\\{plugin_name}\"; Filename: \"{{app}}\\{bin_stem}.exe\"; \
-                 Components: {component}\r\n"
-            );
-        }
-        setup.push_str("\r\n");
+        write_icons_section(&mut setup, &suite.plugins, true, scope);
     }
 
     // [UninstallDelete] - same iteration; per-format helpers pick up
@@ -1551,129 +1426,10 @@ fn render_suite_iss(
     setup.push_str("[UninstallDelete]\r\n");
     for plugin in &suite.plugins {
         let prefix = sanitize_component_name(&plugin.name);
-        for fmt in formats {
-            for line in iss_uninstall_lines(fmt, &plugin.name, scope, Some(&prefix)) {
-                setup.push_str(&line);
-                setup.push_str("\r\n");
-            }
-        }
+        write_plugin_uninstall_block(&mut setup, plugin, formats, scope, Some(&prefix));
     }
 
     setup
-}
-
-/// Render the `[Setup]` section of a suite installer. Same scope/admin
-/// matrix as per-plugin (`render_iss`), but with a suite-specific
-/// `AppId` / `OutputBaseFilename` / `DefaultDirName` so the suite's
-/// upgrade lineage is independent of any per-plugin installer the
-/// developer also ships.
-fn write_suite_setup_section(
-    setup: &mut String,
-    config: &Config,
-    suite: &crate::config::ResolvedSuite<'_>,
-    version: &str,
-    dist_dir: &Path,
-    scope: PkgScope,
-) {
-    let publisher = config
-        .windows
-        .packaging
-        .publisher
-        .as_deref()
-        .unwrap_or(&config.vendor.name);
-    let publisher_url = config
-        .windows
-        .packaging
-        .publisher_url
-        .clone()
-        .or_else(|| config.vendor.url.clone())
-        .unwrap_or_default();
-    let suite_app_id = format!("{}.{}", config.vendor.id, suite.def.bundle_id);
-    let root = project_root();
-    let installer_icon = config
-        .windows
-        .packaging
-        .installer_icon
-        .as_ref()
-        .map(|s| root.join(s))
-        .filter(|p| p.exists());
-    let welcome_bmp = config
-        .windows
-        .packaging
-        .welcome_bmp
-        .as_ref()
-        .map(|s| root.join(s))
-        .filter(|p| p.exists());
-    let license_rtf = config
-        .windows
-        .packaging
-        .license_rtf
-        .as_ref()
-        .map(|s| root.join(s))
-        .filter(|p| p.exists());
-
-    setup.push_str("[Setup]\r\n");
-    let _ = write!(
-        setup,
-        "AppId={{{{{}}}}}\r\n",
-        iss_escape_directive(&suite_app_id)
-    );
-    let _ = write!(
-        setup,
-        "AppName={}\r\n",
-        iss_escape_directive(&suite.def.name)
-    );
-    let _ = write!(setup, "AppVersion={}\r\n", iss_escape_directive(version));
-    let _ = write!(
-        setup,
-        "AppPublisher={}\r\n",
-        iss_escape_directive(publisher)
-    );
-    if !publisher_url.is_empty() {
-        let _ = write!(
-            setup,
-            "AppPublisherURL={}\r\n",
-            iss_escape_directive(&publisher_url)
-        );
-    }
-    // Same `{userpf}`/`{autopf}` matrix as per-plugin - see
-    // `render_iss` for the rationale.
-    let pf_const = scoped_pf(scope);
-    let _ = write!(
-        setup,
-        "DefaultDirName={}\\{}\\{}\r\n",
-        pf_const,
-        iss_escape_directive(publisher),
-        iss_escape_directive(&suite.def.name),
-    );
-    setup.push_str("DisableDirPage=yes\r\n");
-    let _ = write!(setup, "OutputDir={}\r\n", iss_escape_path(dist_dir));
-    let _ = write!(
-        setup,
-        "OutputBaseFilename={}-{}-windows\r\n",
-        iss_escape_directive(&suite.def.bundle_id),
-        iss_escape_directive(version),
-    );
-    setup.push_str("Compression=lzma2\r\n");
-    setup.push_str("SolidCompression=yes\r\n");
-    setup.push_str("ArchitecturesInstallIn64BitMode=x64compatible\r\n");
-    setup.push_str("ArchitecturesAllowed=x64compatible\r\n");
-    write_privileges_required(setup, scope);
-    setup.push_str("WizardStyle=modern\r\n");
-    let _ = write!(
-        setup,
-        "UninstallDisplayName={}\r\n",
-        iss_escape_directive(&suite.def.name)
-    );
-    if let Some(icon) = &installer_icon {
-        let _ = write!(setup, "SetupIconFile={}\r\n", iss_escape_path(icon));
-    }
-    if let Some(bmp) = &welcome_bmp {
-        let _ = write!(setup, "WizardImageFile={}\r\n", iss_escape_path(bmp));
-    }
-    if let Some(rtf) = &license_rtf {
-        let _ = write!(setup, "LicenseFile={}\r\n", iss_escape_path(rtf));
-    }
 }
 
 /// Render the `[Components]` section of a suite installer: one parent
@@ -1783,8 +1539,7 @@ fn component_install_size(
             .max()
             .unwrap_or(0),
         PkgFormat::Standalone => {
-            let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-                .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+            let bin_stem = standalone_bin_stem(p);
             archs
                 .iter()
                 .filter_map(|a| {
@@ -1882,13 +1637,6 @@ fn iss_files_block(
         None
     };
 
-    let comp = |suffix: &str| -> String {
-        match component_prefix {
-            Some(prefix) => format!("{prefix}\\{suffix}"),
-            None => suffix.to_string(),
-        }
-    };
-
     match fmt {
         PkgFormat::Clap => {
             let src = staging
@@ -1900,7 +1648,7 @@ fn iss_files_block(
             iss_dual_dest(
                 &src_quoted,
                 &dest,
-                &comp("clap"),
+                &qualify_component(component_prefix, "clap"),
                 arch_check,
                 /* is_dir= */ false,
             )
@@ -1931,7 +1679,7 @@ fn iss_files_block(
             iss_dual_dest(
                 &src_quoted,
                 &dest,
-                &comp("vst3"),
+                &qualify_component(component_prefix, "vst3"),
                 arch_check,
                 /* is_dir = */ true,
             )
@@ -1949,7 +1697,7 @@ fn iss_files_block(
             iss_dual_dest(
                 &src_quoted,
                 &dest,
-                &comp("aax"),
+                &qualify_component(component_prefix, "aax"),
                 arch_check,
                 /* is_dir = */ true,
             )
@@ -1963,8 +1711,7 @@ fn iss_files_block(
             // also where the uninstaller lives - keeping the .exe there
             // means the user can right-click → "Open file location" and
             // see the standalone alongside the uninstaller.
-            let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-                .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+            let bin_stem = standalone_bin_stem(p);
             let src = staging
                 .join("standalone")
                 .join(arch.tag())
@@ -1973,7 +1720,7 @@ fn iss_files_block(
             iss_dual_dest(
                 &src_quoted,
                 "{app}",
-                &comp("standalone"),
+                &qualify_component(component_prefix, "standalone"),
                 arch_check,
                 /* is_dir = */ false,
             )
@@ -2052,26 +1799,20 @@ fn iss_uninstall_lines(
     // (Windows file APIs reject literal `/` in a leaf name, so the
     // mismatched delete silently no-op'd).
     let safe_stem = iss_escape_quoted(&moose_utils::safe_filename(plugin_name));
-    let comp = |suffix: &str| -> String {
-        match component_prefix {
-            Some(prefix) => format!("{prefix}\\{suffix}"),
-            None => suffix.to_string(),
-        }
-    };
     match fmt {
         PkgFormat::Vst3 => {
             // Mirror the install destination: `{autocf}` under `--ask`
             // matches whichever mode the user picked at install time, so
             // the uninstall hits the same path the bundle was written to.
             let path = format!("{}\\VST3\\{safe_stem}.vst3", scoped_cf(scope));
-            let component = comp("vst3");
+            let component = qualify_component(component_prefix, "vst3");
             vec![format!(
                 "Type: filesandordirs; Name: \"{path}\"; Components: {component}"
             )]
         }
         PkgFormat::Aax => {
             let path = format!("{{commoncf}}\\Avid\\Audio\\Plug-Ins\\{safe_stem}.aaxplugin");
-            let component = comp("aax");
+            let component = qualify_component(component_prefix, "aax");
             vec![format!(
                 "Type: filesandordirs; Name: \"{path}\"; Components: {component}"
             )]

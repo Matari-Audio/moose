@@ -42,7 +42,8 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 
 use crate::audio::{ChannelRoute, DeviceCache, InputController, OutputController};
-use crate::midi::{MIDI_MENU_MAX_PORTS, MidiChannel, MidiController};
+use crate::menu::{self, MenuEntry};
+use crate::midi::{MidiChannel, MidiController};
 use crate::presets::PresetController;
 use crate::vlog;
 
@@ -115,16 +116,7 @@ pub fn install(
     // created here and retained by the menu tree for the process lifetime.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-
-        // App menu - "About <App>" / "Hide <App>" / "Quit <App>".
-        let app_menu_item = make_menu_item(app_name);
-        let app_menu = make_menu(app_name);
-        add_app_menu_items(app_menu, app_name);
-        let _: () = msg_send![app_menu_item, setSubmenu: app_menu];
-
-        // Settings menu (audio + MIDI) and its action target.
-        let plugin_menu_item = make_menu_item("Settings");
-        let plugin_menu = make_menu("Settings");
+        let main_menu = make_menu("");
         let target = make_menu_target(
             input.clone(),
             output.clone(),
@@ -133,80 +125,76 @@ pub fn install(
             qwerty.clone(),
         );
 
+        // App menu - macOS does not auto-fill the app name here, so we
+        // spell out `Quit <App>` ourselves.
+        let app_menu = add_submenu(main_menu, app_name, std::ptr::null_mut());
+        add_item(
+            app_menu,
+            &format!("Quit {app_name}"),
+            "q",
+            sel!(terminate:),
+            std::ptr::null_mut(),
+        );
+
+        // Settings menu (audio + MIDI).
+        let plugin_menu = add_submenu(main_menu, "Settings", std::ptr::null_mut());
+
         // Mic toggle (⌘I) - only meaningful for effects.
         let mic_item = if is_effect {
-            let item = make_toggle_item("Mic Input", "i", sel!(toggleInputAction:), target);
-            let _: () = msg_send![plugin_menu, addItem: item];
-            item
+            add_item(
+                plugin_menu,
+                "Mic Input",
+                "i",
+                sel!(toggleInputAction:),
+                target,
+            )
         } else {
             std::ptr::null_mut()
         };
 
         // Output toggle (⌘O) - applies to every plugin category.
-        let output_item = make_toggle_item("Audio Output", "o", sel!(toggleOutputAction:), target);
-        let _: () = msg_send![plugin_menu, addItem: output_item];
+        let output_item = add_item(
+            plugin_menu,
+            "Audio Output",
+            "o",
+            sel!(toggleOutputAction:),
+            target,
+        );
 
         // Computer-keyboard-to-MIDI toggle (⌘K) - off by default. Added
         // for every plugin, like the MIDI section below (any can receive
         // notes; effects that ignore them simply see no-ops).
-        let keyboard_item = make_toggle_item(
+        let keyboard_item = add_item(
+            plugin_menu,
             "Computer Keyboard",
             "k",
             sel!(toggleKeyboardAction:),
             target,
         );
-        let _: () = msg_send![plugin_menu, addItem: keyboard_item];
 
         // Separator before device pickers.
-        let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![plugin_menu, addItem: sep];
+        add_separator(plugin_menu);
 
-        // Input device submenu - only useful for effects (instrument
-        // runners don't read from the input ring). Empty at install;
-        // repopulated on open.
-        //
-        // The parent item is built with `noopAction:` (see
-        // `make_menu_item`). A submenu parent that carries an action
-        // but no target gets auto-disabled by AppKit's menu validation
-        // - it can't find anything in the responder chain that handles
-        // `noopAction:`, so the item grays out even though it has a
-        // populated submenu. (Top-level menu-bar items like "Audio"
-        // dodge this because AppKit always enables those for
-        // navigation.) Point the item at `target`, which implements
-        // `noopAction:`, so validation passes and it stays clickable.
+        // Input / Output device submenus - empty at install, repopulated
+        // on open. Submenu parent items carry `noopAction:` and must
+        // point at `target` so AppKit's menu validation keeps them
+        // enabled (top-level menu-bar items dodge this because AppKit
+        // always enables them for navigation).
         let input_dev_menu = if is_effect {
-            let input_dev_item = make_menu_item("Input Device");
-            let _: () = msg_send![input_dev_item, setTarget: target];
-            let menu = make_menu("Input Device");
-            let _: () = msg_send![input_dev_item, setSubmenu: menu];
-            let _: () = msg_send![plugin_menu, addItem: input_dev_item];
-            menu
+            add_submenu(plugin_menu, "Input Device", target)
         } else {
             std::ptr::null_mut()
         };
-
-        // Output device submenu - every plugin needs this. Same target
-        // requirement as the input submenu above.
-        let output_dev_item = make_menu_item("Output Device");
-        let _: () = msg_send![output_dev_item, setTarget: target];
-        let output_dev_menu = make_menu("Output Device");
-        let _: () = msg_send![output_dev_item, setSubmenu: output_dev_menu];
-        let _: () = msg_send![plugin_menu, addItem: output_dev_item];
+        let output_dev_menu = add_submenu(plugin_menu, "Output Device", target);
 
         // Channel-routing submenus. Pointless on a mono device (nothing
         // to choose), so only shown when the device has >= 2 channels.
         // The channel count is fixed for the session, so these are
         // populated once here; the select action updates the checkmark.
-        // Parent items need a target for the same anti-graying reason
-        // as the device submenus above.
         if channels >= 2 {
-            let sep2: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-            let _: () = msg_send![plugin_menu, addItem: sep2];
-
+            add_separator(plugin_menu);
             if is_effect {
-                let in_ch_item = make_menu_item("Input Channels");
-                let _: () = msg_send![in_ch_item, setTarget: target];
-                let in_ch_menu = make_menu("Input Channels");
+                let in_ch_menu = add_submenu(plugin_menu, "Input Channels", target);
                 populate_channel_menu(
                     in_ch_menu,
                     target,
@@ -214,13 +202,8 @@ pub fn install(
                     input.channel_route(),
                     sel!(selectInputChannelsAction:),
                 );
-                let _: () = msg_send![in_ch_item, setSubmenu: in_ch_menu];
-                let _: () = msg_send![plugin_menu, addItem: in_ch_item];
             }
-
-            let out_ch_item = make_menu_item("Output Channels");
-            let _: () = msg_send![out_ch_item, setTarget: target];
-            let out_ch_menu = make_menu("Output Channels");
+            let out_ch_menu = add_submenu(plugin_menu, "Output Channels", target);
             populate_channel_menu(
                 out_ch_menu,
                 target,
@@ -228,21 +211,15 @@ pub fn install(
                 output.channel_route(),
                 sel!(selectOutputChannelsAction:),
             );
-            let _: () = msg_send![out_ch_item, setSubmenu: out_ch_menu];
-            let _: () = msg_send![plugin_menu, addItem: out_ch_item];
         }
 
         // Bus Layout submenu - only when the plugin declares more than
         // one layout. Selecting one rebuilds the plugin at that exact
-        // (in, out) (its `set_layout` command). The select action moves the
-        // checkmark; the layout is otherwise session-stable like the
-        // channel menus above.
+        // (in, out) (its `set_layout` command). The select action moves
+        // the checkmark; the layout is otherwise session-stable.
         if bus_layouts.len() > 1 {
-            let sep3: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-            let _: () = msg_send![plugin_menu, addItem: sep3];
-            let bus_item = make_menu_item("Bus Layout");
-            let _: () = msg_send![bus_item, setTarget: target];
-            let bus_menu = make_menu("Bus Layout");
+            add_separator(plugin_menu);
+            let bus_menu = add_submenu(plugin_menu, "Bus Layout", target);
             populate_bus_layout_menu(
                 bus_menu,
                 target,
@@ -250,172 +227,117 @@ pub fn install(
                 output.current_index(),
                 sel!(selectBusLayoutAction:),
             );
-            let _: () = msg_send![bus_item, setSubmenu: bus_menu];
-            let _: () = msg_send![plugin_menu, addItem: bus_item];
         }
 
-        // MIDI section, appended into the same Settings menu: an
-        // input-device picker + channel filter, fronted by a separator
-        // dividing it from the audio controls above. Built for every
-        // plugin (any can receive MIDI CC; instruments need note
-        // input). The input submenu is repopulated on open; the channel
-        // submenu is static and its checkmark is moved by the action.
-        let midi_sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![plugin_menu, addItem: midi_sep];
+        // MIDI section, appended into the same Settings menu behind a
+        // separator. One device submenu per plugin MIDI input port
+        // (capped at `MIDI_MENU_MAX_PORTS` to match Windows), plus a
+        // static channel-filter submenu.
+        add_separator(plugin_menu);
+        let midi_input_menus: Vec<*mut AnyObject> = menu::midi_input_port_labels(midi.port_count())
+            .into_iter()
+            .map(|label| add_submenu(plugin_menu, &label, target))
+            .collect();
 
-        // One device submenu per plugin MIDI input port, capped at
-        // `MIDI_MENU_MAX_PORTS` to match the Windows menu. A single-
-        // port plugin gets the familiar "MIDI Input"; a multi-port one
-        // gets "MIDI Input - Port 1 / 2 / ..." so each controller
-        // routes to its own port. Each submenu's items encode their
-        // port in the NSMenuItem tag (see `populate_midi_input_menu`).
-        let midi_ports = midi.port_count().max(1);
-        let menu_ports = midi_ports.min(MIDI_MENU_MAX_PORTS);
-        if midi_ports > menu_ports {
-            vlog!(
-                "MIDI menu shows the first {menu_ports} of {midi_ports} input ports; \
-                 route the rest with --midi-input"
-            );
-        }
-        let mut midi_input_menus: Vec<*mut AnyObject> = Vec::with_capacity(menu_ports);
-        for port in 0..menu_ports {
-            let label = if menu_ports == 1 {
-                "MIDI Input".to_string()
-            } else {
-                format!("MIDI Input - Port {}", port + 1)
-            };
-            let item = make_menu_item(&label);
-            let _: () = msg_send![item, setTarget: target];
-            let menu = make_menu(&label);
-            let _: () = msg_send![item, setSubmenu: menu];
-            let _: () = msg_send![plugin_menu, addItem: item];
-            midi_input_menus.push(menu);
-        }
-
-        let midi_chan_item = make_menu_item("MIDI Channel");
-        let _: () = msg_send![midi_chan_item, setTarget: target];
-        let midi_chan_menu = make_menu("MIDI Channel");
+        let midi_chan_menu = add_submenu(plugin_menu, "MIDI Channel", target);
         populate_midi_channel_menu(midi_chan_menu, target, midi.channel());
-        let _: () = msg_send![midi_chan_item, setSubmenu: midi_chan_menu];
-        let _: () = msg_send![plugin_menu, addItem: midi_chan_item];
 
-        // Stash pointers in MenuState so menu-open delegates can
-        // address the right submenu.
-        update_menu_state(
-            target,
-            mic_item,
-            output_item,
-            keyboard_item,
-            input_dev_menu,
-            output_dev_menu,
-            midi_input_menus.clone(),
-            target,
-        );
-
-        // Wire menuWillOpen on the Settings menu (toggle checkmarks)
-        // and both device submenus (repopulate + checkmark). Input
-        // submenu may be null for instruments - only delegate if
-        // we actually built it.
+        // Wire `menuWillOpen:` on the Settings menu (toggle checkmarks)
+        // and each dynamically repopulated device submenu.
         let _: () = msg_send![plugin_menu, setDelegate: target];
         if !input_dev_menu.is_null() {
             let _: () = msg_send![input_dev_menu, setDelegate: target];
         }
         let _: () = msg_send![output_dev_menu, setDelegate: target];
-        // Each MIDI-input submenu repopulates its device list on open.
-        for menu in &midi_input_menus {
-            let _: () = msg_send![*menu, setDelegate: target];
+        for &menu in &midi_input_menus {
+            let _: () = msg_send![menu, setDelegate: target];
         }
-
-        let _: () = msg_send![plugin_menu_item, setSubmenu: plugin_menu];
 
         // Presets menu - Load submenu + Previous / Next / Save /
         // Save As. The Load list and the Save title are refreshed on
-        // open (`menuWillOpen`); items act through the same target.
-        let presets_menu_item = make_menu_item("Presets");
-        let presets_menu = make_menu("Presets");
-        // Delegate so `menuWillOpen:` fires for this menu. Manage
-        // enabled state ourselves (autoenable would re-enable Save
-        // since the target responds to its action).
+        // open (`menuWillOpen:`); items act through the same target.
+        let presets_menu = add_submenu(main_menu, "Presets", std::ptr::null_mut());
+        // Manage enabled state ourselves (autoenable would re-enable
+        // Save since the target responds to its action).
         let _: () = msg_send![presets_menu, setDelegate: target];
         let _: () = msg_send![presets_menu, setAutoenablesItems: Bool::NO];
 
-        let load_item = make_menu_item("Load");
-        let _: () = msg_send![load_item, setTarget: target];
-        let load_menu = make_menu("Load");
+        let load_menu = add_submenu(presets_menu, "Load", target);
         populate_preset_load_menu(load_menu, target, &presets.entries());
-        let _: () = msg_send![load_item, setSubmenu: load_menu];
-        let _: () = msg_send![presets_menu, addItem: load_item];
 
-        let nav_sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![presets_menu, addItem: nav_sep];
-        let prev_item = make_toggle_item("Previous Preset", "[", sel!(prevPresetAction:), target);
-        let _: () = msg_send![presets_menu, addItem: prev_item];
-        let next_item = make_toggle_item("Next Preset", "]", sel!(nextPresetAction:), target);
-        let _: () = msg_send![presets_menu, addItem: next_item];
+        add_separator(presets_menu);
+        add_item(
+            presets_menu,
+            "Previous Preset",
+            "[",
+            sel!(prevPresetAction:),
+            target,
+        );
+        add_item(
+            presets_menu,
+            "Next Preset",
+            "]",
+            sel!(nextPresetAction:),
+            target,
+        );
 
-        let save_sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![presets_menu, addItem: save_sep];
+        add_separator(presets_menu);
         // No key equivalents: Cmd-S / Cmd-Shift-S are handled by the
         // window's own key handler; a menu item with the same
         // shortcut would shadow it. The title is set on open.
-        let save_item = make_toggle_item("Save Preset", "", sel!(savePresetAction:), target);
-        let _: () = msg_send![presets_menu, addItem: save_item];
-        let save_as_item =
-            make_toggle_item("Save Preset As...", "", sel!(saveAsPresetAction:), target);
-        let _: () = msg_send![presets_menu, addItem: save_as_item];
+        let save_item = add_item(
+            presets_menu,
+            "Save Preset",
+            "",
+            sel!(savePresetAction:),
+            target,
+        );
+        add_item(
+            presets_menu,
+            "Save Preset As...",
+            "",
+            sel!(saveAsPresetAction:),
+            target,
+        );
 
-        let _: () = msg_send![presets_menu_item, setSubmenu: presets_menu];
-        set_preset_menu(target, presets_menu, load_menu, save_item);
+        // Stash all menu/item pointers in MenuState before handing the
+        // menu bar to AppKit so `menuWillOpen:` can address each one.
+        with_state_mut(target, |state| {
+            state.mic_item = mic_item;
+            state.output_item = output_item;
+            state.keyboard_item = keyboard_item;
+            state.input_device_menu = input_dev_menu;
+            state.output_device_menu = output_dev_menu;
+            state.midi_input_menus = midi_input_menus;
+            state.target = target;
+            state.presets_menu = presets_menu;
+            state.preset_load_menu = load_menu;
+            state.preset_save_item = save_item;
+        });
 
-        // Main menu - the one NSApp draws.
-        let main_menu = make_menu("");
-        let _: () = msg_send![main_menu, addItem: app_menu_item];
-        let _: () = msg_send![main_menu, addItem: plugin_menu_item];
-        let _: () = msg_send![main_menu, addItem: presets_menu_item];
         let _: () = msg_send![app, setMainMenu: main_menu];
     }
 }
 
 unsafe fn make_menu(title: &str) -> *mut AnyObject {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given.
+    // SAFETY: Main-thread AppKit construction. `NSMenu` responds to `alloc`/`initWithTitle:` with
+    // the declared types, and `ns_string` returns a live `NSString`.
     unsafe {
         let title = ns_string(title);
         let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
-        let menu: *mut AnyObject = msg_send![menu, initWithTitle: title];
-        menu
+        msg_send![menu, initWithTitle: title]
     }
 }
 
-unsafe fn make_menu_item(title: &str) -> *mut AnyObject {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given.
-    unsafe {
-        let title = ns_string(title);
-        let empty = ns_string("");
-        let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-        let item: *mut AnyObject = msg_send![
-            item,
-            initWithTitle: title,
-            action: sel!(noopAction:),
-            keyEquivalent: empty
-        ];
-        item
-    }
-}
-
-unsafe fn make_toggle_item(
+unsafe fn make_item(
     title: &str,
     key_equiv: &str,
     action: Sel,
     target: *mut AnyObject,
 ) -> *mut AnyObject {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `target` is our live
-    // `MooseMenuTarget`.
+    // SAFETY: Main-thread AppKit construction. `NSMenuItem` responds to
+    // `alloc`/`initWithTitle:action:keyEquivalent:`/`setTarget:`, and `target` (when non-null) is
+    // our live `MooseMenuTarget`.
     unsafe {
         let title = ns_string(title);
         let key = ns_string(key_equiv);
@@ -426,34 +348,91 @@ unsafe fn make_toggle_item(
             action: action,
             keyEquivalent: key
         ];
-        let _: () = msg_send![item, setTarget: target];
+        if !target.is_null() {
+            let _: () = msg_send![item, setTarget: target];
+        }
         item
     }
 }
 
-/// Add the standard App-menu items. macOS does NOT auto-fill the
-/// app name here - we have to spell out `Quit <App>` ourselves.
-unsafe fn add_app_menu_items(menu: *mut AnyObject, app_name: &str) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`.
+unsafe fn add_item(
+    menu: *mut AnyObject,
+    title: &str,
+    key_equiv: &str,
+    action: Sel,
+    target: *mut AnyObject,
+) -> *mut AnyObject {
+    // SAFETY: `menu` is a live `NSMenu`, and `make_item` returns a live `NSMenuItem`.
     unsafe {
-        let title = ns_string(&format!("Quit {app_name}"));
-        let key = ns_string("q");
-        let quit_item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-        let quit_item: *mut AnyObject = msg_send![
-            quit_item,
-            initWithTitle: title,
-            action: sel!(terminate:),
-            keyEquivalent: key
-        ];
-        let _: () = msg_send![menu, addItem: quit_item];
+        let item = make_item(title, key_equiv, action, target);
+        let _: () = msg_send![menu, addItem: item];
+        item
     }
 }
 
-/// Replace the contents of `menu` with a fresh device list. Items
-/// fire `action` on `target`; the chosen item gets a checkmark
-/// when its title matches `current`.
+unsafe fn add_separator(menu: *mut AnyObject) {
+    // SAFETY: `menu` is a live `NSMenu`, and `NSMenuItem.separatorItem` returns a live separator.
+    unsafe {
+        let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+        let _: () = msg_send![menu, addItem: sep];
+    }
+}
+
+unsafe fn add_submenu(
+    parent: *mut AnyObject,
+    title: &str,
+    target: *mut AnyObject,
+) -> *mut AnyObject {
+    // SAFETY: `parent` is a live `NSMenu`; `item` and `menu` are newly created live AppKit
+    // objects, and `target` (when non-null) is our live `MooseMenuTarget`.
+    unsafe {
+        let item = make_item(title, "", sel!(noopAction:), target);
+        let menu = make_menu(title);
+        let _: () = msg_send![item, setSubmenu: menu];
+        let _: () = msg_send![parent, addItem: item];
+        menu
+    }
+}
+
+unsafe fn add_disabled_item(menu: *mut AnyObject, title: &str) {
+    // SAFETY: `menu` is a live `NSMenu`, and `make_item` returns a live `NSMenuItem`.
+    unsafe {
+        let item = make_item(title, "", sel!(noopAction:), std::ptr::null_mut());
+        let _: () = msg_send![item, setEnabled: Bool::NO];
+        let _: () = msg_send![menu, addItem: item];
+    }
+}
+
+unsafe fn add_checked_item(
+    menu: *mut AnyObject,
+    target: *mut AnyObject,
+    action: Sel,
+    title: &str,
+    tag: Option<i64>,
+    checked: bool,
+) {
+    // SAFETY: `menu` is a live `NSMenu`, `target` is our live `MooseMenuTarget`, and `item` is a
+    // live `NSMenuItem` that responds to `setTag:` and `setState:`.
+    unsafe {
+        let item = make_item(title, "", action, target);
+        if let Some(tag) = tag {
+            let _: () = msg_send![item, setTag: tag];
+        }
+        let _: () = msg_send![item, setState: i64::from(checked)];
+        let _: () = msg_send![menu, addItem: item];
+    }
+}
+
+unsafe fn set_item_checked(item: *mut AnyObject, checked: bool) {
+    if item.is_null() {
+        return;
+    }
+    // SAFETY: `item` is null-checked above and is a live `NSMenuItem`.
+    unsafe {
+        let _: () = msg_send![item, setState: i64::from(checked)];
+    }
+}
+
 /// Fill the Presets > Load submenu, one item per entry titled with
 /// its display label; `loadPresetAction:` dispatches by that title.
 /// Empty libraries get a disabled placeholder.
@@ -462,39 +441,22 @@ unsafe fn populate_preset_load_menu(
     target: *mut AnyObject,
     entries: &[crate::presets::PresetMenuEntry],
 ) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`.
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
     unsafe {
-        let empty = ns_string("");
+        let _: () = msg_send![menu, removeAllItems];
         if entries.is_empty() {
-            let title = ns_string("(no presets)");
-            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-            let item: *mut AnyObject = msg_send![
-                item,
-                initWithTitle: title,
-                action: sel!(noopAction:),
-                keyEquivalent: empty
-            ];
-            let _: () = msg_send![item, setEnabled: Bool::NO];
-            let _: () = msg_send![menu, addItem: item];
+            add_disabled_item(menu, "(no presets)");
             return;
         }
         for entry in entries {
-            let title = ns_string(&entry.label);
-            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-            let item: *mut AnyObject = msg_send![
-                item,
-                initWithTitle: title,
-                action: sel!(loadPresetAction:),
-                keyEquivalent: empty
-            ];
-            let _: () = msg_send![item, setTarget: target];
-            let _: () = msg_send![menu, addItem: item];
+            add_item(menu, &entry.label, "", sel!(loadPresetAction:), target);
         }
     }
 }
 
+/// Replace the contents of `menu` with a fresh device list. Items
+/// fire `action` on `target`; the chosen item gets a checkmark
+/// when its title matches `current`.
 unsafe fn populate_device_menu(
     menu: *mut AnyObject,
     target: *mut AnyObject,
@@ -502,42 +464,41 @@ unsafe fn populate_device_menu(
     current: Option<&str>,
     action: Sel,
 ) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`,
-    // and `target` is our live `MooseMenuTarget`.
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
     unsafe {
         let _: () = msg_send![menu, removeAllItems];
-
         if devices.is_empty() {
-            let title = ns_string("(no devices)");
-            let empty = ns_string("");
-            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-            let item: *mut AnyObject = msg_send![
-                item,
-                initWithTitle: title,
-                action: sel!(noopAction:),
-                keyEquivalent: empty
-            ];
-            let _: () = msg_send![item, setEnabled: Bool::NO];
-            let _: () = msg_send![menu, addItem: item];
+            add_disabled_item(menu, "(no devices)");
             return;
         }
-
         for name in devices {
-            let title = ns_string(name);
-            let empty = ns_string("");
-            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-            let item: *mut AnyObject = msg_send![
-                item,
-                initWithTitle: title,
-                action: action,
-                keyEquivalent: empty
-            ];
-            let _: () = msg_send![item, setTarget: target];
             let is_current = current.is_some_and(|c| c == name.as_str());
-            let _: () = msg_send![item, setState: i64::from(is_current)];
-            let _: () = msg_send![menu, addItem: item];
+            add_checked_item(menu, target, action, name, None, is_current);
+        }
+    }
+}
+
+/// Replace `menu` with a list of tagged items and separators,
+/// checkmarking the item whose tag matches `current_tag`.
+unsafe fn populate_tagged_entries<T>(
+    menu: *mut AnyObject,
+    target: *mut AnyObject,
+    action: Sel,
+    entries: Vec<MenuEntry<T>>,
+    current_tag: i64,
+    to_tag: impl Fn(T) -> i64,
+) {
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
+    unsafe {
+        let _: () = msg_send![menu, removeAllItems];
+        for entry in entries {
+            match entry {
+                MenuEntry::Separator => add_separator(menu),
+                MenuEntry::Item { label, value } => {
+                    let tag = to_tag(value);
+                    add_checked_item(menu, target, action, &label, Some(tag), tag == current_tag);
+                }
+            }
         }
     }
 }
@@ -553,65 +514,24 @@ unsafe fn populate_channel_menu(
     current: ChannelRoute,
     action: Sel,
 ) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`,
-    // and `target` is our live `MooseMenuTarget`.
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
     unsafe {
-        let _: () = msg_send![menu, removeAllItems];
-        let current_tag = encoded_tag(current);
-
-        add_tagged_item(
+        populate_tagged_entries(
             menu,
             target,
             action,
-            "All channels (direct)",
-            encoded_tag(ChannelRoute::Direct),
-            current_tag,
+            menu::channel_route_entries(channels),
+            encoded_tag(current),
+            encoded_tag,
         );
-
-        // Stereo pairs (1 & 2, 3 & 4, ...). Only emit a pair when both
-        // of its channels exist.
-        if channels >= 2 {
-            let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
-            let mut base = 0;
-            while base + 1 < channels {
-                let label = format!("Channels {} & {}", base + 1, base + 2);
-                add_tagged_item(
-                    menu,
-                    target,
-                    action,
-                    &label,
-                    encoded_tag(ChannelRoute::Stereo { base }),
-                    current_tag,
-                );
-                base += 2;
-            }
-        }
-
-        // Mono channels (1, 2, 3, ...).
-        let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![menu, addItem: sep];
-        for c in 0..channels {
-            let label = format!("Channel {} (mono)", c + 1);
-            add_tagged_item(
-                menu,
-                target,
-                action,
-                &label,
-                encoded_tag(ChannelRoute::Mono { base: c }),
-                current_tag,
-            );
-        }
     }
 }
 
 /// Populate the Bus Layout submenu: one item per declared layout,
-/// labelled by its I/O channel counts and tagged by its channel width
+/// labelled by its I/O channel counts and tagged by its layout index
 /// so `selectBusLayoutAction:` can hand the layout index to `set_layout`.
-/// Each item's tag is its layout index, so two layouts that share a maximum
-/// width still get distinct tags (and checkmarks).
+/// Two layouts that share a maximum width still get distinct tags (and
+/// checkmarks).
 unsafe fn populate_bus_layout_menu(
     menu: *mut AnyObject,
     target: *mut AnyObject,
@@ -619,16 +539,13 @@ unsafe fn populate_bus_layout_menu(
     current_index: usize,
     action: Sel,
 ) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`,
-    // and `target` is our live `MooseMenuTarget`.
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
     unsafe {
         let current_tag = i64::try_from(current_index).unwrap_or(-1);
         for (idx, (in_ch, out_ch)) in layouts.iter().enumerate() {
             let label = format!("{in_ch} in / {out_ch} out");
             let tag = i64::try_from(idx).unwrap_or(-1);
-            add_tagged_item(menu, target, action, &label, tag, current_tag);
+            add_checked_item(menu, target, action, &label, Some(tag), tag == current_tag);
         }
     }
 }
@@ -638,42 +555,12 @@ fn encoded_tag(route: ChannelRoute) -> i64 {
     i64::try_from(route.encode()).unwrap_or(0)
 }
 
-/// Add one tagged, targeted menu item, checkmarked when its tag is the
-/// active one.
-unsafe fn add_tagged_item(
-    menu: *mut AnyObject,
-    target: *mut AnyObject,
-    action: Sel,
-    title: &str,
-    tag: i64,
-    current_tag: i64,
-) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`.
-    unsafe {
-        let t = ns_string(title);
-        let empty = ns_string("");
-        let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-        let item: *mut AnyObject = msg_send![
-            item,
-            initWithTitle: t,
-            action: action,
-            keyEquivalent: empty
-        ];
-        let _: () = msg_send![item, setTarget: target];
-        let _: () = msg_send![item, setTag: tag];
-        let _: () = msg_send![item, setState: i64::from(tag == current_tag)];
-        let _: () = msg_send![menu, addItem: item];
-    }
-}
-
 /// Move the checkmark in a channel submenu to the item whose tag is
 /// `selected_tag`. Skips separators (whose default tag is 0 and would
 /// otherwise collide with the "direct" item).
 unsafe fn update_channel_checkmarks(menu: *mut AnyObject, selected_tag: i64) {
     // SAFETY: `menu` is null-checked; otherwise it is a live `NSMenu`, and
-    // `itemArray`/`count`/`objectAtIndex:`/`tag`/`setState:` have the declared types.
+    // `numberOfItems`/`itemAtIndex:`/`isSeparatorItem`/`tag`/`setState:` have the declared types.
     unsafe {
         if menu.is_null() {
             return;
@@ -689,7 +576,7 @@ unsafe fn update_channel_checkmarks(menu: *mut AnyObject, selected_tag: i64) {
                 continue;
             }
             let tag: i64 = msg_send![item, tag];
-            let _: () = msg_send![item, setState: i64::from(tag == selected_tag)];
+            set_item_checked(item, tag == selected_tag);
         }
     }
 }
@@ -725,47 +612,26 @@ unsafe fn populate_midi_input_menu(
     devices: &[String],
     current: Option<&str>,
 ) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`,
-    // and `target` is our live `MooseMenuTarget`.
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
     unsafe {
         let _: () = msg_send![menu, removeAllItems];
-
-        let none = ns_string("None");
-        let empty = ns_string("");
-        let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-        let item: *mut AnyObject = msg_send![
-            item,
-            initWithTitle: none,
-            action: sel!(selectMidiInputAction:),
-            keyEquivalent: empty
-        ];
-        let _: () = msg_send![item, setTarget: target];
-        let _: () = msg_send![item, setTag: midi_input_none_tag(port)];
-        let _: () = msg_send![item, setState: i64::from(current.is_none())];
-        let _: () = msg_send![menu, addItem: item];
-
+        let action = sel!(selectMidiInputAction:);
+        add_checked_item(
+            menu,
+            target,
+            action,
+            "None",
+            Some(midi_input_none_tag(port)),
+            current.is_none(),
+        );
         if devices.is_empty() {
             return;
         }
-        let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![menu, addItem: sep];
+        add_separator(menu);
+        let dev_tag = Some(midi_input_device_tag(port));
         for name in devices {
-            let title = ns_string(name);
-            let empty = ns_string("");
-            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-            let item: *mut AnyObject = msg_send![
-                item,
-                initWithTitle: title,
-                action: sel!(selectMidiInputAction:),
-                keyEquivalent: empty
-            ];
-            let _: () = msg_send![item, setTarget: target];
-            let _: () = msg_send![item, setTag: midi_input_device_tag(port)];
             let on = current.is_some_and(|c| c == name.as_str());
-            let _: () = msg_send![item, setState: i64::from(on)];
-            let _: () = msg_send![menu, addItem: item];
+            add_checked_item(menu, target, action, name, dev_tag, on);
         }
     }
 }
@@ -778,36 +644,16 @@ unsafe fn populate_midi_channel_menu(
     target: *mut AnyObject,
     current: MidiChannel,
 ) {
-    // SAFETY: Main-thread AppKit construction. Every message sent here exists on the receiving
-    // class (`NSMenu`/`NSMenuItem`/`NSString`) with the declared argument and return types, and
-    // every object argument is a live object we created or were given. `menu` is a live `NSMenu`,
-    // and `target` is our live `MooseMenuTarget`.
+    // SAFETY: Main-thread AppKit construction on a live `NSMenu` and live `MooseMenuTarget`.
     unsafe {
-        let _: () = msg_send![menu, removeAllItems];
-        let cur = i64::from(current.encode());
-        let action = sel!(selectMidiChannelAction:);
-
-        add_tagged_item(
+        populate_tagged_entries(
             menu,
             target,
-            action,
-            "Omni (all channels)",
-            i64::from(MidiChannel::Omni.encode()),
-            cur,
+            sel!(selectMidiChannelAction:),
+            menu::midi_channel_entries(),
+            i64::from(current.encode()),
+            |ch| i64::from(ch.encode()),
         );
-        let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![menu, addItem: sep];
-        for n in 0..16u8 {
-            let label = format!("Channel {}", n + 1);
-            add_tagged_item(
-                menu,
-                target,
-                action,
-                &label,
-                i64::from(MidiChannel::Channel(n).encode()),
-                cur,
-            );
-        }
     }
 }
 
@@ -818,13 +664,12 @@ unsafe fn ns_string(s: &str) -> *mut AnyObject {
         let bytes = s.as_bytes();
         let cls = class!(NSString);
         let nsstr: *mut AnyObject = msg_send![cls, alloc];
-        let nsstr: *mut AnyObject = msg_send![
+        msg_send![
             nsstr,
             initWithBytes: bytes.as_ptr().cast::<c_void>(),
             length: bytes.len(),
             encoding: 4_usize // NSUTF8StringEncoding
-        ];
-        nsstr
+        ]
     }
 }
 
@@ -859,16 +704,288 @@ static REGISTER_CLASS: Once = Once::new();
 
 const STATE_IVAR: &CStr = c"_moose_menu_state";
 
-// `extern "C" fn` action callbacks are declared inside `call_once`
-// so they live in scope where `decl.add_method` can take their
-// address; hoisting them out loses access to the surrounding
-// `add_method` registration pattern. Hence the function-level
-// `items_after_statements` allow.
-#[allow(clippy::items_after_statements, clippy::too_many_lines)]
+type ActionCallback = extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+
+unsafe fn with_state(this: *mut AnyObject, f: impl FnOnce(&MenuState)) {
+    // SAFETY: `this` is a live `MooseMenuTarget` on the main thread; `state_from` null-checks it
+    // and borrows the leaked `MenuState`.
+    unsafe {
+        if let Some(state) = state_from(this) {
+            f(state);
+        }
+    }
+}
+
+unsafe fn toggle_sender(
+    this: *mut AnyObject,
+    sender: *mut AnyObject,
+    f: impl FnOnce(&MenuState) -> bool,
+) {
+    // SAFETY: `this` is our live `MooseMenuTarget` and `sender` is the clicked `NSMenuItem`.
+    unsafe {
+        with_state(this, |state| {
+            set_item_checked(sender, f(state));
+        });
+    }
+}
+
+unsafe fn with_sender_title(
+    this: *mut AnyObject,
+    sender: *mut AnyObject,
+    f: impl FnOnce(&MenuState, String),
+) {
+    // SAFETY: `this` is our live `MooseMenuTarget` and `sender` is the clicked `NSMenuItem`.
+    unsafe {
+        with_state(this, |state| {
+            if let Some(title) = item_title(sender) {
+                f(state, title);
+            }
+        });
+    }
+}
+
+unsafe fn with_sender_tag(
+    this: *mut AnyObject,
+    sender: *mut AnyObject,
+    f: impl FnOnce(&MenuState, i64),
+) {
+    // SAFETY: `this` is our live `MooseMenuTarget` and `sender` is the clicked `NSMenuItem`,
+    // which responds to `tag` and `menu`.
+    unsafe {
+        with_state(this, |state| {
+            let tag: i64 = msg_send![sender, tag];
+            f(state, tag);
+            let menu: *mut AnyObject = msg_send![sender, menu];
+            update_channel_checkmarks(menu, tag);
+        });
+    }
+}
+
+extern "C" fn toggle_input_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe { toggle_sender(this, sender, |s| menu::toggle_input(&s.input)) };
+}
+
+extern "C" fn toggle_output_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe { toggle_sender(this, sender, |s| menu::toggle_output(&s.output)) };
+}
+
+extern "C" fn toggle_keyboard_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe { toggle_sender(this, sender, |s| menu::toggle_keyboard(&s.keyboard)) };
+}
+
+extern "C" fn select_input_device_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe {
+        with_sender_title(this, sender, |s, name| {
+            menu::select_input_device(&s.input, name);
+        });
+    }
+}
+
+extern "C" fn select_output_device_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe {
+        with_sender_title(this, sender, |s, name| {
+            menu::select_output_device(&s.output, name);
+        });
+    }
+}
+
+extern "C" fn select_input_channels_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe {
+        with_sender_tag(this, sender, |s, tag| {
+            let route = ChannelRoute::decode(usize::try_from(tag).unwrap_or(0));
+            vlog!("input channels: {route:?}");
+            s.input.set_channel_route(route);
+        });
+    }
+}
+
+extern "C" fn select_output_channels_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe {
+        with_sender_tag(this, sender, |s, tag| {
+            let route = ChannelRoute::decode(usize::try_from(tag).unwrap_or(0));
+            vlog!("output channels: {route:?}");
+            s.output.set_channel_route(route);
+        });
+    }
+}
+
+extern "C" fn select_bus_layout_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe {
+        with_sender_tag(this, sender, |s, tag| {
+            let idx = usize::try_from(tag).unwrap_or(0);
+            vlog!("bus layout: index {idx}");
+            if let Err(e) = s.output.set_layout(idx) {
+                eprintln!("audio: {e}");
+            }
+        });
+    }
+}
+
+extern "C" fn select_midi_input_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem` (which responds to `tag` and `title`).
+    unsafe {
+        with_state(this, |state| {
+            let tag: i64 = msg_send![sender, tag];
+            let (port, is_none) = decode_midi_input_tag(tag);
+            if is_none {
+                menu::select_midi_input(&state.midi, port, None);
+            } else if let Some(name) = item_title(sender) {
+                menu::select_midi_input(&state.midi, port, Some(name));
+            }
+        });
+    }
+}
+
+extern "C" fn select_midi_channel_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe {
+        with_sender_tag(this, sender, |s, tag| {
+            let channel = MidiChannel::decode(u8::try_from(tag).unwrap_or(0xFF));
+            vlog!("midi channel: {channel:?}");
+            s.midi.set_channel(channel);
+        });
+    }
+}
+
+/// `-(void) menuWillOpen:(NSMenu *)menu` - refresh state for the
+/// about-to-open menu. Dispatch by pointer comparison so we know
+/// whether to refresh toggle checkmarks or repopulate a submenu.
+extern "C" fn menu_will_open(this: *mut AnyObject, _: Sel, menu: *mut AnyObject) {
+    // SAFETY: AppKit sends `menuWillOpen:` on the main thread to our delegate `this`, whose
+    // ivar points at the leaked `MenuState`. `menu` is the live `NSMenu` that is about to open,
+    // and the menu pointers in `MenuState` are retained by the menu bar.
+    unsafe {
+        let Some(state) = state_from(this) else {
+            return;
+        };
+
+        if !state.input_device_menu.is_null() && menu == state.input_device_menu {
+            let names = state.device_cache.inputs();
+            let current = state.input.current_name();
+            populate_device_menu(
+                state.input_device_menu,
+                state.target,
+                &names,
+                current.as_deref(),
+                sel!(selectInputDeviceAction:),
+            );
+            // Refresh off-thread so the next open reflects hot-plugged /
+            // removed devices without blocking this one.
+            state.device_cache.refresh_async();
+            return;
+        }
+
+        if menu == state.output_device_menu {
+            let names = state.device_cache.outputs();
+            let current = state.output.current_name();
+            populate_device_menu(
+                state.output_device_menu,
+                state.target,
+                &names,
+                current.as_deref(),
+                sel!(selectOutputDeviceAction:),
+            );
+            state.device_cache.refresh_async();
+            return;
+        }
+
+        if let Some(port) = state
+            .midi_input_menus
+            .iter()
+            .position(|&m| !m.is_null() && m == menu)
+        {
+            let names = crate::midi::list_midi_devices();
+            // Port index fits u8 (bounded by the plugin's MIDI input port count).
+            #[allow(clippy::cast_possible_truncation)]
+            let port = port as u8;
+            let current = state.midi.current_name_on(port);
+            populate_midi_input_menu(menu, state.target, port, &names, current.as_deref());
+            return;
+        }
+
+        // Presets menu: re-enumerate the library (saves this session
+        // appear) and retitle Save to its target file.
+        if !state.presets_menu.is_null() && menu == state.presets_menu {
+            if !state.preset_load_menu.is_null() {
+                populate_preset_load_menu(
+                    state.preset_load_menu,
+                    state.target,
+                    &state.presets.entries(),
+                );
+            }
+            if !state.preset_save_item.is_null() {
+                let title = ns_string(&state.presets.save_menu_title());
+                let _: () = msg_send![state.preset_save_item, setTitle: title];
+                // Gray Save out unless an editable preset is loaded;
+                // Save As stays the way forward.
+                let enabled = Bool::from(state.presets.save_enabled());
+                let _: () = msg_send![state.preset_save_item, setEnabled: enabled];
+            }
+            return;
+        }
+
+        // Settings menu (any other we delegate) - refresh the toggle
+        // checkmarks.
+        set_item_checked(state.mic_item, state.input.is_enabled());
+        set_item_checked(state.output_item, state.output.is_enabled());
+        set_item_checked(state.keyboard_item, state.keyboard.load(Ordering::Relaxed));
+    }
+}
+
+/// Placeholder selector used by non-action items (separators, disabled
+/// placeholder rows, submenu parent items).
+extern "C" fn noop_action(_: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {}
+
+/// Preset: a Load-submenu item chosen. Dispatch by the item's title
+/// (its display label) so re-enumeration can't desync a stale index.
+extern "C" fn load_preset_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget` and
+    // clicked `NSMenuItem`.
+    unsafe { with_sender_title(this, sender, |s, label| s.presets.load_by_label(&label)) };
+}
+
+extern "C" fn next_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget`.
+    unsafe { with_state(this, |s| s.presets.step(1)) };
+}
+
+extern "C" fn prev_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget`.
+    unsafe { with_state(this, |s| s.presets.step(-1)) };
+}
+
+extern "C" fn save_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget`.
+    unsafe { with_state(this, |s| s.presets.save()) };
+}
+
+extern "C" fn save_as_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
+    // SAFETY: AppKit invokes this action on the main thread with our live `MooseMenuTarget`.
+    unsafe { with_state(this, |s| s.presets.save_as()) };
+}
+
 fn ensure_class() -> &'static AnyClass {
     // SAFETY: Runs once (`Once`) to declare `MooseMenuTarget` on `NSObject`. `add_method` derives
-    // each type encoding from its `extern "C"` fn signature, and the ivar is the `*mut c_void` that
-    // `STATE_IVAR` readers load.
+    // each type encoding from `ActionCallback`'s `extern "C"` fn signature, and the ivar is the
+    // `*mut c_void` that `STATE_IVAR` readers load.
     REGISTER_CLASS.call_once(|| unsafe {
         let superclass = class!(NSObject);
         let mut decl = ClassBuilder::new(c"MooseMenuTarget", superclass)
@@ -876,477 +993,34 @@ fn ensure_class() -> &'static AnyClass {
 
         decl.add_ivar::<*mut c_void>(STATE_IVAR);
 
-        // Mic toggle.
-        extern "C" fn toggle_input_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let want = !state.input.is_enabled();
-                if let Err(e) = state.input.set_enabled(want) {
-                    eprintln!("audio: {e}");
-                }
-                vlog!(
-                    "mic: {} (request, via menu)",
-                    if want { "ON" } else { "OFF" }
-                );
-                let _: () = msg_send![sender, setState: i64::from(want)];
-            }
+        let methods: [(Sel, ActionCallback); 17] = [
+            (sel!(toggleInputAction:), toggle_input_action),
+            (sel!(toggleOutputAction:), toggle_output_action),
+            (sel!(toggleKeyboardAction:), toggle_keyboard_action),
+            (sel!(selectInputDeviceAction:), select_input_device_action),
+            (sel!(selectOutputDeviceAction:), select_output_device_action),
+            (
+                sel!(selectInputChannelsAction:),
+                select_input_channels_action,
+            ),
+            (
+                sel!(selectOutputChannelsAction:),
+                select_output_channels_action,
+            ),
+            (sel!(selectBusLayoutAction:), select_bus_layout_action),
+            (sel!(selectMidiInputAction:), select_midi_input_action),
+            (sel!(selectMidiChannelAction:), select_midi_channel_action),
+            (sel!(menuWillOpen:), menu_will_open),
+            (sel!(noopAction:), noop_action),
+            (sel!(loadPresetAction:), load_preset_action),
+            (sel!(nextPresetAction:), next_preset_action),
+            (sel!(prevPresetAction:), prev_preset_action),
+            (sel!(savePresetAction:), save_preset_action),
+            (sel!(saveAsPresetAction:), save_as_preset_action),
+        ];
+        for (selector, imp) in methods {
+            decl.add_method(selector, imp);
         }
-        decl.add_method(
-            sel!(toggleInputAction:),
-            toggle_input_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Output mute toggle.
-        extern "C" fn toggle_output_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let want = !state.output.is_enabled();
-                state.output.set_enabled(want);
-                vlog!(
-                    "output: {} (request, via menu)",
-                    if want { "ON" } else { "OFF" }
-                );
-                let _: () = msg_send![sender, setState: i64::from(want)];
-            }
-        }
-        decl.add_method(
-            sel!(toggleOutputAction:),
-            toggle_output_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Computer-keyboard-to-MIDI toggled from the menu (⌘K).
-        extern "C" fn toggle_keyboard_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let want = !state.keyboard.load(Ordering::Relaxed);
-                state.keyboard.store(want, Ordering::Relaxed);
-                vlog!(
-                    "computer keyboard: {} (request, via menu)",
-                    if want { "ON" } else { "OFF" }
-                );
-                let _: () = msg_send![sender, setState: i64::from(want)];
-            }
-        }
-        decl.add_method(
-            sel!(toggleKeyboardAction:),
-            toggle_keyboard_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Input device chosen.
-        extern "C" fn select_input_device_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                if let Some(name) = item_title(sender) {
-                    vlog!("input device: {name}");
-                    if let Err(e) = state.input.set_device(Some(name)) {
-                        eprintln!("audio: {e}");
-                    }
-                }
-            }
-        }
-        decl.add_method(
-            sel!(selectInputDeviceAction:),
-            select_input_device_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Output device chosen.
-        extern "C" fn select_output_device_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                if let Some(name) = item_title(sender) {
-                    vlog!("output device: {name}");
-                    if let Err(e) = state.output.set_device(Some(name)) {
-                        eprintln!("audio: {e}");
-                    }
-                }
-            }
-        }
-        decl.add_method(
-            sel!(selectOutputDeviceAction:),
-            select_output_device_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Input channel routing chosen.
-        extern "C" fn select_input_channels_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let tag: i64 = msg_send![sender, tag];
-                let route = ChannelRoute::decode(usize::try_from(tag).unwrap_or(0));
-                vlog!("input channels: {route:?}");
-                state.input.set_channel_route(route);
-                let menu: *mut AnyObject = msg_send![sender, menu];
-                update_channel_checkmarks(menu, tag);
-            }
-        }
-        decl.add_method(
-            sel!(selectInputChannelsAction:),
-            select_input_channels_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Output channel routing chosen.
-        extern "C" fn select_output_channels_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let tag: i64 = msg_send![sender, tag];
-                let route = ChannelRoute::decode(usize::try_from(tag).unwrap_or(0));
-                vlog!("output channels: {route:?}");
-                state.output.set_channel_route(route);
-                let menu: *mut AnyObject = msg_send![sender, menu];
-                update_channel_checkmarks(menu, tag);
-            }
-        }
-        decl.add_method(
-            sel!(selectOutputChannelsAction:),
-            select_output_channels_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Bus layout chosen (tag packs `(in << 16) | out`). Rebuilds the
-        // plugin at that exact layout and moves the checkmark.
-        extern "C" fn select_bus_layout_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let tag: i64 = msg_send![sender, tag];
-                let idx = usize::try_from(tag).unwrap_or(0);
-                vlog!("bus layout: index {idx}");
-                if let Err(e) = state.output.set_layout(idx) {
-                    eprintln!("audio: {e}");
-                }
-                let menu: *mut AnyObject = msg_send![sender, menu];
-                update_channel_checkmarks(menu, tag);
-            }
-        }
-        decl.add_method(
-            sel!(selectBusLayoutAction:),
-            select_bus_layout_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // MIDI input device chosen. The item tag encodes the plugin
-        // port and whether it's the "None" (disconnect) row; device
-        // rows carry the name in their title.
-        extern "C" fn select_midi_input_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let tag: i64 = msg_send![sender, tag];
-                let (port, is_none) = decode_midi_input_tag(tag);
-                if is_none {
-                    vlog!("midi input (port {port}): none");
-                    state.midi.set_device_on(port, None);
-                } else if let Some(name) = item_title(sender) {
-                    vlog!("midi input (port {port}): {name}");
-                    state.midi.set_device_on(port, Some(name));
-                }
-            }
-        }
-        decl.add_method(
-            sel!(selectMidiInputAction:),
-            select_midi_input_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // MIDI channel filter chosen (tag = MidiChannel::encode()).
-        extern "C" fn select_midi_channel_action(
-            this: *mut AnyObject,
-            _: Sel,
-            sender: *mut AnyObject,
-        ) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                let tag: i64 = msg_send![sender, tag];
-                let channel = MidiChannel::decode(u8::try_from(tag).unwrap_or(0xFF));
-                vlog!("midi channel: {channel:?}");
-                state.midi.set_channel(channel);
-                let menu: *mut AnyObject = msg_send![sender, menu];
-                update_channel_checkmarks(menu, tag);
-            }
-        }
-        decl.add_method(
-            sel!(selectMidiChannelAction:),
-            select_midi_channel_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // -(void) menuWillOpen:(NSMenu *)menu - refresh state for
-        // the about-to-open menu. Dispatch by pointer comparison so
-        // we know whether to refresh the mic checkmark or
-        // repopulate a device submenu.
-        extern "C" fn menu_will_open(this: *mut AnyObject, _: Sel, menu: *mut AnyObject) {
-            // SAFETY: AppKit sends `menuWillOpen:` on the main thread to our delegate `this`, whose
-            // ivar points at the leaked `MenuState`. `menu` is the live `NSMenu` that is about to
-            // open, and the menu pointers in `MenuState` are retained by the menu bar.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-
-                if !state.input_device_menu.is_null() && menu == state.input_device_menu {
-                    let names = state.device_cache.inputs();
-                    let current = state.input.current_name();
-                    populate_device_menu(
-                        state.input_device_menu,
-                        state.target,
-                        &names,
-                        current.as_deref(),
-                        sel!(selectInputDeviceAction:),
-                    );
-                    // Refresh off-thread so the next open reflects
-                    // hot-plugged / removed devices without blocking
-                    // this one.
-                    state.device_cache.refresh_async();
-                    return;
-                }
-
-                if menu == state.output_device_menu {
-                    let names = state.device_cache.outputs();
-                    let current = state.output.current_name();
-                    populate_device_menu(
-                        state.output_device_menu,
-                        state.target,
-                        &names,
-                        current.as_deref(),
-                        sel!(selectOutputDeviceAction:),
-                    );
-                    state.device_cache.refresh_async();
-                    return;
-                }
-
-                if let Some(port) = state
-                    .midi_input_menus
-                    .iter()
-                    .position(|&m| !m.is_null() && m == menu)
-                {
-                    let names = crate::midi::list_midi_devices();
-                    // Port index fits u8 (bounded by the plugin's
-                    // MIDI input port count).
-                    #[allow(clippy::cast_possible_truncation)]
-                    let port = port as u8;
-                    let current = state.midi.current_name_on(port);
-                    populate_midi_input_menu(menu, state.target, port, &names, current.as_deref());
-                    return;
-                }
-
-                // Presets menu: re-enumerate the library (saves this
-                // session appear) and retitle Save to its target file.
-                if !state.presets_menu.is_null() && menu == state.presets_menu {
-                    if !state.preset_load_menu.is_null() {
-                        let _: () = msg_send![state.preset_load_menu, removeAllItems];
-                        populate_preset_load_menu(
-                            state.preset_load_menu,
-                            state.target,
-                            &state.presets.entries(),
-                        );
-                    }
-                    if !state.preset_save_item.is_null() {
-                        let title = ns_string(&state.presets.save_menu_title());
-                        let _: () = msg_send![state.preset_save_item, setTitle: title];
-                        // Gray Save out unless an editable preset is
-                        // loaded; Save As stays the way forward.
-                        let enabled = Bool::from(state.presets.save_enabled());
-                        let _: () = msg_send![state.preset_save_item, setEnabled: enabled];
-                    }
-                    return;
-                }
-
-                // Settings menu (any other we delegate) - refresh the
-                // toggle checkmarks.
-                if !state.mic_item.is_null() {
-                    let on = state.input.is_enabled();
-                    let _: () = msg_send![state.mic_item, setState: i64::from(on)];
-                }
-                if !state.output_item.is_null() {
-                    let on = state.output.is_enabled();
-                    let _: () = msg_send![state.output_item, setState: i64::from(on)];
-                }
-                if !state.keyboard_item.is_null() {
-                    let on = state.keyboard.load(Ordering::Relaxed);
-                    let _: () = msg_send![state.keyboard_item, setState: i64::from(on)];
-                }
-            }
-        }
-        decl.add_method(
-            sel!(menuWillOpen:),
-            menu_will_open as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Placeholder selector used by non-action items
-        // (separators, disabled "(no devices)" rows).
-        extern "C" fn noop_action(_: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {}
-        decl.add_method(
-            sel!(noopAction:),
-            noop_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Preset: a Load-submenu item chosen. Dispatch by the item's
-        // title (its display label) so re-enumeration can't desync a
-        // stale index.
-        extern "C" fn load_preset_action(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                let Some(state) = state_from(this) else {
-                    return;
-                };
-                if let Some(label) = item_title(sender) {
-                    state.presets.load_by_label(&label);
-                }
-            }
-        }
-        decl.add_method(
-            sel!(loadPresetAction:),
-            load_preset_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Preset: step to the next entry, wrapping.
-        extern "C" fn next_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                if let Some(state) = state_from(this) {
-                    state.presets.step(1);
-                }
-            }
-        }
-        decl.add_method(
-            sel!(nextPresetAction:),
-            next_preset_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Preset: step to the previous entry, wrapping.
-        extern "C" fn prev_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                if let Some(state) = state_from(this) {
-                    state.presets.step(-1);
-                }
-            }
-        }
-        decl.add_method(
-            sel!(prevPresetAction:),
-            prev_preset_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Preset: save the current state - overwrites the loaded
-        // user preset, or routes to Save As for factory / none.
-        extern "C" fn save_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                if let Some(state) = state_from(this) {
-                    state.presets.save();
-                }
-            }
-        }
-        decl.add_method(
-            sel!(savePresetAction:),
-            save_preset_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-
-        // Preset: save under a chosen name / location.
-        extern "C" fn save_as_preset_action(this: *mut AnyObject, _: Sel, _sender: *mut AnyObject) {
-            // SAFETY: AppKit sends this action on the main thread with `this` set to our
-            // `MooseMenuTarget`. Its ivar points at the `MenuState` leaked in `make_menu_target`
-            // (never freed), and `sender` is the clicked `NSMenuItem`. Every message here exists on
-            // `NSMenuItem`/`NSMenu` with the declared argument and return types.
-            unsafe {
-                if let Some(state) = state_from(this) {
-                    state.presets.save_as();
-                }
-            }
-        }
-        decl.add_method(
-            sel!(saveAsPresetAction:),
-            save_as_preset_action as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
 
         decl.register();
     });
@@ -1413,17 +1087,7 @@ unsafe fn make_menu_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn update_menu_state(
-    target: *mut AnyObject,
-    mic_item: *mut AnyObject,
-    output_item: *mut AnyObject,
-    keyboard_item: *mut AnyObject,
-    input_device_menu: *mut AnyObject,
-    output_device_menu: *mut AnyObject,
-    midi_input_menus: Vec<*mut AnyObject>,
-    target_self: *mut AnyObject,
-) {
+unsafe fn with_state_mut(target: *mut AnyObject, f: impl FnOnce(&mut MenuState)) {
     // SAFETY: `target` is our live `MooseMenuTarget`, and its ivar is null or the leaked
     // `MenuState`. `install` calls this on the main thread before any menu action can run, so this
     // `&mut` is unique.
@@ -1435,39 +1099,6 @@ unsafe fn update_menu_state(
         if state_ptr.is_null() {
             return;
         }
-        let state = &mut *state_ptr.cast::<MenuState>();
-        state.mic_item = mic_item;
-        state.output_item = output_item;
-        state.keyboard_item = keyboard_item;
-        state.input_device_menu = input_device_menu;
-        state.output_device_menu = output_device_menu;
-        state.midi_input_menus = midi_input_menus;
-        state.target = target_self;
-    }
-}
-
-/// Record the Presets menu's pointers so `menuWillOpen:` can
-/// re-enumerate the Load submenu and refresh the Save title.
-unsafe fn set_preset_menu(
-    target: *mut AnyObject,
-    presets_menu: *mut AnyObject,
-    preset_load_menu: *mut AnyObject,
-    preset_save_item: *mut AnyObject,
-) {
-    // SAFETY: `target` is our live `MooseMenuTarget`, and its ivar is null or the leaked
-    // `MenuState`. `install` calls this on the main thread before any menu action can run, so this
-    // `&mut` is unique.
-    unsafe {
-        let Some(ivar) = (*target).class().instance_variable(STATE_IVAR) else {
-            return;
-        };
-        let state_ptr: *mut c_void = *ivar.load::<*mut c_void>(&*target);
-        if state_ptr.is_null() {
-            return;
-        }
-        let state = &mut *state_ptr.cast::<MenuState>();
-        state.presets_menu = presets_menu;
-        state.preset_load_menu = preset_load_menu;
-        state.preset_save_item = preset_save_item;
+        f(&mut *state_ptr.cast::<MenuState>());
     }
 }

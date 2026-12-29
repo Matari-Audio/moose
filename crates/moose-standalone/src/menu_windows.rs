@@ -58,7 +58,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::{self, ChannelRoute, InputController, OutputController};
-use crate::midi::{self, MIDI_MENU_MAX_PORTS, MidiChannel, MidiController};
+use crate::menu::{self, MenuEntry};
+use crate::midi::{self, MidiChannel, MidiController};
 use crate::presets::PresetController;
 use crate::vlog;
 
@@ -101,7 +102,6 @@ const MENU_CMD_BUS_LAYOUT_END: u16 = 0xC5FF;
 const MENU_CMD_MIDI_INPUT_BASE: u16 = 0xC900;
 const MENU_CMD_MIDI_INPUT_END: u16 = 0xCCFF;
 const MENU_CMD_MIDI_PORT_STRIDE: u16 = 64;
-const MENU_CMD_MIDI_MAX_PORTS: usize = MIDI_MENU_MAX_PORTS;
 
 /// MIDI channel items: `cmd == base + MidiChannel::encode()` (Omni
 /// encodes to 0xFF, channels to 0-15).
@@ -156,7 +156,7 @@ struct MenuState {
     /// `WM_INITMENUPOPUP`.
     midi: MidiController,
     /// One MIDI-input device popup per plugin MIDI input port, indexed
-    /// by port. Length is `min(port_count, MENU_CMD_MIDI_MAX_PORTS)`.
+    /// by port. Length is `min(port_count, MIDI_MENU_MAX_PORTS)`.
     hmenu_midi_inputs: Vec<HMENU>,
     hmenu_midi_channel: HMENU,
     /// Preset library handle backing the Presets menu.
@@ -215,106 +215,73 @@ pub fn install(
             std::ptr::null_mut()
         };
 
-        // Mic-input item (effects only). `\t` separates the label
-        // from the accelerator hint; Windows right-aligns the hint
-        // in the popup. The hint is cosmetic - actual `Ctrl+I`
-        // dispatch happens in the standalone keyboard handler.
+        // Mic-input item (effects only). `\t` separates the label from
+        // the accelerator hint; Windows right-aligns the hint in the
+        // popup. Actual `Ctrl+I` dispatch happens in the keyboard handler.
         if is_effect {
-            let item_text = wide("Mic Input\tCtrl+I");
-            AppendMenuW(
+            append_item(
                 plugin_menu,
                 MF_STRING,
                 MENU_CMD_MIC as usize,
-                item_text.as_ptr(),
+                "Mic Input\tCtrl+I",
             );
         }
 
-        // Audio output mute toggle. Applies to every plugin
-        // category. Initial state checkmark is set after install
-        // via WM_INITMENUPOPUP.
-        let output_text = wide("Audio Output\tCtrl+O");
-        AppendMenuW(
+        // Audio output mute toggle and computer-keyboard-to-MIDI toggle.
+        // Initial checkmarks are set on `WM_INITMENUPOPUP`.
+        append_item(
             plugin_menu,
             MF_STRING,
             MENU_CMD_OUTPUT as usize,
-            output_text.as_ptr(),
+            "Audio Output\tCtrl+O",
         );
-
-        // Computer-keyboard-to-MIDI toggle. Off by default; the
-        // checkmark is set from the shared flag on WM_INITMENUPOPUP.
-        let keyboard_text = wide("Computer Keyboard\tCtrl+K");
-        AppendMenuW(
+        append_item(
             plugin_menu,
             MF_STRING,
             MENU_CMD_KEYBOARD as usize,
-            keyboard_text.as_ptr(),
+            "Computer Keyboard\tCtrl+K",
         );
 
-        // Separator before the device pickers.
-        AppendMenuW(
-            plugin_menu,
-            windows_sys::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
-            0,
-            std::ptr::null(),
-        );
-
-        // Input Device submenu - empty at install; repopulated on
-        // WM_INITMENUPOPUP so hot-plug just works. Effects only.
+        // Separator before the device pickers. Submenus stay empty at
+        // install and repopulate on `WM_INITMENUPOPUP`.
+        append_separator(plugin_menu);
         if is_effect {
-            let input_label = wide("Input Device");
-            AppendMenuW(
+            append_item(
                 plugin_menu,
                 MF_POPUP,
                 input_dev_menu as usize,
-                input_label.as_ptr(),
+                "Input Device",
             );
         }
-
-        // Output Device submenu.
-        let output_label = wide("Output Device");
-        AppendMenuW(
+        append_item(
             plugin_menu,
             MF_POPUP,
             output_dev_menu as usize,
-            output_label.as_ptr(),
+            "Output Device",
         );
 
         // Channel-routing submenus. Only worth showing when the device
-        // has >= 2 channels. Empty at install; repopulated (with the
-        // current selection checked) on WM_INITMENUPOPUP.
+        // has >= 2 channels. Repopulated on `WM_INITMENUPOPUP`.
         let (input_ch_menu, output_ch_menu) = if channels >= 2 {
-            AppendMenuW(plugin_menu, MF_SEPARATOR, 0, std::ptr::null());
-
+            append_separator(plugin_menu);
             let in_ch = if is_effect {
-                let m = CreatePopupMenu();
-                if !m.is_null() {
-                    let label = wide("Input Channels");
-                    AppendMenuW(plugin_menu, MF_POPUP, m as usize, label.as_ptr());
-                }
-                m
+                create_and_append_popup(plugin_menu, "Input Channels")
             } else {
                 std::ptr::null_mut()
             };
-
-            let out_ch = CreatePopupMenu();
-            if !out_ch.is_null() {
-                let label = wide("Output Channels");
-                AppendMenuW(plugin_menu, MF_POPUP, out_ch as usize, label.as_ptr());
-            }
+            let out_ch = create_and_append_popup(plugin_menu, "Output Channels");
             (in_ch, out_ch)
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
 
         // Bus Layout submenu - only when the plugin declares more than
-        // one layout. Empty at install; repopulated (with the active
-        // width checked) on WM_INITMENUPOPUP.
+        // one layout. Repopulated on `WM_INITMENUPOPUP`.
         let bus_layout_menu = if bus_layouts.len() > 1 {
             let m = CreatePopupMenu();
             if !m.is_null() {
-                AppendMenuW(plugin_menu, MF_SEPARATOR, 0, std::ptr::null());
-                let label = wide("Bus Layout");
-                AppendMenuW(plugin_menu, MF_POPUP, m as usize, label.as_ptr());
+                append_separator(plugin_menu);
+                append_item(plugin_menu, MF_POPUP, m as usize, "Bus Layout");
             }
             m
         } else {
@@ -323,51 +290,29 @@ pub fn install(
 
         // MIDI section, appended into the same Settings popup behind a
         // separator: one input-device picker per plugin MIDI input
-        // port + a channel filter. Submenus are empty here; repopulated
-        // on open. Built for every plugin (any can receive MIDI).
-        let midi_ports = midi.port_count().max(1);
-        let menu_ports = midi_ports.min(MENU_CMD_MIDI_MAX_PORTS);
-        if midi_ports > MENU_CMD_MIDI_MAX_PORTS {
-            vlog!(
-                "MIDI menu shows the first {MENU_CMD_MIDI_MAX_PORTS} of {midi_ports} input ports; \
-                 route the rest with --midi-input"
-            );
-        }
+        // port + a channel filter. Submenus repopulate on open.
+        let midi_labels = menu::midi_input_port_labels(midi.port_count());
         let midi_channel_menu = CreatePopupMenu();
-        let mut hmenu_midi_inputs: Vec<HMENU> = Vec::with_capacity(menu_ports);
+        let mut hmenu_midi_inputs: Vec<HMENU> = Vec::with_capacity(midi_labels.len());
         if !midi_channel_menu.is_null() {
-            AppendMenuW(plugin_menu, MF_SEPARATOR, 0, std::ptr::null());
-            for port in 0..menu_ports {
-                let popup = CreatePopupMenu();
+            append_separator(plugin_menu);
+            for label in &midi_labels {
+                let popup = create_and_append_popup(plugin_menu, label);
                 if popup.is_null() {
                     break;
                 }
-                let label = if midi_ports == 1 {
-                    "MIDI Input".to_string()
-                } else {
-                    format!("MIDI Input - Port {}", port + 1)
-                };
-                let in_label = wide(&label);
-                AppendMenuW(plugin_menu, MF_POPUP, popup as usize, in_label.as_ptr());
                 hmenu_midi_inputs.push(popup);
             }
-            let ch_label = wide("MIDI Channel");
-            AppendMenuW(
+            append_item(
                 plugin_menu,
                 MF_POPUP,
                 midi_channel_menu as usize,
-                ch_label.as_ptr(),
+                "MIDI Channel",
             );
         }
 
         // Attach the Settings popup (audio + MIDI) to the menu bar.
-        let plugin_label = wide("Settings");
-        AppendMenuW(
-            menu_bar,
-            MF_POPUP,
-            plugin_menu as usize,
-            plugin_label.as_ptr(),
-        );
+        append_item(menu_bar, MF_POPUP, plugin_menu as usize, "Settings");
 
         let (hmenu_presets, hmenu_preset_load) = build_presets_menu(menu_bar, &presets);
 
@@ -409,10 +354,7 @@ pub fn install(
 /// `(presets_popup, load_submenu)` so the subclass proc can refresh
 /// them on open. Both are null if creation failed.
 unsafe fn build_presets_menu(menu_bar: HMENU, presets: &PresetController) -> (HMENU, HMENU) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with handles created by this module.
     unsafe {
         let presets_menu = CreatePopupMenu();
         if presets_menu.is_null() {
@@ -421,53 +363,37 @@ unsafe fn build_presets_menu(menu_bar: HMENU, presets: &PresetController) -> (HM
         let load_menu = CreatePopupMenu();
         if !load_menu.is_null() {
             populate_preset_load(load_menu, &presets.entries());
-            let load_label = wide("Load");
-            AppendMenuW(
-                presets_menu,
-                MF_POPUP,
-                load_menu as usize,
-                load_label.as_ptr(),
-            );
+            append_item(presets_menu, MF_POPUP, load_menu as usize, "Load");
         }
-        AppendMenuW(presets_menu, MF_SEPARATOR, 0, std::ptr::null());
-        let prev_label = wide("Previous Preset");
-        AppendMenuW(
+        append_separator(presets_menu);
+        append_item(
             presets_menu,
             MF_STRING,
             MENU_CMD_PRESET_PREV as usize,
-            prev_label.as_ptr(),
+            "Previous Preset",
         );
-        let next_label = wide("Next Preset");
-        AppendMenuW(
+        append_item(
             presets_menu,
             MF_STRING,
             MENU_CMD_PRESET_NEXT as usize,
-            next_label.as_ptr(),
+            "Next Preset",
         );
-        AppendMenuW(presets_menu, MF_SEPARATOR, 0, std::ptr::null());
+        append_separator(presets_menu);
         // No accelerator hint: Ctrl+S / Ctrl+Shift+S are dispatched by
         // the window's own key handler. The Save title is set on open.
-        let save_label = wide("Save Preset");
-        AppendMenuW(
+        append_item(
             presets_menu,
             MF_STRING,
             MENU_CMD_PRESET_SAVE as usize,
-            save_label.as_ptr(),
+            "Save Preset",
         );
-        let save_as_label = wide("Save Preset As...");
-        AppendMenuW(
+        append_item(
             presets_menu,
             MF_STRING,
             MENU_CMD_PRESET_SAVE_AS as usize,
-            save_as_label.as_ptr(),
+            "Save Preset As...",
         );
-        let presets_label = wide("Presets");
-        AppendMenuW(
-            menu_bar,
-            MF_POPUP,
-            presets_menu as usize,
-            presets_label.as_ptr(),
-        );
+        append_item(menu_bar, MF_POPUP, presets_menu as usize, "Presets");
         (presets_menu, load_menu)
     }
 }
@@ -477,19 +403,12 @@ unsafe fn build_presets_menu(menu_bar: HMENU, presets: &PresetController) -> (HM
 /// the clicked item's label, so the index only has to stay unique.
 /// Entries beyond the command-ID range are dropped (logged).
 unsafe fn populate_preset_load(load_menu: HMENU, entries: &[crate::presets::PresetMenuEntry]) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
     unsafe {
-        let count = GetMenuItemCount(load_menu);
-        for _ in 0..count {
-            DeleteMenu(load_menu, 0, MF_BYPOSITION);
-        }
+        clear_menu(load_menu);
         let cap = usize::from(MENU_CMD_PRESET_LOAD_END - MENU_CMD_PRESET_LOAD_BASE) + 1;
         if entries.is_empty() {
-            let none = wide("(no presets)");
-            AppendMenuW(load_menu, MF_STRING | MF_GRAYED, 0, none.as_ptr());
+            append_item(load_menu, MF_STRING | MF_GRAYED, 0, "(no presets)");
             return;
         }
         if entries.len() > cap {
@@ -499,12 +418,11 @@ unsafe fn populate_preset_load(load_menu: HMENU, entries: &[crate::presets::Pres
             );
         }
         for (i, entry) in entries.iter().take(cap).enumerate() {
-            let label = wide(&entry.label);
-            AppendMenuW(
+            append_item(
                 load_menu,
                 MF_STRING,
                 MENU_CMD_PRESET_LOAD_BASE as usize + i,
-                label.as_ptr(),
+                &entry.label,
             );
         }
     }
@@ -537,13 +455,12 @@ unsafe fn grow_window_for_menu(hwnd: HWND) {
 }
 
 /// Subclassed window procedure. Handles `WM_COMMAND` for our menu
-/// item (mic toggle + dynamic device items), refreshes the
-/// checkmark / repopulates submenus on `WM_INITMENUPOPUP`, and
-/// tears down the boxed state on `WM_NCDESTROY`.
+/// items, refreshes checkmarks / repopulates submenus on
+/// `WM_INITMENUPOPUP`, and tears down the boxed state on `WM_NCDESTROY`.
 // Why: `(wparam & 0xFFFF) as u16` is the canonical Win32 LOWORD shape -
 // the high bits of WPARAM are reserved/zero on WM_COMMAND, so the
 // truncation is the contract.
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+#[allow(clippy::cast_possible_truncation)]
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -560,294 +477,13 @@ unsafe extern "system" fn subclass_proc(
         let state_ptr = dwrefdata as *mut MenuState;
 
         match msg {
-            WM_COMMAND => {
-                if state_ptr.is_null() {
-                    return DefSubclassProc(hwnd, msg, wparam, lparam);
-                }
-                let state = &*state_ptr;
-                let cmd_id = (wparam & 0xFFFF) as u16;
-
-                if cmd_id == MENU_CMD_MIC && state.has_mic_item {
-                    let want = !state.input.is_enabled();
-                    if let Err(e) = state.input.set_enabled(want) {
-                        eprintln!("audio: {e}");
-                    }
-                    vlog!(
-                        "mic: {} (request, via menu)",
-                        if want { "ON" } else { "OFF" }
-                    );
-                    let flag = if want { MF_CHECKED } else { MF_UNCHECKED };
-                    CheckMenuItem(
-                        state.hmenu_plugin,
-                        u32::from(MENU_CMD_MIC),
-                        MF_BYCOMMAND | flag,
-                    );
-                    return 0;
-                }
-
-                if cmd_id == MENU_CMD_OUTPUT {
-                    let want = !state.output.is_enabled();
-                    state.output.set_enabled(want);
-                    vlog!(
-                        "output: {} (request, via menu)",
-                        if want { "ON" } else { "OFF" }
-                    );
-                    let flag = if want { MF_CHECKED } else { MF_UNCHECKED };
-                    CheckMenuItem(
-                        state.hmenu_plugin,
-                        u32::from(MENU_CMD_OUTPUT),
-                        MF_BYCOMMAND | flag,
-                    );
-                    return 0;
-                }
-
-                if cmd_id == MENU_CMD_KEYBOARD {
-                    let want = !state.keyboard.load(Ordering::Relaxed);
-                    state.keyboard.store(want, Ordering::Relaxed);
-                    vlog!(
-                        "computer keyboard: {} (request, via menu)",
-                        if want { "ON" } else { "OFF" }
-                    );
-                    let flag = if want { MF_CHECKED } else { MF_UNCHECKED };
-                    CheckMenuItem(
-                        state.hmenu_plugin,
-                        u32::from(MENU_CMD_KEYBOARD),
-                        MF_BYCOMMAND | flag,
-                    );
-                    return 0;
-                }
-
-                // Preset Load item: dispatch by the clicked item's
-                // label (re-enumeration may have shifted indices).
-                if (MENU_CMD_PRESET_LOAD_BASE..=MENU_CMD_PRESET_LOAD_END).contains(&cmd_id) {
-                    if let Some(label) = get_menu_string(state.hmenu_preset_load, u32::from(cmd_id))
-                    {
-                        state.presets.load_by_label(&label);
-                    }
-                    return 0;
-                }
-                if cmd_id == MENU_CMD_PRESET_PREV {
-                    state.presets.step(-1);
-                    return 0;
-                }
-                if cmd_id == MENU_CMD_PRESET_NEXT {
-                    state.presets.step(1);
-                    return 0;
-                }
-                if cmd_id == MENU_CMD_PRESET_SAVE {
-                    state.presets.save();
-                    return 0;
-                }
-                if cmd_id == MENU_CMD_PRESET_SAVE_AS {
-                    state.presets.save_as();
-                    return 0;
-                }
-
-                if !state.hmenu_input_devices.is_null()
-                    && (MENU_CMD_INPUT_DEVICE_BASE..=MENU_CMD_INPUT_DEVICE_END).contains(&cmd_id)
-                {
-                    if let Some(name) =
-                        get_menu_string(state.hmenu_input_devices, u32::from(cmd_id))
-                    {
-                        vlog!("input device: {name}");
-                        if let Err(e) = state.input.set_device(Some(name)) {
-                            eprintln!("audio: {e}");
-                        }
-                    }
-                    return 0;
-                }
-
-                if (MENU_CMD_OUTPUT_DEVICE_BASE..=MENU_CMD_OUTPUT_DEVICE_END).contains(&cmd_id) {
-                    if let Some(name) =
-                        get_menu_string(state.hmenu_output_devices, u32::from(cmd_id))
-                    {
-                        vlog!("output device: {name}");
-                        if let Err(e) = state.output.set_device(Some(name)) {
-                            eprintln!("audio: {e}");
-                        }
-                    }
-                    return 0;
-                }
-
-                if !state.hmenu_input_channels.is_null()
-                    && (MENU_CMD_INPUT_CHANNELS_BASE..=MENU_CMD_INPUT_CHANNELS_END)
-                        .contains(&cmd_id)
-                {
-                    let route =
-                        ChannelRoute::decode(usize::from(cmd_id - MENU_CMD_INPUT_CHANNELS_BASE));
-                    vlog!("input channels: {route:?}");
-                    state.input.set_channel_route(route);
-                    return 0;
-                }
-
-                if !state.hmenu_output_channels.is_null()
-                    && (MENU_CMD_OUTPUT_CHANNELS_BASE..=MENU_CMD_OUTPUT_CHANNELS_END)
-                        .contains(&cmd_id)
-                {
-                    let route =
-                        ChannelRoute::decode(usize::from(cmd_id - MENU_CMD_OUTPUT_CHANNELS_BASE));
-                    vlog!("output channels: {route:?}");
-                    state.output.set_channel_route(route);
-                    return 0;
-                }
-
-                if !state.hmenu_bus_layout.is_null()
-                    && (MENU_CMD_BUS_LAYOUT_BASE..=MENU_CMD_BUS_LAYOUT_END).contains(&cmd_id)
-                {
-                    // Command carries the layout *index*; look up its exact
-                    // (in, out) and rebuild the plugin at those dimensions.
-                    // Index (not width) so two layouts sharing a maximum
-                    // width stay distinct. The checkmark refreshes on open.
-                    let idx = usize::from(cmd_id - MENU_CMD_BUS_LAYOUT_BASE);
-                    if let Some(&(num_in, num_out)) = state.bus_layouts.get(idx) {
-                        vlog!("bus layout: {num_in} in / {num_out} out");
-                        if let Err(e) = state.output.set_layout(idx) {
-                            eprintln!("audio: {e}");
-                        }
-                    }
-                    return 0;
-                }
-
-                if (MENU_CMD_MIDI_INPUT_BASE..=MENU_CMD_MIDI_INPUT_END).contains(&cmd_id) {
-                    // Decode the strided block: which plugin port, and
-                    // whether it's that port's "None" (disconnect) row.
-                    let rel = cmd_id - MENU_CMD_MIDI_INPUT_BASE;
-                    let port = (rel / MENU_CMD_MIDI_PORT_STRIDE) as u8;
-                    let is_none = rel.is_multiple_of(MENU_CMD_MIDI_PORT_STRIDE);
-                    if is_none {
-                        vlog!("midi input (port {port}): none");
-                        state.midi.set_device_on(port, None);
-                    } else if let Some(popup) = state.hmenu_midi_inputs.get(usize::from(port))
-                        && let Some(name) = get_menu_string(*popup, u32::from(cmd_id))
-                    {
-                        vlog!("midi input (port {port}): {name}");
-                        state.midi.set_device_on(port, Some(name));
-                    }
-                    return 0;
-                }
-
-                if (MENU_CMD_MIDI_CHANNEL_BASE..=MENU_CMD_MIDI_CHANNEL_END).contains(&cmd_id) {
-                    let channel = MidiChannel::decode((cmd_id - MENU_CMD_MIDI_CHANNEL_BASE) as u8);
-                    vlog!("midi channel: {channel:?}");
-                    state.midi.set_channel(channel);
+            WM_COMMAND if !state_ptr.is_null() => {
+                if handle_command(&*state_ptr, (wparam & 0xFFFF) as u16) {
                     return 0;
                 }
             }
-            WM_INITMENUPOPUP => {
-                if state_ptr.is_null() {
-                    return DefSubclassProc(hwnd, msg, wparam, lparam);
-                }
-                let state = &*state_ptr;
-                let popup = wparam as HMENU;
-
-                if !state.hmenu_input_devices.is_null() && popup == state.hmenu_input_devices {
-                    let (_, names) = audio::list_input_devices();
-                    let current = state.input.current_name();
-                    repopulate_device_menu(
-                        popup,
-                        &names,
-                        current.as_deref(),
-                        MENU_CMD_INPUT_DEVICE_BASE,
-                    );
-                } else if popup == state.hmenu_output_devices {
-                    let (_, names) = audio::list_output_devices();
-                    let current = state.output.current_name();
-                    repopulate_device_menu(
-                        popup,
-                        &names,
-                        current.as_deref(),
-                        MENU_CMD_OUTPUT_DEVICE_BASE,
-                    );
-                } else if !state.hmenu_input_channels.is_null()
-                    && popup == state.hmenu_input_channels
-                {
-                    repopulate_channel_menu(
-                        popup,
-                        state.channels,
-                        state.input.channel_route(),
-                        MENU_CMD_INPUT_CHANNELS_BASE,
-                    );
-                } else if !state.hmenu_output_channels.is_null()
-                    && popup == state.hmenu_output_channels
-                {
-                    repopulate_channel_menu(
-                        popup,
-                        state.channels,
-                        state.output.channel_route(),
-                        MENU_CMD_OUTPUT_CHANNELS_BASE,
-                    );
-                } else if !state.hmenu_bus_layout.is_null() && popup == state.hmenu_bus_layout {
-                    repopulate_bus_layout_menu(
-                        popup,
-                        &state.bus_layouts,
-                        state.output.current_index(),
-                    );
-                } else if let Some(port) = state
-                    .hmenu_midi_inputs
-                    .iter()
-                    .position(|&m| !m.is_null() && m == popup)
-                {
-                    let names = midi::list_midi_devices();
-                    // Port index fits u8 (bounded by the plugin's MIDI
-                    // input port count, itself capped at
-                    // `MIDI_MENU_MAX_PORTS` in the menu).
-                    #[allow(clippy::cast_possible_truncation)]
-                    let port = port as u8;
-                    let current = state.midi.current_name_on(port);
-                    repopulate_midi_input_menu(popup, port, &names, current.as_deref());
-                } else if !state.hmenu_midi_channel.is_null() && popup == state.hmenu_midi_channel {
-                    repopulate_midi_channel_menu(popup, state.midi.channel());
-                } else if !state.hmenu_presets.is_null() && popup == state.hmenu_presets {
-                    // Re-enumerate the library (saves this session
-                    // appear) and retitle Save to its target file.
-                    if !state.hmenu_preset_load.is_null() {
-                        populate_preset_load(state.hmenu_preset_load, &state.presets.entries());
-                    }
-                    let save_title = wide(&state.presets.save_menu_title());
-                    ModifyMenuW(
-                        state.hmenu_presets,
-                        u32::from(MENU_CMD_PRESET_SAVE),
-                        MF_BYCOMMAND | MF_STRING,
-                        MENU_CMD_PRESET_SAVE as usize,
-                        save_title.as_ptr(),
-                    );
-                    // Gray Save out unless an editable preset is
-                    // loaded; Save As stays the way forward.
-                    let save_flag = if state.presets.save_enabled() {
-                        MF_ENABLED
-                    } else {
-                        MF_GRAYED
-                    };
-                    EnableMenuItem(
-                        state.hmenu_presets,
-                        u32::from(MENU_CMD_PRESET_SAVE),
-                        MF_BYCOMMAND | save_flag,
-                    );
-                } else if popup == state.hmenu_plugin {
-                    if state.has_mic_item {
-                        let on = state.input.is_enabled();
-                        let flag = if on { MF_CHECKED } else { MF_UNCHECKED };
-                        CheckMenuItem(
-                            state.hmenu_plugin,
-                            u32::from(MENU_CMD_MIC),
-                            MF_BYCOMMAND | flag,
-                        );
-                    }
-                    let out_on = state.output.is_enabled();
-                    let out_flag = if out_on { MF_CHECKED } else { MF_UNCHECKED };
-                    CheckMenuItem(
-                        state.hmenu_plugin,
-                        u32::from(MENU_CMD_OUTPUT),
-                        MF_BYCOMMAND | out_flag,
-                    );
-                    let kbd_on = state.keyboard.load(Ordering::Relaxed);
-                    let kbd_flag = if kbd_on { MF_CHECKED } else { MF_UNCHECKED };
-                    CheckMenuItem(
-                        state.hmenu_plugin,
-                        u32::from(MENU_CMD_KEYBOARD),
-                        MF_BYCOMMAND | kbd_flag,
-                    );
-                }
+            WM_INITMENUPOPUP if !state_ptr.is_null() => {
+                handle_init_menu_popup(&*state_ptr, wparam as HMENU);
             }
             WM_NCDESTROY => {
                 if !state_ptr.is_null() {
@@ -859,6 +495,259 @@ unsafe extern "system" fn subclass_proc(
         }
 
         DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Dispatch one `WM_COMMAND` ID. Returns `true` if handled (caller
+/// returns `0`), or `false` to fall through to `DefSubclassProc`.
+// Why: command-ID offsets into bounded ranges (`0..=0xFF`, `0..=63`)
+// fit in `u8` by construction of the range bounds.
+#[allow(clippy::cast_possible_truncation)]
+unsafe fn handle_command(state: &MenuState, cmd_id: u16) -> bool {
+    // SAFETY: Called on the window's UI thread from `subclass_proc` with live `HMENU`s stored in
+    // `state`.
+    unsafe {
+        match cmd_id {
+            MENU_CMD_MIC if state.has_mic_item => {
+                let want = menu::toggle_input(&state.input);
+                set_menu_checked(state.hmenu_plugin, MENU_CMD_MIC, want);
+            }
+            MENU_CMD_OUTPUT => {
+                let want = menu::toggle_output(&state.output);
+                set_menu_checked(state.hmenu_plugin, MENU_CMD_OUTPUT, want);
+            }
+            MENU_CMD_KEYBOARD => {
+                let want = menu::toggle_keyboard(&state.keyboard);
+                set_menu_checked(state.hmenu_plugin, MENU_CMD_KEYBOARD, want);
+            }
+            // Preset Load item: dispatch by the clicked item's label
+            // (re-enumeration may have shifted indices).
+            MENU_CMD_PRESET_LOAD_BASE..=MENU_CMD_PRESET_LOAD_END => {
+                if let Some(label) = get_menu_string(state.hmenu_preset_load, u32::from(cmd_id)) {
+                    state.presets.load_by_label(&label);
+                }
+            }
+            MENU_CMD_PRESET_PREV => state.presets.step(-1),
+            MENU_CMD_PRESET_NEXT => state.presets.step(1),
+            MENU_CMD_PRESET_SAVE => state.presets.save(),
+            MENU_CMD_PRESET_SAVE_AS => state.presets.save_as(),
+            MENU_CMD_INPUT_DEVICE_BASE..=MENU_CMD_INPUT_DEVICE_END
+                if !state.hmenu_input_devices.is_null() =>
+            {
+                if let Some(name) = get_menu_string(state.hmenu_input_devices, u32::from(cmd_id)) {
+                    menu::select_input_device(&state.input, name);
+                }
+            }
+            MENU_CMD_OUTPUT_DEVICE_BASE..=MENU_CMD_OUTPUT_DEVICE_END => {
+                if let Some(name) = get_menu_string(state.hmenu_output_devices, u32::from(cmd_id)) {
+                    menu::select_output_device(&state.output, name);
+                }
+            }
+            MENU_CMD_INPUT_CHANNELS_BASE..=MENU_CMD_INPUT_CHANNELS_END
+                if !state.hmenu_input_channels.is_null() =>
+            {
+                let route =
+                    ChannelRoute::decode(usize::from(cmd_id - MENU_CMD_INPUT_CHANNELS_BASE));
+                vlog!("input channels: {route:?}");
+                state.input.set_channel_route(route);
+            }
+            MENU_CMD_OUTPUT_CHANNELS_BASE..=MENU_CMD_OUTPUT_CHANNELS_END
+                if !state.hmenu_output_channels.is_null() =>
+            {
+                let route =
+                    ChannelRoute::decode(usize::from(cmd_id - MENU_CMD_OUTPUT_CHANNELS_BASE));
+                vlog!("output channels: {route:?}");
+                state.output.set_channel_route(route);
+            }
+            MENU_CMD_BUS_LAYOUT_BASE..=MENU_CMD_BUS_LAYOUT_END
+                if !state.hmenu_bus_layout.is_null() =>
+            {
+                // Command carries the layout *index*; look up its exact
+                // (in, out) and rebuild the plugin at those dimensions.
+                // Index (not width) so two layouts sharing a maximum
+                // width stay distinct. The checkmark refreshes on open.
+                let idx = usize::from(cmd_id - MENU_CMD_BUS_LAYOUT_BASE);
+                if let Some(&(num_in, num_out)) = state.bus_layouts.get(idx) {
+                    vlog!("bus layout: {num_in} in / {num_out} out");
+                    if let Err(e) = state.output.set_layout(idx) {
+                        eprintln!("audio: {e}");
+                    }
+                }
+            }
+            MENU_CMD_MIDI_INPUT_BASE..=MENU_CMD_MIDI_INPUT_END => {
+                // Decode the strided block: which plugin port, and
+                // whether it's that port's "None" (disconnect) row.
+                let rel = cmd_id - MENU_CMD_MIDI_INPUT_BASE;
+                let port = (rel / MENU_CMD_MIDI_PORT_STRIDE) as u8;
+                let is_none = rel.is_multiple_of(MENU_CMD_MIDI_PORT_STRIDE);
+                if is_none {
+                    menu::select_midi_input(&state.midi, port, None);
+                } else if let Some(popup) = state.hmenu_midi_inputs.get(usize::from(port))
+                    && let Some(name) = get_menu_string(*popup, u32::from(cmd_id))
+                {
+                    menu::select_midi_input(&state.midi, port, Some(name));
+                }
+            }
+            MENU_CMD_MIDI_CHANNEL_BASE..=MENU_CMD_MIDI_CHANNEL_END => {
+                let channel = MidiChannel::decode((cmd_id - MENU_CMD_MIDI_CHANNEL_BASE) as u8);
+                vlog!("midi channel: {channel:?}");
+                state.midi.set_channel(channel);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Refresh checkmarks or repopulate the popup about to open on
+/// `WM_INITMENUPOPUP`.
+unsafe fn handle_init_menu_popup(state: &MenuState, popup: HMENU) {
+    // SAFETY: Called on the window's UI thread from `subclass_proc` with live `HMENU`s stored in
+    // `state`.
+    unsafe {
+        if !state.hmenu_input_devices.is_null() && popup == state.hmenu_input_devices {
+            let (_, names) = audio::list_input_devices();
+            let current = state.input.current_name();
+            repopulate_device_menu(
+                popup,
+                &names,
+                current.as_deref(),
+                MENU_CMD_INPUT_DEVICE_BASE,
+            );
+        } else if popup == state.hmenu_output_devices {
+            let (_, names) = audio::list_output_devices();
+            let current = state.output.current_name();
+            repopulate_device_menu(
+                popup,
+                &names,
+                current.as_deref(),
+                MENU_CMD_OUTPUT_DEVICE_BASE,
+            );
+        } else if !state.hmenu_input_channels.is_null() && popup == state.hmenu_input_channels {
+            repopulate_channel_menu(
+                popup,
+                state.channels,
+                state.input.channel_route(),
+                MENU_CMD_INPUT_CHANNELS_BASE,
+            );
+        } else if !state.hmenu_output_channels.is_null() && popup == state.hmenu_output_channels {
+            repopulate_channel_menu(
+                popup,
+                state.channels,
+                state.output.channel_route(),
+                MENU_CMD_OUTPUT_CHANNELS_BASE,
+            );
+        } else if !state.hmenu_bus_layout.is_null() && popup == state.hmenu_bus_layout {
+            repopulate_bus_layout_menu(popup, &state.bus_layouts, state.output.current_index());
+        } else if let Some(port) = state
+            .hmenu_midi_inputs
+            .iter()
+            .position(|&m| !m.is_null() && m == popup)
+        {
+            let names = midi::list_midi_devices();
+            // Port index fits u8 (bounded by the plugin's MIDI input
+            // port count, itself capped at `MIDI_MENU_MAX_PORTS`).
+            #[allow(clippy::cast_possible_truncation)]
+            let port = port as u8;
+            let current = state.midi.current_name_on(port);
+            repopulate_midi_input_menu(popup, port, &names, current.as_deref());
+        } else if !state.hmenu_midi_channel.is_null() && popup == state.hmenu_midi_channel {
+            repopulate_midi_channel_menu(popup, state.midi.channel());
+        } else if !state.hmenu_presets.is_null() && popup == state.hmenu_presets {
+            // Re-enumerate the library (saves this session appear) and
+            // retitle Save to its target file.
+            if !state.hmenu_preset_load.is_null() {
+                populate_preset_load(state.hmenu_preset_load, &state.presets.entries());
+            }
+            let save_title = wide(&state.presets.save_menu_title());
+            ModifyMenuW(
+                state.hmenu_presets,
+                u32::from(MENU_CMD_PRESET_SAVE),
+                MF_BYCOMMAND | MF_STRING,
+                MENU_CMD_PRESET_SAVE as usize,
+                save_title.as_ptr(),
+            );
+            // Gray Save out unless an editable preset is loaded;
+            // Save As stays the way forward.
+            let save_flag = if state.presets.save_enabled() {
+                MF_ENABLED
+            } else {
+                MF_GRAYED
+            };
+            EnableMenuItem(
+                state.hmenu_presets,
+                u32::from(MENU_CMD_PRESET_SAVE),
+                MF_BYCOMMAND | save_flag,
+            );
+        } else if popup == state.hmenu_plugin {
+            if state.has_mic_item {
+                set_menu_checked(state.hmenu_plugin, MENU_CMD_MIC, state.input.is_enabled());
+            }
+            set_menu_checked(
+                state.hmenu_plugin,
+                MENU_CMD_OUTPUT,
+                state.output.is_enabled(),
+            );
+            set_menu_checked(
+                state.hmenu_plugin,
+                MENU_CMD_KEYBOARD,
+                state.keyboard.load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+fn checked_flags(checked: bool) -> u32 {
+    if checked {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    }
+}
+
+unsafe fn clear_menu(menu: HMENU) {
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module. Always
+    // delete by position 0 since the menu shrinks as items are removed.
+    unsafe {
+        let count = GetMenuItemCount(menu);
+        for _ in 0..count {
+            DeleteMenu(menu, 0, MF_BYPOSITION);
+        }
+    }
+}
+
+unsafe fn append_separator(menu: HMENU) {
+    // SAFETY: Win32 menu call on the UI thread with an `HMENU` created by this module.
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+}
+
+unsafe fn append_item(menu: HMENU, flags: u32, id: usize, label: &str) {
+    let text = wide(label);
+    // SAFETY: Win32 menu call on the UI thread with an `HMENU` created by this module; `text` is a
+    // live NUL-terminated UTF-16 buffer that outlives `AppendMenuW`.
+    unsafe {
+        AppendMenuW(menu, flags, id, text.as_ptr());
+    }
+}
+
+unsafe fn create_and_append_popup(parent: HMENU, label: &str) -> HMENU {
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
+    unsafe {
+        let popup = CreatePopupMenu();
+        if !popup.is_null() {
+            append_item(parent, MF_POPUP, popup as usize, label);
+        }
+        popup
+    }
+}
+
+unsafe fn set_menu_checked(menu: HMENU, cmd_id: u16, checked: bool) {
+    let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
+    // SAFETY: Win32 menu call on the UI thread with an `HMENU` created by this module.
+    unsafe {
+        CheckMenuItem(menu, u32::from(cmd_id), MF_BYCOMMAND | flag);
     }
 }
 
@@ -874,37 +763,52 @@ unsafe fn repopulate_device_menu(
     current: Option<&str>,
     cmd_base: u16,
 ) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
     unsafe {
-        // Remove all existing items. Always delete by position 0 since
-        // the menu shrinks under us as we delete.
-        let count = GetMenuItemCount(popup);
-        for _ in 0..count {
-            DeleteMenu(popup, 0, MF_BYPOSITION);
-        }
-
+        clear_menu(popup);
         if devices.is_empty() {
-            let text = wide("(no devices)");
-            AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, text.as_ptr());
+            append_item(popup, MF_STRING | MF_GRAYED, 0, "(no devices)");
             return;
         }
-
         for (i, name) in devices.iter().enumerate() {
             // Don't blow past the reserved range - a system with >256
             // devices on one side would silently drop the rest.
             if i >= 256 {
                 break;
             }
-            let text = wide(name);
             let cmd_id = cmd_base + i as u16;
-            let mut flags = MF_STRING;
-            if current.is_some_and(|c| c == name.as_str()) {
-                flags |= MF_CHECKED;
+            let checked = current.is_some_and(|c| c == name.as_str());
+            append_item(popup, checked_flags(checked), cmd_id as usize, name);
+        }
+    }
+}
+
+/// Rebuild a static popup from `entries`, encoding each item's value
+/// into `cmd_base + encode(value)` and checking `current_encoded`.
+unsafe fn repopulate_entries<T>(
+    popup: HMENU,
+    entries: Vec<MenuEntry<T>>,
+    cmd_base: u16,
+    current_encoded: usize,
+    encode: impl Fn(T) -> usize,
+) {
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
+    unsafe {
+        clear_menu(popup);
+        for entry in entries {
+            match entry {
+                MenuEntry::Separator => append_separator(popup),
+                MenuEntry::Item { label, value } => {
+                    let encoded = encode(value);
+                    let cmd = cmd_base.wrapping_add(u16::try_from(encoded).unwrap_or(0));
+                    append_item(
+                        popup,
+                        checked_flags(encoded == current_encoded),
+                        cmd as usize,
+                        &label,
+                    );
+                }
             }
-            AppendMenuW(popup, flags, cmd_id as usize, text.as_ptr());
         }
     }
 }
@@ -919,40 +823,15 @@ unsafe fn repopulate_channel_menu(
     current: ChannelRoute,
     cmd_base: u16,
 ) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
     unsafe {
-        let count = GetMenuItemCount(popup);
-        for _ in 0..count {
-            DeleteMenu(popup, 0, MF_BYPOSITION);
-        }
-
-        let cur = current.encode();
-        append_channel_item(
+        repopulate_entries(
             popup,
+            menu::channel_route_entries(channels),
             cmd_base,
-            ChannelRoute::Direct,
-            "All channels (direct)",
-            cur,
+            current.encode(),
+            ChannelRoute::encode,
         );
-
-        if channels >= 2 {
-            AppendMenuW(popup, MF_SEPARATOR, 0, std::ptr::null());
-            let mut base = 0;
-            while base + 1 < channels {
-                let label = format!("Channels {} & {}", base + 1, base + 2);
-                append_channel_item(popup, cmd_base, ChannelRoute::Stereo { base }, &label, cur);
-                base += 2;
-            }
-        }
-
-        AppendMenuW(popup, MF_SEPARATOR, 0, std::ptr::null());
-        for c in 0..channels {
-            let label = format!("Channel {} (mono)", c + 1);
-            append_channel_item(popup, cmd_base, ChannelRoute::Mono { base: c }, &label, cur);
-        }
     }
 }
 
@@ -962,52 +841,22 @@ unsafe fn repopulate_channel_menu(
 /// `MF_CHECKED`. Index (not width) so two layouts that share a maximum
 /// width stay distinct commands.
 unsafe fn repopulate_bus_layout_menu(popup: HMENU, layouts: &[(u16, u16)], current_index: usize) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
     unsafe {
-        let count = GetMenuItemCount(popup);
-        for _ in 0..count {
-            DeleteMenu(popup, 0, MF_BYPOSITION);
-        }
+        clear_menu(popup);
         for (idx, (in_ch, out_ch)) in layouts.iter().enumerate() {
             let Ok(idx16) = u16::try_from(idx) else {
                 break;
             };
             let cmd = MENU_CMD_BUS_LAYOUT_BASE.wrapping_add(idx16);
-            let mut flags = MF_STRING;
-            if idx == current_index {
-                flags |= MF_CHECKED;
-            }
-            let text = wide(&format!("{in_ch} in / {out_ch} out"));
-            AppendMenuW(popup, flags, cmd as usize, text.as_ptr());
+            let label = format!("{in_ch} in / {out_ch} out");
+            append_item(
+                popup,
+                checked_flags(idx == current_index),
+                cmd as usize,
+                &label,
+            );
         }
-    }
-}
-
-/// Append one channel-routing item, checked when its encoded route is
-/// the active one.
-unsafe fn append_channel_item(
-    popup: HMENU,
-    cmd_base: u16,
-    route: ChannelRoute,
-    label: &str,
-    current_encoded: usize,
-) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
-    unsafe {
-        let encoded = route.encode();
-        let cmd = cmd_base.wrapping_add(u16::try_from(encoded).unwrap_or(0));
-        let mut flags = MF_STRING;
-        if encoded == current_encoded {
-            flags |= MF_CHECKED;
-        }
-        let text = wide(label);
-        AppendMenuW(popup, flags, cmd as usize, text.as_ptr());
     }
 }
 
@@ -1021,31 +870,24 @@ unsafe fn repopulate_midi_input_menu(
     devices: &[String],
     current: Option<&str>,
 ) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
     unsafe {
-        let count = GetMenuItemCount(popup);
-        for _ in 0..count {
-            DeleteMenu(popup, 0, MF_BYPOSITION);
-        }
+        clear_menu(popup);
 
         // Port `port`'s command block: `base` disconnects it, `base +
         // 1 + i` selects device `i` (bounded by the stride).
         let base = MENU_CMD_MIDI_INPUT_BASE + u16::from(port) * MENU_CMD_MIDI_PORT_STRIDE;
-
-        let mut none_flags = MF_STRING;
-        if current.is_none() {
-            none_flags |= MF_CHECKED;
-        }
-        let none = wide("None");
-        AppendMenuW(popup, none_flags, base as usize, none.as_ptr());
+        append_item(
+            popup,
+            checked_flags(current.is_none()),
+            base as usize,
+            "None",
+        );
 
         if devices.is_empty() {
             return;
         }
-        AppendMenuW(popup, MF_SEPARATOR, 0, std::ptr::null());
+        append_separator(popup);
         for (i, name) in devices.iter().enumerate() {
             // One device ID per slot after `base`, capped by the stride.
             let Ok(offset) = u16::try_from(i + 1) else {
@@ -1054,13 +896,9 @@ unsafe fn repopulate_midi_input_menu(
             if offset >= MENU_CMD_MIDI_PORT_STRIDE {
                 break;
             }
-            let mut flags = MF_STRING;
-            if current.is_some_and(|c| c == name.as_str()) {
-                flags |= MF_CHECKED;
-            }
-            let text = wide(name);
+            let checked = current.is_some_and(|c| c == name.as_str());
             let cmd_id = base + offset;
-            AppendMenuW(popup, flags, cmd_id as usize, text.as_ptr());
+            append_item(popup, checked_flags(checked), cmd_id as usize, name);
         }
     }
 }
@@ -1069,46 +907,15 @@ unsafe fn repopulate_midi_input_menu(
 /// each firing `MENU_CMD_MIDI_CHANNEL_BASE + MidiChannel::encode()`.
 /// The active channel is checked.
 unsafe fn repopulate_midi_channel_menu(popup: HMENU, current: MidiChannel) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
+    // SAFETY: Win32 menu calls on the UI thread with an `HMENU` created by this module.
     unsafe {
-        let count = GetMenuItemCount(popup);
-        for _ in 0..count {
-            DeleteMenu(popup, 0, MF_BYPOSITION);
-        }
-
-        let cur = current.encode();
-        append_midi_channel_item(popup, MidiChannel::Omni, "Omni (all channels)", cur);
-        AppendMenuW(popup, MF_SEPARATOR, 0, std::ptr::null());
-        for n in 0..16u8 {
-            let label = format!("Channel {}", n + 1);
-            append_midi_channel_item(popup, MidiChannel::Channel(n), &label, cur);
-        }
-    }
-}
-
-/// Append one MIDI-channel item, checked when it's the active channel.
-unsafe fn append_midi_channel_item(
-    popup: HMENU,
-    channel: MidiChannel,
-    label: &str,
-    current_encoded: u8,
-) {
-    // SAFETY: Win32 menu calls on the UI thread. Every `HMENU` passed is one this module created
-    // (and still owns) or was handed by the caller, Win32 validates handles so a stale one fails
-    // instead of touching memory, and every string pointer is a live NUL-terminated `wide()` buffer
-    // that outlives its call.
-    unsafe {
-        let encoded = channel.encode();
-        let cmd = MENU_CMD_MIDI_CHANNEL_BASE.wrapping_add(u16::from(encoded));
-        let mut flags = MF_STRING;
-        if encoded == current_encoded {
-            flags |= MF_CHECKED;
-        }
-        let text = wide(label);
-        AppendMenuW(popup, flags, cmd as usize, text.as_ptr());
+        repopulate_entries(
+            popup,
+            menu::midi_channel_entries(),
+            MENU_CMD_MIDI_CHANNEL_BASE,
+            usize::from(current.encode()),
+            |ch| usize::from(ch.encode()),
+        );
     }
 }
 

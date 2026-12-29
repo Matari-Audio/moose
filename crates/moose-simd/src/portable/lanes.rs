@@ -45,202 +45,121 @@ comparison_traits!(
     CmpGe::cmp_ge
 );
 
-macro_rules! arithmetic {
-    ($name:ident, $elem:ty) => {
-        impl Add for $name {
+macro_rules! scalar_vec_ops {
+    (
+        $name:ident, $elem:ty;
+        $($trait:ident :: $method:ident ($op:tt), $assign_trait:ident :: $assign_method:ident ($assign_op:tt));+ $(;)?
+    ) => {$(
+        impl $trait for $name {
             type Output = Self;
             #[inline(always)]
-            fn add(self, rhs: Self) -> Self {
-                Self(self.0 + rhs.0)
+            fn $method(self, rhs: Self) -> Self {
+                Self(self.0 $op rhs.0)
             }
         }
-        impl Sub for $name {
+        impl $trait<$elem> for $name {
             type Output = Self;
             #[inline(always)]
-            fn sub(self, rhs: Self) -> Self {
-                Self(self.0 - rhs.0)
+            fn $method(self, rhs: $elem) -> Self {
+                Self(self.0 $op Simd::splat(rhs))
             }
         }
-        impl Mul for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn mul(self, rhs: Self) -> Self {
-                Self(self.0 * rhs.0)
-            }
-        }
-        impl Add<$elem> for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn add(self, rhs: $elem) -> Self {
-                Self(self.0 + Simd::splat(rhs))
-            }
-        }
-        impl Sub<$elem> for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn sub(self, rhs: $elem) -> Self {
-                Self(self.0 - Simd::splat(rhs))
-            }
-        }
-        impl Mul<$elem> for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn mul(self, rhs: $elem) -> Self {
-                Self(self.0 * Simd::splat(rhs))
-            }
-        }
-        impl Add<$name> for $elem {
+        impl $trait<$name> for $elem {
             type Output = $name;
             #[inline(always)]
-            fn add(self, rhs: $name) -> $name {
-                $name(Simd::splat(self) + rhs.0)
+            fn $method(self, rhs: $name) -> $name {
+                $name(Simd::splat(self) $op rhs.0)
             }
         }
-        impl Sub<$name> for $elem {
-            type Output = $name;
+        impl $assign_trait for $name {
             #[inline(always)]
-            fn sub(self, rhs: $name) -> $name {
-                $name(Simd::splat(self) - rhs.0)
+            fn $assign_method(&mut self, rhs: Self) {
+                self.0 $assign_op rhs.0;
             }
         }
-        impl Mul<$name> for $elem {
-            type Output = $name;
+        impl $assign_trait<$elem> for $name {
             #[inline(always)]
-            fn mul(self, rhs: $name) -> $name {
-                $name(Simd::splat(self) * rhs.0)
+            fn $assign_method(&mut self, rhs: $elem) {
+                self.0 $assign_op Simd::splat(rhs);
             }
         }
-        impl AddAssign for $name {
+    )+};
+}
+
+macro_rules! float_bit_ops {
+    (
+        $name:ident;
+        $($trait:ident :: $method:ident ($op:tt), $assign_trait:ident :: $assign_method:ident);+ $(;)?
+    ) => {$(
+        impl $trait for $name {
+            type Output = Self;
             #[inline(always)]
-            fn add_assign(&mut self, rhs: Self) {
-                self.0 += rhs.0;
+            fn $method(self, rhs: Self) -> Self {
+                Self::from_bits(self.to_bits() $op rhs.to_bits())
             }
         }
-        impl SubAssign for $name {
+        impl $assign_trait for $name {
             #[inline(always)]
-            fn sub_assign(&mut self, rhs: Self) {
-                self.0 -= rhs.0;
+            fn $assign_method(&mut self, rhs: Self) {
+                *self = *self $op rhs;
             }
         }
-        impl MulAssign for $name {
+    )+};
+}
+
+macro_rules! int_bit_ops {
+    ($name:ident; $($trait:ident :: $method:ident ($op:tt)),+ $(,)?) => {$(
+        impl $trait for $name {
+            type Output = Self;
             #[inline(always)]
-            fn mul_assign(&mut self, rhs: Self) {
-                self.0 *= rhs.0;
+            fn $method(self, rhs: Self) -> Self {
+                Self(self.0 $op rhs.0)
             }
         }
-        impl AddAssign<$elem> for $name {
+    )+};
+}
+
+macro_rules! impl_cmps {
+    ($name:ident; $($trait:ident :: $method:ident => $simd:ident),+ $(,)?) => {$(
+        impl $trait for $name {
+            type Output = Self;
             #[inline(always)]
-            fn add_assign(&mut self, rhs: $elem) {
-                self.0 += Simd::splat(rhs);
+            fn $method(self, rhs: Self) -> Self {
+                Self::mask(self.0.$simd(rhs.0))
             }
         }
-        impl SubAssign<$elem> for $name {
-            #[inline(always)]
-            fn sub_assign(&mut self, rhs: $elem) {
-                self.0 -= Simd::splat(rhs);
-            }
+    )+};
+}
+
+macro_rules! forward_unary {
+    (simd: $($method:ident),+ $(,)?) => {$(
+        #[inline(always)]
+        pub fn $method(self) -> Self {
+            Self(self.0.$method())
         }
-        impl MulAssign<$elem> for $name {
-            #[inline(always)]
-            fn mul_assign(&mut self, rhs: $elem) {
-                self.0 *= Simd::splat(rhs);
-            }
+    )+};
+    (math: $($method:ident),+ $(,)?) => {$(
+        #[inline(always)]
+        pub fn $method(self) -> Self {
+            Self(math::$method(self.0))
         }
+    )+};
+}
+
+macro_rules! vector_common {
+    ($name:ident, $elem:ty, $n:literal, $zero:expr, $one:expr) => {
+        scalar_vec_ops!(
+            $name, $elem;
+            Add::add (+), AddAssign::add_assign (+=);
+            Sub::sub (-), SubAssign::sub_assign (-=);
+            Mul::mul (*), MulAssign::mul_assign (*=);
+        );
+
         impl Neg for $name {
             type Output = Self;
             #[inline(always)]
             fn neg(self) -> Self {
                 Self(-self.0)
-            }
-        }
-    };
-}
-
-macro_rules! float_vector {
-    ($name:ident, $elem:ty, $n:literal, $bits:ty, $int:ty, $ivec:ident, $pow:ident) => {
-        #[derive(Clone, Copy, Debug, Default, PartialEq)]
-        #[repr(transparent)]
-        pub struct $name(pub Simd<$elem, $n>);
-
-        arithmetic!($name, $elem);
-
-        impl Div for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn div(self, rhs: Self) -> Self {
-                Self(self.0 / rhs.0)
-            }
-        }
-        impl Div<$elem> for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn div(self, rhs: $elem) -> Self {
-                Self(self.0 / Simd::splat(rhs))
-            }
-        }
-        impl Div<$name> for $elem {
-            type Output = $name;
-            #[inline(always)]
-            fn div(self, rhs: $name) -> $name {
-                $name(Simd::splat(self) / rhs.0)
-            }
-        }
-        impl DivAssign for $name {
-            #[inline(always)]
-            fn div_assign(&mut self, rhs: Self) {
-                self.0 /= rhs.0;
-            }
-        }
-        impl DivAssign<$elem> for $name {
-            #[inline(always)]
-            fn div_assign(&mut self, rhs: $elem) {
-                self.0 /= Simd::splat(rhs);
-            }
-        }
-        impl BitAnd for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn bitand(self, rhs: Self) -> Self {
-                Self::from_bits(self.to_bits() & rhs.to_bits())
-            }
-        }
-        impl BitOr for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn bitor(self, rhs: Self) -> Self {
-                Self::from_bits(self.to_bits() | rhs.to_bits())
-            }
-        }
-        impl BitXor for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn bitxor(self, rhs: Self) -> Self {
-                Self::from_bits(self.to_bits() ^ rhs.to_bits())
-            }
-        }
-        impl BitAndAssign for $name {
-            #[inline(always)]
-            fn bitand_assign(&mut self, rhs: Self) {
-                *self = *self & rhs;
-            }
-        }
-        impl BitOrAssign for $name {
-            #[inline(always)]
-            fn bitor_assign(&mut self, rhs: Self) {
-                *self = *self | rhs;
-            }
-        }
-        impl BitXorAssign for $name {
-            #[inline(always)]
-            fn bitxor_assign(&mut self, rhs: Self) {
-                *self = *self ^ rhs;
-            }
-        }
-        impl Not for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn not(self) -> Self {
-                Self::from_bits(!self.to_bits())
             }
         }
         impl From<[$elem; $n]> for $name {
@@ -253,6 +172,61 @@ macro_rules! float_vector {
             #[inline(always)]
             fn from(value: $elem) -> Self {
                 Self::splat(value)
+            }
+        }
+
+        impl $name {
+            pub const ZERO: Self = Self(Simd::from_array([$zero; $n]));
+            pub const ONE: Self = Self(Simd::from_array([$one; $n]));
+
+            #[inline(always)]
+            pub const fn splat(value: $elem) -> Self {
+                Self(Simd::from_array([value; $n]))
+            }
+            #[inline(always)]
+            pub const fn new(lanes: [$elem; $n]) -> Self {
+                Self(Simd::from_array(lanes))
+            }
+            #[inline(always)]
+            pub fn to_array(self) -> [$elem; $n] {
+                self.0.to_array()
+            }
+            #[inline(always)]
+            pub fn as_array_ref(&self) -> &[$elem; $n] {
+                self.0.as_array()
+            }
+            #[inline(always)]
+            pub fn abs(self) -> Self {
+                Self(self.0.abs())
+            }
+            #[inline(always)]
+            pub fn reduce_add(self) -> $elem {
+                self.0.reduce_sum()
+            }
+        }
+    };
+}
+
+macro_rules! float_vector {
+    ($name:ident, $elem:ty, $n:literal, $bits:ty, $int:ty, $ivec:ident, $pow:ident) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        #[repr(transparent)]
+        pub struct $name(pub Simd<$elem, $n>);
+
+        vector_common!($name, $elem, $n, 0.0, 1.0);
+        scalar_vec_ops!($name, $elem; Div::div (/), DivAssign::div_assign (/=));
+        float_bit_ops!(
+            $name;
+            BitAnd::bitand (&), BitAndAssign::bitand_assign;
+            BitOr::bitor (|), BitOrAssign::bitor_assign;
+            BitXor::bitxor (^), BitXorAssign::bitxor_assign;
+        );
+
+        impl Not for $name {
+            type Output = Self;
+            #[inline(always)]
+            fn not(self) -> Self {
+                Self::from_bits(!self.to_bits())
             }
         }
         impl From<$name> for [$elem; $n] {
@@ -281,26 +255,8 @@ macro_rules! float_vector {
 
         impl $name {
             pub const LANES: usize = $n;
-            pub const ZERO: Self = Self(Simd::from_array([0.0; $n]));
-            pub const ONE: Self = Self(Simd::from_array([1.0; $n]));
             pub const HALF: Self = Self(Simd::from_array([0.5; $n]));
 
-            #[inline(always)]
-            pub const fn splat(value: $elem) -> Self {
-                Self(Simd::from_array([value; $n]))
-            }
-            #[inline(always)]
-            pub const fn new(lanes: [$elem; $n]) -> Self {
-                Self(Simd::from_array(lanes))
-            }
-            #[inline(always)]
-            pub fn to_array(self) -> [$elem; $n] {
-                self.0.to_array()
-            }
-            #[inline(always)]
-            pub fn as_array_ref(&self) -> &[$elem; $n] {
-                self.0.as_array()
-            }
             #[inline(always)]
             pub fn as_array_mut(&mut self) -> &mut [$elem; $n] {
                 self.0.as_mut_array()
@@ -361,10 +317,6 @@ macro_rules! float_vector {
             pub fn is_finite(self) -> Self {
                 Self::mask(self.0.is_finite())
             }
-            #[inline(always)]
-            pub fn abs(self) -> Self {
-                Self(self.0.abs())
-            }
             /// Hardware maximum: `rhs` when either lane is NaN.
             #[inline(always)]
             pub fn max(self, rhs: Self) -> Self {
@@ -387,26 +339,7 @@ macro_rules! float_vector {
             pub fn clamp(self, low: Self, high: Self) -> Self {
                 self.max(low).min(high)
             }
-            #[inline(always)]
-            pub fn sqrt(self) -> Self {
-                Self(self.0.sqrt())
-            }
-            #[inline(always)]
-            pub fn recip(self) -> Self {
-                Self(self.0.recip())
-            }
-            #[inline(always)]
-            pub fn floor(self) -> Self {
-                Self(self.0.floor())
-            }
-            #[inline(always)]
-            pub fn ceil(self) -> Self {
-                Self(self.0.ceil())
-            }
-            #[inline(always)]
-            pub fn trunc(self) -> Self {
-                Self(self.0.trunc())
-            }
+            forward_unary!(simd: sqrt, recip, floor, ceil, trunc, signum);
             /// Round to nearest, ties to even, like the hardware rounding mode.
             #[inline(always)]
             pub fn round(self) -> Self {
@@ -415,10 +348,6 @@ macro_rules! float_vector {
             #[inline(always)]
             pub fn fract(self) -> Self {
                 self - self.floor()
-            }
-            #[inline(always)]
-            pub fn signum(self) -> Self {
-                Self(self.0.signum())
             }
             #[inline(always)]
             pub fn copysign(self, sign: Self) -> Self {
@@ -437,10 +366,6 @@ macro_rules! float_vector {
                 (-self).madd(b, c)
             }
             #[inline(always)]
-            pub fn reduce_add(self) -> $elem {
-                self.0.reduce_sum()
-            }
-            #[inline(always)]
             pub fn reduce_max(self) -> $elem {
                 self.0.reduce_max()
             }
@@ -452,22 +377,7 @@ macro_rules! float_vector {
             pub fn trunc_int(self) -> $ivec {
                 $ivec(self.trunc().0.cast())
             }
-            #[inline(always)]
-            pub fn exp(self) -> Self {
-                Self(math::exp(self.0))
-            }
-            #[inline(always)]
-            pub fn exp2(self) -> Self {
-                Self(math::exp2(self.0))
-            }
-            #[inline(always)]
-            pub fn ln(self) -> Self {
-                Self(math::ln(self.0))
-            }
-            #[inline(always)]
-            pub fn log2(self) -> Self {
-                Self(math::log2(self.0))
-            }
+            forward_unary!(math: exp, exp2, ln, log2);
             #[inline(always)]
             pub fn log10(self) -> Self {
                 Self(math::ln(self.0) * Simd::splat(core::f64::consts::LOG10_E as $elem))
@@ -512,48 +422,15 @@ macro_rules! float_vector {
             }
         }
 
-        impl CmpEq for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_eq(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_eq(rhs.0))
-            }
-        }
-        impl CmpNe for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_ne(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_ne(rhs.0))
-            }
-        }
-        impl CmpLt for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_lt(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_lt(rhs.0))
-            }
-        }
-        impl CmpLe for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_le(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_le(rhs.0))
-            }
-        }
-        impl CmpGt for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_gt(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_gt(rhs.0))
-            }
-        }
-        impl CmpGe for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_ge(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_ge(rhs.0))
-            }
-        }
+        impl_cmps!(
+            $name;
+            CmpEq::cmp_eq => simd_eq,
+            CmpNe::cmp_ne => simd_ne,
+            CmpLt::cmp_lt => simd_lt,
+            CmpLe::cmp_le => simd_le,
+            CmpGt::cmp_gt => simd_gt,
+            CmpGe::cmp_ge => simd_ge,
+        );
     };
 }
 
@@ -563,29 +440,9 @@ macro_rules! int_vector {
         #[repr(transparent)]
         pub struct $name(pub Simd<$elem, $n>);
 
-        arithmetic!($name, $elem);
+        vector_common!($name, $elem, $n, 0, 1);
+        int_bit_ops!($name; BitAnd::bitand (&), BitOr::bitor (|), BitXor::bitxor (^));
 
-        impl BitAnd for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn bitand(self, rhs: Self) -> Self {
-                Self(self.0 & rhs.0)
-            }
-        }
-        impl BitOr for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn bitor(self, rhs: Self) -> Self {
-                Self(self.0 | rhs.0)
-            }
-        }
-        impl BitXor for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn bitxor(self, rhs: Self) -> Self {
-                Self(self.0 ^ rhs.0)
-            }
-        }
         impl Not for $name {
             type Output = Self;
             #[inline(always)]
@@ -607,39 +464,8 @@ macro_rules! int_vector {
                 Self(self.0 >> Simd::splat(rhs as $elem))
             }
         }
-        impl From<[$elem; $n]> for $name {
-            #[inline(always)]
-            fn from(lanes: [$elem; $n]) -> Self {
-                Self(Simd::from_array(lanes))
-            }
-        }
-        impl From<$elem> for $name {
-            #[inline(always)]
-            fn from(value: $elem) -> Self {
-                Self::splat(value)
-            }
-        }
 
         impl $name {
-            pub const ZERO: Self = Self(Simd::from_array([0; $n]));
-            pub const ONE: Self = Self(Simd::from_array([1; $n]));
-
-            #[inline(always)]
-            pub const fn splat(value: $elem) -> Self {
-                Self(Simd::from_array([value; $n]))
-            }
-            #[inline(always)]
-            pub const fn new(lanes: [$elem; $n]) -> Self {
-                Self(Simd::from_array(lanes))
-            }
-            #[inline(always)]
-            pub fn to_array(self) -> [$elem; $n] {
-                self.0.to_array()
-            }
-            #[inline(always)]
-            pub fn as_array_ref(&self) -> &[$elem; $n] {
-                self.0.as_array()
-            }
             #[inline(always)]
             fn mask(m: core::simd::Mask<$elem, $n>) -> Self {
                 Self(m.to_simd())
@@ -657,14 +483,6 @@ macro_rules! int_vector {
                 Self(self.0.simd_min(rhs.0))
             }
             #[inline(always)]
-            pub fn abs(self) -> Self {
-                Self(self.0.abs())
-            }
-            #[inline(always)]
-            pub fn reduce_add(self) -> $elem {
-                self.0.reduce_sum()
-            }
-            #[inline(always)]
             pub fn round_float(self) -> $float {
                 $float(self.0.cast())
             }
@@ -674,27 +492,7 @@ macro_rules! int_vector {
             }
         }
 
-        impl CmpEq for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_eq(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_eq(rhs.0))
-            }
-        }
-        impl CmpLt for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_lt(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_lt(rhs.0))
-            }
-        }
-        impl CmpGt for $name {
-            type Output = Self;
-            #[inline(always)]
-            fn cmp_gt(self, rhs: Self) -> Self {
-                Self::mask(self.0.simd_gt(rhs.0))
-            }
-        }
+        impl_cmps!($name; CmpEq::cmp_eq => simd_eq, CmpLt::cmp_lt => simd_lt, CmpGt::cmp_gt => simd_gt);
     };
 }
 

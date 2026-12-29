@@ -53,6 +53,9 @@ pub mod transport;
 #[cfg(feature = "gui")]
 pub mod windowed;
 
+#[cfg(all(any(target_os = "macos", target_os = "windows"), feature = "gui"))]
+mod menu;
+
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod menu_macos;
 

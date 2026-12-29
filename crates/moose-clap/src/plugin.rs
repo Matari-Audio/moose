@@ -11,17 +11,16 @@ use crate::track_info;
 use crate::voice_info;
 use crate::{run_latched_audio_callback, run_latched_main_callback, try_data_from_plugin};
 
-use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_host_latency};
-use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR, clap_host_log};
-use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_host_params};
-use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state};
-use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_host_tail};
-use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
-use clap_sys::ext::thread_pool::{CLAP_EXT_THREAD_POOL, clap_host_thread_pool};
-use clap_sys::ext::track_info::{
-    CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT, clap_host_track_info,
-};
+use clap_sys::ext::latency::CLAP_EXT_LATENCY;
+use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR};
+use clap_sys::ext::params::CLAP_EXT_PARAMS;
+use clap_sys::ext::state::CLAP_EXT_STATE;
+use clap_sys::ext::tail::CLAP_EXT_TAIL;
+use clap_sys::ext::thread_check::CLAP_EXT_THREAD_CHECK;
+use clap_sys::ext::thread_pool::CLAP_EXT_THREAD_POOL;
+use clap_sys::ext::track_info::{CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT};
 use clap_sys::plugin::clap_plugin;
+use moose_core::bus::BusConfig;
 use moose_core::bus_routing::{BusActivation, BusRouting};
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::export::PluginExport;
@@ -34,8 +33,95 @@ use moose_core::wrapper::{
     apply_queued_state, enter_plugin, run_extern_callback_latched, run_extern_callback_with,
 };
 use moose_params::Params;
+use std::ffi::CStr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+/// Validated `clap_plugin` handle so FFI callbacks keep `unsafe` scoped to
+/// raw-pointer resolution while running the callback body in safe code.
+pub(crate) struct ClapCallback<'a, P: PluginExport>(Option<&'a ClapPluginData<P>>);
+
+impl<P: PluginExport> ClapCallback<'_, P> {
+    /// # Safety
+    /// `plugin` is null or a `clap_plugin` created for `P` that remains live for this borrow.
+    #[inline]
+    pub(crate) unsafe fn from_raw(plugin: *const clap_plugin) -> Self {
+        // SAFETY: caller contract.
+        Self(unsafe { try_data_from_plugin::<P>(plugin) })
+    }
+
+    #[inline]
+    pub(crate) fn extern_with<R: Copy>(
+        self,
+        action: &str,
+        fallback: R,
+        body: impl FnOnce(&ClapPluginData<P>) -> R,
+    ) -> R {
+        let Some(data) = self.0 else {
+            return fallback;
+        };
+        run_extern_callback_with::<P, R>("CLAP", action, fallback, || body(data))
+    }
+
+    #[inline]
+    pub(crate) fn main<R: Copy>(
+        self,
+        action: &str,
+        fallback: R,
+        body: impl FnOnce(&ClapPluginData<P>) -> R,
+    ) -> R {
+        let Some(data) = self.0 else {
+            return fallback;
+        };
+        run_latched_main_callback::<P, R>(data, action, fallback, || body(data))
+    }
+
+    #[inline]
+    pub(crate) fn audio<R: Copy>(
+        self,
+        action: &str,
+        fallback: R,
+        body: impl FnOnce(&ClapPluginData<P>) -> R,
+    ) -> R {
+        let Some(data) = self.0 else {
+            return fallback;
+        };
+        run_latched_audio_callback::<P, R>(data, action, fallback, || body(data))
+    }
+}
+
+/// Query the first matching host extension ID and cache it in `slot`.
+///
+/// # Safety
+/// `host` is null or the live host; `get_extension` is `[thread-safe]`.
+unsafe fn cache_host_ext<T: 'static>(
+    host: crate::host_handle::HostHandle<crate::host_handle::Any>,
+    slot: &mut *const T,
+    ids: &[&CStr],
+) {
+    // SAFETY: caller contract.
+    if let Some(ext) = ids.iter().find_map(|id| unsafe { host.extension::<T>(id) }) {
+        *slot = ext;
+    }
+}
+
+fn pregrow_channel_scratch<T>(scratch: &mut Vec<Vec<T>>, max_block: usize) {
+    scratch.resize_with(scratch.capacity(), || Vec::with_capacity(max_block));
+    for buf in scratch {
+        if buf.capacity() < max_block {
+            buf.reserve_exact(max_block - buf.len());
+        }
+    }
+}
+
+/// # Safety
+/// `data` belongs to a live instance on a non-audio thread.
+unsafe fn log_host_error<P: PluginExport>(data: &ClapPluginData<P>, msg: &str) {
+    // SAFETY: caller contract.
+    if !unsafe { data.host.log(data.host_log, CLAP_LOG_ERROR, msg) } {
+        eprintln!("{msg}");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Plugin callbacks
@@ -102,52 +188,25 @@ pub(crate) unsafe extern "C" fn clap_plugin_init<P: PluginExport>(
                 data.params_arc.as_ref(),
             ));
             // Query host extensions (`get_extension` is `[thread-safe]`).
-            if let Some(ext) = data.host.extension::<clap_host_params>(CLAP_EXT_PARAMS) {
-                data.host_params = ext;
-            }
-            if let Some(ext) = data.host.extension::<clap_host_state>(CLAP_EXT_STATE) {
-                data.host_state = ext;
-            }
-            if let Some(ext) = data.host.extension::<clap_host_latency>(CLAP_EXT_LATENCY) {
-                data.host_latency = ext;
-            }
-            if let Some(ext) = data.host.extension::<clap_host_tail>(CLAP_EXT_TAIL) {
-                data.host_tail = ext;
-            }
-            if let Some(ext) = data
-                .host
-                .extension::<clap_host_track_info>(CLAP_EXT_TRACK_INFO)
-                .or_else(|| {
-                    data.host
-                        .extension::<clap_host_track_info>(CLAP_EXT_TRACK_INFO_COMPAT)
-                })
-            {
-                data.host_track_info = ext;
-            }
-            if let Some(ext) = data.host.extension::<clap_host_log>(CLAP_EXT_LOG) {
-                data.host_log = ext;
-            }
-            if let Some(ext) = data
-                .host
-                .extension::<clap_host_thread_check>(CLAP_EXT_THREAD_CHECK)
-            {
-                data.host_thread_check = ext;
-            }
-            if let Some(ext) = data
-                .host
-                .extension::<clap_host_thread_pool>(CLAP_EXT_THREAD_POOL)
-            {
-                data.host_thread_pool = ext;
-            }
+            let host = data.host;
+            cache_host_ext(host, &mut data.host_params, &[CLAP_EXT_PARAMS]);
+            cache_host_ext(host, &mut data.host_state, &[CLAP_EXT_STATE]);
+            cache_host_ext(host, &mut data.host_latency, &[CLAP_EXT_LATENCY]);
+            cache_host_ext(host, &mut data.host_tail, &[CLAP_EXT_TAIL]);
+            cache_host_ext(
+                host,
+                &mut data.host_track_info,
+                &[CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT],
+            );
+            cache_host_ext(host, &mut data.host_log, &[CLAP_EXT_LOG]);
+            cache_host_ext(host, &mut data.host_thread_check, &[CLAP_EXT_THREAD_CHECK]);
+            cache_host_ext(host, &mut data.host_thread_pool, &[CLAP_EXT_THREAD_POOL]);
             #[cfg(feature = "clap-draft")]
-            if let Some(ext) = data
-                .host
-                .extension::<crate::draft::clap_host_param_hovered>(
-                    crate::draft::CLAP_EXT_PARAM_HOVERED,
-                )
-            {
-                data.host_param_hovered = ext;
-            }
+            cache_host_ext(
+                host,
+                &mut data.host_param_hovered,
+                &[crate::draft::CLAP_EXT_PARAM_HOVERED],
+            );
             // Do NOT eagerly query `clap.undo/4` here: CLAP specifies that
             // querying `CLAP_EXT_UNDO` disables implicit host undo snapshots from
             // `state.mark_dirty`. Resolve it lazily only when the plugin actually
@@ -295,29 +354,23 @@ pub(crate) unsafe extern "C" fn clap_plugin_activate<P: PluginExport>(
                     .min(layouts.len().saturating_sub(1));
                 audio.bus_routing = BusRouting::new();
                 if let Some(layout) = layouts.get(selected) {
-                    for bus in &layout.inputs {
-                        if !audio.bus_routing.push_input(
-                            if bus.enabled {
-                                bus.channels.channel_count()
-                            } else {
-                                0
-                            },
-                            BusActivation::Unknown,
-                        ) {
-                            return false;
+                    let bus_channels = |bus: &BusConfig| {
+                        if bus.enabled {
+                            bus.channels.channel_count()
+                        } else {
+                            0
                         }
-                    }
-                    for bus in &layout.outputs {
-                        if !audio.bus_routing.push_output(
-                            if bus.enabled {
-                                bus.channels.channel_count()
-                            } else {
-                                0
-                            },
-                            BusActivation::Unknown,
-                        ) {
-                            return false;
-                        }
+                    };
+                    if !layout.inputs.iter().all(|b| {
+                        audio
+                            .bus_routing
+                            .push_input(bus_channels(b), BusActivation::Unknown)
+                    }) || !layout.outputs.iter().all(|b| {
+                        audio
+                            .bus_routing
+                            .push_output(bus_channels(b), BusActivation::Unknown)
+                    }) {
+                        return false;
                     }
                     apply_port_activation(&mut audio.bus_routing, data, layout);
                 }
@@ -369,37 +422,16 @@ pub(crate) unsafe extern "C" fn clap_plugin_activate<P: PluginExport>(
                 // on the common zero-copy path.
                 {
                     let scr = &mut *audio;
-                    let max_in = scr.input_widen.capacity();
                     let max_out = scr.output_narrow.capacity();
-                    while scr.input_widen.len() < max_in {
-                        scr.input_widen.push(Vec::with_capacity(max_block));
-                    }
-                    for buf in &mut scr.input_widen {
-                        if buf.capacity() < max_block {
-                            buf.reserve_exact(max_block - buf.len());
-                        }
-                    }
-                    while scr.output_narrow.len() < max_out {
-                        scr.output_narrow.push(Vec::with_capacity(max_block));
-                    }
-                    for buf in &mut scr.output_narrow {
-                        if buf.capacity() < max_block {
-                            buf.reserve_exact(max_block - buf.len());
-                        }
-                    }
-                    while scr.host_out_ptrs.len() < max_out {
-                        scr.host_out_ptrs.push(HostOutPtr::Null);
-                    }
+                    pregrow_channel_scratch(&mut scr.input_widen, max_block);
+                    pregrow_channel_scratch(&mut scr.output_narrow, max_block);
+                    scr.host_out_ptrs.resize_with(max_out, || HostOutPtr::Null);
                 }
                 drop(audio);
 
                 // Clear any prior panic latch only once preparation and scratch
                 // sizing have completed without error or panic.
-                data.panic_latch.clear_with(|msg| {
-                    if !data.host.log(data.host_log, CLAP_LOG_ERROR, msg) {
-                        eprintln!("{msg}");
-                    }
-                });
+                data.panic_latch.clear_with(|msg| log_host_error(data, msg));
                 data.active.store(true, Ordering::Release);
                 true
             }
@@ -496,10 +528,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_start_processing<P: PluginExport>(
     plugin: *const clap_plugin,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return false;
-    };
-    run_latched_audio_callback::<P, bool>(data, "start_processing", false, || {
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.audio("start_processing", false, |data| {
         if !data.active.load(Ordering::Acquire) {
             return false;
         }
@@ -530,14 +559,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_stop_processing<P: PluginExport>(
 }
 
 pub(crate) unsafe extern "C" fn clap_plugin_reset<P: PluginExport>(plugin: *const clap_plugin) {
-    // SAFETY: `plugin` is null or our live instance.
-    let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
-        return;
-    };
     // Author `reset` runs here on `[audio-thread]`: firewall it with an
     // RT-safe panic latch so a panic cannot unwind across the C ABI, prints
     // nothing on the audio thread, and latches subsequent callbacks.
-    run_latched_audio_callback::<P, ()>(data, "reset", (), || {
+    // SAFETY: `plugin` is null or our live instance.
+    unsafe { ClapCallback::<P>::from_raw(plugin) }.audio("reset", (), |data| {
         // CLAP `reset` is [audio-thread]: strictly wait-free entry so a
         // misbehaving host overlapping lifecycle calls cannot park audio.
         let Some(mut audio) = data.audio.try_enter() else {
@@ -784,10 +810,12 @@ fn main_thread_pass<P: PluginExport>(plugin: *const clap_plugin, data: &ClapPlug
         let main = unsafe { MainThread::assume() };
         let host = data.host.on_main_thread(&main);
         if data.input_overflow.swap(false, Ordering::AcqRel) {
-            let message = "CLAP input event capacity exceeded. Some events were refused.";
             // SAFETY: host and its optional log extension are live on the main thread.
-            if !unsafe { data.host.log(data.host_log, CLAP_LOG_ERROR, message) } {
-                eprintln!("{message}");
+            unsafe {
+                log_host_error(
+                    data,
+                    "CLAP input event capacity exceeded. Some events were refused.",
+                );
             }
         }
         // A queued load the audio thread rejected is rolled back here.
@@ -806,20 +834,13 @@ fn main_thread_pass<P: PluginExport>(plugin: *const clap_plugin, data: &ClapPlug
         #[cfg(feature = "clap-draft")]
         match data.hovered_param.swap(0, Ordering::AcqRel) {
             0 => {}
-            1 => {
-                // SAFETY: main thread, live host handle and cached extension pointer.
-                unsafe {
-                    crate::draft_ext::notify_param_hovered(host, data.host_param_hovered, None);
-                }
-            }
             encoded => {
+                let hovered = (encoded >= 2)
+                    .then(|| u32::try_from(encoded - 2).ok())
+                    .flatten();
                 // SAFETY: main thread, live host handle and cached extension pointer.
                 unsafe {
-                    crate::draft_ext::notify_param_hovered(
-                        host,
-                        data.host_param_hovered,
-                        u32::try_from(encoded - 2).ok(),
-                    );
+                    crate::draft_ext::notify_param_hovered(host, data.host_param_hovered, hovered);
                 }
             }
         }
@@ -874,9 +895,7 @@ pub(crate) unsafe fn report_latched_panic<P: PluginExport>(data: &ClapPluginData
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         data.panic_latch.report_with(|msg| {
             // SAFETY: caller guarantees `data.host` and `data.host_log` are live.
-            if !unsafe { data.host.log(data.host_log, CLAP_LOG_ERROR, msg) } {
-                eprintln!("{msg}");
-            }
+            unsafe { log_host_error(data, msg) };
         });
     }));
 }

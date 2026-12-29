@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use moose_core::editor::EditGroup;
 use moose_core::main_thread::{MenuItem, MenuTarget};
@@ -22,9 +22,10 @@ use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComRef, ComWrapper};
 
-use super::view::View;
+use super::view::{View, view_rect_from_size};
 use super::{
-    ComLatch, Registration, UnitTree, com_guard, com_teardown, cstr, retain, utf16_from, utf16_into,
+    ComLatch, Registration, UnitTree, com_guard, com_teardown, cstr, lock, result_ok, result_true,
+    retain, utf16_from, utf16_into,
 };
 use crate::backend::{
     ProcessArgs, Vst3Backend, Vst3Block, Vst3LearnSource, Vst3NativeEvent, Vst3TrackInfo,
@@ -990,10 +991,6 @@ pub(super) fn flush_host_queue(host: &Weak<Host>) {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn default_active_mask(kinds: &[u8]) -> u32 {
     kinds
         .iter()
@@ -1496,7 +1493,7 @@ impl Host {
         if let EditOp::Perform(id, normalized) = op {
             self.record_processor_param(id, normalized);
         }
-        if self.try_queue(op) || self.queue_behind_remaining(op) {
+        if self.enqueue_for_ui(op) {
             return 1;
         }
         self.run_op(op)
@@ -1517,7 +1514,9 @@ impl Host {
         pending.push_back(op);
     }
 
-    fn try_queue(&self, op: EditOp) -> bool {
+    /// Queue `op` for the UI thread, or drain pending ops first and return
+    /// `false` when this thread may execute `op` directly.
+    fn enqueue_for_ui(&self, op: EditOp) -> bool {
         let mut e = lock(&self.edits);
         if e.closed {
             return true;
@@ -1527,26 +1526,15 @@ impl Host {
             return true;
         }
         if self.may_deliver(&e) {
-            return false;
-        }
-        Self::push_edit_op(&mut e.pending, op);
-        self.wake_edits(&e);
-        true
-    }
-
-    fn queue_behind_remaining(&self, op: EditOp) -> bool {
-        let mut e = lock(&self.edits);
-        if e.closed {
-            return true;
-        }
-        if self.may_deliver(&e) {
-            e = self.drain_locked(e, false);
-        }
-        if e.closed {
-            return true;
-        }
-        if e.pending.is_empty() && self.may_deliver(&e) {
-            return false;
+            if !e.pending.is_empty() {
+                e = self.drain_locked(e, false);
+                if e.closed {
+                    return true;
+                }
+            }
+            if e.pending.is_empty() && self.may_deliver(&e) {
+                return false;
+            }
         }
         Self::push_edit_op(&mut e.pending, op);
         self.wake_edits(&e);
@@ -1730,12 +1718,7 @@ impl Host {
                 _ => return 0,
             }
         };
-        let mut rect = ViewRect {
-            left: 0,
-            top: 0,
-            right: i32::try_from(w).unwrap_or(i32::MAX),
-            bottom: i32::try_from(h).unwrap_or(i32::MAX),
-        };
+        let mut rect = view_rect_from_size(w, h);
         let backend = self.backend();
         let viewport = backend.gui_viewport();
         let seq_before = viewport.map_or(
@@ -1802,6 +1785,7 @@ impl Host {
         .to_com_ptr::<IContextMenuTarget>();
         for item in items {
             use IContextMenuItem_::Flags_::*;
+            let disabled = |enabled: bool| if enabled { 0 } else { kIsDisabled as i32 };
             let mut raw_item = IContextMenuItem {
                 name: [0; 128],
                 tag: 0,
@@ -1816,9 +1800,7 @@ impl Host {
                 } => {
                     utf16_into(&mut raw_item.name, label);
                     raw_item.tag = *action as i32;
-                    if !enabled {
-                        raw_item.flags = kIsDisabled as i32;
-                    }
+                    raw_item.flags = disabled(*enabled);
                     with_target = true;
                 }
                 MenuItem::Check {
@@ -1829,27 +1811,16 @@ impl Host {
                 } => {
                     utf16_into(&mut raw_item.name, label);
                     raw_item.tag = *action as i32;
-                    if !enabled {
-                        raw_item.flags |= kIsDisabled as i32;
-                    }
-                    if *checked {
-                        raw_item.flags |= kIsChecked as i32;
-                    }
+                    raw_item.flags =
+                        disabled(*enabled) | if *checked { kIsChecked as i32 } else { 0 };
                     with_target = true;
                 }
-                MenuItem::Separator => {
-                    raw_item.flags = kIsSeparator as i32;
-                }
+                MenuItem::Separator => raw_item.flags = kIsSeparator as i32,
                 MenuItem::Submenu { label, enabled } => {
                     utf16_into(&mut raw_item.name, label);
-                    raw_item.flags = kIsGroupStart as i32;
-                    if !enabled {
-                        raw_item.flags |= kIsDisabled as i32;
-                    }
+                    raw_item.flags = kIsGroupStart as i32 | disabled(*enabled);
                 }
-                MenuItem::EndSubmenu => {
-                    raw_item.flags = kIsGroupEnd as i32;
-                }
+                MenuItem::EndSubmenu => raw_item.flags = kIsGroupEnd as i32,
                 MenuItem::Title { label } => {
                     utf16_into(&mut raw_item.name, label);
                     raw_item.flags = kIsDisabled as i32;
@@ -2558,35 +2529,26 @@ impl Host {
             let max_frames = cfg.max_frames as usize;
             if !scratch.silence.is_empty() {
                 let silence = scratch.silence.as_ptr().cast::<c_void>();
-                let want = (cfg.total_in as usize).min(scratch.in_ptrs.len());
-                for slot in &mut scratch.in_ptrs[..num_in] {
-                    if slot.is_null() {
-                        *slot = silence;
-                    }
-                }
-                while num_in < want {
-                    scratch.in_ptrs[num_in] = silence;
-                    num_in += 1;
-                }
+                fill_missing_ptrs(
+                    &mut scratch.in_ptrs,
+                    &mut num_in,
+                    cfg.total_in as usize,
+                    <*const c_void>::is_null,
+                    |_| silence,
+                );
             }
             if !scratch.trash.is_empty() && max_frames > 0 {
                 let trash = scratch.trash.as_mut_ptr();
                 let blocks = scratch.trash.len() / max_frames;
-                // SAFETY: `c.min(blocks - 1) * max_frames` stays inside `trash`, which holds
-                // `blocks >= 1` (non-empty) blocks of `max_frames` samples.
-                let block = |c: usize| unsafe {
-                    trash.add(c.min(blocks - 1) * max_frames).cast::<c_void>()
-                };
-                let want = (cfg.total_out as usize).min(scratch.out_ptrs.len());
-                for (c, slot) in scratch.out_ptrs[..num_out].iter_mut().enumerate() {
-                    if slot.is_null() {
-                        *slot = block(c);
-                    }
-                }
-                while num_out < want {
-                    scratch.out_ptrs[num_out] = block(num_out);
-                    num_out += 1;
-                }
+                fill_missing_ptrs(
+                    &mut scratch.out_ptrs,
+                    &mut num_out,
+                    cfg.total_out as usize,
+                    <*mut c_void>::is_null,
+                    // SAFETY: `c.min(blocks - 1) * max_frames` stays inside `trash`, which holds
+                    // `blocks >= 1` (non-empty) blocks of `max_frames` samples.
+                    |c| unsafe { trash.add(c.min(blocks - 1) * max_frames).cast::<c_void>() },
+                );
             }
         }
 
@@ -2706,6 +2668,26 @@ impl Host {
             &cfg.out_bus_channels
         };
         widths.get(index as usize).copied().unwrap_or(0)
+    }
+}
+
+/// Replace null channel slots and pad up to `want` with `fallback(channel)`.
+fn fill_missing_ptrs<T: Copy>(
+    ptrs: &mut [T],
+    count: &mut usize,
+    want: usize,
+    is_null: fn(T) -> bool,
+    mut fallback: impl FnMut(usize) -> T,
+) {
+    let want = want.min(ptrs.len());
+    for (c, slot) in ptrs[..*count].iter_mut().enumerate() {
+        if is_null(*slot) {
+            *slot = fallback(c);
+        }
+    }
+    while *count < want {
+        ptrs[*count] = fallback(*count);
+        *count += 1;
     }
 }
 
@@ -2864,12 +2846,8 @@ impl IContextMenuTargetTrait for ContextMenuTarget {
         };
         #[allow(clippy::cast_sign_loss, reason = "tags are the u32 actions we set")]
         let action = tag as u32;
-        com_guard(&host.com_latch, "executeMenuItem", kInternalError, || {
-            if host.backend().perform_menu(self.target, action) {
-                kResultOk
-            } else {
-                kResultFalse
-            }
+        host.com_latch.guard_result("executeMenuItem", || {
+            result_ok(host.backend().perform_menu(self.target, action))
         })
     }
 }
@@ -2956,6 +2934,68 @@ impl Class for Component {
     type Interfaces = ComponentInterfaces;
 }
 
+impl Component {
+    fn guard_result(&self, what: &str, body: impl FnOnce() -> tresult) -> tresult {
+        self.host.com_latch.guard_result(what, body)
+    }
+
+    fn guard_default<R: Default>(&self, what: &str, body: impl FnOnce() -> R) -> R {
+        self.host.com_latch.guard_default(what, body)
+    }
+
+    fn audio_bus_count(&self, input: bool) -> u32 {
+        let d = &self.host.reg.desc;
+        if input {
+            d.num_input_buses()
+        } else {
+            d.num_output_buses()
+        }
+    }
+
+    fn event_bus_count(&self, input: bool) -> i32 {
+        let d = &self.host.reg.desc;
+        if input {
+            d.midi_input_ports
+        } else {
+            d.midi_output_ports
+        }
+    }
+
+    fn valid_audio_bus(&self, dir: BusDirection, index: int32) -> Option<(bool, u32)> {
+        let input = is_dir(dir)?;
+        let bus = u32::try_from(index).ok()?;
+        (bus < self.audio_bus_count(input)).then_some((input, bus))
+    }
+
+    fn supports_sample_size(&self, size: int32) -> bool {
+        size == SymbolicSampleSizes_::kSample32 as i32
+            || (size == SymbolicSampleSizes_::kSample64 as i32 && self.host.reg.desc.supports_f64)
+    }
+
+    fn valid_midi_in_bus(&self, bus: int32) -> Option<u32> {
+        (bus >= 0 && bus < self.host.reg.desc.midi_input_ports).then_some(bus as u32)
+    }
+
+    fn valid_midi_in_bus_channel(&self, bus: int32, channel: int16) -> Option<(u32, u8)> {
+        let bus = self.valid_midi_in_bus(bus)?;
+        let channel = u8::try_from(channel).ok().filter(|&c| c < 16)?;
+        Some((bus, channel))
+    }
+
+    fn program_preset(
+        &self,
+        list: ProgramListID,
+        index: int32,
+    ) -> Option<moose_core::main_thread::ProgramPreset> {
+        if list != PROGRAM_LIST_ID {
+            return None;
+        }
+        let idx = usize::try_from(index).ok()?;
+        let mut programs = self.host.backend().program_list();
+        (idx < programs.len()).then(|| programs.swap_remove(idx))
+    }
+}
+
 impl IAudioPresentationLatencyTrait for Component {
     unsafe fn setAudioPresentationLatencySamples(
         &self,
@@ -2963,32 +3003,15 @@ impl IAudioPresentationLatencyTrait for Component {
         bus_index: int32,
         latency_in_samples: uint32,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setAudioPresentationLatencySamples",
-            kInternalError,
-            || {
-                let Some(is_in) = is_dir(dir) else {
-                    return kInvalidArgument;
-                };
-                let d = &self.host.reg.desc;
-                let bus_count = if is_in {
-                    d.num_input_buses()
-                } else {
-                    d.num_output_buses()
-                };
-                let Ok(bus) = u32::try_from(bus_index) else {
-                    return kInvalidArgument;
-                };
-                if bus >= bus_count {
-                    return kInvalidArgument;
-                }
-                self.host
-                    .backend()
-                    .set_audio_presentation_latency(is_in, bus, latency_in_samples);
-                kResultOk
-            },
-        )
+        self.guard_result("setAudioPresentationLatencySamples", || {
+            let Some((is_in, bus)) = self.valid_audio_bus(dir, bus_index) else {
+                return kInvalidArgument;
+            };
+            self.host
+                .backend()
+                .set_audio_presentation_latency(is_in, bus, latency_in_samples);
+            kResultOk
+        })
     }
 }
 
@@ -3002,7 +3025,7 @@ fn is_dir(dir: BusDirection) -> Option<bool> {
 
 impl IPluginBaseTrait for Component {
     unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
-        com_guard(&self.host.com_latch, "initialize", kInternalError, || {
+        self.guard_result("initialize", || {
             #[cfg(target_os = "linux")]
             // SAFETY: `initialize`'s `context` is null or the host application
             // object, live for this call.
@@ -3029,16 +3052,7 @@ impl IPluginBaseTrait for Component {
         com_guard(&self.host.com_latch, "terminate", kResultOk, || {
             // If the host terminates the component without first calling `IPlugView::removed()`,
             // close the attached editor so its diagnostics freeze sentinel is disarmed cleanly.
-            let had_attached = {
-                let mut slot = lock(&self.host.view);
-                if slot.attached != 0 {
-                    slot.attached = 0;
-                    true
-                } else {
-                    false
-                }
-            };
-            if had_attached {
+            if std::mem::replace(&mut lock(&self.host.view).attached, 0) != 0 {
                 self.host.backend().gui_close();
             } else if let Some(session) = moose_core::diagnostics::current_session() {
                 session.record_editor_close_ok();
@@ -3050,49 +3064,24 @@ impl IPluginBaseTrait for Component {
 
 impl IComponentTrait for Component {
     unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getControllerClassId",
-            kInternalError,
-            || kNotImplemented,
-        )
+        self.guard_result("getControllerClassId", || kNotImplemented)
     }
 
     unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
-        com_guard(&self.host.com_latch, "setIoMode", kInternalError, || {
-            kResultOk
-        })
+        self.guard_result("setIoMode", || kResultOk)
     }
 
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
-        com_guard(
-            &self.host.com_latch,
-            "getBusCount",
-            Default::default(),
-            || {
-                let d = &self.host.reg.desc;
-                let Some(input) = is_dir(dir) else {
-                    return 0;
-                };
-                match kind {
-                    k if k == MediaTypes_::kAudio as i32 => {
-                        (if input {
-                            d.num_input_buses()
-                        } else {
-                            d.num_output_buses()
-                        }) as i32
-                    }
-                    k if k == MediaTypes_::kEvent as i32 => {
-                        if input {
-                            d.midi_input_ports
-                        } else {
-                            d.midi_output_ports
-                        }
-                    }
-                    _ => 0,
-                }
-            },
-        )
+        self.guard_default("getBusCount", || {
+            let Some(input) = is_dir(dir) else {
+                return 0;
+            };
+            match kind {
+                k if k == MediaTypes_::kAudio as i32 => self.audio_bus_count(input) as i32,
+                k if k == MediaTypes_::kEvent as i32 => self.event_bus_count(input),
+                _ => 0,
+            }
+        })
     }
 
     unsafe fn getBusInfo(
@@ -3102,9 +3091,8 @@ impl IComponentTrait for Component {
         index: int32,
         bus: *mut BusInfo,
     ) -> tresult {
-        com_guard(&self.host.com_latch, "getBusInfo", kInternalError, || {
-            // SAFETY: `bus` is null (rejected) or the host's `BusInfo` out slot for this call.
-            let (Some(bus), Some(input)) = (unsafe { bus.as_mut() }, is_dir(dir)) else {
+        self.guard_result("getBusInfo", || {
+            let (Some(dst), Some(input)) = (std::ptr::NonNull::new(bus), is_dir(dir)) else {
                 return kInvalidArgument;
             };
             if index < 0 {
@@ -3113,26 +3101,26 @@ impl IComponentTrait for Component {
             let d = &self.host.reg.desc;
             let default_active = BusInfo_::BusFlags_::kDefaultActive as u32;
             if kind == MediaTypes_::kEvent as i32 {
-                let ports = if input {
-                    d.midi_input_ports
-                } else {
-                    d.midi_output_ports
-                };
+                let ports = self.event_bus_count(input);
                 if index >= ports {
                     return kInvalidArgument;
                 }
-                bus.mediaType = kind;
-                bus.direction = dir;
-                bus.channelCount = 16;
                 let base = if input { "Event In" } else { "Event Out" };
                 let name = if ports > 1 {
                     format!("{base} {}", index + 1)
                 } else {
                     base.into()
                 };
-                utf16_into(&mut bus.name, &name);
-                bus.busType = BusTypes_::kMain as i32;
-                bus.flags = default_active;
+                let bus = BusInfo {
+                    mediaType: kind,
+                    direction: dir,
+                    channelCount: 16,
+                    name: string128(&name),
+                    busType: BusTypes_::kMain as i32,
+                    flags: default_active,
+                };
+                // SAFETY: The host supplies a writable output record.
+                unsafe { dst.write(bus) };
                 return kResultOk;
             }
             if kind != MediaTypes_::kAudio as i32 {
@@ -3147,22 +3135,26 @@ impl IComponentTrait for Component {
                 return kInvalidArgument;
             };
             let aux = bus_kind != 0;
-            bus.mediaType = kind;
-            bus.direction = dir;
-            bus.channelCount = self.host.bus_channels(dir, index as u32) as i32;
             let name = match (input, aux) {
                 (true, false) => "Input",
                 (true, true) => "Sidechain",
                 (false, false) => "Output",
                 (false, true) => "Aux Output",
             };
-            utf16_into(&mut bus.name, name);
-            bus.busType = if aux {
-                BusTypes_::kAux as i32
-            } else {
-                BusTypes_::kMain as i32
+            let bus = BusInfo {
+                mediaType: kind,
+                direction: dir,
+                channelCount: self.host.bus_channels(dir, index as u32) as i32,
+                name: string128(name),
+                busType: if aux {
+                    BusTypes_::kAux
+                } else {
+                    BusTypes_::kMain
+                } as i32,
+                flags: if aux { 0 } else { default_active },
             };
-            bus.flags = if aux { 0 } else { default_active };
+            // SAFETY: The host supplies a writable output record.
+            unsafe { dst.write(bus) };
             kResultOk
         })
     }
@@ -3172,12 +3164,7 @@ impl IComponentTrait for Component {
         _in_info: *mut RoutingInfo,
         _out_info: *mut RoutingInfo,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getRoutingInfo",
-            kInternalError,
-            || kNotImplemented,
-        )
+        self.guard_result("getRoutingInfo", || kNotImplemented)
     }
 
     unsafe fn activateBus(
@@ -3187,8 +3174,7 @@ impl IComponentTrait for Component {
         index: int32,
         state: TBool,
     ) -> tresult {
-        com_guard(&self.host.com_latch, "activateBus", kInternalError, || {
-            let d = &self.host.reg.desc;
+        self.guard_result("activateBus", || {
             let Some(input) = is_dir(dir) else {
                 return kInvalidArgument;
             };
@@ -3196,33 +3182,19 @@ impl IComponentTrait for Component {
                 return kInvalidArgument;
             }
             if kind == MediaTypes_::kEvent as i32 {
-                let count = if input {
-                    d.midi_input_ports
-                } else {
-                    d.midi_output_ports
-                };
-                if index >= count {
+                if index >= self.event_bus_count(input) {
                     return kInvalidArgument;
                 }
-                return if self
-                    .host
-                    .backend()
-                    .activate_event_bus(input, index as usize, state != 0)
-                {
-                    kResultOk
-                } else {
-                    kResultFalse
-                };
+                return result_ok(self.host.backend().activate_event_bus(
+                    input,
+                    index as usize,
+                    state != 0,
+                ));
             }
             if kind != MediaTypes_::kAudio as i32 {
                 return kInvalidArgument;
             }
-            let count = if input {
-                d.num_input_buses()
-            } else {
-                d.num_output_buses()
-            };
-            if index as u32 >= count || index >= 32 {
+            if index as u32 >= self.audio_bus_count(input) || index >= 32 {
                 return kInvalidArgument;
             }
             let mask = if input {
@@ -3240,7 +3212,7 @@ impl IComponentTrait for Component {
     }
 
     unsafe fn setActive(&self, state: TBool) -> tresult {
-        com_guard(&self.host.com_latch, "setActive", kInternalError, || {
+        self.guard_result("setActive", || {
             let h = &self.host;
             let backend = h.backend();
             let Some(gate) = h.read_config() else {
@@ -3265,7 +3237,7 @@ impl IComponentTrait for Component {
     }
 
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
-        com_guard(&self.host.com_latch, "setState", kInternalError, || {
+        self.guard_result("setState", || {
             // SAFETY: `state` is null (rejected) or the host's live stream for this call.
             let Some(stream) = (unsafe { ComRef::from_raw(state) }) else {
                 return kResultFalse;
@@ -3288,24 +3260,20 @@ impl IComponentTrait for Component {
     }
 
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
-        com_guard(&self.host.com_latch, "getState", kInternalError, || {
+        self.guard_result("getState", || {
             // SAFETY: `state` is null (rejected) or the host's live stream for this call.
             let Some(stream) = (unsafe { ComRef::from_raw(state) }) else {
                 return kResultFalse;
             };
             // SAFETY: `stream` is the host's live stream for this call.
             let context = unsafe { stream_state_context(stream) };
-            if self
-                .host
-                .backend()
-                .state_save_stream_with_context(context, &mut |src| {
-                    super::write_state_chunk(stream, src)
-                })
-            {
-                kResultOk
-            } else {
-                kResultFalse
-            }
+            result_ok(
+                self.host
+                    .backend()
+                    .state_save_stream_with_context(context, &mut |src| {
+                        super::write_state_chunk(stream, src)
+                    }),
+            )
         })
     }
 }
@@ -3428,41 +3396,36 @@ impl IAudioProcessorTrait for Component {
         outputs: *mut SpeakerArrangement,
         num_outs: int32,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setBusArrangements",
-            kInternalError,
-            || {
-                let h = &self.host;
-                let d = &h.reg.desc;
-                if h.is_active() {
-                    // VST3: only legal while inactive.
-                    return kResultFalse;
-                }
-                // SAFETY: `inputs` and `outputs` are the host's arrays of length `num_ins` /
-                // `num_outs` (or null, checked inside `validate_bus_arrangements`).
-                let (Some(ins), Some(outs)) = (
-                    unsafe { validate_bus_arrangements(inputs, num_ins, &d.input_bus_kinds) },
-                    unsafe { validate_bus_arrangements(outputs, num_outs, &d.output_bus_kinds) },
-                ) else {
-                    return kResultFalse;
-                };
-                let Some(layout) = h.reg.factory.match_bus_layout_perbus(&ins, &outs) else {
-                    return kResultFalse;
-                };
-                let Some(_write) = h.write_config() else {
-                    return kResultFalse;
-                };
-                // SAFETY: `_write` holds `CONFIGURING`, granted only with the whole `contract` word clear
-                // (inactive, no `process`, no reader), and refuses every other gate until dropped.
-                let cfg = unsafe { &mut *h.config.get() };
-                cfg.layout = layout;
-                refresh_bus_channels(h.reg, cfg);
-                deactivate_omitted_or_empty_aux(&h.in_active, &ins, &d.input_bus_kinds);
-                deactivate_omitted_or_empty_aux(&h.out_active, &outs, &d.output_bus_kinds);
-                kResultOk
-            },
-        )
+        self.guard_result("setBusArrangements", || {
+            let h = &self.host;
+            let d = &h.reg.desc;
+            if h.is_active() {
+                // VST3: only legal while inactive.
+                return kResultFalse;
+            }
+            // SAFETY: `inputs` and `outputs` are the host's arrays of length `num_ins` /
+            // `num_outs` (or null, checked inside `validate_bus_arrangements`).
+            let (Some(ins), Some(outs)) = (
+                unsafe { validate_bus_arrangements(inputs, num_ins, &d.input_bus_kinds) },
+                unsafe { validate_bus_arrangements(outputs, num_outs, &d.output_bus_kinds) },
+            ) else {
+                return kResultFalse;
+            };
+            let Some(layout) = h.reg.factory.match_bus_layout_perbus(&ins, &outs) else {
+                return kResultFalse;
+            };
+            let Some(_write) = h.write_config() else {
+                return kResultFalse;
+            };
+            // SAFETY: `_write` holds `CONFIGURING`, granted only with the whole `contract` word clear
+            // (inactive, no `process`, no reader), and refuses every other gate until dropped.
+            let cfg = unsafe { &mut *h.config.get() };
+            cfg.layout = layout;
+            refresh_bus_channels(h.reg, cfg);
+            deactivate_omitted_or_empty_aux(&h.in_active, &ins, &d.input_bus_kinds);
+            deactivate_omitted_or_empty_aux(&h.out_active, &outs, &d.output_bus_kinds);
+            kResultOk
+        })
     }
 
     unsafe fn getBusArrangement(
@@ -3471,118 +3434,83 @@ impl IAudioProcessorTrait for Component {
         index: int32,
         arr: *mut SpeakerArrangement,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getBusArrangement",
-            kInternalError,
-            || {
-                let Some(input) = is_dir(dir) else {
-                    return kInvalidArgument;
-                };
-                let d = &self.host.reg.desc;
-                let count = if input {
-                    d.num_input_buses()
-                } else {
-                    d.num_output_buses()
-                };
-                if arr.is_null() || index < 0 || index as u32 >= count {
-                    return kInvalidArgument;
-                }
-                let ch = self.host.bus_channels(dir, index as u32);
-                if ch == 0 || ch > 64 {
-                    return kInvalidArgument;
-                }
-                // SAFETY: `arr` is non-null (checked above) and is the host's out slot.
-                unsafe { *arr = speaker_arrangement(ch) };
-                kResultOk
-            },
-        )
+        self.guard_result("getBusArrangement", || {
+            let Some((_, bus)) = self.valid_audio_bus(dir, index) else {
+                return kInvalidArgument;
+            };
+            if arr.is_null() {
+                return kInvalidArgument;
+            }
+            let ch = self.host.bus_channels(dir, bus);
+            if ch == 0 || ch > 64 {
+                return kInvalidArgument;
+            }
+            // SAFETY: The host supplies a writable, possibly uninitialized out slot.
+            unsafe { arr.write(speaker_arrangement(ch)) };
+            kResultOk
+        })
     }
 
     unsafe fn canProcessSampleSize(&self, size: int32) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "canProcessSampleSize",
-            kInternalError,
-            || {
-                let ok = size == SymbolicSampleSizes_::kSample32 as i32
-                    || (size == SymbolicSampleSizes_::kSample64 as i32
-                        && self.host.reg.desc.supports_f64);
-                if ok { kResultOk } else { kResultFalse }
-            },
-        )
+        self.guard_result("canProcessSampleSize", || {
+            result_ok(self.supports_sample_size(size))
+        })
     }
 
     unsafe fn getLatencySamples(&self) -> uint32 {
-        com_guard(
-            &self.host.com_latch,
-            "getLatencySamples",
-            Default::default(),
-            || self.host.backend().get_latency(),
-        )
+        self.guard_default("getLatencySamples", || self.host.backend().get_latency())
     }
 
     unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setupProcessing",
-            kInternalError,
-            || {
-                // SAFETY: `setup` is null (rejected) or the host's `ProcessSetup` for this call.
-                let Some(setup) = (unsafe { setup.as_ref() }) else {
-                    return kInvalidArgument;
-                };
-                // SAFETY: `canProcessSampleSize` has no preconditions.
-                if unsafe { self.canProcessSampleSize(setup.symbolicSampleSize) } != kResultOk {
-                    return kResultFalse;
-                }
-                let h = &self.host;
-                // VST3: only legal while inactive; refused while active or overlapping `process`.
-                let Some(_write) = h.write_config() else {
-                    return kResultFalse;
-                };
-                // SAFETY: `_write` holds `CONFIGURING`, granted only with the whole `contract` word clear
-                // (inactive, no `process`, no reader), and refuses every other gate until dropped.
-                let cfg = unsafe { &mut *h.config.get() };
-                cfg.sample_size = setup.symbolicSampleSize;
-                cfg.sample_rate = setup.sampleRate;
-                cfg.max_frames = setup.maxSamplesPerBlock.max(0) as u32;
-                cfg.process_mode = setup.processMode;
-                let frames = cfg.max_frames as usize;
-                let d = &h.reg.desc;
-                // SAFETY: `_write` excludes `process`, the only other user of `scratch`.
-                let scratch = unsafe { &mut *h.scratch.get() };
-                scratch.silence = if d.max_inputs > 0 {
-                    vec![0.0; frames]
-                } else {
-                    Vec::new()
-                };
-                scratch.trash = vec![0.0; frames * d.max_outputs as usize];
-                kResultOk
-            },
-        )
+        self.guard_result("setupProcessing", || {
+            // SAFETY: `setup` is null (rejected) or the host's `ProcessSetup` for this call.
+            let Some(setup) = (unsafe { setup.as_ref() }) else {
+                return kInvalidArgument;
+            };
+            if !self.supports_sample_size(setup.symbolicSampleSize) {
+                return kResultFalse;
+            }
+            let h = &self.host;
+            // VST3: only legal while inactive; refused while active or overlapping `process`.
+            let Some(_write) = h.write_config() else {
+                return kResultFalse;
+            };
+            // SAFETY: `_write` holds `CONFIGURING`, granted only with the whole `contract` word clear
+            // (inactive, no `process`, no reader), and refuses every other gate until dropped.
+            let cfg = unsafe { &mut *h.config.get() };
+            cfg.sample_size = setup.symbolicSampleSize;
+            cfg.sample_rate = setup.sampleRate;
+            cfg.max_frames = setup.maxSamplesPerBlock.max(0) as u32;
+            cfg.process_mode = setup.processMode;
+            let frames = cfg.max_frames as usize;
+            let d = &h.reg.desc;
+            // SAFETY: `_write` excludes `process`, the only other user of `scratch`.
+            let scratch = unsafe { &mut *h.scratch.get() };
+            scratch.silence = if d.max_inputs > 0 {
+                vec![0.0; frames]
+            } else {
+                Vec::new()
+            };
+            scratch.trash = vec![0.0; frames * d.max_outputs as usize];
+            kResultOk
+        })
     }
 
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setProcessing",
-            kInternalError,
-            || {
-                let h = &self.host;
-                let Some(gate) = h.read_config() else {
-                    return kResultFalse;
-                };
-                let cfg = h.config(&gate);
-                h.backend().set_processing(
-                    state != 0,
-                    cfg.sample_rate,
-                    cfg.max_frames,
-                    cfg.process_mode,
-                );
-                kResultOk
-            },
-        )
+        self.guard_result("setProcessing", || {
+            let h = &self.host;
+            let Some(gate) = h.read_config() else {
+                return kResultFalse;
+            };
+            let cfg = h.config(&gate);
+            h.backend().set_processing(
+                state != 0,
+                cfg.sample_rate,
+                cfg.max_frames,
+                cfg.process_mode,
+            );
+            kResultOk
+        })
     }
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
@@ -3602,7 +3530,7 @@ impl IAudioProcessorTrait for Component {
         // Cover ingestion, flushes and output delivery as well as rendering.
         // The cold COM boundary captures a backtrace and writes to stderr.
         let Some(latch) = self.host.backend().process_latch() else {
-            return com_guard(&self.host.com_latch, "process", kInternalError, process);
+            return self.guard_result("process", process);
         };
         moose_core::wrapper::run_extern_callback_latched::<Self, _>(
             latch, "VST3", "process", process,
@@ -3614,117 +3542,97 @@ impl IAudioProcessorTrait for Component {
     }
 
     unsafe fn getTailSamples(&self) -> uint32 {
-        com_guard(
-            &self.host.com_latch,
-            "getTailSamples",
-            Default::default(),
-            || self.host.backend().get_tail(),
-        )
+        self.guard_default("getTailSamples", || self.host.backend().get_tail())
     }
 }
 
 impl IEditControllerTrait for Component {
     unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setComponentState",
-            kInternalError,
-            || kResultOk,
-        )
+        self.guard_result("setComponentState", || kResultOk)
     }
 
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
-        com_guard(&self.host.com_latch, "setState", kInternalError, || {
-            kResultOk
-        })
+        self.guard_result("setState", || kResultOk)
     }
 
     unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
-        com_guard(&self.host.com_latch, "getState", kInternalError, || {
-            kResultOk
-        })
+        self.guard_result("getState", || kResultOk)
     }
 
     unsafe fn getParameterCount(&self) -> int32 {
-        com_guard(
-            &self.host.com_latch,
-            "getParameterCount",
-            Default::default(),
-            || {
-                let base = self.host.param_count() as i32;
-                let has_programs = !self.host.backend().program_list().is_empty();
-                base + i32::from(has_programs)
-            },
-        )
+        self.guard_default("getParameterCount", || {
+            let base = self.host.param_count() as i32;
+            let has_programs = !self.host.backend().program_list().is_empty();
+            base + i32::from(has_programs)
+        })
     }
 
     unsafe fn getParameterInfo(&self, index: int32, info: *mut ParameterInfo) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getParameterInfo",
-            kInternalError,
-            || {
-                let reg = self.host.reg;
-                let backend = self.host.backend();
-                // SAFETY: `info` is null (rejected) or the host's out slot for this call.
-                let Some(info) = (unsafe { info.as_mut() }) else {
+        self.guard_result("getParameterInfo", || {
+            let reg = self.host.reg;
+            let backend = self.host.backend();
+            let Some(dst) = std::ptr::NonNull::new(info) else {
+                return kInvalidArgument;
+            };
+            let base_count = self.host.param_count() as i32;
+            if index == base_count {
+                use ParameterInfo_::ParameterFlags_::*;
+                let programs = backend.program_list();
+                if programs.is_empty() {
                     return kInvalidArgument;
+                }
+                let info = ParameterInfo {
+                    id: self.host.program_change_id,
+                    title: string128("Program"),
+                    shortTitle: string128("Prog"),
+                    units: [0; 128],
+                    stepCount: programs.len().saturating_sub(1) as i32,
+                    defaultNormalizedValue: 0.0,
+                    unitId: 0,
+                    flags: (kIsProgramChange | kIsList) as i32,
                 };
-                let base_count = self.host.param_count() as i32;
-                if index == base_count {
+                // SAFETY: The host supplies a writable output record.
+                unsafe { dst.write(info) };
+                return kResultOk;
+            }
+            let Some(index) = self.host.param_index(index) else {
+                return kInvalidArgument;
+            };
+            let p = &reg.params[index];
+            let (step_count, default) = backend
+                .param_step_count(p.id)
+                .unwrap_or((p.step_count, None));
+            let mut info = ParameterInfo {
+                id: p.id,
+                title: string128(&p.name),
+                shortTitle: string128(&p.short_name),
+                units: string128(&p.units),
+                stepCount: step_count,
+                defaultNormalizedValue: default.unwrap_or(p.default_normalized),
+                unitId: self.host.param_unit(index),
+                flags: p.flags,
+            };
+            if let Some(list) = backend.param_is_list(p.id) {
+                use ParameterInfo_::ParameterFlags_::kIsList;
+                info.flags = if list {
+                    info.flags | kIsList as i32
+                } else {
+                    info.flags & !(kIsList as i32)
+                };
+            }
+            if let Some(presentation) = backend.param_presentation(p.id) {
+                info.title = string128(&presentation.name);
+                info.shortTitle = info.title;
+                if presentation.hidden || presentation.unavailable {
                     use ParameterInfo_::ParameterFlags_::*;
-                    let programs = backend.program_list();
-                    if programs.is_empty() {
-                        return kInvalidArgument;
-                    }
-                    info.id = self.host.program_change_id;
-                    utf16_into(&mut info.title, "Program");
-                    utf16_into(&mut info.shortTitle, "Prog");
-                    utf16_into(&mut info.units, "");
-                    info.stepCount = programs.len().saturating_sub(1) as i32;
-                    info.defaultNormalizedValue = 0.0;
-                    info.unitId = 0;
-                    info.flags = (kIsProgramChange | kIsList) as i32;
-                    return kResultOk;
+                    info.flags = (info.flags | kIsReadOnly as i32 | kIsHidden as i32)
+                        & !(kCanAutomate as i32);
                 }
-                let Some(index) = self.host.param_index(index) else {
-                    return kInvalidArgument;
-                };
-                let p = &reg.params[index];
-                info.id = p.id;
-                utf16_into(&mut info.title, &p.name);
-                utf16_into(&mut info.shortTitle, &p.short_name);
-                utf16_into(&mut info.units, &p.units);
-                info.stepCount = p.step_count;
-                info.defaultNormalizedValue = p.default_normalized;
-                if let Some((live_step, live_default)) = backend.param_step_count(p.id) {
-                    info.stepCount = live_step;
-                    if let Some(d) = live_default {
-                        info.defaultNormalizedValue = d;
-                    }
-                }
-                info.unitId = self.host.param_unit(index);
-                info.flags = p.flags;
-                if let Some(list) = backend.param_is_list(p.id) {
-                    use ParameterInfo_::ParameterFlags_::kIsList;
-                    info.flags = if list {
-                        info.flags | kIsList as i32
-                    } else {
-                        info.flags & !(kIsList as i32)
-                    };
-                }
-                if let Some(presentation) = backend.param_presentation(p.id) {
-                    utf16_into(&mut info.title, &presentation.name);
-                    utf16_into(&mut info.shortTitle, &presentation.name);
-                    if presentation.hidden || presentation.unavailable {
-                        use ParameterInfo_::ParameterFlags_::*;
-                        info.flags = (info.flags | kIsReadOnly as i32 | kIsHidden as i32)
-                            & !(kCanAutomate as i32);
-                    }
-                }
-                kResultOk
-            },
-        )
+            }
+            // SAFETY: The host supplies a writable output record.
+            unsafe { dst.write(info) };
+            kResultOk
+        })
     }
 
     unsafe fn getParamStringByValue(
@@ -3733,36 +3641,31 @@ impl IEditControllerTrait for Component {
         normalized: ParamValue,
         string: *mut String128,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getParamStringByValue",
-            kInternalError,
-            || {
-                // SAFETY: `string` is null (rejected) or the host's `String128` out slot.
-                let Some(string) = (unsafe { string.as_mut() }) else {
+        self.guard_result("getParamStringByValue", || {
+            if string.is_null() {
+                return kInvalidArgument;
+            }
+            let h = &self.host;
+            let backend = h.backend();
+            if id == h.program_change_id {
+                let programs = backend.program_list();
+                let Some(preset) = program_index_from_normalized(normalized, programs.len())
+                    .and_then(|i| programs.get(i))
+                else {
                     return kInvalidArgument;
                 };
-                let h = &self.host;
-                let backend = h.backend();
-                if id == h.program_change_id {
-                    let programs = backend.program_list();
-                    let Some(preset) = program_index_from_normalized(normalized, programs.len())
-                        .and_then(|i| programs.get(i))
-                    else {
-                        return kInvalidArgument;
-                    };
-                    utf16_into(string, &preset.name);
-                    return kResultOk;
-                }
-                let plain = backend.param_denormalize(id, normalized);
-                if let Some(text) = backend.param_format(id, plain) {
-                    utf16_into(string, &text);
-                } else {
-                    utf16_into(string, &format!("{plain:.2}"));
-                }
-                kResultOk
-            },
-        )
+                // SAFETY: Non-null host output points to a writable String128.
+                unsafe { string.write(string128(&preset.name)) };
+                return kResultOk;
+            }
+            let plain = backend.param_denormalize(id, normalized);
+            let text = backend
+                .param_format(id, plain)
+                .unwrap_or_else(|| format!("{plain:.2}"));
+            // SAFETY: Non-null host output points to a writable String128.
+            unsafe { string.write(string128(&text)) };
+            kResultOk
+        })
     }
 
     unsafe fn getParamValueByString(
@@ -3771,138 +3674,113 @@ impl IEditControllerTrait for Component {
         string: *mut TChar,
         normalized: *mut ParamValue,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getParamValueByString",
-            kInternalError,
-            || {
-                if string.is_null() || normalized.is_null() {
-                    return kInvalidArgument;
-                }
-                let h = &self.host;
-                let backend = h.backend();
-                // SAFETY: `string` is non-null (checked) and the host's `String128`: 128 UTF-16 units,
-                // so the scan stops at its NUL or at the end of the buffer, never past it.
-                let raw_text = unsafe { utf16_from(string, STRING128_UNITS) };
-                if id == h.program_change_id {
-                    let programs = backend.program_list();
-                    let Some(idx) = programs.iter().position(|p| p.name == raw_text) else {
-                        return kResultFalse;
-                    };
-                    // SAFETY: `normalized` is non-null (checked) and is the host's out slot.
-                    unsafe { *normalized = program_normalized_from_index(idx, programs.len()) };
-                    return kResultOk;
-                }
-                let Some(plain) = backend.param_parse(id, &raw_text) else {
+        self.guard_result("getParamValueByString", || {
+            if string.is_null() || normalized.is_null() {
+                return kInvalidArgument;
+            }
+            let h = &self.host;
+            let backend = h.backend();
+            // SAFETY: `string` is non-null (checked) and the host's `String128`: 128 UTF-16 units,
+            // so the scan stops at its NUL or at the end of the buffer, never past it.
+            let raw_text = unsafe { utf16_from(string, STRING128_UNITS) };
+            if id == h.program_change_id {
+                let programs = backend.program_list();
+                let Some(idx) = programs.iter().position(|p| p.name == raw_text) else {
                     return kResultFalse;
                 };
                 // SAFETY: `normalized` is non-null (checked) and is the host's out slot.
-                unsafe { *normalized = backend.param_normalize(id, plain) };
-                kResultOk
-            },
-        )
+                unsafe { *normalized = program_normalized_from_index(idx, programs.len()) };
+                return kResultOk;
+            }
+            let Some(plain) = backend.param_parse(id, &raw_text) else {
+                return kResultFalse;
+            };
+            // SAFETY: `normalized` is non-null (checked) and is the host's out slot.
+            unsafe { *normalized = backend.param_normalize(id, plain) };
+            kResultOk
+        })
     }
 
     unsafe fn normalizedParamToPlain(&self, id: ParamID, normalized: ParamValue) -> ParamValue {
-        com_guard(
-            &self.host.com_latch,
-            "normalizedParamToPlain",
-            Default::default(),
-            || {
-                let h = &self.host;
-                let backend = h.backend();
-                if id == h.program_change_id {
-                    let programs = backend.program_list();
-                    return program_index_from_normalized(normalized, programs.len()).unwrap_or(0)
-                        as f64;
-                }
-                backend.param_denormalize(id, normalized)
-            },
-        )
+        self.guard_default("normalizedParamToPlain", || {
+            let h = &self.host;
+            let backend = h.backend();
+            if id == h.program_change_id {
+                let programs = backend.program_list();
+                return program_index_from_normalized(normalized, programs.len()).unwrap_or(0)
+                    as f64;
+            }
+            backend.param_denormalize(id, normalized)
+        })
     }
 
     unsafe fn plainParamToNormalized(&self, id: ParamID, plain: ParamValue) -> ParamValue {
-        com_guard(
-            &self.host.com_latch,
-            "plainParamToNormalized",
-            Default::default(),
-            || {
-                let h = &self.host;
-                let backend = h.backend();
-                if id == h.program_change_id {
-                    let programs = backend.program_list();
-                    if programs.len() <= 1 {
-                        return 0.0;
-                    }
-                    let idx = (plain.round().clamp(0.0, (programs.len() - 1) as f64)) as usize;
-                    return program_normalized_from_index(idx, programs.len());
+        self.guard_default("plainParamToNormalized", || {
+            let h = &self.host;
+            let backend = h.backend();
+            if id == h.program_change_id {
+                let programs = backend.program_list();
+                if programs.len() <= 1 {
+                    return 0.0;
                 }
-                backend.param_normalize(id, plain)
-            },
-        )
+                let idx = (plain.round().clamp(0.0, (programs.len() - 1) as f64)) as usize;
+                return program_normalized_from_index(idx, programs.len());
+            }
+            backend.param_normalize(id, plain)
+        })
     }
 
     unsafe fn getParamNormalized(&self, id: ParamID) -> ParamValue {
-        com_guard(
-            &self.host.com_latch,
-            "getParamNormalized",
-            Default::default(),
-            || {
-                let h = &self.host;
-                if h.may_deliver(&lock(&h.edits)) {
-                    h.on_ui_tick();
-                }
-                let backend = h.backend();
-                if id == h.program_change_id {
-                    let programs = backend.program_list();
-                    let idx = usize::try_from(h.selected_program.load(Ordering::Acquire))
-                        .unwrap_or(0)
-                        .min(programs.len().saturating_sub(1));
-                    return program_normalized_from_index(idx, programs.len());
-                }
-                let plain = backend.param_get_value(id);
-                backend.param_normalize(id, plain)
-            },
-        )
+        self.guard_default("getParamNormalized", || {
+            let h = &self.host;
+            if h.may_deliver(&lock(&h.edits)) {
+                h.on_ui_tick();
+            }
+            let backend = h.backend();
+            if id == h.program_change_id {
+                let programs = backend.program_list();
+                let idx = usize::try_from(h.selected_program.load(Ordering::Acquire))
+                    .unwrap_or(0)
+                    .min(programs.len().saturating_sub(1));
+                return program_normalized_from_index(idx, programs.len());
+            }
+            let plain = backend.param_get_value(id);
+            backend.param_normalize(id, plain)
+        })
     }
 
     unsafe fn setParamNormalized(&self, id: ParamID, value: ParamValue) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setParamNormalized",
-            kInternalError,
-            || {
-                let h = &self.host;
-                if h.in_perform_edit.load(Ordering::Relaxed) {
-                    return kResultOk;
-                }
-                let backend = h.backend();
-                if id == h.program_change_id {
-                    let programs = backend.program_list();
-                    let Some(idx) = program_index_from_normalized(value, programs.len()) else {
-                        return kInvalidArgument;
-                    };
-                    if !programs[idx].state.is_empty() {
-                        let mut slice = programs[idx].state.as_slice();
-                        if !backend.state_load_stream(&mut |dst| {
-                            let take = slice.len().min(dst.len());
-                            dst[..take].copy_from_slice(&slice[..take]);
-                            slice = &slice[take..];
-                            take as i64
-                        }) {
-                            return kResultFalse;
-                        }
-                        h.sync_processor_params();
+        self.guard_result("setParamNormalized", || {
+            let h = &self.host;
+            if h.in_perform_edit.load(Ordering::Relaxed) {
+                return kResultOk;
+            }
+            let backend = h.backend();
+            if id == h.program_change_id {
+                let programs = backend.program_list();
+                let Some(idx) = program_index_from_normalized(value, programs.len()) else {
+                    return kInvalidArgument;
+                };
+                if !programs[idx].state.is_empty() {
+                    let mut slice = programs[idx].state.as_slice();
+                    if !backend.state_load_stream(&mut |dst| {
+                        let take = slice.len().min(dst.len());
+                        dst[..take].copy_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                        take as i64
+                    }) {
+                        return kResultFalse;
                     }
-                    h.selected_program.store(idx as i32, Ordering::Release);
-                    return kResultOk;
+                    h.sync_processor_params();
                 }
-                let plain = backend.param_denormalize(id, value);
-                backend.param_set_value(id, plain);
-                h.note_param_change(id);
-                kResultOk
-            },
-        )
+                h.selected_program.store(idx as i32, Ordering::Release);
+                return kResultOk;
+            }
+            let plain = backend.param_denormalize(id, value);
+            backend.param_set_value(id, plain);
+            h.note_param_change(id);
+            kResultOk
+        })
     }
 
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
@@ -3919,49 +3797,44 @@ impl IEditControllerTrait for Component {
                 },
             );
         }
-        com_guard(
-            &self.host.com_latch,
-            "setComponentHandler",
-            kInternalError,
-            || {
-                let h = &self.host;
-                // SAFETY: `handler` is null or the host's live handler; `retain` adds the reference we
-                // keep.
-                let handler = unsafe { retain(handler) };
-                let has_handler = handler.is_some();
-                let has_handler3 = handler
-                    .as_ref()
-                    .and_then(ComPtr::cast::<IComponentHandler3>)
-                    .is_some();
-                // Hold the queue lock across the swap so concurrent editor calls land
-                // on the right side of it.
-                let e = h.drain_locked(lock(&h.edits), true);
-                // A submitter that never stopped: its gestures end on the old handler
-                // and continue in fresh ones on the new.
-                // An open group edit finishes there too and restarts first.
-                let (mut e, reopen) = h.close_open_gestures(e);
-                let previous = std::mem::replace(&mut *lock(&h.handler), handler);
-                h.has_handler3.store(has_handler3, Ordering::Release);
-                if has_handler {
-                    for &id in reopen.gestures.iter().rev() {
-                        e.pending.push_front(EditOp::Begin(id));
-                    }
-                    for _ in 0..reopen.group_depth {
-                        e.pending.push_front(EditOp::Group(EditGroup::Begin));
-                    }
+        self.guard_result("setComponentHandler", || {
+            let h = &self.host;
+            // SAFETY: `handler` is null or the host's live handler; `retain` adds the reference we
+            // keep.
+            let handler = unsafe { retain(handler) };
+            let has_handler = handler.is_some();
+            let has_handler3 = handler
+                .as_ref()
+                .and_then(ComPtr::cast::<IComponentHandler3>)
+                .is_some();
+            // Hold the queue lock across the swap so concurrent editor calls land
+            // on the right side of it.
+            let e = h.drain_locked(lock(&h.edits), true);
+            // A submitter that never stopped: its gestures end on the old handler
+            // and continue in fresh ones on the new.
+            // An open group edit finishes there too and restarts first.
+            let (mut e, reopen) = h.close_open_gestures(e);
+            let previous = std::mem::replace(&mut *lock(&h.handler), handler);
+            h.has_handler3.store(has_handler3, Ordering::Release);
+            if has_handler {
+                for &id in reopen.gestures.iter().rev() {
+                    e.pending.push_front(EditOp::Begin(id));
                 }
-                if !e.pending.is_empty() {
-                    h.wake_edits(&e);
+                for _ in 0..reopen.group_depth {
+                    e.pending.push_front(EditOp::Group(EditGroup::Begin));
                 }
-                drop(e);
-                drop(previous);
-                if has_handler {
-                    h.flush_dirty();
-                    h.flush_persist_change();
-                }
-                kResultOk
-            },
-        )
+            }
+            if !e.pending.is_empty() {
+                h.wake_edits(&e);
+            }
+            drop(e);
+            drop(previous);
+            if has_handler {
+                h.flush_dirty();
+                h.flush_persist_change();
+            }
+            kResultOk
+        })
     }
 
     unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
@@ -3982,21 +3855,11 @@ impl IEditControllerTrait for Component {
 
 impl IEditControllerHostEditingTrait for Component {
     unsafe fn beginEditFromHost(&self, _id: ParamID) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "beginEditFromHost",
-            kInternalError,
-            || kResultOk,
-        )
+        self.guard_result("beginEditFromHost", || kResultOk)
     }
 
     unsafe fn endEditFromHost(&self, _id: ParamID) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "endEditFromHost",
-            kInternalError,
-            || kResultOk,
-        )
+        self.guard_result("endEditFromHost", || kResultOk)
     }
 }
 
@@ -4008,27 +3871,22 @@ impl IMidiMappingTrait for Component {
         controller: CtrlNumber,
         id: *mut ParamID,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getMidiControllerAssignment",
-            kInternalError,
-            || {
-                // SAFETY: `id` is null (rejected) or the host's out slot.
-                let Some(out) = (unsafe { id.as_mut() }) else {
-                    return kResultFalse;
-                };
-                if let Some(pid) = self
-                    .host
-                    .backend()
-                    .midi_mapping_get_param_id(bus, channel, controller)
-                {
-                    *out = pid;
-                    kResultOk
-                } else {
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("getMidiControllerAssignment", || {
+            if id.is_null() {
+                return kResultFalse;
+            }
+            if let Some(pid) = self
+                .host
+                .backend()
+                .midi_mapping_get_param_id(bus, channel, controller)
+            {
+                // SAFETY: The host supplies a writable, possibly uninitialized out slot.
+                unsafe { id.write(pid) };
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        })
     }
 }
 
@@ -4095,24 +3953,19 @@ fn is_valid_midi2_assignment(a: &moose_core::main_thread::Midi2ControllerAssignm
 /// controller assignments and MIDI 1.0 CC assignments.
 impl IMidiMapping2Trait for Component {
     unsafe fn getNumMidi2ControllerAssignments(&self, direction: BusDirections) -> uint32 {
-        com_guard(
-            &self.host.com_latch,
-            "getNumMidi2ControllerAssignments",
-            Default::default(),
-            || {
-                let Some(dir) = vst3_bus_direction(direction) else {
-                    return 0;
-                };
-                let count = self
-                    .host
-                    .backend()
-                    .midi2_controller_assignments(dir)
-                    .into_iter()
-                    .filter(is_valid_midi2_assignment)
-                    .count();
-                u32::try_from(count).unwrap_or(u32::MAX)
-            },
-        )
+        self.guard_default("getNumMidi2ControllerAssignments", || {
+            let Some(dir) = vst3_bus_direction(direction) else {
+                return 0;
+            };
+            let count = self
+                .host
+                .backend()
+                .midi2_controller_assignments(dir)
+                .into_iter()
+                .filter(is_valid_midi2_assignment)
+                .count();
+            u32::try_from(count).unwrap_or(u32::MAX)
+        })
     }
 
     unsafe fn getMidi2ControllerAssignments(
@@ -4120,74 +3973,64 @@ impl IMidiMapping2Trait for Component {
         direction: BusDirections,
         list: *const Midi2ControllerParamIDAssignmentList,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getMidi2ControllerAssignments",
-            kInternalError,
-            || {
-                // SAFETY: `list` is null (rejected) or the host's assignment list for this call.
-                let Some(list) = (unsafe { list.as_ref() }) else {
-                    return kInvalidArgument;
-                };
-                if list.map.is_null() && list.count > 0 {
-                    return kInvalidArgument;
-                }
-                let Some(dir) = vst3_bus_direction(direction) else {
-                    return kResultFalse;
-                };
-                let assignments = self.host.backend().midi2_controller_assignments(dir);
-                let out = list.map.cast::<AbiMidi2Assignment>();
-                let requested = list.count as usize;
-                let mut written = 0usize;
-                for a in assignments
-                    .into_iter()
-                    .filter(is_valid_midi2_assignment)
-                    .take(requested)
+        self.guard_result("getMidi2ControllerAssignments", || {
+            // SAFETY: `list` is null (rejected) or the host's assignment list for this call.
+            let Some(list) = (unsafe { list.as_ref() }) else {
+                return kInvalidArgument;
+            };
+            if list.map.is_null() && list.count > 0 {
+                return kInvalidArgument;
+            }
+            let Some(dir) = vst3_bus_direction(direction) else {
+                return kResultFalse;
+            };
+            let assignments = self.host.backend().midi2_controller_assignments(dir);
+            let out = list.map.cast::<AbiMidi2Assignment>();
+            let requested = list.count as usize;
+            let mut written = 0usize;
+            for a in assignments
+                .into_iter()
+                .filter(is_valid_midi2_assignment)
+                .take(requested)
+            {
+                let registered_bit = if a.controller.kind
+                    == moose_core::main_thread::Midi2ControllerKind::Registered
                 {
-                    let registered_bit = if a.controller.kind
-                        == moose_core::main_thread::Midi2ControllerKind::Registered
-                    {
-                        0x80
-                    } else {
-                        0
-                    };
-                    let record = AbiMidi2Assignment {
-                        p_id: a.param_id,
-                        bus_index: a.bus_index,
-                        channel: a.channel,
-                        byte1: (a.controller.bank & 0x7F) | registered_bit,
-                        byte2: a.controller.index & 0x7F,
-                        _pad: 0,
-                    };
-                    // SAFETY: Host allocated `list.map` for `list.count` C++ 12-byte
-                    // `Midi2ControllerParamIDAssignment` records; `.take(requested)`
-                    // guarantees `written < requested`. `write_unaligned` avoids UB if
-                    // the host supplies a packed or under-aligned buffer.
-                    unsafe { out.add(written).write_unaligned(record) };
-                    written += 1;
-                }
-                if written < requested {
-                    return kResultFalse;
-                }
-                kResultOk
-            },
-        )
+                    0x80
+                } else {
+                    0
+                };
+                let record = AbiMidi2Assignment {
+                    p_id: a.param_id,
+                    bus_index: a.bus_index,
+                    channel: a.channel,
+                    byte1: (a.controller.bank & 0x7F) | registered_bit,
+                    byte2: a.controller.index & 0x7F,
+                    _pad: 0,
+                };
+                // SAFETY: Host allocated `list.map` for `list.count` C++ 12-byte
+                // `Midi2ControllerParamIDAssignment` records; `.take(requested)`
+                // guarantees `written < requested`. `write_unaligned` avoids UB if
+                // the host supplies a packed or under-aligned buffer.
+                unsafe { out.add(written).write_unaligned(record) };
+                written += 1;
+            }
+            if written < requested {
+                return kResultFalse;
+            }
+            kResultOk
+        })
     }
 
     unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
-        com_guard(
-            &self.host.com_latch,
-            "getNumMidi1ControllerAssignments",
-            Default::default(),
-            || {
-                if direction != BusDirections_::kInput as BusDirections {
-                    return 0;
-                }
-                let mut n = 0;
-                self.midi1_assignments(|_| n += 1);
-                n
-            },
-        )
+        self.guard_default("getNumMidi1ControllerAssignments", || {
+            if direction != BusDirections_::kInput as BusDirections {
+                return 0;
+            }
+            let mut n = 0;
+            self.midi1_assignments(|_| n += 1);
+            n
+        })
     }
 
     unsafe fn getMidi1ControllerAssignments(
@@ -4195,32 +4038,27 @@ impl IMidiMapping2Trait for Component {
         direction: BusDirections,
         list: *const Midi1ControllerParamIDAssignmentList,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getMidi1ControllerAssignments",
-            kInternalError,
-            || {
-                // SAFETY: `list` is null (rejected) or the host's assignment list for this call.
-                let Some(list) = (unsafe { list.as_ref() }) else {
-                    return kInvalidArgument;
-                };
-                if direction != BusDirections_::kInput as BusDirections
-                    || (list.map.is_null() && list.count > 0)
-                {
-                    return kResultFalse;
+        self.guard_result("getMidi1ControllerAssignments", || {
+            // SAFETY: `list` is null (rejected) or the host's assignment list for this call.
+            let Some(list) = (unsafe { list.as_ref() }) else {
+                return kInvalidArgument;
+            };
+            if direction != BusDirections_::kInput as BusDirections
+                || (list.map.is_null() && list.count > 0)
+            {
+                return kResultFalse;
+            }
+            // The host sized `map` from getNum...; never write past it.
+            let mut n = 0;
+            self.midi1_assignments(|a| {
+                if n < list.count {
+                    // SAFETY: `map` is non-null whenever `count > 0` (checked above) and `n < count`.
+                    unsafe { list.map.add(n as usize).write(a) };
+                    n += 1;
                 }
-                // The host sized `map` from getNum...; never write past it.
-                let mut n = 0;
-                self.midi1_assignments(|a| {
-                    if n < list.count {
-                        // SAFETY: `map` is non-null whenever `count > 0` (checked above) and `n < count`.
-                        unsafe { list.map.add(n as usize).write(a) };
-                        n += 1;
-                    }
-                });
-                kResultOk
-            },
-        )
+            });
+            kResultOk
+        })
     }
 }
 
@@ -4231,36 +4069,27 @@ impl IParameterFunctionNameTrait for Component {
         name: FIDString,
         id: *mut ParamID,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getParameterIDFromFunctionName",
-            kInternalError,
-            || {
-                if name.is_null() || id.is_null() {
-                    return kInvalidArgument;
-                }
-                let h = &self.host;
-                let backend = h.backend();
-                // SAFETY: `name` is non-null (checked) and is the host's NUL-terminated function name.
-                let want = unsafe { CStr::from_ptr(name) };
-                let param_unit = lock(&h.units).param_unit.clone();
-                let found = h
-                    .reg
-                    .params
-                    .iter()
-                    .zip(&param_unit)
-                    .filter(|&(_, &u)| unit == kRootUnitId || u == unit)
-                    .map(|(p, _)| p.id)
-                    .find(|&pid| backend.param_function_name(pid) == Some(want));
-                // SAFETY: `id` is non-null (checked) and is the host's out slot.
-                unsafe { *id = found.unwrap_or(kNoParamId) };
-                if found.is_some() {
-                    kResultTrue
-                } else {
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("getParameterIDFromFunctionName", || {
+            if name.is_null() || id.is_null() {
+                return kInvalidArgument;
+            }
+            let h = &self.host;
+            let backend = h.backend();
+            // SAFETY: `name` is non-null (checked) and is the host's NUL-terminated function name.
+            let want = unsafe { CStr::from_ptr(name) };
+            let param_unit = lock(&h.units).param_unit.clone();
+            let found = h
+                .reg
+                .params
+                .iter()
+                .zip(&param_unit)
+                .filter(|&(_, &u)| unit == kRootUnitId || u == unit)
+                .map(|(p, _)| p.id)
+                .find(|&pid| backend.param_function_name(pid) == Some(want));
+            // SAFETY: `id` is non-null (checked) and is the host's out slot.
+            unsafe { *id = found.unwrap_or(kNoParamId) };
+            result_true(found.is_some())
+        })
     }
 }
 
@@ -4271,71 +4100,56 @@ impl IRemapParamIDTrait for Component {
         old_param_id: ParamID,
         new_param_id: *mut ParamID,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getCompatibleParamID",
-            kInternalError,
-            || {
-                if plugin_to_replace_uid.is_null() || new_param_id.is_null() {
-                    return kInvalidArgument;
-                }
-                let mut cid = [0u8; 16];
-                // SAFETY: `plugin_to_replace_uid` is non-null (checked) and is a 16-byte `TUID`; `cid` is a
-                // local of the same size.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        plugin_to_replace_uid.cast::<u8>(),
-                        cid.as_mut_ptr(),
-                        16,
-                    );
-                }
-                if let Some(out_id) = self.host.backend().remap_param_id(cid, old_param_id) {
-                    // SAFETY: `new_param_id` is non-null (checked) and is the host's out slot.
-                    unsafe { *new_param_id = out_id };
-                    kResultOk
-                } else {
-                    // SAFETY: `new_param_id` is non-null (checked) and is the host's out slot.
-                    unsafe { *new_param_id = kNoParamId };
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("getCompatibleParamID", || {
+            if new_param_id.is_null() || plugin_to_replace_uid.is_null() {
+                return kInvalidArgument;
+            }
+            let mut cid = [0u8; 16];
+            // SAFETY: `plugin_to_replace_uid` is non-null (checked) and is a 16-byte `TUID`; `cid` is a
+            // local of the same size.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    plugin_to_replace_uid.cast::<u8>(),
+                    cid.as_mut_ptr(),
+                    16,
+                );
+            }
+            let found = self.host.backend().remap_param_id(cid, old_param_id);
+            // SAFETY: The host supplies a writable, possibly uninitialized out slot.
+            unsafe { new_param_id.write(found.unwrap_or(kNoParamId)) };
+            result_ok(found.is_some())
+        })
     }
 }
 
 impl IInfoListenerTrait for Component {
     unsafe fn setChannelContextInfos(&self, list: *mut IAttributeList) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setChannelContextInfos",
-            kInternalError,
-            || {
-                // SAFETY: `list` is null (rejected) or the host's live attribute list for this call.
-                let Some(list) = (unsafe { ComRef::from_raw(list) }) else {
-                    return kInvalidArgument;
-                };
-                let mut name = [0 as TChar; 256];
-                // SAFETY: `list` is live; `name` is a local buffer whose byte size is passed.
-                let name = (unsafe {
-                    list.getString(
-                        kChannelNameKey,
-                        name.as_mut_ptr(),
-                        size_of_val(&name) as u32,
-                    )
-                } == kResultOk)
-                    // SAFETY: `name` is a local array of `name.len()` units; the read stops at its NUL or
-                    // end.
-                    .then(|| unsafe { utf16_from(name.as_ptr(), name.len()) });
-                let mut color = 0i64;
-                // SAFETY: `list` is live and `color` is a local.
-                let color_argb = (unsafe { list.getInt(kChannelColorKey, &raw mut color) }
-                    == kResultOk)
-                    .then_some(color as u32);
-                let info = Vst3TrackInfo { name, color_argb };
-                self.host.backend().track_info_changed(&info);
-                kResultTrue
-            },
-        )
+        self.guard_result("setChannelContextInfos", || {
+            // SAFETY: `list` is null (rejected) or the host's live attribute list for this call.
+            let Some(list) = (unsafe { ComRef::from_raw(list) }) else {
+                return kInvalidArgument;
+            };
+            let mut name = [0 as TChar; 256];
+            // SAFETY: `list` is live; `name` is a local buffer whose byte size is passed.
+            let name = (unsafe {
+                list.getString(
+                    kChannelNameKey,
+                    name.as_mut_ptr(),
+                    size_of_val(&name) as u32,
+                )
+            } == kResultOk)
+                // SAFETY: `name` is a local array of `name.len()` units; the read stops at its NUL or
+                // end.
+                .then(|| unsafe { utf16_from(name.as_ptr(), name.len()) });
+            let mut color = 0i64;
+            // SAFETY: `list` is live and `color` is a local.
+            let color_argb = (unsafe { list.getInt(kChannelColorKey, &raw mut color) }
+                == kResultOk)
+                .then_some(color as u32);
+            let info = Vst3TrackInfo { name, color_argb };
+            self.host.backend().track_info_changed(&info);
+            kResultTrue
+        })
     }
 }
 
@@ -4344,11 +4158,7 @@ impl Component {
         let (Ok(bus), Ok(channel @ 0..=15)) = (u32::try_from(bus), u8::try_from(channel)) else {
             return kInvalidArgument;
         };
-        if self.host.backend().midi_learn(bus, channel, source) {
-            kResultTrue
-        } else {
-            kResultFalse
-        }
+        result_true(self.host.backend().midi_learn(bus, channel, source))
     }
 }
 
@@ -4359,12 +4169,9 @@ impl IMidiLearnTrait for Component {
         channel: int16,
         controller: CtrlNumber,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "onLiveMIDIControllerInput",
-            kInternalError,
-            || self.midi_learn(bus, channel, Vst3LearnSource::Midi1(controller)),
-        )
+        self.guard_result("onLiveMIDIControllerInput", || {
+            self.midi_learn(bus, channel, Vst3LearnSource::Midi1(controller))
+        })
     }
 }
 
@@ -4390,17 +4197,12 @@ impl IMidiLearn2Trait for Component {
         channel: MidiChannel,
         controller: Midi2Controller,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "onLiveMidi2ControllerInput",
-            kInternalError,
-            || {
-                let Some(source) = midi2_source(controller) else {
-                    return kInvalidArgument;
-                };
-                self.midi_learn(bus, channel.into(), source)
-            },
-        )
+        self.guard_result("onLiveMidi2ControllerInput", || {
+            let Some(source) = midi2_source(controller) else {
+                return kInvalidArgument;
+            };
+            self.midi_learn(bus, channel.into(), source)
+        })
     }
 
     unsafe fn onLiveMidi1ControllerInput(
@@ -4409,47 +4211,37 @@ impl IMidiLearn2Trait for Component {
         channel: MidiChannel,
         controller: CtrlNumber,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "onLiveMidi1ControllerInput",
-            kInternalError,
-            || self.midi_learn(bus, channel.into(), Vst3LearnSource::Midi1(controller)),
-        )
+        self.guard_result("onLiveMidi1ControllerInput", || {
+            self.midi_learn(bus, channel.into(), Vst3LearnSource::Midi1(controller))
+        })
     }
 }
 
 impl IPrefetchableSupportTrait for Component {
     unsafe fn getPrefetchableSupport(&self, prefetchable: *mut PrefetchableSupport) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getPrefetchableSupport",
-            kInternalError,
-            || {
-                // SAFETY: `prefetchable` is null (rejected) or the host's out slot.
-                let Some(out) = (unsafe { prefetchable.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                // `kPrefetch` maps to `ProcessMode::Buffered`, which every
-                // plugin renders like realtime.
-                *out = ePrefetchableSupport_::kIsYetPrefetchable as PrefetchableSupport;
-                kResultOk
-            },
-        )
+        self.guard_result("getPrefetchableSupport", || {
+            if prefetchable.is_null() {
+                return kInvalidArgument;
+            }
+            // `kPrefetch` maps to `ProcessMode::Buffered`, which every
+            // plugin renders like realtime.
+            // SAFETY: The host supplies a writable, possibly uninitialized out slot.
+            unsafe {
+                prefetchable
+                    .write(ePrefetchableSupport_::kIsYetPrefetchable as PrefetchableSupport);
+            };
+            kResultOk
+        })
     }
 }
 
 impl IProcessContextRequirementsTrait for Component {
     unsafe fn getProcessContextRequirements(&self) -> uint32 {
-        com_guard(
-            &self.host.com_latch,
-            "getProcessContextRequirements",
-            Default::default(),
-            || {
-                // Every field a plugin may ask for (kNeedSystemTime = bit 0 ..
-                // kNeedTransportState = bit 10).
-                (0..=10).fold(0, |m, bit| m | (1 << bit))
-            },
-        )
+        self.guard_default("getProcessContextRequirements", || {
+            // Every field a plugin may ask for (kNeedSystemTime = bit 0 ..
+            // kNeedTransportState = bit 10).
+            (0..=10).fold(0, |m, bit| m | (1 << bit))
+        })
     }
 }
 
@@ -4458,67 +4250,60 @@ const PROGRAM_LIST_ID: ProgramListID = 0;
 
 impl IUnitInfoTrait for Component {
     unsafe fn getUnitCount(&self) -> int32 {
-        com_guard(
-            &self.host.com_latch,
-            "getUnitCount",
-            Default::default(),
-            || lock(&self.host.units).units.len() as i32,
-        )
+        self.guard_default("getUnitCount", || lock(&self.host.units).units.len() as i32)
     }
 
     unsafe fn getUnitInfo(&self, index: int32, info: *mut UnitInfo) -> tresult {
-        com_guard(&self.host.com_latch, "getUnitInfo", kInternalError, || {
+        self.guard_result("getUnitInfo", || {
             let units = lock(&self.host.units);
             let unit = usize::try_from(index).ok().and_then(|i| units.units.get(i));
-            // SAFETY: `info` is null (rejected) or the host's out slot.
-            let (Some(info), Some(unit)) = (unsafe { info.as_mut() }, unit) else {
+            let (Some(dst), Some(unit)) = (std::ptr::NonNull::new(info), unit) else {
                 return kInvalidArgument;
             };
             let has_programs = unit.id == 0 && !self.host.backend().program_list().is_empty();
-            info.id = unit.id;
-            info.parentUnitId = unit.parent;
-            utf16_into(&mut info.name, &unit.name);
-            info.programListId = if has_programs {
-                PROGRAM_LIST_ID
-            } else {
-                kNoProgramListId
+            let info = UnitInfo {
+                id: unit.id,
+                parentUnitId: unit.parent,
+                name: string128(&unit.name),
+                programListId: if has_programs {
+                    PROGRAM_LIST_ID
+                } else {
+                    kNoProgramListId
+                },
             };
+            // SAFETY: The host supplies a writable output record.
+            unsafe { dst.write(info) };
             kResultOk
         })
     }
 
     unsafe fn getProgramListCount(&self) -> int32 {
-        com_guard(
-            &self.host.com_latch,
-            "getProgramListCount",
-            Default::default(),
-            || i32::from(!self.host.backend().program_list().is_empty()),
-        )
+        self.guard_default("getProgramListCount", || {
+            i32::from(!self.host.backend().program_list().is_empty())
+        })
     }
 
     unsafe fn getProgramListInfo(&self, index: int32, info: *mut ProgramListInfo) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getProgramListInfo",
-            kInternalError,
-            || {
-                // SAFETY: `info` is null (rejected) or the host's out slot.
-                let Some(info) = (unsafe { info.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                if index != 0 {
-                    return kInvalidArgument;
-                }
-                let programs = self.host.backend().program_list();
-                if programs.is_empty() {
-                    return kInvalidArgument;
-                }
-                info.id = PROGRAM_LIST_ID;
-                utf16_into(&mut info.name, "Factory Presets");
-                info.programCount = programs.len() as i32;
-                kResultOk
-            },
-        )
+        self.guard_result("getProgramListInfo", || {
+            let Some(dst) = std::ptr::NonNull::new(info) else {
+                return kInvalidArgument;
+            };
+            if index != 0 {
+                return kInvalidArgument;
+            }
+            let programs = self.host.backend().program_list();
+            if programs.is_empty() {
+                return kInvalidArgument;
+            }
+            let info = ProgramListInfo {
+                id: PROGRAM_LIST_ID,
+                name: string128("Factory Presets"),
+                programCount: programs.len() as i32,
+            };
+            // SAFETY: The host supplies a writable output record.
+            unsafe { dst.write(info) };
+            kResultOk
+        })
     }
 
     unsafe fn getProgramName(
@@ -4527,26 +4312,17 @@ impl IUnitInfoTrait for Component {
         index: int32,
         name: *mut String128,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getProgramName",
-            kInternalError,
-            || {
-                // SAFETY: `name` is null (rejected) or the host's `String128` out slot.
-                let Some(name) = (unsafe { name.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                if list != PROGRAM_LIST_ID {
-                    return kInvalidArgument;
-                }
-                let programs = self.host.backend().program_list();
-                let Some(preset) = usize::try_from(index).ok().and_then(|i| programs.get(i)) else {
-                    return kInvalidArgument;
-                };
-                utf16_into(name, &preset.name);
-                kResultOk
-            },
-        )
+        self.guard_result("getProgramName", || {
+            if name.is_null() {
+                return kInvalidArgument;
+            }
+            let Some(preset) = self.program_preset(list, index) else {
+                return kInvalidArgument;
+            };
+            // SAFETY: Non-null host output points to a writable String128.
+            unsafe { name.write(string128(&preset.name)) };
+            kResultOk
+        })
     }
 
     unsafe fn getProgramInfo(
@@ -4556,49 +4332,32 @@ impl IUnitInfoTrait for Component {
         attribute: vst3::Steinberg::Vst::CString,
         value: *mut String128,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getProgramInfo",
-            kInternalError,
-            || {
-                // SAFETY: `value` is null (rejected) or the host's `String128` out slot.
-                let Some(value) = (unsafe { value.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                if list != PROGRAM_LIST_ID || attribute.is_null() {
-                    return kInvalidArgument;
-                }
-                let programs = self.host.backend().program_list();
-                let Some(preset) = usize::try_from(index).ok().and_then(|i| programs.get(i)) else {
-                    return kInvalidArgument;
-                };
-                // SAFETY: `attribute` is null or the host's NUL-terminated attribute name for this call.
-                let attr = unsafe { cstr(attribute) };
-                if matches!(attr, "Style" | "Category" | "Instrument")
-                    && !preset.category.is_empty()
-                {
-                    utf16_into(value, &preset.category);
-                    kResultOk
-                } else {
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("getProgramInfo", || {
+            if value.is_null() {
+                return kInvalidArgument;
+            }
+            if attribute.is_null() {
+                return kInvalidArgument;
+            }
+            let Some(preset) = self.program_preset(list, index) else {
+                return kInvalidArgument;
+            };
+            // SAFETY: `attribute` is null or the host's NUL-terminated attribute name for this call.
+            let attr = unsafe { cstr(attribute) };
+            if matches!(attr, "Style" | "Category" | "Instrument") && !preset.category.is_empty() {
+                // SAFETY: Non-null host output points to a writable String128.
+                unsafe { value.write(string128(&preset.category)) };
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn hasProgramPitchNames(&self, _list: ProgramListID, _index: int32) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "hasProgramPitchNames",
-            kInternalError,
-            || {
-                if self.host.backend().pitch_names().is_empty() {
-                    kResultFalse
-                } else {
-                    kResultTrue
-                }
-            },
-        )
+        self.guard_result("hasProgramPitchNames", || {
+            result_true(!self.host.backend().pitch_names().is_empty())
+        })
     }
 
     unsafe fn getProgramPitchName(
@@ -4608,42 +4367,29 @@ impl IUnitInfoTrait for Component {
         pitch: int16,
         name: *mut String128,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getProgramPitchName",
-            kInternalError,
-            || {
-                // SAFETY: `name` is null (rejected) or the host's `String128` out slot.
-                let Some(name) = (unsafe { name.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                let Ok(key) = u8::try_from(pitch) else {
-                    return kResultFalse;
-                };
-                let names = self.host.backend().pitch_names();
-                let Some(found) = names.iter().find(|n| n.key == Some(key) || n.key.is_none())
-                else {
-                    return kResultFalse;
-                };
-                utf16_into(name, &found.name);
-                kResultTrue
-            },
-        )
+        self.guard_result("getProgramPitchName", || {
+            if name.is_null() {
+                return kInvalidArgument;
+            }
+            let Ok(key) = u8::try_from(pitch) else {
+                return kResultFalse;
+            };
+            let names = self.host.backend().pitch_names();
+            let Some(found) = names.iter().find(|n| n.key == Some(key) || n.key.is_none()) else {
+                return kResultFalse;
+            };
+            // SAFETY: Non-null host output points to a writable String128.
+            unsafe { name.write(string128(&found.name)) };
+            kResultTrue
+        })
     }
 
     unsafe fn getSelectedUnit(&self) -> UnitID {
-        com_guard(
-            &self.host.com_latch,
-            "getSelectedUnit",
-            Default::default(),
-            || 0,
-        )
+        self.guard_default("getSelectedUnit", || 0)
     }
 
     unsafe fn selectUnit(&self, _unit: UnitID) -> tresult {
-        com_guard(&self.host.com_latch, "selectUnit", kInternalError, || {
-            kResultOk
-        })
+        self.guard_result("selectUnit", || kResultOk)
     }
 
     unsafe fn getUnitByBus(
@@ -4654,39 +4400,25 @@ impl IUnitInfoTrait for Component {
         _channel: int32,
         _unit: *mut UnitID,
     ) -> tresult {
-        com_guard(&self.host.com_latch, "getUnitByBus", kInternalError, || {
-            kNotImplemented
-        })
+        self.guard_result("getUnitByBus", || kNotImplemented)
     }
 
     unsafe fn setUnitProgramData(&self, list: int32, index: int32, data: *mut IBStream) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setUnitProgramData",
-            kInternalError,
-            || {
-                // SAFETY: Forwarded unchanged: `data` is null or the host's live stream, `setProgramData`'s
-                // contract.
-                unsafe { self.setProgramData(list, index, data) }
-            },
-        )
+        self.guard_result("setUnitProgramData", || {
+            // SAFETY: Forwarded unchanged: `data` is null or the host's live stream, `setProgramData`'s
+            // contract.
+            unsafe { self.setProgramData(list, index, data) }
+        })
     }
 }
 
 impl IProgramListDataTrait for Component {
     unsafe fn programDataSupported(&self, list_id: ProgramListID) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "programDataSupported",
-            kInternalError,
-            || {
-                if list_id == PROGRAM_LIST_ID && !self.host.backend().program_list().is_empty() {
-                    kResultTrue
-                } else {
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("programDataSupported", || {
+            result_true(
+                list_id == PROGRAM_LIST_ID && !self.host.backend().program_list().is_empty(),
+            )
+        })
     }
 
     unsafe fn getProgramData(
@@ -4695,47 +4427,35 @@ impl IProgramListDataTrait for Component {
         program_index: int32,
         data: *mut IBStream,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getProgramData",
-            kInternalError,
-            || {
-                // SAFETY: `data` is null (rejected) or the host's live stream for this call.
-                let Some(stream) = (unsafe { ComRef::from_raw(data) }) else {
-                    return kInvalidArgument;
+        self.guard_result("getProgramData", || {
+            // SAFETY: `data` is null (rejected) or the host's live stream for this call.
+            let Some(stream) = (unsafe { ComRef::from_raw(data) }) else {
+                return kInvalidArgument;
+            };
+            let Some(preset) = self.program_preset(list_id, program_index) else {
+                return kInvalidArgument;
+            };
+            let bytes = &preset.state;
+            let mut written = 0usize;
+            while written < bytes.len() {
+                let chunk = (bytes.len() - written).min(i32::MAX as usize);
+                let mut wrote: int32 = 0;
+                // SAFETY: `stream` is live; the source range is `chunk` readable bytes of `bytes` (the
+                // SDK takes `*mut`, but `write` only reads) and `wrote` is a local.
+                let rc = unsafe {
+                    stream.write(
+                        bytes[written..].as_ptr().cast_mut().cast(),
+                        chunk as int32,
+                        &raw mut wrote,
+                    )
                 };
-                if list_id != PROGRAM_LIST_ID {
-                    return kInvalidArgument;
+                if rc != kResultOk || wrote <= 0 {
+                    return kResultFalse;
                 }
-                let programs = self.host.backend().program_list();
-                let Some(preset) = usize::try_from(program_index)
-                    .ok()
-                    .and_then(|i| programs.get(i))
-                else {
-                    return kInvalidArgument;
-                };
-                let bytes = &preset.state;
-                let mut written = 0usize;
-                while written < bytes.len() {
-                    let chunk = (bytes.len() - written).min(i32::MAX as usize);
-                    let mut wrote: int32 = 0;
-                    // SAFETY: `stream` is live; the source range is `chunk` readable bytes of `bytes` (the
-                    // SDK takes `*mut`, but `write` only reads) and `wrote` is a local.
-                    let rc = unsafe {
-                        stream.write(
-                            bytes[written..].as_ptr().cast_mut().cast(),
-                            chunk as int32,
-                            &raw mut wrote,
-                        )
-                    };
-                    if rc != kResultOk || wrote <= 0 {
-                        return kResultFalse;
-                    }
-                    written += wrote as usize;
-                }
-                kResultOk
-            },
-        )
+                written += wrote as usize;
+            }
+            kResultOk
+        })
     }
 
     unsafe fn setProgramData(
@@ -4744,36 +4464,27 @@ impl IProgramListDataTrait for Component {
         program_index: int32,
         data: *mut IBStream,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "setProgramData",
-            kInternalError,
-            || {
-                // SAFETY: `data` is null (rejected) or the host's live stream for this call.
-                let Some(stream) = (unsafe { ComRef::from_raw(data) }) else {
-                    return kInvalidArgument;
-                };
-                if list_id != PROGRAM_LIST_ID {
-                    return kInvalidArgument;
-                }
-                let backend = self.host.backend();
-                let programs = backend.program_list();
-                let Some(index) = usize::try_from(program_index)
-                    .ok()
-                    .filter(|&i| i < programs.len())
-                else {
-                    return kInvalidArgument;
-                };
-                let Some(bytes) = read_program_stream(stream) else {
-                    return kResultFalse;
-                };
-                if backend.set_program_data(index, &bytes) {
-                    kResultOk
-                } else {
-                    kResultFalse
-                }
-            },
-        )
+        self.guard_result("setProgramData", || {
+            // SAFETY: `data` is null (rejected) or the host's live stream for this call.
+            let Some(stream) = (unsafe { ComRef::from_raw(data) }) else {
+                return kInvalidArgument;
+            };
+            if list_id != PROGRAM_LIST_ID {
+                return kInvalidArgument;
+            }
+            let backend = self.host.backend();
+            let programs = backend.program_list();
+            let Some(index) = usize::try_from(program_index)
+                .ok()
+                .filter(|&i| i < programs.len())
+            else {
+                return kInvalidArgument;
+            };
+            let Some(bytes) = read_program_stream(stream) else {
+                return kResultFalse;
+            };
+            result_ok(backend.set_program_data(index, &bytes))
+        })
     }
 }
 
@@ -4841,65 +4552,57 @@ const NOTE_EXPRESSIONS: [(u32, &str, &str, f64, bool); 6] = [
 
 impl INoteExpressionControllerTrait for Component {
     unsafe fn getNoteExpressionCount(&self, bus: int32, _channel: int16) -> int32 {
-        com_guard(
-            &self.host.com_latch,
-            "getNoteExpressionCount",
-            Default::default(),
-            || {
-                if bus < 0 || bus >= self.host.reg.desc.midi_input_ports {
-                    0
-                } else {
-                    NOTE_EXPRESSIONS.len() as i32
-                }
-            },
-        )
+        self.guard_default("getNoteExpressionCount", || {
+            if self.valid_midi_in_bus(bus).is_some() {
+                NOTE_EXPRESSIONS.len() as i32
+            } else {
+                0
+            }
+        })
     }
 
     unsafe fn getNoteExpressionInfo(
         &self,
         bus: int32,
-        channel: int16,
+        _channel: int16,
         index: int32,
         info: *mut NoteExpressionTypeInfo,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getNoteExpressionInfo",
-            kInternalError,
-            || {
-                let entry = usize::try_from(index)
-                    .ok()
-                    .and_then(|i| NOTE_EXPRESSIONS.get(i));
-                let (Some(info), Some(&(id, title, short, default, bipolar))) =
-                // SAFETY: `info` is null (rejected) or the host's out slot.
-                (unsafe { info.as_mut() }, entry)
+        self.guard_result("getNoteExpressionInfo", || {
+            let entry = usize::try_from(index)
+                .ok()
+                .and_then(|i| NOTE_EXPRESSIONS.get(i));
+            let (Some(dst), Some(&(id, title, short, default, bipolar))) =
+                (std::ptr::NonNull::new(info), entry)
             else {
                 return kInvalidArgument;
             };
-                // SAFETY: `getNoteExpressionCount` only reads its integer arguments.
-                if unsafe { self.getNoteExpressionCount(bus, channel) } == 0 {
-                    return kInvalidArgument;
-                }
-                // SAFETY: `NoteExpressionTypeInfo` is a plain C struct for which all-zero bytes are valid.
-                *info = unsafe { std::mem::zeroed() };
-                info.typeId = id;
-                utf16_into(&mut info.title, title);
-                utf16_into(&mut info.shortTitle, short);
-                info.unitId = -1;
-                info.valueDesc = NoteExpressionValueDescription {
+            if self.valid_midi_in_bus(bus).is_none() {
+                return kInvalidArgument;
+            }
+            let info = NoteExpressionTypeInfo {
+                typeId: id,
+                title: string128(title),
+                shortTitle: string128(short),
+                units: [0; 128],
+                unitId: -1,
+                associatedParameterId: 0,
+                valueDesc: NoteExpressionValueDescription {
                     defaultValue: default,
                     minimum: 0.0,
                     maximum: 1.0,
                     stepCount: 0,
-                };
-                info.flags = if bipolar {
+                },
+                flags: if bipolar {
                     NoteExpressionTypeInfo_::NoteExpressionTypeFlags_::kIsBipolar as i32
                 } else {
                     0
-                };
-                kResultOk
-            },
-        )
+                },
+            };
+            // SAFETY: The host supplies a writable output record.
+            unsafe { dst.write(info) };
+            kResultOk
+        })
     }
 
     unsafe fn getNoteExpressionStringByValue(
@@ -4910,19 +4613,14 @@ impl INoteExpressionControllerTrait for Component {
         value: NoteExpressionValue,
         string: *mut String128,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getNoteExpressionStringByValue",
-            kInternalError,
-            || {
-                // SAFETY: `string` is null (rejected) or the host's `String128` out slot.
-                let Some(string) = (unsafe { string.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                utf16_into(string, &note_expression_text(id, value));
-                kResultOk
-            },
-        )
+        self.guard_result("getNoteExpressionStringByValue", || {
+            if string.is_null() {
+                return kInvalidArgument;
+            }
+            // SAFETY: Non-null host output points to a writable String128.
+            unsafe { string.write(string128(&note_expression_text(id, value))) };
+            kResultOk
+        })
     }
 
     unsafe fn getNoteExpressionValueByString(
@@ -4933,26 +4631,21 @@ impl INoteExpressionControllerTrait for Component {
         string: *const TChar,
         value: *mut NoteExpressionValue,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getNoteExpressionValueByString",
-            kInternalError,
-            || {
-                if string.is_null() || value.is_null() {
-                    return kResultFalse;
+        self.guard_result("getNoteExpressionValueByString", || {
+            if string.is_null() || value.is_null() {
+                return kResultFalse;
+            }
+            // SAFETY: `string` is non-null (checked) and the host's text, at most a `String128`; 64
+            // units stays inside it and covers every number `note_expression_value` parses.
+            match note_expression_value(id, &unsafe { utf16_from(string, 64) }) {
+                Some(v) => {
+                    // SAFETY: `value` is non-null (checked) and is the host's out slot.
+                    unsafe { *value = v };
+                    kResultOk
                 }
-                // SAFETY: `string` is non-null (checked) and the host's text, at most a `String128`; 64
-                // units stays inside it and covers every number `note_expression_value` parses.
-                match note_expression_value(id, &unsafe { utf16_from(string, 64) }) {
-                    Some(v) => {
-                        // SAFETY: `value` is non-null (checked) and is the host's out slot.
-                        unsafe { *value = v };
-                        kResultOk
-                    }
-                    None => kResultFalse,
-                }
-            },
-        )
+                None => kResultFalse,
+            }
+        })
     }
 }
 
@@ -4963,69 +4656,50 @@ impl INoteExpressionPhysicalUIMappingTrait for Component {
         _channel: int16,
         list: *mut PhysicalUIMapList,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getPhysicalUIMapping",
-            kInternalError,
-            || {
-                if bus < 0 || bus >= self.host.reg.desc.midi_input_ports {
-                    return kInvalidArgument;
-                }
-                // SAFETY: `list` is null (rejected) or the host's mapping list for this call.
-                let Some(list) = (unsafe { list.as_mut() }) else {
-                    return kInvalidArgument;
+        self.guard_result("getPhysicalUIMapping", || {
+            if self.valid_midi_in_bus(bus).is_none() {
+                return kInvalidArgument;
+            }
+            // SAFETY: `list` is null (rejected) or the host's mapping list for this call.
+            let Some(list) = (unsafe { list.as_mut() }) else {
+                return kInvalidArgument;
+            };
+            if list.count != 0 && list.map.is_null() {
+                return kInvalidArgument;
+            }
+            for index in 0..list.count as usize {
+                // SAFETY: The host provides count slots. Only the input ID is initialized.
+                let entry = unsafe { list.map.add(index) };
+                // SAFETY: Read only the initialized field, without borrowing the whole entry.
+                let physical_id = unsafe { (*entry).physicalUITypeID };
+                let expression = match physical_id {
+                    x if x == PhysicalUITypeIDs_::kPUIXMovement as u32 => {
+                        NoteExpressionTypeIDs_::kTuningTypeID as u32
+                    }
+                    x if x == PhysicalUITypeIDs_::kPUIYMovement as u32 => {
+                        NoteExpressionTypeIDs_::kBrightnessTypeID as u32
+                    }
+                    x if x == PhysicalUITypeIDs_::kPUIPressure as u32 => {
+                        NoteExpressionTypeIDs_::kExpressionTypeID as u32
+                    }
+                    _ => NoteExpressionTypeIDs_::kInvalidTypeID as u32,
                 };
-                if list.count > 0 && list.map.is_null() {
-                    return kInvalidArgument;
-                }
-                let entries = if list.count == 0 {
-                    &mut [][..]
-                } else if list.map.is_null() {
-                    return kInvalidArgument;
-                } else {
-                    // SAFETY: `map` is non-null and the caller supplies `list.count`
-                    // writable `PhysicalUIMap` items for this call.
-                    unsafe { std::slice::from_raw_parts_mut(list.map, list.count as usize) }
-                };
-                for entry in entries {
-                    entry.noteExpressionTypeID = match entry.physicalUITypeID {
-                        x if x == PhysicalUITypeIDs_::kPUIXMovement as u32 => {
-                            NoteExpressionTypeIDs_::kTuningTypeID as u32
-                        }
-                        x if x == PhysicalUITypeIDs_::kPUIYMovement as u32 => {
-                            NoteExpressionTypeIDs_::kBrightnessTypeID as u32
-                        }
-                        x if x == PhysicalUITypeIDs_::kPUIPressure as u32 => {
-                            NoteExpressionTypeIDs_::kExpressionTypeID as u32
-                        }
-                        _ => NoteExpressionTypeIDs_::kInvalidTypeID as u32,
-                    };
-                }
-                kResultOk
-            },
-        )
+                // SAFETY: The host reserves this field for our output.
+                unsafe { (&raw mut (*entry).noteExpressionTypeID).write(expression) };
+            }
+            kResultOk
+        })
     }
 }
 
 impl IKeyswitchControllerTrait for Component {
     unsafe fn getKeyswitchCount(&self, bus: int32, channel: int16) -> int32 {
-        com_guard(
-            &self.host.com_latch,
-            "getKeyswitchCount",
-            Default::default(),
-            || {
-                if bus < 0
-                    || bus >= self.host.reg.desc.midi_input_ports
-                    || !(0..16).contains(&channel)
-                {
-                    return 0;
-                }
-                self.host
-                    .backend()
-                    .keyswitches(bus as u32, channel as u8)
-                    .len() as i32
-            },
-        )
+        self.guard_default("getKeyswitchCount", || {
+            let Some((bus, channel)) = self.valid_midi_in_bus_channel(bus, channel) else {
+                return 0;
+            };
+            self.host.backend().keyswitches(bus, channel).len() as i32
+        })
     }
 
     unsafe fn getKeyswitchInfo(
@@ -5035,55 +4709,55 @@ impl IKeyswitchControllerTrait for Component {
         key_switch_index: int32,
         info: *mut KeyswitchInfo,
     ) -> tresult {
-        com_guard(
-            &self.host.com_latch,
-            "getKeyswitchInfo",
-            kInternalError,
-            || {
-                if bus < 0
-                    || bus >= self.host.reg.desc.midi_input_ports
-                    || !(0..16).contains(&channel)
-                {
-                    return kInvalidArgument;
+        self.guard_result("getKeyswitchInfo", || {
+            let Some((bus, channel)) = self.valid_midi_in_bus_channel(bus, channel) else {
+                return kInvalidArgument;
+            };
+            let Some(dst) = std::ptr::NonNull::new(info) else {
+                return kInvalidArgument;
+            };
+            let list = self.host.backend().keyswitches(bus, channel);
+            let Some(ks) = usize::try_from(key_switch_index)
+                .ok()
+                .and_then(|i| list.get(i))
+            else {
+                return kInvalidArgument;
+            };
+            let type_id = match ks.kind {
+                moose_core::main_thread::KeyswitchKind::NoteOn => {
+                    KeyswitchTypeIDs_::kNoteOnKeyswitchTypeID as u32
                 }
-                // SAFETY: `info` is null (rejected) or the host's out slot.
-                let Some(info) = (unsafe { info.as_mut() }) else {
-                    return kInvalidArgument;
-                };
-                let list = self.host.backend().keyswitches(bus as u32, channel as u8);
-                let Some(ks) = usize::try_from(key_switch_index)
-                    .ok()
-                    .and_then(|i| list.get(i))
-                else {
-                    return kInvalidArgument;
-                };
-                // SAFETY: `KeyswitchInfo` is a plain C struct for which all-zero bytes are valid.
-                *info = unsafe { std::mem::zeroed() };
-                info.typeId = match ks.kind {
-                    moose_core::main_thread::KeyswitchKind::NoteOn => {
-                        KeyswitchTypeIDs_::kNoteOnKeyswitchTypeID as u32
-                    }
-                    moose_core::main_thread::KeyswitchKind::OnTheFly => {
-                        KeyswitchTypeIDs_::kOnTheFlyKeyswitchTypeID as u32
-                    }
-                    moose_core::main_thread::KeyswitchKind::OnRelease => {
-                        KeyswitchTypeIDs_::kOnReleaseKeyswitchTypeID as u32
-                    }
-                    moose_core::main_thread::KeyswitchKind::KeyRange => {
-                        KeyswitchTypeIDs_::kKeyRangeTypeID as u32
-                    }
-                };
-                utf16_into(&mut info.title, &ks.title);
-                utf16_into(&mut info.shortTitle, &ks.short_title);
-                info.keyswitchMin = i32::from(ks.min_key);
-                info.keyswitchMax = i32::from(ks.max_key);
-                info.keyRemapped = ks.remapped_key;
-                info.unitId = ks.unit_id;
-                info.flags = 0;
-                kResultOk
-            },
-        )
+                moose_core::main_thread::KeyswitchKind::OnTheFly => {
+                    KeyswitchTypeIDs_::kOnTheFlyKeyswitchTypeID as u32
+                }
+                moose_core::main_thread::KeyswitchKind::OnRelease => {
+                    KeyswitchTypeIDs_::kOnReleaseKeyswitchTypeID as u32
+                }
+                moose_core::main_thread::KeyswitchKind::KeyRange => {
+                    KeyswitchTypeIDs_::kKeyRangeTypeID as u32
+                }
+            };
+            let info = KeyswitchInfo {
+                typeId: type_id,
+                title: string128(&ks.title),
+                shortTitle: string128(&ks.short_title),
+                keyswitchMin: i32::from(ks.min_key),
+                keyswitchMax: i32::from(ks.max_key),
+                keyRemapped: ks.remapped_key,
+                unitId: ks.unit_id,
+                flags: 0,
+            };
+            // SAFETY: The host supplies a writable output record.
+            unsafe { dst.write(info) };
+            kResultOk
+        })
     }
+}
+
+fn string128(text: &str) -> String128 {
+    let mut units = [0; 128];
+    utf16_into(&mut units, text);
+    units
 }
 
 /// SDK domains: tuning spans -120..+120 semitones, volume is

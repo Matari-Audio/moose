@@ -146,6 +146,14 @@ static AUTO_DISPATCHED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new
 static EMITTED_INCIDENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static UI_HEALTH_LIMITER: OnceLock<Arc<Mutex<UiHealthProcessLimiter>>> = OnceLock::new();
 
+// A previous panic must not trigger a second panic while recording it.
+// This still blocks. Only use on cold paths that already take a mutex.
+fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn global_ui_health_limiter() -> &'static Arc<Mutex<UiHealthProcessLimiter>> {
     UI_HEALTH_LIMITER.get_or_init(|| Arc::new(Mutex::new(UiHealthProcessLimiter::default())))
 }
@@ -262,210 +270,129 @@ fn current_git_sha(explicit: &str) -> String {
     String::new()
 }
 
-/// Cold lifecycle milestones tracked in the active sentinel and breadcrumb ring.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Milestone {
-    PluginCreate,
-    AudioProcessEnter,
-    AudioProcessOk,
-    EditorOpenEnter,
-    WindowCreateEnter,
-    WindowCreateOk,
-    GpuProbeEnter,
-    GpuDeviceOk,
-    SwapchainAttachEnter,
-    SwapchainAttachOk,
-    /// First editor frame was submitted/encoded (does NOT disarm the crash sentinel).
-    FirstFrameSubmitted,
-    /// First editor frame actually presented visibly (`Shown` or CPU present; disarms sentinel).
-    FirstFramePresentOk,
-    RepeatedIdleVisit,
-    EditorCloseOk,
-    PluginDestroyOk,
+// Wire labels are persisted in sentinels and support reports. Keep each
+// spelling next to its variant so parsing and serialization cannot drift.
+macro_rules! wire_enum {
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$field:meta])* $variant:ident => $label:literal,)+
+        }
+        $parse:vis fn from_str
+    ) => {
+        $(#[$attr])*
+        #[non_exhaustive]
+        pub enum $name {
+            $($(#[$field])* $variant,)+
+        }
+
+        impl $name {
+            /// Stable snake-case identifier used on the wire.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+
+            /// Parses a wire identifier, returning `None` for unknown values.
+            #[must_use]
+            #[allow(clippy::should_implement_trait, reason = "preserve the Option-returning API")]
+            $parse fn from_str(raw: &str) -> Option<Self> {
+                match raw {
+                    $($label => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl Milestone {
-    /// Stable wire name for this milestone.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PluginCreate => "plugin_create",
-            Self::AudioProcessEnter => "audio_process_enter",
-            Self::AudioProcessOk => "audio_process_ok",
-            Self::EditorOpenEnter => "editor_open_enter",
-            Self::WindowCreateEnter => "window_create_enter",
-            Self::WindowCreateOk => "window_create_ok",
-            Self::GpuProbeEnter => "gpu_probe_enter",
-            Self::GpuDeviceOk => "gpu_device_ok",
-            Self::SwapchainAttachEnter => "swapchain_attach_enter",
-            Self::SwapchainAttachOk => "swapchain_attach_ok",
-            Self::FirstFrameSubmitted => "first_frame_submitted",
-            Self::FirstFramePresentOk => "first_frame_present_ok",
-            Self::RepeatedIdleVisit => "repeated_idle_visit",
-            Self::EditorCloseOk => "editor_close_ok",
-            Self::PluginDestroyOk => "plugin_destroy_ok",
-        }
+wire_enum! {
+    /// Cold lifecycle milestones tracked in the active sentinel and breadcrumb ring.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Milestone {
+        PluginCreate => "plugin_create",
+        AudioProcessEnter => "audio_process_enter",
+        AudioProcessOk => "audio_process_ok",
+        EditorOpenEnter => "editor_open_enter",
+        WindowCreateEnter => "window_create_enter",
+        WindowCreateOk => "window_create_ok",
+        GpuProbeEnter => "gpu_probe_enter",
+        GpuDeviceOk => "gpu_device_ok",
+        SwapchainAttachEnter => "swapchain_attach_enter",
+        SwapchainAttachOk => "swapchain_attach_ok",
+        /// First editor frame was submitted/encoded (does NOT disarm the crash sentinel).
+        FirstFrameSubmitted => "first_frame_submitted",
+        /// First editor frame actually presented visibly (`Shown` or CPU present; disarms sentinel).
+        FirstFramePresentOk => "first_frame_present_ok",
+        RepeatedIdleVisit => "repeated_idle_visit",
+        EditorCloseOk => "editor_close_ok",
+        PluginDestroyOk => "plugin_destroy_ok",
     }
-
-    pub(crate) fn from_str(raw: &str) -> Option<Self> {
-        match raw {
-            "plugin_create" => Some(Self::PluginCreate),
-            "audio_process_enter" => Some(Self::AudioProcessEnter),
-            "audio_process_ok" => Some(Self::AudioProcessOk),
-            "editor_open_enter" => Some(Self::EditorOpenEnter),
-            "window_create_enter" => Some(Self::WindowCreateEnter),
-            "window_create_ok" => Some(Self::WindowCreateOk),
-            "gpu_probe_enter" => Some(Self::GpuProbeEnter),
-            "gpu_device_ok" => Some(Self::GpuDeviceOk),
-            "swapchain_attach_enter" => Some(Self::SwapchainAttachEnter),
-            "swapchain_attach_ok" => Some(Self::SwapchainAttachOk),
-            "first_frame_submitted" => Some(Self::FirstFrameSubmitted),
-            "first_frame_present_ok" => Some(Self::FirstFramePresentOk),
-            "repeated_idle_visit" => Some(Self::RepeatedIdleVisit),
-            "editor_close_ok" => Some(Self::EditorCloseOk),
-            "plugin_destroy_ok" => Some(Self::PluginDestroyOk),
-            _ => None,
-        }
-    }
+    pub(crate) fn from_str
 }
 
-/// Failure category carried by a [`DiagnosticsReport`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ReportKind {
-    /// Active session sentinel left behind by a dead PID (DAW freeze + Force End or hard crash).
-    FreezeOrCrash,
-    /// Rust panic caught at an FFI or editor boundary.
-    Panic,
-    /// Native OS exception captured inside this plugin DLL (Windows VEH).
-    NativeCrash,
-    /// Non-fatal GPU probe, swapchain attach, or hardware-present failure causing fallback.
-    GpuFailure,
-    /// Our own code stopped making progress inside a probed scope (UI frame, audio block,
-    /// host callback) for longer than its threshold. Reported live, during the stall.
-    Hang,
-    /// A recoverable framework or plugin error reported through [`record_error`].
-    Error,
-    /// Editor stayed open without ever presenting a visible (`Shown`) frame.
-    UiNeverVisible,
-    /// Stale dead-PID sentinel without a corroborating native crash, panic, or watchdog hang
-    /// (e.g. short-lived host scanner or abrupt host exit).
-    UncleanExit,
-    /// Allow-listed, privacy-minimized UI health telemetry (`ui_health_v1`).
-    UiHealth,
+wire_enum! {
+    /// Failure category carried by a [`DiagnosticsReport`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum ReportKind {
+        /// Active session sentinel left behind by a dead PID (DAW freeze + Force End or hard crash).
+        FreezeOrCrash => "freeze_or_crash",
+        /// Rust panic caught at an FFI or editor boundary.
+        Panic => "panic",
+        /// Native OS exception captured inside this plugin DLL (Windows VEH).
+        NativeCrash => "native_crash",
+        /// Non-fatal GPU probe, swapchain attach, or hardware-present failure causing fallback.
+        GpuFailure => "gpu_failure",
+        /// Our own code stopped making progress inside a probed scope (UI frame, audio block,
+        /// host callback) for longer than its threshold. Reported live, during the stall.
+        Hang => "hang",
+        /// A recoverable framework or plugin error reported through [`record_error`].
+        Error => "error",
+        /// Editor stayed open without ever presenting a visible (`Shown`) frame.
+        UiNeverVisible => "ui_never_visible",
+        /// Stale dead-PID sentinel without a corroborating native crash, panic, or watchdog hang
+        /// (e.g. short-lived host scanner or abrupt host exit).
+        UncleanExit => "unclean_exit",
+        /// Allow-listed, privacy-minimized UI health telemetry (`ui_health_v1`).
+        UiHealth => "ui_health",
+    }
+    pub(crate) fn from_str
 }
 
-impl ReportKind {
-    /// Stable wire name for this report kind.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FreezeOrCrash => "freeze_or_crash",
-            Self::Panic => "panic",
-            Self::NativeCrash => "native_crash",
-            Self::GpuFailure => "gpu_failure",
-            Self::Hang => "hang",
-            Self::Error => "error",
-            Self::UiNeverVisible => "ui_never_visible",
-            Self::UncleanExit => "unclean_exit",
-            Self::UiHealth => "ui_health",
-        }
+wire_enum! {
+    /// Closed detector taxonomy carried by [`UiHealthRecord::detector`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum UiHealthDetector {
+        /// Primary pointer clicks hit UI chrome without producing any action acknowledgment.
+        DeadClick => "dead_click",
+        /// Pointer hover events arrive without window activation or clickable focus transition.
+        HoverWithoutActivation => "hover_without_activation",
+        /// Repeated focus requests are rejected by the host or windowing system.
+        FocusRequestRejectedLoop => "focus_request_rejected_loop",
+        /// Committed text edit state failed to persist across editor updates.
+        TextEditLost => "text_edit_lost",
+        /// Clipboard or native file dialog operation failed silently without completion.
+        ClipboardOrDialogSilentFailure => "clipboard_or_dialog_silent_failure",
+        /// Popup or modal surface opened outside reachable bounds or could not receive input.
+        PopupOrModalUnreachable => "popup_or_modal_unreachable",
+        /// Visible editor stopped receiving host input events while frames continued.
+        InputEventStarvation => "input_event_starvation",
+        /// Pointer or touch cancel state remained stuck across subsequent input attempts.
+        TouchOrPointerCancelStuck => "touch_or_pointer_cancel_stuck",
+        /// Active editor surface remained stuck at a zero or unusable tiny viewport size.
+        StuckZeroOrTinyViewport => "stuck_zero_or_tiny_viewport",
+        /// Presented frames remained blank or monochrome while UI content was expected.
+        SilentBlankOrMonochromeFrame => "silent_blank_or_monochrome_frame",
+        /// Glyph atlas remained empty while text primitives were queued for rendering.
+        GlyphAtlasEmptyWhileTextPresent => "glyph_atlas_empty_while_text_present",
+        /// Graphics pipeline compilation or command replay failed during UI rendering.
+        PipelineOrReplayFailure => "pipeline_or_replay_failure",
+        /// Main/UI thread frame pacing experienced sustained stalls.
+        MainThreadFrameStall => "main_thread_frame_stall",
     }
-
-    pub(crate) fn from_str(raw: &str) -> Option<Self> {
-        match raw {
-            "freeze_or_crash" => Some(Self::FreezeOrCrash),
-            "panic" => Some(Self::Panic),
-            "native_crash" => Some(Self::NativeCrash),
-            "gpu_failure" => Some(Self::GpuFailure),
-            "hang" => Some(Self::Hang),
-            "error" => Some(Self::Error),
-            "ui_never_visible" => Some(Self::UiNeverVisible),
-            "unclean_exit" => Some(Self::UncleanExit),
-            "ui_health" => Some(Self::UiHealth),
-            _ => None,
-        }
-    }
-}
-
-/// Closed detector taxonomy carried by [`UiHealthRecord::detector`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum UiHealthDetector {
-    /// Primary pointer clicks hit UI chrome without producing any action acknowledgment.
-    DeadClick,
-    /// Pointer hover events arrive without window activation or clickable focus transition.
-    HoverWithoutActivation,
-    /// Repeated focus requests are rejected by the host or windowing system.
-    FocusRequestRejectedLoop,
-    /// Committed text edit state failed to persist across editor updates.
-    TextEditLost,
-    /// Clipboard or native file dialog operation failed silently without completion.
-    ClipboardOrDialogSilentFailure,
-    /// Popup or modal surface opened outside reachable bounds or could not receive input.
-    PopupOrModalUnreachable,
-    /// Visible editor stopped receiving host input events while frames continued.
-    InputEventStarvation,
-    /// Pointer or touch cancel state remained stuck across subsequent input attempts.
-    TouchOrPointerCancelStuck,
-    /// Active editor surface remained stuck at a zero or unusable tiny viewport size.
-    StuckZeroOrTinyViewport,
-    /// Presented frames remained blank or monochrome while UI content was expected.
-    SilentBlankOrMonochromeFrame,
-    /// Glyph atlas remained empty while text primitives were queued for rendering.
-    GlyphAtlasEmptyWhileTextPresent,
-    /// Graphics pipeline compilation or command replay failed during UI rendering.
-    PipelineOrReplayFailure,
-    /// Main/UI thread frame pacing experienced sustained stalls.
-    MainThreadFrameStall,
-}
-
-impl UiHealthDetector {
-    /// Stable `snake_case` wire identifier for this detector.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DeadClick => "dead_click",
-            Self::HoverWithoutActivation => "hover_without_activation",
-            Self::FocusRequestRejectedLoop => "focus_request_rejected_loop",
-            Self::TextEditLost => "text_edit_lost",
-            Self::ClipboardOrDialogSilentFailure => "clipboard_or_dialog_silent_failure",
-            Self::PopupOrModalUnreachable => "popup_or_modal_unreachable",
-            Self::InputEventStarvation => "input_event_starvation",
-            Self::TouchOrPointerCancelStuck => "touch_or_pointer_cancel_stuck",
-            Self::StuckZeroOrTinyViewport => "stuck_zero_or_tiny_viewport",
-            Self::SilentBlankOrMonochromeFrame => "silent_blank_or_monochrome_frame",
-            Self::GlyphAtlasEmptyWhileTextPresent => "glyph_atlas_empty_while_text_present",
-            Self::PipelineOrReplayFailure => "pipeline_or_replay_failure",
-            Self::MainThreadFrameStall => "main_thread_frame_stall",
-        }
-    }
-
-    /// Parses a `snake_case` wire identifier back into a [`UiHealthDetector`].
-    #[must_use]
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "matches ReportKind::from_str Option API"
-    )]
-    pub fn from_str(raw: &str) -> Option<Self> {
-        match raw {
-            "dead_click" => Some(Self::DeadClick),
-            "hover_without_activation" => Some(Self::HoverWithoutActivation),
-            "focus_request_rejected_loop" => Some(Self::FocusRequestRejectedLoop),
-            "text_edit_lost" => Some(Self::TextEditLost),
-            "clipboard_or_dialog_silent_failure" => Some(Self::ClipboardOrDialogSilentFailure),
-            "popup_or_modal_unreachable" => Some(Self::PopupOrModalUnreachable),
-            "input_event_starvation" => Some(Self::InputEventStarvation),
-            "touch_or_pointer_cancel_stuck" => Some(Self::TouchOrPointerCancelStuck),
-            "stuck_zero_or_tiny_viewport" => Some(Self::StuckZeroOrTinyViewport),
-            "silent_blank_or_monochrome_frame" => Some(Self::SilentBlankOrMonochromeFrame),
-            "glyph_atlas_empty_while_text_present" => Some(Self::GlyphAtlasEmptyWhileTextPresent),
-            "pipeline_or_replay_failure" => Some(Self::PipelineOrReplayFailure),
-            "main_thread_frame_stall" => Some(Self::MainThreadFrameStall),
-            _ => None,
-        }
-    }
+    pub fn from_str
 }
 
 impl std::fmt::Display for UiHealthDetector {
@@ -474,60 +401,27 @@ impl std::fmt::Display for UiHealthDetector {
     }
 }
 
-/// Closed window-role taxonomy carried by [`UiHealthRecord::window_role`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum UiWindowRole {
-    /// Primary plugin editor window.
-    Main,
-    /// Settings or preferences window/panel.
-    Settings,
-    /// About or version information window.
-    About,
-    /// Diagnostics inspection window.
-    Diagnostics,
-    /// License or activation window.
-    License,
-    /// Floating popup, menu, or modal window.
-    Popup,
-    /// Unclassified or unknown window role.
-    #[default]
-    Unknown,
-}
-
-impl UiWindowRole {
-    /// Stable `snake_case` wire identifier for this window role.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::Settings => "settings",
-            Self::About => "about",
-            Self::Diagnostics => "diagnostics",
-            Self::License => "license",
-            Self::Popup => "popup",
-            Self::Unknown => "unknown",
-        }
+wire_enum! {
+    /// Closed window-role taxonomy carried by [`UiHealthRecord::window_role`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum UiWindowRole {
+        /// Primary plugin editor window.
+        Main => "main",
+        /// Settings or preferences window/panel.
+        Settings => "settings",
+        /// About or version information window.
+        About => "about",
+        /// Diagnostics inspection window.
+        Diagnostics => "diagnostics",
+        /// License or activation window.
+        License => "license",
+        /// Floating popup, menu, or modal window.
+        Popup => "popup",
+        /// Unclassified or unknown window role.
+        #[default]
+        Unknown => "unknown",
     }
-
-    /// Parses a `snake_case` wire identifier back into a [`UiWindowRole`].
-    #[must_use]
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "matches ReportKind::from_str Option API"
-    )]
-    pub fn from_str(raw: &str) -> Option<Self> {
-        match raw {
-            "main" => Some(Self::Main),
-            "settings" => Some(Self::Settings),
-            "about" => Some(Self::About),
-            "diagnostics" => Some(Self::Diagnostics),
-            "license" => Some(Self::License),
-            "popup" => Some(Self::Popup),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
-    }
+    pub fn from_str
 }
 
 impl std::fmt::Display for UiWindowRole {
@@ -536,48 +430,21 @@ impl std::fmt::Display for UiWindowRole {
     }
 }
 
-/// Closed surface hosting route taxonomy carried by [`UiHealthRecord::route`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum UiSurfaceRoute {
-    /// Directly embedded inside the host DAW view hierarchy.
-    Embedded,
-    /// Hosted in a plugin-owned native child or floating window.
-    NativeChild,
-    /// Standalone desktop application window.
-    Standalone,
-    /// Unclassified or unknown hosting route.
-    #[default]
-    Unknown,
-}
-
-impl UiSurfaceRoute {
-    /// Stable `snake_case` wire identifier for this surface route.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Embedded => "embedded",
-            Self::NativeChild => "native_child",
-            Self::Standalone => "standalone",
-            Self::Unknown => "unknown",
-        }
+wire_enum! {
+    /// Closed surface hosting route taxonomy carried by [`UiHealthRecord::route`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum UiSurfaceRoute {
+        /// Directly embedded inside the host DAW view hierarchy.
+        Embedded => "embedded",
+        /// Hosted in a plugin-owned native child or floating window.
+        NativeChild => "native_child",
+        /// Standalone desktop application window.
+        Standalone => "standalone",
+        /// Unclassified or unknown hosting route.
+        #[default]
+        Unknown => "unknown",
     }
-
-    /// Parses a `snake_case` wire identifier back into a [`UiSurfaceRoute`].
-    #[must_use]
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "matches ReportKind::from_str Option API"
-    )]
-    pub fn from_str(raw: &str) -> Option<Self> {
-        match raw {
-            "embedded" => Some(Self::Embedded),
-            "native_child" => Some(Self::NativeChild),
-            "standalone" => Some(Self::Standalone),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
-    }
+    pub fn from_str
 }
 
 impl std::fmt::Display for UiSurfaceRoute {
@@ -1335,9 +1202,7 @@ struct InFlightLease(PathBuf);
 
 impl InFlightLease {
     fn try_acquire(path: &Path) -> Option<Arc<Self>> {
-        let mut in_flight = in_flight_reports()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut in_flight = lock_recover(in_flight_reports());
         if !in_flight.insert(path.to_path_buf()) {
             return None;
         }
@@ -1347,10 +1212,7 @@ impl InFlightLease {
 
 impl Drop for InFlightLease {
     fn drop(&mut self) {
-        in_flight_reports()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+        lock_recover(in_flight_reports()).remove(&self.0);
     }
 }
 
@@ -1517,7 +1379,6 @@ pub(crate) struct UiHealthProcessLimiter {
 
 struct SessionState {
     report: DiagnosticsReport,
-    breadcrumbs: VecDeque<Breadcrumb>,
     audio_sentinel: AudioSentinel,
     editor_armed: bool,
     destroyed: bool,
@@ -1546,6 +1407,16 @@ struct ReportCountCache {
 }
 
 impl SessionState {
+    // Keep one chronological copy in the report. At the cap we move at
+    // most 31 entries in place, without cloning the strings on every push.
+    fn push_breadcrumb(&mut self, crumb: Breadcrumb) {
+        let history = &mut self.report.breadcrumbs;
+        if history.len() >= MAX_BREADCRUMBS {
+            history.remove(0);
+        }
+        history.push(crumb);
+    }
+
     #[inline]
     const fn sentinel_armed(&self) -> bool {
         matches!(self.audio_sentinel, AudioSentinel::Armed) || self.editor_armed
@@ -1614,15 +1485,102 @@ impl std::fmt::Debug for SessionHandle {
     }
 }
 
+// The owning guard and the cloneable handle expose the same operations.
+// Keep inherent methods on both types, borrowing their existing Arc.
+macro_rules! session_methods {
+    ($inner:tt) => {
+        /// Audio-thread safe: requests arming the `AudioProcessEnter` freeze sentinel
+        /// without allocating or acquiring locks.
+        #[inline]
+        pub fn request_arm_audio_process(&self) {
+            self.$inner.request_arm_audio_process();
+        }
+
+        /// Audio-thread safe: requests disarming a pending `AudioProcessEnter` sentinel
+        /// without allocating or acquiring locks.
+        #[inline]
+        pub fn request_disarm_audio_process(&self) {
+            self.$inner.request_disarm_audio_process();
+        }
+
+        /// Cold-path (main thread): disarms an armed `AudioProcessEnter` sentinel when audio
+        /// processing stops or deactivates before any audio block has completed, returning
+        /// the audio sentinel to `Idle` so a later start can still catch genuine crashes.
+        pub fn disarm_audio_process(&self) {
+            self.$inner.disarm_audio_process();
+        }
+
+        /// Updates the session's GPU VRAM, shared memory, and PCI vendor/device IDs.
+        pub fn record_gpu_details(
+            &self,
+            vram_mb: u64,
+            shared_mem_mb: u64,
+            vendor_id: u32,
+            device_id: u32,
+        ) {
+            self.$inner
+                .record_gpu_details(vram_mb, shared_mem_mb, vendor_id, device_id);
+        }
+
+        /// Updates the session's swapchain presentation mode, monitor refresh rate, and DPI scale.
+        pub fn record_display_info(
+            &self,
+            swapchain_mode: &str,
+            display_hz: u32,
+            display_scale_pct: u32,
+        ) {
+            self.$inner
+                .record_display_info(swapchain_mode, display_hz, display_scale_pct);
+        }
+
+        /// Updates the session's active frame pacer mode (e.g. `"DwmVBlank"` or `"SetTimer10ms"`).
+        pub fn record_pacer_mode(&self, mode: &str) {
+            self.$inner.record_pacer_mode(mode);
+        }
+
+        /// Records `editor_close_ok` and clears the active freeze sentinel (clean editor close).
+        pub fn record_editor_close_ok(&self) {
+            self.$inner.record_editor_close_ok();
+        }
+
+        /// Records a caught Rust panic as an immutable `panic-*.json` pending report
+        /// (deduplicated once per `(action, location)` per session, capped at 8).
+        pub fn record_panic(&self, action: &str, location: &str, message: &str, backtrace: &str) {
+            self.$inner
+                .record_panic(action, location, message, backtrace);
+        }
+
+        /// Records a `ui_never_visible` report once per session when an editor opens without
+        /// ever presenting a visible (`Shown`) frame.
+        pub fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
+            self.$inner.record_ui_never_visible(detail);
+        }
+
+        /// Records a structured GPU error as a `gpu-failure-*.json` pending report
+        /// (deduplicated per `(plugin, stage, code)`, capped at 8 distinct errors per plugin).
+        pub fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
+            self.$inner.record_gpu_error(detail);
+        }
+
+        /// Records a non-fatal GPU failure (probe, swapchain attach, device-lost, or CPU fallback)
+        /// as an immutable `gpu-failure-*.json` pending report (backwards-compatible wrapper over
+        /// [`Self::record_gpu_error`], deduplicated per `(plugin, stage, code=0)`).
+        pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
+            self.$inner.record_gpu_failure(stage, detail);
+        }
+
+        /// Notes that the editor draws without a GPU. Adds a breadcrumb, never a report.
+        pub fn record_software_render(&self, reason: &str, detail: &str) {
+            self.$inner.record_software_render(reason, detail);
+        }
+    };
+}
+
 impl SessionHandle {
     /// The plugin's sanitized id and its version, as recorded when the session began.
     #[must_use]
     pub fn plugin_identity(&self) -> (String, String) {
-        let state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = lock_recover(&self.0.state);
         (
             state.report.plugin_id.clone(),
             state.report.plugin_version.clone(),
@@ -1641,93 +1599,11 @@ impl SessionHandle {
         self.0.record_milestone(milestone, detail);
     }
 
-    /// Audio-thread safe: requests arming the `AudioProcessEnter` freeze sentinel
-    /// without allocating or acquiring locks.
-    #[inline]
-    pub fn request_arm_audio_process(&self) {
-        self.0.request_arm_audio_process();
-    }
-
-    /// Audio-thread safe: requests disarming a pending `AudioProcessEnter` sentinel
-    /// without allocating or acquiring locks.
-    #[inline]
-    pub fn request_disarm_audio_process(&self) {
-        self.0.request_disarm_audio_process();
-    }
-
-    /// Cold-path (main thread): disarms an armed `AudioProcessEnter` sentinel when audio
-    /// processing stops or deactivates before any audio block has completed, returning
-    /// the audio sentinel to `Idle` so a later start can still catch genuine crashes.
-    pub fn disarm_audio_process(&self) {
-        self.0.disarm_audio_process();
-    }
+    session_methods!(0);
 
     /// Updates the session's active GPU backend, adapter, and driver metadata.
     pub fn record_gpu_info(&self, backend: &str, adapter: &str, driver_version: &str) {
         self.0.record_gpu_info(backend, adapter, driver_version);
-    }
-
-    /// Updates the session's GPU VRAM, shared memory, and PCI vendor/device IDs.
-    pub fn record_gpu_details(
-        &self,
-        vram_mb: u64,
-        shared_mem_mb: u64,
-        vendor_id: u32,
-        device_id: u32,
-    ) {
-        self.0
-            .record_gpu_details(vram_mb, shared_mem_mb, vendor_id, device_id);
-    }
-
-    /// Updates the session's swapchain presentation mode, monitor refresh rate, and DPI scale.
-    pub fn record_display_info(
-        &self,
-        swapchain_mode: &str,
-        display_hz: u32,
-        display_scale_pct: u32,
-    ) {
-        self.0
-            .record_display_info(swapchain_mode, display_hz, display_scale_pct);
-    }
-
-    /// Updates the session's active frame pacer mode (e.g. `"DwmVBlank"` or `"SetTimer10ms"`).
-    pub fn record_pacer_mode(&self, mode: &str) {
-        self.0.record_pacer_mode(mode);
-    }
-
-    /// Records `editor_close_ok` and clears the active freeze sentinel (clean editor close).
-    pub fn record_editor_close_ok(&self) {
-        self.0.record_editor_close_ok();
-    }
-
-    /// Records a caught Rust panic as an immutable `panic-*.json` pending report
-    /// (deduplicated once per `(action, location)` per session, capped at 8).
-    pub fn record_panic(&self, action: &str, location: &str, message: &str, backtrace: &str) {
-        self.0.record_panic(action, location, message, backtrace);
-    }
-
-    /// Records a `ui_never_visible` report once per session when an editor opens without
-    /// ever presenting a visible (`Shown`) frame.
-    pub fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
-        self.0.record_ui_never_visible(detail);
-    }
-
-    /// Records a structured GPU error as a `gpu-failure-*.json` pending report
-    /// (deduplicated per `(plugin, stage, code)`, capped at 8 distinct errors per plugin).
-    pub fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
-        self.0.record_gpu_error(detail);
-    }
-
-    /// Records a non-fatal GPU failure (probe, swapchain attach, device-lost, or CPU fallback)
-    /// as an immutable `gpu-failure-*.json` pending report (backwards-compatible wrapper over
-    /// [`Self::record_gpu_error`], deduplicated per `(plugin, stage, code=0)`).
-    pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
-        self.0.record_gpu_failure(stage, detail);
-    }
-
-    /// Notes that the editor draws without a GPU. Adds a breadcrumb, never a report.
-    pub fn record_software_render(&self, reason: &str, detail: &str) {
-        self.0.record_software_render(reason, detail);
     }
 
     /// Records a recoverable error as an `error-*.json` report, uploaded live
@@ -1796,21 +1672,14 @@ impl SessionHandle {
     /// Attaches an instance's wait-free [`AudioPerfTracker`] to this session so diagnostic
     /// snapshots and reports include callback deadline overruns and host xruns. Cold path only.
     pub fn attach_audio_perf(&self, tracker: Arc<AudioPerfTracker>) {
-        *self
-            .0
-            .audio_perf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tracker);
+        *lock_recover(&self.0.audio_perf) = Some(tracker);
     }
 
     /// Captures a point-in-time [`DspPerfSnapshot`] from the attached [`AudioPerfTracker`],
     /// if one has been bound to this session.
     #[must_use]
     pub fn dsp_perf_snapshot(&self) -> Option<DspPerfSnapshot> {
-        self.0
-            .audio_perf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.0.audio_perf)
             .as_ref()
             .map(|t| t.snapshot())
     }
@@ -1832,36 +1701,38 @@ impl SessionHandle {
 
     #[cfg(test)]
     pub(crate) fn report_count_scans(&self) -> u64 {
-        self.0
-            .report_counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scan_count
+        lock_recover(&self.0.report_counts).scan_count
     }
 
     #[cfg(test)]
     pub(crate) fn auto_upload_pref_reads(&self) -> u64 {
-        self.0
-            .report_counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pref_reads
+        lock_recover(&self.0.report_counts).pref_reads
     }
+}
+
+enum MetadataChange {
+    Unchanged,
+    Sentinel,
+    SentinelAndCrashHandler,
+}
+
+fn replace_default_sha(current: &mut String, compiled: &str, sha: &str) -> bool {
+    if current == sha || (!current.is_empty() && current != compiled) {
+        return false;
+    }
+    sha.clone_into(current);
+    true
 }
 
 impl SessionInner {
     fn current_audio_perf_summary(&self) -> Option<AudioPerfSummary> {
-        self.audio_perf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.audio_perf)
             .as_ref()
             .and_then(|t| t.summary())
     }
 
     fn current_live_audio_perf(&self) -> Option<LiveAudioPerf> {
-        self.audio_perf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.audio_perf)
             .as_ref()
             .and_then(|t| t.live_audio_perf())
     }
@@ -1874,10 +1745,7 @@ impl SessionInner {
         let pref_gen = transport::auto_upload_generation();
         #[cfg(miri)]
         {
-            let mut cache = self
-                .report_counts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = lock_recover(&self.report_counts);
             if !cache.pref_initialized || cache.auto_upload_gen != pref_gen {
                 cache.auto_upload_enabled = transport::is_auto_upload_enabled_in(&self.base_dir);
                 cache.auto_upload_gen = pref_gen;
@@ -1893,10 +1761,7 @@ impl SessionInner {
         {
             let now = std::time::Instant::now();
             let (need_counts, need_pref, cached_pref, cached_counts) = {
-                let cache = self
-                    .report_counts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cache = lock_recover(&self.report_counts);
                 let counts_fresh = cache
                     .refreshed_at
                     .is_some_and(|ts| now.saturating_duration_since(ts) < REPORT_COUNT_CACHE_TTL);
@@ -1924,10 +1789,7 @@ impl SessionInner {
                 cached_counts
             };
 
-            let mut cache = self
-                .report_counts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = lock_recover(&self.report_counts);
             if need_counts {
                 cache.refreshed_at = Some(std::time::Instant::now());
                 cache.pending = pending;
@@ -1959,15 +1821,11 @@ impl SessionInner {
         let endpoint_configured = transport::endpoint_configured();
         let log_dir = self.dir.clone();
 
-        let (report, breadcrumbs, gpu_error, ui_never_visible) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (report, gpu_error, ui_never_visible) = {
+            let mut st = lock_recover(&self.state);
             Self::refresh_git_sha_if_default(&mut st.report);
             (
                 st.report.clone(),
-                st.breadcrumbs.iter().cloned().collect(),
                 st.last_gpu_error.clone(),
                 st.last_ui_never_visible.clone(),
             )
@@ -2007,14 +1865,12 @@ impl SessionInner {
             log_dir,
             pending_reports,
             submitted_reports,
-            breadcrumbs,
+            breadcrumbs: report.breadcrumbs,
         }
     }
 
     fn completed_blocks(&self) -> u64 {
-        self.audio_perf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.audio_perf)
             .as_ref()
             .map_or(0, |t| t.completed_block_count())
     }
@@ -2032,9 +1888,7 @@ impl SessionInner {
 
     /// Cold watchdog helper: atomically consumes the pending first-block-ok signal (`1 -> 2`).
     pub(crate) fn take_pending_audio_ok(&self) -> bool {
-        self.audio_perf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recover(&self.audio_perf)
             .as_ref()
             .is_some_and(|t| t.take_pending_first_block_ok())
     }
@@ -2088,22 +1942,13 @@ impl SessionInner {
         });
     }
 
-    fn enqueue_report_write(
+    fn enqueue_report(
         &self,
-        dst: PathBuf,
         report: DiagnosticsReport,
-        body: String,
-    ) -> writer::SubmitOutcome {
-        self.enqueue_report_write_with_epoch(dst, report, body, 0)
-    }
-
-    fn enqueue_report_write_with_epoch(
-        &self,
-        dst: PathBuf,
-        report: DiagnosticsReport,
-        body: String,
         consent_epoch: u64,
     ) -> writer::SubmitOutcome {
+        let dst = self.dir.join(format!("{}.json", report.report_id));
+        let body = json::serialize_report(&report);
         self.submit_io_job(writer::DiagIoJob::WriteReport {
             base_dir: self.base_dir.clone(),
             dir: self.dir.clone(),
@@ -2137,14 +1982,8 @@ impl SessionInner {
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let seq = NEXT_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
 
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut limiter = self
-            .ui_health_limiter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = lock_recover(&self.state);
+        let mut limiter = lock_recover(&self.ui_health_limiter);
 
         let key: UiHealthCooldownKey = (
             st.report.plugin_id.clone(),
@@ -2222,7 +2061,7 @@ impl SessionInner {
         report.elapsed_since_milestone_ms = 0;
         report.exit_class.clear();
         report.native_report_id.clear();
-        report.breadcrumbs = project_ui_health_breadcrumbs(st.breadcrumbs.iter().cloned());
+        report.breadcrumbs = project_ui_health_breadcrumbs(report.breadcrumbs);
         report.panic = None;
         report.native_crash = None;
         report.audio_perf = None;
@@ -2233,9 +2072,7 @@ impl SessionInner {
         report.hang_frames.clear();
         report.recovered_after_ms = None;
 
-        let dst = self.dir.join(format!("{}.json", report.report_id));
-        let body = json::serialize_report(&report);
-        let outcome = self.enqueue_report_write_with_epoch(dst, report, body, consent_epoch);
+        let outcome = self.enqueue_report(report, consent_epoch);
         if !outcome.is_accepted() {
             return UiHealthOutcome::QueueRejected;
         }
@@ -2277,9 +2114,7 @@ impl SessionInner {
         st: &mut SessionState,
         now_ms: u64,
     ) -> bool {
-        let mut guard = set
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_recover(set);
         if guard.contains(&key) {
             return false;
         }
@@ -2293,36 +2128,6 @@ impl SessionInner {
         guard.insert(key)
     }
 
-    fn backfill_git_sha(&self, sha: &str) {
-        let capture = self.capture_allowed_fast();
-        let compiled = compiled_git_sha();
-        let (serialized, veh_meta) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.report.git_sha == sha {
-                return;
-            }
-            if !st.report.git_sha.is_empty() && st.report.git_sha != compiled {
-                return;
-            }
-            sha.clone_into(&mut st.report.git_sha);
-            let body = if capture && st.sentinel_armed() {
-                Some(json::serialize_report(&st.report))
-            } else {
-                None
-            };
-            (body, st.report.clone())
-        };
-        if let Some(body) = serialized {
-            self.enqueue_sentinel_write(body);
-        }
-        if capture {
-            self.publish_veh(&veh_meta);
-        }
-    }
-
     fn try_reserve_gpu_error(
         plugin_id: &str,
         stage: &str,
@@ -2330,9 +2135,7 @@ impl SessionInner {
         st: &mut SessionState,
         now_ms: u64,
     ) -> bool {
-        let mut guard = emitted_gpu_incidents()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_recover(emitted_gpu_incidents());
         let key = (stage.to_owned(), code);
         if let Some(seen) = guard.get(plugin_id)
             && (seen.contains(&key) || seen.len() >= MAX_GPU_ERRORS_PER_PLUGIN)
@@ -2352,44 +2155,32 @@ impl SessionInner {
         guard.entry(plugin_id.to_owned()).or_default().insert(key)
     }
 
-    fn backfill_monorepo_sha(&self, sha: &str) {
-        let capture = self.capture_allowed_fast();
-        let compiled = compiled_monorepo_sha();
-        let serialized = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.report.monorepo_sha == sha {
-                return;
-            }
-            if !st.report.monorepo_sha.is_empty() && st.report.monorepo_sha != compiled {
-                return;
-            }
-            sha.clone_into(&mut st.report.monorepo_sha);
-            if capture && st.sentinel_armed() {
-                Some(json::serialize_report(&st.report))
+    fn backfill_git_sha(&self, sha: &str) {
+        self.update_metadata_and_flush(|report| {
+            if replace_default_sha(&mut report.git_sha, compiled_git_sha(), sha) {
+                MetadataChange::SentinelAndCrashHandler
             } else {
-                None
+                MetadataChange::Unchanged
             }
-        };
-        if let Some(body) = serialized {
-            self.enqueue_sentinel_write(body);
-        }
+        });
+    }
+
+    fn backfill_monorepo_sha(&self, sha: &str) {
+        self.update_metadata_and_flush(|report| {
+            if replace_default_sha(&mut report.monorepo_sha, compiled_monorepo_sha(), sha) {
+                MetadataChange::Sentinel
+            } else {
+                MetadataChange::Unchanged
+            }
+        });
     }
 
     fn refresh_git_sha_if_default(report: &mut DiagnosticsReport) {
         if let Some(sha) = BUILD_GIT_SHA.get() {
-            let compiled = compiled_git_sha();
-            if report.git_sha.is_empty() || report.git_sha == compiled {
-                sha.clone_into(&mut report.git_sha);
-            }
+            replace_default_sha(&mut report.git_sha, compiled_git_sha(), sha);
         }
-        if let Some(mono) = BUILD_MONOREPO_SHA.get() {
-            let compiled = compiled_monorepo_sha();
-            if report.monorepo_sha.is_empty() || report.monorepo_sha == compiled {
-                mono.clone_into(&mut report.monorepo_sha);
-            }
+        if let Some(sha) = BUILD_MONOREPO_SHA.get() {
+            replace_default_sha(&mut report.monorepo_sha, compiled_monorepo_sha(), sha);
         }
     }
 
@@ -2405,10 +2196,7 @@ impl SessionInner {
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let detail = truncate_str(detail, MAX_DETAIL_CHARS);
         let veh_meta = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             Self::refresh_git_sha_if_default(&mut st.report);
             // Ignore duplicate, cancelled, or out-of-order `AudioProcessEnter` before
             // mutating breadcrumbs or `last_milestone` so it can never clobber
@@ -2422,10 +2210,7 @@ impl SessionInner {
             st.report.blocks_done = blocks_done;
             st.report.set_processing_count = set_processing_count;
             st.report.process_uptime_ms = ts_ms.saturating_sub(st.report.started_at_ms);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms,
                 milestone: milestone.as_str().to_owned(),
                 detail,
@@ -2440,7 +2225,6 @@ impl SessionInner {
                 milestone.as_str().clone_into(&mut st.report.last_milestone);
                 st.report.last_milestone_at_ms = ts_ms;
             }
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
 
             let op = match milestone {
                 Milestone::FirstFramePresentOk
@@ -2595,10 +2379,7 @@ impl SessionInner {
         }
         let capture = self.capture_allowed_fast();
         let veh_meta = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             if st.audio_sentinel != AudioSentinel::Armed {
                 return;
             }
@@ -2606,6 +2387,7 @@ impl SessionInner {
             if !st.editor_armed && st.report.last_milestone == Milestone::AudioProcessEnter.as_str()
             {
                 let prev = st
+                    .report
                     .breadcrumbs
                     .iter()
                     .rev()
@@ -2634,46 +2416,37 @@ impl SessionInner {
     }
 
     fn record_gpu_info(&self, backend: &str, adapter: &str, driver_version: &str) {
-        let capture = self.capture_allowed_fast();
-        let (serialized, veh_meta) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.report.gpu_backend = truncate_str(backend, 64);
-            st.report.gpu_adapter = truncate_str(adapter, 128);
-            st.report.gpu_driver_version = truncate_str(driver_version, 96);
-            let body = if capture && st.sentinel_armed() {
-                Some(json::serialize_report(&st.report))
-            } else {
-                None
-            };
-            (body, st.report.clone())
-        };
-        if let Some(body) = serialized {
-            self.enqueue_sentinel_write(body);
-        }
-        if capture {
-            self.publish_veh(&veh_meta);
-        }
+        self.update_metadata_and_flush(|report| {
+            report.gpu_backend = truncate_str(backend, 64);
+            report.gpu_adapter = truncate_str(adapter, 128);
+            report.gpu_driver_version = truncate_str(driver_version, 96);
+            MetadataChange::SentinelAndCrashHandler
+        });
     }
 
-    fn update_metadata_and_flush(&self, mutate: impl FnOnce(&mut DiagnosticsReport)) {
+    fn update_metadata_and_flush(
+        &self,
+        mutate: impl FnOnce(&mut DiagnosticsReport) -> MetadataChange,
+    ) {
         let capture = self.capture_allowed_fast();
-        let serialized = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mutate(&mut st.report);
-            if capture && st.sentinel_armed() {
-                Some(json::serialize_report(&st.report))
-            } else {
-                None
+        let (serialized, veh_meta) = {
+            let mut st = lock_recover(&self.state);
+            let change = mutate(&mut st.report);
+            if !capture || matches!(change, MetadataChange::Unchanged) {
+                return;
             }
+            let body = st
+                .sentinel_armed()
+                .then(|| json::serialize_report(&st.report));
+            let meta = matches!(change, MetadataChange::SentinelAndCrashHandler)
+                .then(|| st.report.clone());
+            (body, meta)
         };
         if let Some(body) = serialized {
             self.enqueue_sentinel_write(body);
+        }
+        if let Some(meta) = veh_meta {
+            self.publish_veh(&meta);
         }
     }
 
@@ -2683,6 +2456,7 @@ impl SessionInner {
             report.gpu_shared_mem_mb = shared_mem_mb;
             report.gpu_vendor_id = vendor_id;
             report.gpu_device_id = device_id;
+            MetadataChange::Sentinel
         });
     }
 
@@ -2692,6 +2466,7 @@ impl SessionInner {
             report.swapchain_mode = mode;
             report.display_hz = display_hz;
             report.display_scale_pct = display_scale_pct;
+            MetadataChange::Sentinel
         });
     }
 
@@ -2699,20 +2474,15 @@ impl SessionInner {
         let mode = truncate_str(mode, 64);
         self.update_metadata_and_flush(|report| {
             report.pacer_mode = mode;
+            MetadataChange::Sentinel
         });
     }
 
     fn record_editor_close_ok(&self) {
         let ts_ms = platform::now_unix_ms();
         {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            let mut st = lock_recover(&self.state);
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms,
                 milestone: Milestone::EditorCloseOk.as_str().to_owned(),
                 detail: String::new(),
@@ -2721,7 +2491,6 @@ impl SessionInner {
                 .as_str()
                 .clone_into(&mut st.report.last_milestone);
             st.report.last_milestone_at_ms = ts_ms;
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.disarm_audio();
             self.audio_sentinel_fast
                 .store(st.audio_sentinel.as_u8(), Ordering::Release);
@@ -2748,10 +2517,7 @@ impl SessionInner {
         let blocks_done = self.completed_blocks();
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let report = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             let dedup_key = (action_clean.clone(), location_clean.clone());
             if st.emitted_panics.contains(&dedup_key) {
                 return;
@@ -2770,7 +2536,6 @@ impl SessionInner {
             r.blocks_done = blocks_done;
             r.set_processing_count = set_processing_count;
             r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
-            r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             r.audio_perf = audio_perf;
             r.panic = Some(PanicDetail {
                 action: action_clean,
@@ -2841,10 +2606,7 @@ impl SessionInner {
         let blocks_done = self.completed_blocks();
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let report = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             if st.last_ui_never_visible.is_none() {
                 st.last_ui_never_visible = Some(record.clone());
             }
@@ -2853,15 +2615,11 @@ impl SessionInner {
             }
             st.ui_never_visible_emitted = true;
             Self::refresh_git_sha_if_default(&mut st.report);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms: now_ms,
                 milestone: "ui.never_visible".to_owned(),
                 detail: crumb_detail,
             });
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             let mut r = st.report.clone();
             r.kind = ReportKind::UiNeverVisible;
             r.report_id = format!(
@@ -2879,9 +2637,7 @@ impl SessionInner {
             r.ui_never_visible = Some(record);
             r
         };
-        let dst = self.dir.join(format!("{}.json", report.report_id));
-        let body = json::serialize_report(&report);
-        let _ = self.enqueue_report_write(dst, report, body);
+        let _ = self.enqueue_report(report, 0);
     }
 
     fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
@@ -2967,10 +2723,7 @@ impl SessionInner {
         let blocks_done = self.completed_blocks();
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let report = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             if let Some(ref rec) = structured_record {
                 st.last_gpu_error = Some(rec.clone());
             } else if let Some(ref min_rec) = minimal_record {
@@ -2990,15 +2743,11 @@ impl SessionInner {
                 return;
             }
             Self::refresh_git_sha_if_default(&mut st.report);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms: now_ms,
                 milestone: format!("gpu_failure:{stage_clean}"),
                 detail: crumb_detail,
             });
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             let plugin_id = st.report.plugin_id.clone();
             if !Self::try_reserve_gpu_error(&plugin_id, &stage_clean, detail.code, &mut st, now_ms)
             {
@@ -3014,13 +2763,10 @@ impl SessionInner {
             r.last_milestone = format!("gpu_failure:{stage_clean}");
             r.last_milestone_at_ms = now_ms;
             r.elapsed_since_milestone_ms = 0;
-            r.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             r.gpu_error = structured_record;
             r
         };
-        let dst = self.dir.join(format!("{}.json", report.report_id));
-        let body = json::serialize_report(&report);
-        let _ = self.enqueue_report_write(dst, report, body);
+        let _ = self.enqueue_report(report, 0);
     }
 
     /// Drawing without a GPU is a state, not a fault: it only adds context to a later report.
@@ -3034,15 +2780,8 @@ impl SessionInner {
             milestone: format!("software_render:{}", truncate_str(reason, 64)),
             detail: truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS),
         };
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-            st.breadcrumbs.pop_front();
-        }
-        st.breadcrumbs.push_back(crumb);
-        st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
+        let mut st = lock_recover(&self.state);
+        st.push_breadcrumb(crumb);
     }
 
     /// Writes one immutable `<prefix>-*.json` report of `kind` and uploads it live, at most
@@ -3077,24 +2816,17 @@ impl SessionInner {
         let blocks_done = self.completed_blocks();
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let (sentinel_body, veh_meta, report) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             Self::refresh_git_sha_if_default(&mut st.report);
             st.report.blocks_done = blocks_done;
             st.report.set_processing_count = set_processing_count;
             st.report.process_uptime_ms = now_ms.saturating_sub(st.report.started_at_ms);
             let elapsed_since_prev = now_ms.saturating_sub(st.report.last_milestone_at_ms);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms: now_ms,
                 milestone: crumb_label.clone(),
                 detail: detail_clean,
             });
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             let link_sentinel = sentinel_milestone.is_some();
             if link_sentinel {
                 crumb_label.clone_into(&mut st.report.last_milestone);
@@ -3147,9 +2879,7 @@ impl SessionInner {
             self.publish_veh(&meta);
         }
         if let Some(report) = report {
-            let dst = self.dir.join(format!("{}.json", report.report_id));
-            let body = json::serialize_report(&report);
-            let _ = self.enqueue_report_write(dst, report, body);
+            let _ = self.enqueue_report(report, 0);
         }
     }
 
@@ -3160,19 +2890,12 @@ impl SessionInner {
         let now_ms = platform::now_unix_ms();
         let stage_clean = truncate_str(stage, 64);
         let serialized = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            let mut st = lock_recover(&self.state);
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms: now_ms,
                 milestone: format!("hang_recovered:{stage_clean}"),
                 detail: format!("recovered_after_ms={recovered_after_ms}"),
             });
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.report.recovered_after_ms = Some(recovered_after_ms);
             if st.sentinel_armed() {
                 Some(json::serialize_report(&st.report))
@@ -3190,15 +2913,9 @@ impl SessionInner {
         let blocks_done = self.completed_blocks();
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
         let was_armed = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock_recover(&self.state);
             let armed = st.sentinel_armed();
-            if st.breadcrumbs.len() >= MAX_BREADCRUMBS {
-                st.breadcrumbs.pop_front();
-            }
-            st.breadcrumbs.push_back(Breadcrumb {
+            st.push_breadcrumb(Breadcrumb {
                 ts_ms,
                 milestone: Milestone::PluginDestroyOk.as_str().to_owned(),
                 detail: String::new(),
@@ -3211,7 +2928,6 @@ impl SessionInner {
             st.report.blocks_done = blocks_done;
             st.report.set_processing_count = set_processing_count;
             EXIT_CLASS_CLEAN.clone_into(&mut st.report.exit_class);
-            st.report.breadcrumbs = st.breadcrumbs.iter().cloned().collect();
             st.disarm_audio();
             self.audio_desired
                 .store(AUDIO_DESIRED_IDLE, Ordering::Release);
@@ -3233,10 +2949,7 @@ impl SessionInner {
         let audio_perf = self.current_audio_perf_summary();
         let blocks_done = self.completed_blocks();
         let set_processing_count = self.set_processing_count.load(Ordering::Relaxed);
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = lock_recover(&self.state);
         Self::refresh_git_sha_if_default(&mut st.report);
         st.report.audio_perf = audio_perf;
         st.report.blocks_done = blocks_done;
@@ -3382,8 +3095,6 @@ impl SessionGuard {
             milestone: Milestone::PluginCreate.as_str().to_owned(),
             detail: String::new(),
         };
-        let mut breadcrumbs = VecDeque::with_capacity(MAX_BREADCRUMBS);
-        breadcrumbs.push_back(initial_crumb.clone());
 
         let report = DiagnosticsReport {
             schema_version: SCHEMA_VERSION,
@@ -3463,7 +3174,6 @@ impl SessionGuard {
             test_writer,
             state: Mutex::new(SessionState {
                 report: report.clone(),
-                breadcrumbs,
                 audio_sentinel: AudioSentinel::Idle,
                 editor_armed: false,
                 destroyed: false,
@@ -3487,16 +3197,12 @@ impl SessionGuard {
         }
 
         {
-            let mut live = LIVE_SESSIONS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut live = lock_recover(&LIVE_SESSIONS);
             live.retain(|w| w.strong_count() > 0);
             live.push(Arc::downgrade(&inner));
         }
 
-        *PROCESS_ACTIVE_SESSION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&inner);
+        *lock_recover(&PROCESS_ACTIVE_SESSION) = Arc::downgrade(&inner);
 
         Self { inner }
     }
@@ -3520,91 +3226,11 @@ impl SessionGuard {
         self.inner.record_milestone(milestone, detail);
     }
 
-    /// Audio-thread safe: requests arming the `AudioProcessEnter` freeze sentinel
-    /// without allocating or acquiring locks.
-    #[inline]
-    pub fn request_arm_audio_process(&self) {
-        self.inner.request_arm_audio_process();
-    }
-
-    /// Audio-thread safe: requests disarming a pending `AudioProcessEnter` sentinel
-    /// without allocating or acquiring locks.
-    #[inline]
-    pub fn request_disarm_audio_process(&self) {
-        self.inner.request_disarm_audio_process();
-    }
-
-    /// Cold-path (main thread): disarms a pending `AudioProcessEnter` sentinel when
-    /// audio processing stops or deactivates before any audio block has completed,
-    /// returning the audio sentinel to `Idle` so a later start can still catch genuine
-    /// first-block crashes.
-    pub fn disarm_audio_process(&self) {
-        self.inner.disarm_audio_process();
-    }
+    session_methods!(inner);
 
     /// Updates GPU backend, adapter, and driver version on this session.
     pub fn set_gpu_info(&self, backend: &str, adapter: &str, driver_version: &str) {
         self.inner.record_gpu_info(backend, adapter, driver_version);
-    }
-
-    /// Updates GPU VRAM, shared memory, and PCI vendor/device IDs on this session.
-    pub fn record_gpu_details(
-        &self,
-        vram_mb: u64,
-        shared_mem_mb: u64,
-        vendor_id: u32,
-        device_id: u32,
-    ) {
-        self.inner
-            .record_gpu_details(vram_mb, shared_mem_mb, vendor_id, device_id);
-    }
-
-    /// Updates swapchain presentation mode, monitor refresh rate, and DPI scale on this session.
-    pub fn record_display_info(
-        &self,
-        swapchain_mode: &str,
-        display_hz: u32,
-        display_scale_pct: u32,
-    ) {
-        self.inner
-            .record_display_info(swapchain_mode, display_hz, display_scale_pct);
-    }
-
-    /// Updates the active frame pacer mode on this session.
-    pub fn record_pacer_mode(&self, mode: &str) {
-        self.inner.record_pacer_mode(mode);
-    }
-
-    /// Records `editor_close_ok` and clears the active freeze sentinel.
-    pub fn record_editor_close_ok(&self) {
-        self.inner.record_editor_close_ok();
-    }
-
-    /// Records a caught Rust panic for this session.
-    pub fn record_panic(&self, action: &str, location: &str, message: &str, backtrace: &str) {
-        self.inner
-            .record_panic(action, location, message, backtrace);
-    }
-
-    /// Records a `ui_never_visible` report once for this session.
-    pub fn record_ui_never_visible(&self, detail: &UiNeverVisibleDetail<'_>) {
-        self.inner.record_ui_never_visible(detail);
-    }
-
-    /// Records a structured GPU error for this session (deduped per `(stage, code)`, cap 8).
-    pub fn record_gpu_error(&self, detail: &GpuErrorDetail<'_>) {
-        self.inner.record_gpu_error(detail);
-    }
-
-    /// Records a non-fatal GPU failure for this session (backwards-compatible wrapper over
-    /// [`Self::record_gpu_error`]).
-    pub fn record_gpu_failure(&self, stage: &str, detail: &str) {
-        self.inner.record_gpu_failure(stage, detail);
-    }
-
-    /// Notes that the editor draws without a GPU. Adds a breadcrumb, never a report.
-    pub fn record_software_render(&self, reason: &str, detail: &str) {
-        self.inner.record_software_render(reason, detail);
     }
 
     /// Returns the on-disk path of this session's active sentinel file.
@@ -3617,13 +3243,7 @@ impl SessionGuard {
     /// `bundle_id -> clap_id -> name` just like [`SessionInfo::from_plugin_info`]).
     #[must_use]
     pub fn plugin_id(&self) -> String {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .report
-            .plugin_id
-            .clone()
+        lock_recover(&self.inner.state).report.plugin_id.clone()
     }
 }
 
@@ -3668,9 +3288,7 @@ pub fn current_session() -> Option<SessionHandle> {
     if let Some(handle) = tls_active_session() {
         return Some(handle);
     }
-    PROCESS_ACTIVE_SESSION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock_recover(&PROCESS_ACTIVE_SESSION)
         .upgrade()
         .map(SessionHandle)
 }
@@ -3907,9 +3525,7 @@ pub fn capture_panic_boundary_with<R>(
 
 /// Registers a global transport-agnostic handler invoked by [`dispatch_pending_crash_reports`].
 pub fn install_report_handler(handler: impl Fn(PendingCrashReport) + Send + Sync + 'static) {
-    *REPORT_HANDLER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(handler));
+    *lock_recover(&REPORT_HANDLER) = Some(Arc::new(handler));
 }
 
 /// Scans the default diagnostics directory for `plugin_id`, promotes any stale dead-PID
@@ -3932,9 +3548,7 @@ static AUDIO_DRAIN_LOCK: Mutex<()> = Mutex::new(());
 /// `request_arm_audio_process` or `request_disarm_audio_process` transition.
 fn drain_audio_sentinel_transitions() {
     let pending: Vec<Arc<SessionInner>> = {
-        let mut live = LIVE_SESSIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut live = lock_recover(&LIVE_SESSIONS);
         let mut out = Vec::new();
         live.retain(|w| {
             let Some(inner) = w.upgrade() else {
@@ -3955,9 +3569,7 @@ fn drain_audio_sentinel_transitions() {
 /// Cold pass: drains both audio-sentinel arm/disarm requests and first-block-ok completions
 /// under `AUDIO_DRAIN_LOCK` so all resulting writer jobs are enqueued before returning.
 pub(crate) fn drain_audio_lifecycle_transitions() {
-    let _guard = AUDIO_DRAIN_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_recover(&AUDIO_DRAIN_LOCK);
     drain_audio_sentinel_transitions();
     watchdog::drain_audio_process_ok();
 }
@@ -4006,10 +3618,7 @@ pub fn dispatch_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> us
         purge_pending_ui_health_in_dir(&dir);
         return 0;
     }
-    let handler = REPORT_HANDLER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let handler = lock_recover(&REPORT_HANDLER).clone();
     let Some(handler) = handler else {
         return 0;
     };
@@ -4400,18 +4009,13 @@ fn auto_dispatch_pending_reports_impl(
 
     if dedupe_once {
         let key = platform::sanitize_plugin_id(plugin_id);
-        let mut dispatched = auto_dispatched_plugins()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dispatched = lock_recover(auto_dispatched_plugins());
         if !dispatched.insert(key) {
             return;
         }
     }
 
-    let has_custom = REPORT_HANDLER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
+    let has_custom = lock_recover(&REPORT_HANDLER).is_some();
     if has_custom {
         let _ = dispatch_pending_crash_reports_in(base_dir, plugin_id);
         return;
@@ -4529,10 +4133,7 @@ fn dispatch_live_report_inner(
         return;
     }
 
-    let custom_handler = REPORT_HANDLER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let custom_handler = lock_recover(&REPORT_HANDLER).clone();
     if let Some(handler) = custom_handler {
         let Some(lease) = InFlightLease::try_acquire(path) else {
             return;
