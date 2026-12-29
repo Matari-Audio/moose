@@ -636,19 +636,14 @@ fn stage_aax(
 ) -> std::result::Result<PathBuf, crate::CargoMooseError> {
     let aax_dir = staging.join("aax").join(arch.tag());
     fs::create_dir_all(&aax_dir)?;
-    if !crate::commands::install::aax::emit_aax_bundle(
+    crate::commands::install::aax::emit_aax_bundle(
         root,
         p,
         config,
         &aax_dir,
         Some(arch.triple()),
         &[],
-    )? {
-        return Err(
-            "AAX packaging requested, but AAX_SDK_PATH is not set to a valid Avid AAX SDK directory."
-                .into(),
-        );
-    }
+    )?;
     Ok(aax_dir
         .join(format!("{}.aaxplugin", p.file_stem()))
         .join("Contents")

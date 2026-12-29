@@ -43,12 +43,12 @@ pub mod __macro_deps {
 }
 
 /// The CLAP version moose implements. clap-sys 0.5 says 1.2.2; the stable
-/// ABI is unchanged through 1.2.10 (only drafts, docs and two surround
-/// constants were added), so the descriptors report the headers we track.
+/// ABI is unchanged through 1.2.11. The opt-in draft bindings track the
+/// same headers. Individual extensions are negotiated independently.
 pub const CLAP_VERSION: clap_sys::version::clap_version = clap_sys::version::clap_version {
     major: 1,
     minor: 2,
-    revision: 10,
+    revision: 11,
 };
 
 mod catalog_sync;
@@ -295,7 +295,7 @@ mod host_value_tests {
                 &TestPlugin::info(),
                 ptr::null(),
                 false,
-                false,
+                None,
                 Some(64),
             );
             assert_eq!(params.gain_modulated_value(), -10.);
@@ -1360,7 +1360,7 @@ mod inactive_recall_tests {
             let output = storage.as_ostream();
             assert!(state_save::<TestPlugin>(plugin, &raw const output));
             data.params_arc.set_plain(0, 6.);
-            defer_param_change(&mut data.audio.enter().deferred_params, 0, 6.);
+            defer_param_change(&mut data.audio.enter().deferred_params, 0, 6., 0);
             let input = storage.as_istream();
             assert!(state_load::<TestPlugin>(plugin, &raw const input));
             assert_eq!(data.params_arc.get_plain(0), Some(original));
@@ -1948,6 +1948,12 @@ unsafe fn create_gated<P: PluginExport>(
         // amortizes the cost into instance creation, where it belongs.
         // Read before `info` is moved into the struct literal below.
         let midi_input_ports = info.midi_input_ports;
+        // Both input lists need the same exact-event capacity for rebasing.
+        let input_capacity = if midi_input_ports == 0 {
+            EVENT_LIST_PREALLOC
+        } else {
+            4 * events::MAX_VOICES
+        } + param_count;
         // A plugin with no MIDI/SysEx port skips the per-list SysEx pool.
         let in_pool = if info.accepts_midi_in {
             SYSEX_POOL_PREALLOC
@@ -2029,6 +2035,7 @@ unsafe fn create_gated<P: PluginExport>(
             ports_rescan: AtomicBool::new(false),
             gui_changes: Arc::new(GuiChangeQueue::new(GUI_QUEUE_CAPACITY)),
             gui_overflow: Arc::new(AtomicBool::new(false)),
+            input_overflow: AtomicBool::new(false),
             pending_state,
             panic_latch: {
                 let latch = moose_core::wrapper::PanicLatch::new();
@@ -2051,16 +2058,10 @@ unsafe fn create_gated<P: PluginExport>(
             pending_resize: AtomicU64::new(0),
             extensions: Extensions::<P>::new(),
             audio: PluginCell::new(ClapAudio {
-                event_list: EventList::with_capacity_and_pool(
-                    EVENT_LIST_PREALLOC + param_count,
-                    in_pool,
-                ),
+                event_list: EventList::with_capacity_and_pool(input_capacity, in_pool),
                 sounding_notes: SoundingNotes::new(midi_input_ports),
                 output_events: EventList::with_capacity_and_pool(EVENT_LIST_PREALLOC, out_pool),
-                sub_event_scratch: EventList::with_capacity_and_pool(
-                    EVENT_LIST_PREALLOC + param_count,
-                    in_pool,
-                ),
+                sub_event_scratch: EventList::with_capacity_and_pool(input_capacity, in_pool),
                 deferred_params: Vec::with_capacity(param_count),
                 sample_rate: 44100.0,
                 max_block_size: 1024,
@@ -2998,18 +2999,18 @@ mod deferred_param_tests {
     #[test]
     fn flushed_changes_are_latest_wins_and_bounded() {
         let mut deferred = Vec::with_capacity(2);
-        defer_param_change(&mut deferred, 7, 0.2);
-        defer_param_change(&mut deferred, 7, 0.6);
-        defer_param_change(&mut deferred, 8, 0.1);
-        defer_param_change(&mut deferred, 9, 0.9); // over capacity: dropped
-        assert_eq!(deferred, vec![(7, 0.6), (8, 0.1)]);
+        defer_param_change(&mut deferred, 7, 0.2, 0);
+        defer_param_change(&mut deferred, 7, 0.6, 0);
+        defer_param_change(&mut deferred, 8, 0.1, 0);
+        defer_param_change(&mut deferred, 9, 0.9, 0); // over capacity: dropped
+        assert_eq!(deferred, vec![(7, 0.6, 0), (8, 0.1, 0)]);
     }
 
     #[test]
     fn replayed_changes_precede_the_block_and_sort_stays_stable() {
-        let mut deferred = vec![(7, 0.6)];
+        let mut deferred = vec![(7, 0.6, 0)];
         let mut list = EventList::with_capacity(8);
-        replay_deferred_params(&mut list, &mut deferred, false);
+        replay_deferred_params(&mut list, &mut deferred, None);
         list.push(change(32, 7, 0.7));
         list.push(change(0, 8, 0.1));
         list.ensure_sorted_by_offset();
@@ -3026,9 +3027,9 @@ mod deferred_param_tests {
 
     #[test]
     fn state_load_discards_deferred_changes() {
-        let mut deferred = vec![(7, 0.6)];
+        let mut deferred = vec![(7, 0.6, 0)];
         let mut list = EventList::with_capacity(8);
-        replay_deferred_params(&mut list, &mut deferred, true);
+        replay_deferred_params(&mut list, &mut deferred, Some(1));
         assert_eq!(list.iter().count(), 0);
         assert_eq!(deferred, []);
     }

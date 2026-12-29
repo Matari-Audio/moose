@@ -1163,7 +1163,7 @@ fn two_byte_clap_midi_events_preserve_length_and_round_trip_exact_replay() {
             &info,
             &raw const in_events,
             false,
-            false,
+            None,
             Some(64),
         );
 

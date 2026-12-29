@@ -157,12 +157,6 @@ void MooseAAX_Parameters::SinkReleaseParam(void* user_data, uint32_t param_id) {
     self->ReleaseParameter(idStr.c_str());
 }
 
-void MooseAAX_Parameters::SinkLatencyChanged(void* user_data, uint32_t samples) {
-    auto* self = static_cast<MooseAAX_Parameters*>(user_data);
-    if (!self) return;
-    self->mLatency.Request(samples);
-}
-
 void MooseAAX_Parameters::SubmitLatency() {
     mLatency.Flush([this](uint32_t samples) {
         AAX_IController* controller = Controller();
@@ -209,13 +203,19 @@ AAX_Result MooseAAX_Parameters::EffectInit() {
     const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
     if (!d || !cbs) return AAX_ERROR_NULL_OBJECT;
 
+    mDescriptor = d;
+    mCallbacks = cbs;
     MooseAaxHostSink sink = {};
     sink.size = static_cast<uint32_t>(sizeof(MooseAaxHostSink));
     sink.user_data = this;
     sink.touch_param = SinkTouchParam;
     sink.set_param_normalized = SinkSetParamNormalized;
     sink.release_param = SinkReleaseParam;
-    sink.latency_changed = SinkLatencyChanged;
+    // Both timer drains serialize latency requests in Rust. Only the
+    // parameter timer submits them to the controller.
+    sink.latency_changed = [](void* user, uint32_t samples) {
+        static_cast<MooseAAX_Parameters*>(user)->mLatency.Request(samples);
+    };
     sink.state_dirty = SinkStateDirty;
     sink.param_values_changed = SinkParamValuesChanged;
     sink.param_presentation_changed = SinkParamPresentationChanged;
@@ -227,7 +227,11 @@ AAX_Result MooseAAX_Parameters::EffectInit() {
     AAX_CSampleRate sr = 44100.0;
     Controller()->GetSampleRate(&sr);
     mMaxBlockSize = 8192;
-    cbs->reset(mRustCtx, static_cast<double>(sr), mMaxBlockSize);
+    if (!moose_aax_reset_checked(mRustCtx, static_cast<double>(sr), mMaxBlockSize)) {
+        cbs->destroy(mRustCtx);
+        mRustCtx = nullptr;
+        return AAX_ERROR_NOT_INITIALIZED;
+    }
     mSilence.assign(mMaxBlockSize, 0.0f);
     mNativeEvents.reserve(MOOSE_AAX_NATIVE_EVENT_CAP);
     mNativeSysex.reserve(MOOSE_AAX_SYSEX_POOL_CAP);
@@ -314,7 +318,6 @@ AAX_Result MooseAAX_Parameters::EffectInit() {
     }
 
     // The prepared value is available before the first render or timer turn.
-    cbs->drain_host_queue(mRustCtx);
     mLatency.Request(cbs->latency_samples(mRustCtx));
     SubmitLatency();
     return AAX_SUCCESS;
@@ -338,10 +341,16 @@ AAX_Result MooseAAX_Parameters::NotificationReceived(
 }
 
 AAX_Result MooseAAX_Parameters::TimerWakeup() {
-    const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
-    if (mRustCtx && cbs) {
-        cbs->drain_host_queue(mRustCtx);
-        SubmitLatency();
+    if (mRustCtx && mCallbacks) {
+        moose_aax_drain_host_queue_parameters(mRustCtx, this,
+            [](void* user, uint32_t flags, uint32_t latency) {
+                auto* self = static_cast<MooseAAX_Parameters*>(user);
+                if (flags & MOOSE_AAX_UPDATE_DIRTY) SinkStateDirty(self);
+                if (flags & MOOSE_AAX_UPDATE_PRESENTATION) SinkParamPresentationChanged(self);
+                if (flags & MOOSE_AAX_UPDATE_VALUES) SinkParamValuesChanged(self);
+                if (flags & MOOSE_AAX_UPDATE_LATENCY) self->mLatency.Request(latency);
+                self->SubmitLatency();
+            });
     }
     return AAX_CMonolithicParameters::TimerWakeup();
 }
@@ -355,8 +364,8 @@ void MooseAAX_Parameters::RenderAudio(
     const TParamValPair* inSynchronizedParamValues[],
     int32_t inNumSynchronizedParamValues)
 {
-    const MooseAaxDescriptor* d = MooseAax_Descriptor();
-    const MooseAaxCallbacks* cbs = MooseAax_Callbacks();
+    const MooseAaxDescriptor* d = mDescriptor;
+    const MooseAaxCallbacks* cbs = mCallbacks;
     if (!mRustCtx || !d || !cbs) return;
 
     for (int32_t i = 0; i < inNumSynchronizedParamValues; i++) {
@@ -606,12 +615,13 @@ void MooseAAX_Parameters::RenderAudio(
         transport.valid ? &transport : nullptr);
 
     if (processStatus != MOOSE_AAX_EVENT_END) {
-        cbs->finish_output_events(mRustCtx, MOOSE_AAX_EVENT_INVALID);
+        cbs->finish_output_events(mRustCtx, processStatus);
         return;
     }
 
     auto* extendedInfo = reinterpret_cast<MooseAaxExtendedRenderInfo*>(ioRenderInfo);
-    AAX_IMIDINode* outputNode = extendedInfo->mOutputNode;
+    // Without MIDI the SDK puts private float storage in this field.
+    AAX_IMIDINode* outputNode = d->emits_midi ? extendedInfo->mOutputNode : nullptr;
     cbs->begin_output_events(mRustCtx, static_cast<uint32_t>(bufferSize));
     if (outputNode) {
         for (;;) {
@@ -734,7 +744,7 @@ AAX_Result MooseAAX_Parameters::GetChunk(AAX_CTypeID chunkID, AAX_SPlugInChunk* 
     if (size > static_cast<size_t>(INT32_MAX)) {
         mPendingChunk.clear();
         mPendingChunk.shrink_to_fit();
-        return AAX_ERROR_INVALID_CHUNK_SIZE;
+        return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     }
     if (size > 0) {
         // Pro Tools allocates `oChunk` using the byte size returned by
@@ -769,11 +779,11 @@ AAX_Result MooseAAX_Parameters::SetChunk(AAX_CTypeID chunkID, const AAX_SPlugInC
     if (chunkID != kMooseControlsChunkID) {
         return AAX_ERROR_INVALID_CHUNK_ID;
     }
-    if (!iChunk || iChunk->fSize <= 0) return AAX_ERROR_INVALID_CHUNK_SIZE;
+    if (!iChunk || iChunk->fSize <= 0) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     if (!cbs->state_load(mRustCtx,
                          reinterpret_cast<const uint8_t*>(iChunk->fData),
                          static_cast<uint32_t>(iChunk->fSize))) {
-        return AAX_ERROR_INVALID_CHUNK_SIZE;
+        return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     }
     mSavedGeneration.store(
         mStateGeneration.load(std::memory_order_acquire),

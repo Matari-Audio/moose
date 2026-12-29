@@ -670,6 +670,21 @@ pub trait Params: __private::Sealed + Send + Sync + 'static {
     /// Restore parameter values from a list of (id, value) pairs.
     fn restore_values(&self, values: &[(u32, f64)]);
 
+    /// Adapt numeric schema-zero preset files to plain values before schema
+    /// migration. Never called for DAW streams. Only edit the decoded entries,
+    /// leaving the live store untouched. Identify units from the format.
+    /// Derive with `#[params(prepare_preset_values = "method")]`.
+    ///
+    /// # Errors
+    /// Reject invalid legacy file layouts before any controls are applied.
+    fn prepare_preset_values(
+        &self,
+        _values: &mut Vec<(u32, f64)>,
+        _persist: &[u8],
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
     /// Restore a saved state's parameter values and `#[persist]` blob as
     /// one operation. Every state-load path in `moose-core` calls this
     /// (after [`Self::validate_persist_detail`] — or [`Self::validate_persist`] —

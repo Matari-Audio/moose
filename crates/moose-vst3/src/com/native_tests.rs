@@ -3207,7 +3207,7 @@ mod input_merge {
                 let mut s = s.borrow_mut();
                 s.sorted = list.is_sorted_by_offset();
                 s.overflow = list.overflow();
-                s.capacity = list.capacity();
+                s.capacity = list.exact_capacity();
                 s.exact_offsets.clear();
                 s.exact_offsets.extend(
                     list.exact_iter()
@@ -3369,10 +3369,10 @@ mod input_merge {
             ],
             "every automation point survives the note burst"
         );
-        // Notes stop once the typed lane reaches the input-event limit; the
-        // two points before that cutoff (offsets 0 and 100) count toward it.
+        // The smaller exact lane bounds note pairs. Automation uses only
+        // typed storage and therefore takes no slots from this budget.
         let notes = seen.events.len() - params.len();
-        assert_eq!(notes + 2, input_event_typed_limit(seen.capacity));
+        assert_eq!(notes, input_event_typed_limit(seen.capacity));
         assert_eq!(
             seen.overflow,
             Some(PushError::EventFull),
@@ -3398,7 +3398,11 @@ mod input_merge {
         notes.push(off);
         let (seen, heap) = run_block(notes, &[], 512);
         assert_eq!(seen.overflow, Some(PushError::EventFull));
-        assert_eq!(seen.events.len(), input_event_typed_limit(seen.capacity));
+        // The addressed onset at offset zero consumed one exact-only slot.
+        assert_eq!(
+            seen.events.len() + 1,
+            input_event_typed_limit(seen.capacity)
+        );
         assert_eq!(seen.exact_offsets.len(), seen.events.len() + 2);
         assert_eq!(seen.exact_offsets.first(), Some(&0));
         assert_eq!(seen.exact_offsets.last(), Some(&450));
@@ -3414,7 +3418,15 @@ mod input_merge {
         let notes: Vec<Event> = (0..500)
             .map(|i| {
                 let mut note = note_on(i, 60);
-                note.__field0.noteOn.noteId = i;
+                // Only releases can exhaust the full exact lane.
+                note.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+                note.__field0.noteOff = NoteOffEvent {
+                    channel: 0,
+                    pitch: 60,
+                    tuning: 0.0,
+                    velocity: 1.0,
+                    noteId: i,
+                };
                 note
             })
             .collect();

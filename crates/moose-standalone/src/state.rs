@@ -7,25 +7,68 @@ use std::path::Path;
 
 use moose_core::export::PluginExport;
 
+use moose_core::state::{
+    DeserializedState, RestoreError, StateContext, apply_params, deserialize_state, hash_plugin_id,
+    prepare_preset, restore_plugin,
+};
+
 use crate::vlog;
 
-/// Apply state bytes to `plugin`, accepting either a bare state
-/// envelope (the legacy `.pluginstate` save) or a `.moosepreset`
-/// (or legacy `.trucepreset`) container (metadata + the same
-/// envelope). A preset is a strict superset of a bare blob, so the
-/// reader sniffs the container magic and unwraps it; everything else
-/// is treated as a raw envelope. This is the deprecation reader
-/// change: `.pluginstate` is no longer written, but stays loadable
-/// forever.
-fn restore_any<P: PluginExport>(
-    plugin: &mut P,
-    bytes: &[u8],
-) -> Result<(), moose_core::state::RestoreError> {
-    if let Some((_, envelope)) = moose_utils::preset::parse_preset_file(bytes) {
-        moose_core::state::restore_plugin(plugin, &envelope)
-    } else {
-        moose_core::state::restore_plugin(plugin, bytes)
+/// Keep container provenance until plugin parameters are available. A bare
+/// session can have the same numeric layout as a legacy product preset.
+pub(crate) enum InputState {
+    Session(Vec<u8>),
+    Preset(DeserializedState),
+}
+
+impl InputState {
+    pub(crate) fn read<P: PluginExport>(bytes: Vec<u8>) -> Result<Self, RestoreError> {
+        let id = hash_plugin_id(P::info().clap_id);
+        if let Some((_, envelope)) = moose_utils::preset::parse_preset_file(&bytes) {
+            return deserialize_state(&envelope, id)
+                .map(Self::Preset)
+                .ok_or(RestoreError::Invalid);
+        }
+        Ok(Self::Session(bytes))
     }
+
+    pub(crate) fn restore<P: PluginExport>(self, plugin: &mut P) -> Result<(), RestoreError> {
+        match self {
+            Self::Session(bytes) => restore_plugin(plugin, &bytes),
+            Self::Preset(state) => {
+                let state =
+                    prepare_preset::<P>(plugin.params(), state).map_err(RestoreError::LoadState)?;
+                apply_preset(plugin, &state)
+            }
+        }
+    }
+}
+
+/// Apply once so the raw bank cannot overwrite migrated or rebound slots.
+pub(crate) fn apply_preset<P: PluginExport>(
+    plugin: &mut P,
+    state: &DeserializedState,
+) -> Result<(), RestoreError> {
+    let context = StateContext::Preset;
+    if let Some(extra) = &state.extra {
+        P::validate_state_with_context(extra, context).map_err(RestoreError::LoadState)?;
+    }
+    let params = plugin.params_arc();
+    let backup = moose_core::state::ParamsBackup::capture(&*params);
+    let rollback = moose_core::state::ParamsRollbackGuard::new(&backup, &*params);
+    apply_params(&*params, state);
+    if let Some(mut decoded) = P::decode_persist_state(plugin.params(), &state.persist, context)
+        .map_err(RestoreError::LoadState)?
+    {
+        plugin.apply_decoded_persist(&mut decoded, context);
+    }
+    if let Some(extra) = &state.extra {
+        plugin
+            .load_state_with_context(extra, context)
+            .map_err(RestoreError::LoadState)?;
+    }
+    rollback.commit();
+    Ok(())
 }
 
 /// Read `path` and apply it to `plugin`. Accepts `.moosepreset`
@@ -42,7 +85,7 @@ pub fn load_into<P: PluginExport>(plugin: &mut P, path: &Path) {
             return;
         }
     };
-    match restore_any(plugin, &bytes) {
+    match InputState::read::<P>(bytes).and_then(|state| state.restore(plugin)) {
         Ok(()) => vlog!("loaded state from {}", path.display()),
         Err(moose_core::state::RestoreError::Invalid) => eprintln!(
             "{} doesn't look like a state file for {} \

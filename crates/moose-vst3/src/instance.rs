@@ -243,6 +243,7 @@ impl Drop for MainGuard<'_> {
 pub(crate) struct Vst3Scratch<P: PluginExport> {
     pub(crate) event_list: EventList,
     pub(crate) input_num_frames: u32,
+    pub(crate) midi_input_ports: u8,
     pub(crate) output_events: EventList,
     /// Per-sub-block scratch for `chunked_process::process_chunked`.
     pub(crate) sub_event_scratch: EventList,

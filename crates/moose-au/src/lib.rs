@@ -542,6 +542,7 @@ fn register_au_inner<P: PluginExport>(num_inputs: u32, num_outputs: u32) {
             std::ptr::from_ref::<AuPluginDescriptor>(descriptor),
             std::ptr::from_ref::<AuCallbacks>(callbacks),
         );
+        ffi::moose_au_register_reset_checked(callbacks::cb_reset_checked::<P>);
     }
 }
 

@@ -166,7 +166,6 @@ pub(crate) struct TrackedVoice {
 pub(crate) enum VoiceLifecycle {
     Active,
     Released,
-    Choked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,36 +232,87 @@ impl VoicePattern {
     }
 }
 
-/// Bounded, preallocated tracker for CLAP note identities. Every
-/// `(port, channel, key, note_id)` voice is retained separately, including
-/// stacked anonymous (`note_id == -1`) voices. Wildcard fanout is emitted only
-/// while the tracker is complete; an overflow makes completeness sticky until
-/// the next host reset so partial state can never invent semantic events.
+/// Maximum live identities (including anonymous stacks) and worst-case
+/// semantic fanout of a single wildcard release.
+pub(crate) const MAX_VOICES: usize = 1024;
+
 pub(crate) struct SoundingNotes {
-    pub(crate) voices: Vec<TrackedVoice>,
-    pub(crate) complete: bool,
+    voices: Vec<TrackedVoice>,
+    active: usize,
 }
 
 impl SoundingNotes {
-    pub(crate) fn new(_midi_input_ports: u8) -> Self {
+    pub(crate) fn new(midi_input_ports: u8) -> Self {
         Self {
-            voices: Vec::with_capacity(EVENT_LIST_PREALLOC),
-            complete: true,
+            active: 0,
+            voices: Vec::with_capacity(if midi_input_ports == 0 { 0 } else { MAX_VOICES }),
         }
     }
 
-    pub(crate) fn track(&mut self, voice: TrackedVoice) -> bool {
-        if self.voices.len() >= self.voices.capacity() {
-            self.complete = false;
-            return false;
+    pub(crate) fn has_active(&self) -> bool {
+        self.active != 0
+    }
+
+    // Choked and ended voices are already gone. Keep release tails addressable
+    // until NOTE_END or pressure from a new onset. If every key is still held,
+    // release the oldest typed voice before reusing its slot. Both companions
+    // belong to the one exact onset, so lossless replay never invents an off.
+    fn start(
+        &mut self,
+        list: &mut EventList,
+        voice: TrackedVoice,
+        exact: ExactEvent,
+        onset: Event,
+    ) {
+        if self.voices.len() == MAX_VOICES {
+            if let Some(index) = self
+                .voices
+                .iter()
+                .position(|v| v.lifecycle == VoiceLifecycle::Released)
+            {
+                self.voices.remove(index);
+            } else {
+                let pck = self.voices[0].pck;
+                let off = Event::on_port(
+                    onset.sample_offset,
+                    pck.port,
+                    EventBody::NoteOff {
+                        group: 0,
+                        channel: pck.channel,
+                        note: pck.key,
+                        velocity: 0,
+                    },
+                );
+                // Admission reserves two typed slots for this case.
+                let Ok(token) = list.try_push_exact_token(exact) else {
+                    return;
+                };
+                if list.try_push_exact_companion(token, off).is_err() {
+                    return;
+                }
+                self.voices.remove(0);
+                self.active -= 1;
+                if list.try_push_exact_companion(token, onset).is_ok() {
+                    self.active += 1;
+                    self.voices.push(voice);
+                }
+                if list.overflow().is_none() {
+                    list.record_overflow(PushError::VoiceTrackerFull);
+                }
+                return;
+            }
         }
-        self.voices.push(voice);
-        true
+        let capacity = list.capacity();
+        if push_exact_with_fallback(list, exact, onset, capacity) {
+            self.active += 1;
+            self.voices.push(voice);
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn set(&mut self, port: u8, channel: u8, key: u8) {
-        let _ = self.track(TrackedVoice {
+        self.active += 1;
+        self.voices.push(TrackedVoice {
             pck: Pck { port, channel, key },
             note_id: -1,
             lifecycle: VoiceLifecycle::Active,
@@ -271,13 +321,17 @@ impl SoundingNotes {
 
     #[cfg(test)]
     pub(crate) fn clear(&mut self, port: u8, channel: u8, key: u8) {
-        self.voices
-            .retain(|voice| voice.pck != Pck { port, channel, key });
+        self.remove_pattern(VoicePattern {
+            port: NoteAxis::One(port),
+            channel: NoteAxis::One(channel),
+            key: NoteAxis::One(key),
+            note_id: NoteIdAxis::All,
+        });
     }
 
     pub(crate) fn clear_all(&mut self) {
         self.voices.clear();
-        self.complete = true;
+        self.active = 0;
     }
 
     #[cfg(test)]
@@ -328,48 +382,39 @@ impl SoundingNotes {
         if !pattern.is_valid() {
             return;
         }
-        let mut matched = [Pck::default(); EVENT_LIST_PREALLOC];
+        let mut matched = [Pck::default(); MAX_VOICES];
         let mut matched_len = 0;
         for voice in &mut self.voices {
             if voice.lifecycle == VoiceLifecycle::Active && pattern.matches(*voice) {
-                if self.complete {
-                    matched[matched_len] = voice.pck;
-                    matched_len += 1;
-                }
+                matched[matched_len] = voice.pck;
+                matched_len += 1;
                 voice.lifecycle = VoiceLifecycle::Released;
+                self.active -= 1;
             }
-        }
-        if !self.complete {
-            return;
         }
         emit_unique_pcks(&mut matched[..matched_len], &mut f);
     }
 
-    pub(crate) fn choke_pattern(&mut self, pattern: VoicePattern) {
-        if !pattern.is_valid() {
-            return;
-        }
-        for voice in &mut self.voices {
-            if voice.lifecycle != VoiceLifecycle::Choked && pattern.matches(*voice) {
-                voice.lifecycle = VoiceLifecycle::Choked;
-            }
-        }
-    }
-
     pub(crate) fn remove_pattern(&mut self, pattern: VoicePattern) {
         if pattern.is_valid() {
-            self.voices.retain(|voice| !pattern.matches(*voice));
+            self.voices.retain(|voice| {
+                let hit = pattern.matches(*voice);
+                if hit && voice.lifecycle == VoiceLifecycle::Active {
+                    self.active -= 1;
+                }
+                !hit
+            });
         }
     }
 
     pub(crate) fn for_each_pattern(&self, pattern: VoicePattern, mut f: impl FnMut(Pck)) {
-        if !pattern.is_valid() || !self.complete {
+        if !pattern.is_valid() {
             return;
         }
-        let mut matched = [Pck::default(); EVENT_LIST_PREALLOC];
+        let mut matched = [Pck::default(); MAX_VOICES];
         let mut matched_len = 0;
         for voice in &self.voices {
-            if voice.lifecycle != VoiceLifecycle::Choked && pattern.matches(*voice) {
+            if pattern.matches(*voice) {
                 matched[matched_len] = voice.pck;
                 matched_len += 1;
             }
@@ -580,7 +625,13 @@ pub(crate) fn push_exact_with_fallback(
     event_list: &mut EventList,
     exact: ExactEvent,
     fallback: Event,
+    typed_limit: usize,
 ) -> bool {
+    if event_list.len() >= typed_limit {
+        let _ = event_list.try_push_exact(exact);
+        event_list.record_overflow(PushError::EventFull);
+        return false;
+    }
     match event_list.try_push_with_exact(fallback, exact) {
         Ok(()) => true,
         Err(PushError::PoolFull | PushError::UnknownExactEvent | PushError::VoiceTrackerFull) => {
@@ -1088,8 +1139,8 @@ pub(crate) fn outbound_note_end_pattern(
 }
 
 /// Preserve one exact release and expose each newly released semantic PCK once.
-/// Released voices remain tracked for note expressions until the plugin emits
-/// `NOTE_END`; a repeated host release therefore has no semantic companion.
+/// Release tails remain addressable until `NOTE_END`, choke, or slot reuse.
+/// A repeated host release has no semantic companion.
 pub(crate) fn push_note_offs<P: PluginExport>(
     scr: &mut ClapAudio<P>,
     info: &PluginInfo,
@@ -1153,7 +1204,7 @@ pub(crate) fn push_note_choke<P: PluginExport>(
         return;
     }
     let _ = scr.event_list.try_push_exact(exact);
-    scr.sounding_notes.choke_pattern(pattern);
+    scr.sounding_notes.remove_pattern(pattern);
 }
 
 /// Deliver one exact note expression plus the linked semantic PCK views that
@@ -1164,6 +1215,7 @@ pub(crate) fn push_note_expressions<P: PluginExport>(
     ne: &clap_event_note_expression,
     sample_offset: u32,
     exact: ExactEvent,
+    ordinary_limit: usize,
 ) {
     let pattern = VoicePattern::parse(
         ne.port_index,
@@ -1193,6 +1245,10 @@ pub(crate) fn push_note_expressions<P: PluginExport>(
     } = scr;
     let token = event_list.try_push_exact_token(exact);
     sounding_notes.for_each_pattern(pattern, |pck| {
+        if event_list.len() >= ordinary_limit {
+            event_list.record_overflow(PushError::EventFull);
+            return;
+        }
         let Some(event) = semantic(pck) else {
             return;
         };
@@ -1263,24 +1319,27 @@ pub(crate) fn declared_input_port(port: u16, count: u8) -> Option<u8> {
 /// Record a `params_flush` param change for replay in the next process
 /// block, latest value per id. Bounded by the vec's capacity (the param
 /// count), so an id the plugin doesn't declare can't grow it.
-pub(crate) fn defer_param_change(deferred: &mut Vec<(u32, f64)>, id: u32, value: f64) {
-    if let Some(slot) = deferred.iter_mut().find(|(d, _)| *d == id) {
-        slot.1 = value;
+pub(crate) fn defer_param_change(
+    deferred: &mut Vec<(u32, f64, u64)>,
+    id: u32,
+    value: f64,
+    generation: u64,
+) {
+    if let Some(slot) = deferred.iter_mut().find(|(d, ..)| *d == id) {
+        *slot = (id, value, generation);
     } else if deferred.len() < deferred.capacity() {
-        deferred.push((id, value));
+        deferred.push((id, value, generation));
     }
 }
 
-/// Push the deferred flush changes at offset 0 ahead of the block's own
-/// events, then forget them. A state load discards them: they predate
-/// the recalled state, like the live param events it drops.
+/// Replay surviving flushes before live events, including those at offset zero.
 pub(crate) fn replay_deferred_params(
     list: &mut EventList,
-    deferred: &mut Vec<(u32, f64)>,
-    state_loaded: bool,
+    deferred: &mut Vec<(u32, f64, u64)>,
+    recalled: Option<u64>,
 ) {
-    if !state_loaded {
-        for &(id, value) in deferred.iter() {
+    for &(id, value, generation) in deferred.iter() {
+        if recalled.is_none_or(|load| generation >= load) {
             list.push(Event::new(0, EventBody::ParamChange { id, value }));
         }
     }
@@ -1293,17 +1352,18 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
     info: &PluginInfo,
     in_events: *const clap_input_events,
     sort: bool,
-    state_loaded: bool,
+    recalled: Option<u64>,
     frames_count: Option<u32>,
 ) {
     // SAFETY: The caller passes `in_events` as null or the host's input list for this block (the
     // `convert_input_events` contract); every event header it returns is read within that call.
     unsafe {
         scr.event_list.clear();
+        scr.event_list.clear_overflow();
         // Process path only (`params_flush` passes no frame count):
         // stopped-transport param events precede this block's events.
         if frames_count.is_some() {
-            replay_deferred_params(&mut scr.event_list, &mut scr.deferred_params, state_loaded);
+            replay_deferred_params(&mut scr.event_list, &mut scr.deferred_params, recalled);
         }
 
         if in_events.is_null() {
@@ -1318,6 +1378,23 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
         };
 
         let count = size_fn(in_events);
+        // Replay emptied the deferred vector. During process only, reuse it
+        // for the last refused value per declared parameter, with its offset
+        // in place of the flush generation. Drain it before leaving this call.
+        let endpoints = if frames_count.is_some() {
+            scr.deferred_params.capacity()
+        } else {
+            0
+        };
+        let release_slots = if frames_count.is_some() && info.midi_input_ports != 0 {
+            MAX_VOICES + EVENT_LIST_PREALLOC
+        } else {
+            0
+        };
+        let ordinary_limit = scr
+            .event_list
+            .capacity()
+            .saturating_sub(endpoints + release_slots);
 
         for i in 0..count {
             let header_ptr = get_fn(in_events, i);
@@ -1339,6 +1416,61 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
             if header.type_ == CLAP_EVENT_NOTE_END {
                 continue;
             }
+            // Once staging fills, keep scanning for releases. An expression
+            // may expand into many typed events, so also check inside fanout.
+            let native_release =
+                matches!(header.type_, CLAP_EVENT_NOTE_OFF | CLAP_EVENT_NOTE_CHOKE);
+            // Raw MIDI may use the extra release allowance but must leave
+            // enough slots for every still-active native note.
+            let protected = match header.type_ {
+                CLAP_EVENT_NOTE_OFF | CLAP_EVENT_NOTE_CHOKE => 0,
+                CLAP_EVENT_MIDI if clap_event_has_size::<clap_event_midi>(header) => {
+                    let [status, _, velocity] = (*header_ptr.cast::<clap_event_midi>()).data;
+                    if status >> 4 == 8 || (status >> 4 == 9 && velocity == 0) {
+                        scr.sounding_notes.active
+                    } else {
+                        release_slots
+                    }
+                }
+                CLAP_EVENT_MIDI2 if clap_event_has_size::<clap_event_midi2>(header) => {
+                    let word = (*header_ptr.cast::<clap_event_midi2>()).data[0];
+                    match (word >> 28, (word >> 20) & 15) {
+                        (2 | 4, 8) => scr.sounding_notes.active,
+                        (2, 9) if word.to_be_bytes()[3] == 0 => scr.sounding_notes.active,
+                        _ => release_slots,
+                    }
+                }
+                _ => release_slots,
+            };
+            let limit = scr
+                .event_list
+                .capacity()
+                .saturating_sub(endpoints + protected);
+            // Releases and raw messages first enter the exact lane. Charge
+            // for typed companions only when there is one to deliver.
+            let needed = match header.type_ {
+                CLAP_EVENT_NOTE_ON => 2,
+                CLAP_EVENT_PARAM_VALUE
+                | CLAP_EVENT_NOTE_OFF
+                | CLAP_EVENT_NOTE_CHOKE
+                | CLAP_EVENT_MIDI
+                | CLAP_EVENT_MIDI2 => 0,
+                _ => 1,
+            };
+            if needed != 0 && scr.event_list.len() + needed > limit {
+                scr.event_list.record_overflow(PushError::EventFull);
+                continue;
+            }
+            if !native_release
+                && !matches!(
+                    header.type_,
+                    CLAP_EVENT_PARAM_VALUE | CLAP_EVENT_PARAM_MOD | CLAP_EVENT_TRANSPORT
+                )
+                && scr.event_list.exact_len() + protected >= scr.event_list.exact_capacity()
+            {
+                scr.event_list.record_overflow(PushError::ExactEventFull);
+                continue;
+            }
             match header.type_ {
                 CLAP_EVENT_NOTE_ON => {
                     if !clap_event_has_size::<clap_event_note>(header) {
@@ -1352,12 +1484,13 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                         continue;
                     };
                     let exact = exact_note_event(sample_offset, ExactNoteKind::On, note_event);
-                    // CLAP's f64 velocity is a normalized [0, 1]; moose
-                    // exposes it as a wire-native 7-bit value in the semantic
-                    // view to match every other format. Track the voice only
-                    // when that semantic onset is actually visible.
-                    let typed_visible = push_exact_with_fallback(
+                    scr.sounding_notes.start(
                         &mut scr.event_list,
+                        TrackedVoice {
+                            pck,
+                            note_id: note_event.note_id,
+                            lifecycle: VoiceLifecycle::Active,
+                        },
                         exact,
                         Event::on_port(
                             sample_offset,
@@ -1370,15 +1503,6 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                             },
                         ),
                     );
-                    if typed_visible
-                        && !scr.sounding_notes.track(TrackedVoice {
-                            pck,
-                            note_id: note_event.note_id,
-                            lifecycle: VoiceLifecycle::Active,
-                        })
-                    {
-                        scr.event_list.record_overflow(PushError::VoiceTrackerFull);
-                    }
                 }
                 CLAP_EVENT_NOTE_OFF => {
                     if !clap_event_has_size::<clap_event_note>(header) {
@@ -1404,14 +1528,7 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                     push_note_choke(scr, info, note_event, exact);
                 }
                 CLAP_EVENT_PARAM_VALUE => {
-                    // When a state load was applied at the head of
-                    // this block, param-change events queued by the
-                    // host predate that intent (typical case: a clip-
-                    // edge re-trigger sends preset-B automation in
-                    // the same block as the preset-A state recall).
-                    // Drop them so the just-restored preset isn't
-                    // partly overwritten by stale automation.
-                    if state_loaded || !clap_event_has_size::<clap_event_param_value>(header) {
+                    if !clap_event_has_size::<clap_event_param_value>(header) {
                         continue;
                     }
                     let param_event = &*header_ptr.cast::<clap_event_param_value>();
@@ -1423,18 +1540,27 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                     // `chunked_process::process_chunked` - that way
                     // the smoother sees `set_target` at the event's
                     // sample, not at the head of the audio block.
-                    scr.event_list.push(Event::new(
-                        sample_offset,
-                        EventBody::ParamChange {
-                            id: param_event.param_id,
-                            value: param_event.value,
-                        },
-                    ));
+                    let id = param_event.param_id;
+                    let value = param_event.value;
+                    if scr.event_list.len() < ordinary_limit {
+                        scr.event_list.push(Event::new(
+                            sample_offset,
+                            EventBody::ParamChange { id, value },
+                        ));
+                    } else {
+                        scr.event_list.record_overflow(PushError::EventFull);
+                        if endpoints != 0 && scr.catalog.index_of(id).is_some() {
+                            defer_param_change(
+                                &mut scr.deferred_params,
+                                id,
+                                value,
+                                u64::from(sample_offset),
+                            );
+                        }
+                    }
                 }
                 CLAP_EVENT_PARAM_MOD => {
-                    // Same rationale as PARAM_VALUE above: drop
-                    // pre-state-load mod packets.
-                    if state_loaded || !clap_event_has_size::<clap_event_param_mod>(header) {
+                    if !clap_event_has_size::<clap_event_param_mod>(header) {
                         continue;
                     }
                     let mod_event = &*header_ptr.cast::<clap_event_param_mod>();
@@ -1518,6 +1644,7 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                                 &mut scr.event_list,
                                 exact,
                                 Event::on_port(sample_offset, port, body),
+                                limit,
                             );
                         } else {
                             let _ = scr.event_list.try_push_exact(exact);
@@ -1592,6 +1719,7 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                                 &mut scr.event_list,
                                 exact,
                                 Event::on_port(sample_offset, port, body),
+                                limit,
                             );
                         } else {
                             let _ = scr.event_list.try_push_exact(exact);
@@ -1611,7 +1739,7 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
                         continue;
                     }
                     let exact = exact_note_expression(sample_offset, ne);
-                    push_note_expressions(scr, info, ne, sample_offset, exact);
+                    push_note_expressions(scr, info, ne, sample_offset, exact, ordinary_limit);
                 }
                 _ => {
                     // Unsupported event type (system real-time, utility)
@@ -1620,6 +1748,14 @@ pub(crate) unsafe fn convert_input_events<P: PluginExport>(
             }
         }
 
+        if endpoints != 0 {
+            for (id, value, offset) in scr.deferred_params.drain(..) {
+                scr.event_list.push(Event::new(
+                    u32::try_from(offset).expect("offset stored from a CLAP u32 timestamp"),
+                    EventBody::ParamChange { id, value },
+                ));
+            }
+        }
         if sort {
             scr.event_list.ensure_sorted_by_offset();
         }

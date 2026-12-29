@@ -96,6 +96,11 @@ pub(crate) struct AaxInstance<P: PluginExport> {
     pub(crate) persist_signal: Option<Arc<PersistChangeSignal>>,
     /// Keep catalog-change hook registered for the instance lifetime.
     pub(crate) catalog_signal: Option<Arc<CatalogSignal>>,
+    /// Serialize catalog publication between the two non-audio timers.
+    pub(crate) timer: PluginCell<()>,
+    /// Set on same-thread close inside an editor callback. The outer GUI call
+    /// finishes teardown once it releases the editor.
+    pub(crate) close_pending: std::sync::atomic::AtomicBool,
     /// Main-thread notification mailbox drained from `cb_drain_host_queue`
     /// (invoked by AAX `TimerWakeup`).
     pub(crate) host_queue: Arc<HostQueue>,

@@ -21,18 +21,15 @@
 //! input source (e.g. a MIDI file driver), which this offline path
 //! doesn't expose.
 
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::state::InputState;
 use moose_core::bus::BusLayout;
 use moose_core::cast::frame_count_f64;
 use moose_core::config::ProcessMode;
 use moose_core::export::PluginExport;
-use moose_core::state::{
-    RestoreError, deserialize_state, hash_plugin_id, migrate_to_current, restore_plugin,
-};
+use moose_core::state::RestoreError;
 use moose_driver::{InputSource, PluginDriver};
 use moose_params::Params;
 
@@ -67,7 +64,7 @@ where
         .as_deref()
         .ok_or("offline render requires --output-file")?;
     let state_path = opts.state_path.as_deref();
-    let state_bytes = state_path.map(load_state_bytes::<P>).transpose()?;
+    let input_state = state_path.map(load_input_state::<P>).transpose()?;
 
     let (file_sr, file_channels) = peek_wav_spec(input_path)?;
     let sample_rate = opts
@@ -145,38 +142,27 @@ where
         driver = driver.sidechain(InputSource::Buffer(sc));
     }
 
-    let restore_error: Rc<RefCell<Option<RestoreError>>> = Rc::new(RefCell::new(None));
-    let preset = opts.preset.clone();
-    if state_bytes.is_some() || preset.is_some() {
-        let presets_dir = opts.presets_dir.clone();
-        let restore_error_slot = Rc::clone(&restore_error);
-        driver = driver.setup(move |plugin, _ctx| {
-            if let Some(bytes) = state_bytes {
-                if let Err(err) = restore_plugin(plugin, &bytes) {
-                    *restore_error_slot.borrow_mut() = Some(err);
-                    return;
-                }
-                // Match `PluginDriver::run` (which snaps after `state_file`)
-                // and `audio.rs` so the first rendered block sees restored
-                // parameter values rather than smoothers ramping from defaults.
-                plugin.params().snap_smoothers();
+    let result = driver.run_with_setup(|plugin| {
+        if let Some((path, state)) = state_path.zip(input_state) {
+            state
+                .restore(plugin)
+                .map_err(|err| format!("failed to restore state '{}': {err}", path.display()))?;
+            plugin.params().snap_smoothers();
+        }
+        // A requested preset layers on top of the state. Never write a WAV
+        // of the default patch when selection or recall fails.
+        if let Some(sel) = opts.preset.as_deref() {
+            let store = crate::presets::store::<P>(opts.presets_dir.as_deref());
+            // A missing optional overlay keeps a successfully restored
+            // session. A present but invalid preset still fails the render.
+            if state_path.is_some() && store.find(sel).is_none() {
+                eprintln!("no preset matching {sel:?}, rendering the supplied state");
+            } else if !crate::presets::apply_selected(&store, plugin, sel) {
+                return Err(format!("failed to restore preset '{sel}'"));
             }
-            // `--preset` layers on top of `--state` (full envelope, same as
-            // windowed / headless).
-            if let Some(sel) = preset {
-                let store = crate::presets::store::<P>(presets_dir.as_deref());
-                crate::presets::apply_selected(&store, plugin, &sel);
-            }
-        });
-    }
-
-    let result = driver.run();
-    if let Some((path, err)) = state_path.zip(restore_error.borrow_mut().take()) {
-        return Err(format!(
-            "failed to restore state '{}': {err}",
-            path.display()
-        ));
-    }
+        }
+        Ok(())
+    })?;
     result
         .write_wav(output_path)
         .map_err(|e| format!("WAV write failed: {e}"))?;
@@ -198,26 +184,21 @@ where
 /// buffers or running [`PluginDriver`]. Accepts `.moosepreset` (and
 /// legacy `.trucepreset`) containers and bare `.pluginstate` envelopes,
 /// matching [`crate::state::load_into`].
-fn load_state_bytes<P: PluginExport>(path: &Path) -> Result<Vec<u8>, String> {
+fn load_input_state<P: PluginExport>(path: &Path) -> Result<InputState, String> {
     let raw = std::fs::read(path)
         .map_err(|e| format!("failed to read state file '{}': {e}", path.display()))?;
-    let bytes = moose_utils::preset::parse_preset_file(&raw).map_or(raw, |(_, envelope)| envelope);
-    let id = hash_plugin_id(P::info().clap_id);
-    let mut parsed = deserialize_state(&bytes, id).ok_or_else(|| {
-        format!(
-            "failed to restore state '{}': {}",
-            path.display(),
-            RestoreError::Invalid
-        )
-    })?;
-    migrate_to_current::<P>(&mut parsed).map_err(|e| {
-        format!(
-            "failed to restore state '{}': {}",
-            path.display(),
-            RestoreError::LoadState(e)
-        )
-    })?;
-    Ok(bytes)
+    let failure = |err| format!("failed to restore state '{}': {err}", path.display());
+    let input = InputState::read::<P>(raw).map_err(failure)?;
+    // Session migration can run up front. Product presets need the live
+    // parameter catalog to decode their original units before migration.
+    if let InputState::Session(bytes) = &input {
+        let id = moose_core::state::hash_plugin_id(P::info().clap_id);
+        let mut state = moose_core::state::deserialize_state(bytes, id)
+            .ok_or_else(|| failure(RestoreError::Invalid))?;
+        moose_core::state::migrate_to_current::<P>(&mut state)
+            .map_err(|err| failure(RestoreError::LoadState(err)))?;
+    }
+    Ok(input)
 }
 
 /// Channels of a layout's main (first) input bus.

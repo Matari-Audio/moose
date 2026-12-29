@@ -51,7 +51,7 @@ use moose_core::bus_routing::{BusActivation, BusRouting, bus_layouts_fit_routing
 #[cfg(feature = "wav")]
 use moose_core::cast::sample_rate_u32;
 use moose_core::cast::{len_u32, sample_count_usize};
-use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing};
+use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing_and_catalog};
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{
     EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus, TransportInfo,
@@ -60,9 +60,9 @@ use moose_core::export::PluginExport;
 use moose_core::plugin::PluginRuntime;
 use moose_core::state::restore_plugin;
 use moose_core::ump::{decode_ump_channel_voice_2, encode_ump_channel_voice_2};
-use moose_params::{ParamInfo, Params};
+use moose_params::{ParamCatalog, Params};
 
-fn driver_output_body_valid(body: &EventBody, list: &EventList, params: &[ParamInfo]) -> bool {
+fn driver_output_body_valid(body: &EventBody, list: &EventList, params: &ParamCatalog) -> bool {
     match *body {
         EventBody::NoteOn {
             group,
@@ -103,11 +103,8 @@ fn driver_output_body_valid(body: &EventBody, list: &EventList, params: &[ParamI
             channel,
             program,
         } => group < 16 && channel < 16 && program < 128,
-        EventBody::ParamChange { id, value } => {
-            value.is_finite() && params.iter().any(|info| info.id == id)
-        }
-        EventBody::ParamMod { id, value, .. } => {
-            value.is_finite() && params.iter().any(|info| info.id == id)
+        EventBody::ParamChange { id, value } | EventBody::ParamMod { id, value, .. } => {
+            value.is_finite() && params.by_id(id).is_some()
         }
         EventBody::Transport(transport) => {
             transport.tempo.is_finite()
@@ -127,7 +124,7 @@ fn driver_output_body_valid(body: &EventBody, list: &EventList, params: &[ParamI
 
 fn preflight_driver_output(
     events: &EventList,
-    params: &[ParamInfo],
+    params: &ParamCatalog,
     midi_output_ports: u8,
     num_frames: u32,
 ) -> OutputEventStatus {
@@ -275,17 +272,21 @@ impl Default for CaptureSpec {
 // Script
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+enum ScriptEvent {
+    Body(EventBody),
+    ParamNormalized(u32, f64),
+    SysEx(Vec<u8>),
+}
+
 /// Sample-accurate sequence of events fed to the plugin during a
 /// run. Cursor advances via `wait_ms` / `wait_samples`; events
 /// land at the current cursor position.
 #[derive(Default, Clone)]
 pub struct Script {
-    /// `(sample_offset, body)` - sorted by offset on `run`.
-    events: Vec<(usize, EventBody)>,
-    /// `(sample_offset, inner SysEx bytes)` - carried apart from
-    /// `events` because `EventBody::SysEx` indexes a byte pool the
-    /// script doesn't hold until the per-block list is built.
-    sysex: Vec<(usize, Vec<u8>)>,
+    /// `(sample_offset, event)` in insertion order; stably sorted on `run`
+    /// so `SysEx` and regular events keep exact relative order at equal offsets.
+    entries: Vec<(usize, ScriptEvent)>,
     cursor_samples: usize,
     sample_rate: f64,
 }
@@ -339,22 +340,30 @@ impl Script {
     /// wrappers strip those at the host boundary, so plugins see the
     /// inner bytes (resolved via `EventList::sysex_bytes`).
     pub fn sysex(&mut self, bytes: &[u8]) {
-        self.sysex.push((self.cursor_samples, bytes.to_vec()));
+        self.entries
+            .push((self.cursor_samples, ScriptEvent::SysEx(bytes.to_vec())));
     }
 
-    /// Set a parameter to a normalized [0.0, 1.0] value, sample-
-    /// accurate at the cursor's offset. The plugin sees a
-    /// `ParamChange` event in its event list - same delivery path
-    /// CLAP / VST3 / AU automation lanes use.
+    /// Set a parameter to a normalized `[0.0, 1.0]` value at the current
+    /// cursor, denormalized via its live or declared [`moose_params::ParamRange`]
+    /// into [`EventBody::ParamChange`]. Use [`Self::set_param_plain`] for plain units.
     pub fn set_param(&mut self, id: impl Into<u32>, normalized: f64) {
+        self.entries.push((
+            self.cursor_samples,
+            ScriptEvent::ParamNormalized(id.into(), normalized),
+        ));
+    }
+
+    /// Set a parameter to an explicit plain value (dB, Hz, discrete index, etc.)
+    /// at the current cursor without denormalization.
+    pub fn set_param_plain(&mut self, id: impl Into<u32>, plain: f64) {
         self.push(EventBody::ParamChange {
             id: id.into(),
-            value: normalized,
+            value: plain,
         });
     }
 
-    /// Push an arbitrary `EventBody` at the current cursor - escape
-    /// hatch for events `Script` doesn't have a typed helper for.
+    /// Push an arbitrary `EventBody` at the current cursor (`ParamChange` is plain).
     pub fn raw(&mut self, body: EventBody) {
         self.push(body);
     }
@@ -397,13 +406,13 @@ impl Script {
 
     /// Remove all scheduled events and `SysEx` messages and reset the cursor to sample 0.
     pub fn clear(&mut self) {
-        self.events.clear();
-        self.sysex.clear();
+        self.entries.clear();
         self.cursor_samples = 0;
     }
 
     fn push(&mut self, body: EventBody) {
-        self.events.push((self.cursor_samples, body));
+        self.entries
+            .push((self.cursor_samples, ScriptEvent::Body(body)));
     }
 }
 
@@ -572,6 +581,12 @@ enum StateSource {
     File(PathBuf),
 }
 
+#[derive(Clone, Copy)]
+enum ParamOverride {
+    Normalized(u32, f64),
+    Plain(u32, f64),
+}
+
 pub struct PluginDriver<P: PluginExport> {
     sample_rate: f64,
     channels: Option<usize>,
@@ -603,9 +618,9 @@ pub struct PluginDriver<P: PluginExport> {
     /// Manifest dir for `state_file` path resolution. Set by callers
     /// that pass a relative path; absolute paths bypass.
     manifest_dir: PathBuf,
-    /// `.set_param(id, v)` shortcuts - applied after state load,
-    /// before the `setup` closure.
-    param_overrides: Vec<(u32, f64)>,
+    /// `.set_param` / `.set_param_plain` shortcuts - applied in
+    /// declaration order after state load, before the `setup` closure.
+    param_overrides: Vec<ParamOverride>,
     /// `&mut P` closure run after state load + param overrides.
     setup: Option<SetupFn<P>>,
 
@@ -744,10 +759,7 @@ impl<P: PluginExport> PluginDriver<P> {
             let scale = new_sr / old_sr;
             self.script.cursor_samples =
                 sample_count_usize(((self.script.cursor_samples as f64) * scale).round());
-            for (off, _) in &mut self.script.events {
-                *off = sample_count_usize(((*off as f64) * scale).round());
-            }
-            for (off, _) in &mut self.script.sysex {
+            for (off, _) in &mut self.script.entries {
                 *off = sample_count_usize(((*off as f64) * scale).round());
             }
         }
@@ -766,18 +778,21 @@ impl<P: PluginExport> PluginDriver<P> {
         self
     }
 
-    /// Set a parameter to a normalized [0, 1] value before the run
-    /// starts. Equivalent to a `setup(|p| p.params().set_normalized(id, v))`
-    /// closure but written as one builder call. Multiple `.set_param`
-    /// calls compose; they run in declaration order, before the
-    /// `.setup` closure (if any).
-    ///
-    /// For automation *during* a run, use `.script(|s| s.set_param(...))`,
-    /// which emits a sample-accurate `ParamChange` event the plugin
-    /// processes inline.
+    /// Set a parameter to a normalized `[0, 1]` value before the run starts.
+    /// Composes in declaration order with [`Self::set_param_plain`] before
+    /// `snap_smoothers()` and `.setup(...)`.
     #[must_use]
     pub fn set_param(mut self, id: impl Into<u32>, normalized: f64) -> Self {
-        self.param_overrides.push((id.into(), normalized));
+        self.param_overrides
+            .push(ParamOverride::Normalized(id.into(), normalized));
+        self
+    }
+
+    /// Set a parameter to an explicit plain value before the run starts.
+    #[must_use]
+    pub fn set_param_plain(mut self, id: impl Into<u32>, plain: f64) -> Self {
+        self.param_overrides
+            .push(ParamOverride::Plain(id.into(), plain));
         self
     }
 
@@ -874,6 +889,20 @@ impl<P: PluginExport> PluginDriver<P> {
     /// `restore_values` panics propagate unchanged so the underlying failure
     /// surfaces with its original stack rather than being wrapped.
     //
+    #[must_use]
+    pub fn run(self) -> DriverResult<P> {
+        let Ok(result) = self.run_with_setup(|_| Ok::<(), std::convert::Infallible>(()));
+        result
+    }
+
+    /// Run a fallible last setup step after builder setup, before rendering.
+    /// The closure may borrow caller data. On failure no audio is processed.
+    ///
+    /// # Errors
+    /// Returns the setup error unchanged.
+    ///
+    /// # Panics
+    /// Same preparation and plugin panics as [`Self::run`].
     // The driver loop widens `usize`-counted sample offsets and
     // `i64` transport positions to `f64`. Driver test runs are
     // bounded well below 2^52 frames.
@@ -884,8 +913,10 @@ impl<P: PluginExport> PluginDriver<P> {
     // further extraction would force a 20+ field context struct that
     // hides exactly the linear control flow that makes this readable.
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-    #[must_use]
-    pub fn run(mut self) -> DriverResult<P> {
+    pub fn run_with_setup<E>(
+        mut self,
+        setup: impl FnOnce(&mut P) -> Result<(), E>,
+    ) -> Result<DriverResult<P>, E> {
         // Build + activate.
         let mut plugin = P::create();
         plugin.init();
@@ -930,9 +961,12 @@ impl<P: PluginExport> PluginDriver<P> {
             panic!("moose-driver: state restore failed: {e}");
         }
 
-        // 2. Param overrides (the `.set_param(...)` shortcuts).
-        for (id, value) in &self.param_overrides {
-            plugin.params().set_normalized(*id, *value);
+        // 2. Param overrides (`.set_param` / `.set_param_plain`).
+        for &ov in &self.param_overrides {
+            match ov {
+                ParamOverride::Normalized(id, v) => plugin.params().set_normalized(id, v),
+                ParamOverride::Plain(id, v) => plugin.params().set_plain(id, v),
+            }
         }
         plugin.params().snap_smoothers();
 
@@ -968,6 +1002,7 @@ impl<P: PluginExport> PluginDriver<P> {
             };
             f(&mut plugin, &ctx);
         }
+        setup(&mut plugin)?;
 
         // Audio routing follows the declared main bus, not the product category.
         let is_effect = P::bus_layouts().iter().any(|layout| {
@@ -1084,12 +1119,12 @@ impl<P: PluginExport> PluginDriver<P> {
             _ => None,
         };
 
-        let (script_events, script_sysex) =
-            prepare_script_events(&mut self.script, self.sample_rate, total_frames);
-        let scripted_event_capacity = script_events
-            .len()
-            .checked_add(script_sysex.len())
-            .expect("combined script event count exceeds addressable capacity");
+        let (script_entries, max_block_events, max_block_sysex_bytes) = prepare_script_events(
+            &mut self.script,
+            self.sample_rate,
+            self.block_size,
+            total_frames,
+        );
 
         // Transport tracker.
         let mut transport_pos_beats = self.transport.position_beats;
@@ -1133,18 +1168,13 @@ impl<P: PluginExport> PluginDriver<P> {
         };
 
         let mut cursor = 0usize;
-        let mut event_list = EventList::with_capacity(scripted_event_capacity);
-        // Hoisted out of the loop and reused. `with_capacity` reserves
-        // both event lanes and the `SysEx` byte pool, so the plugin's
-        // `push_sysex` into `output_events` and the chunker's rebase into
-        // the scratch stay allocation-free and don't silently drop `SysEx`.
+        let mut script_cursor = 0usize;
+        let mut event_list =
+            EventList::with_capacity_and_pool(max_block_events, max_block_sysex_bytes);
         let mut output_events_block = EventList::with_capacity(EVENT_LIST_PREALLOC);
-        // Per-sub-block scratch + cached static info so the offline
-        // render routes through the same `chunked_process` helper the
-        // format wrappers use. Tests scripting `set_param` at known
-        // offsets get the same deferred-apply behavior live hosts see.
-        let mut sub_event_scratch = EventList::with_capacity(scripted_event_capacity);
-        let param_infos = plugin.params().param_infos();
+        let mut sub_event_scratch =
+            EventList::with_capacity_and_pool(max_block_events, max_block_sysex_bytes);
+        let param_catalog = plugin.params().param_catalog();
         let params_arc = plugin.params_arc();
         let plugin_info = P::info();
         let automation = plugin_info.automation;
@@ -1162,6 +1192,7 @@ impl<P: PluginExport> PluginDriver<P> {
         let mut out_ptrs: Vec<*mut f32> = Vec::with_capacity(out_bufs.len());
         while cursor < total_frames {
             let block_len = self.block_size.min(total_frames - cursor);
+            let block_end = cursor + block_len;
 
             // Resize scratch to `block_len` (cheap: identical size on
             // every iteration except the final tail block).
@@ -1170,31 +1201,35 @@ impl<P: PluginExport> PluginDriver<P> {
                 b.resize(block_len, 0.0);
             }
 
-            // Pull events that fall inside [cursor, cursor+block_len).
-            // Reuses the same `EventList` across the offline-render
-            // loop instead of constructing a fresh one each block.
+            // Advance the forward cursor over stably sorted entries in `[cursor, block_end)`.
             event_list.clear();
-            for (off, body) in &script_events {
-                if *off >= cursor && *off < cursor + block_len {
-                    event_list.push(Event::new(len_u32(*off - cursor), *body));
-                }
-            }
-            // SysEx is carried separately so its payload lands in the
-            // list's byte pool (`push_sysex`), not as a bare body with
-            // dangling pool indices.
-            let had_sysex = script_sysex
-                .iter()
-                .any(|(off, _)| *off >= cursor && *off < cursor + block_len);
-            for (off, bytes) in &script_sysex {
-                if *off >= cursor && *off < cursor + block_len {
-                    let _ = event_list.push_sysex(len_u32(*off - cursor), bytes);
-                }
-            }
-            // The two sources were each sorted, but appending SysEx
-            // after the regular events breaks the per-block ordering the
-            // chunker walks. Restore it (only when SysEx was added).
-            if had_sysex {
-                event_list.ensure_sorted_by_offset();
+            while let Some((off, ev)) = script_entries.get(script_cursor)
+                && *off < block_end
+            {
+                let rel = len_u32(*off - cursor);
+                let res = match ev {
+                    ScriptEvent::Body(body) => event_list.try_push(Event::new(rel, *body)),
+                    ScriptEvent::ParamNormalized(id, normalized) => {
+                        event_list.try_push(Event::new(
+                            rel,
+                            EventBody::ParamChange {
+                                id: *id,
+                                value: denormalize_script_param(
+                                    params_arc.as_ref(),
+                                    &param_catalog,
+                                    *id,
+                                    *normalized,
+                                ),
+                            },
+                        ))
+                    }
+                    ScriptEvent::SysEx(bytes) => event_list.push_sysex(rel, bytes),
+                };
+                assert!(
+                    res.is_ok(),
+                    "moose-driver: pre-sized EventList overflowed: {res:?}"
+                );
+                script_cursor += 1;
             }
 
             if is_effect {
@@ -1274,15 +1309,16 @@ impl<P: PluginExport> PluginDriver<P> {
                 params_fn: None,
                 meters_fn: None,
                 latency_change_request: None,
-                param_infos: &param_infos,
+                param_infos: &param_catalog,
                 automation,
             };
-            process_chunked_with_bus_routing(
+            process_chunked_with_bus_routing_and_catalog(
                 &mut plugin,
                 params_arc.as_ref() as &dyn Params,
                 &mut audio,
                 chunk_args,
                 bus_routing,
+                &param_catalog,
             );
             let _ = audio;
             output_events_block.ensure_sorted_by_offset();
@@ -1314,7 +1350,7 @@ impl<P: PluginExport> PluginDriver<P> {
                     } else if self.capture.output_events {
                         preflight_driver_output(
                             &output_events_block,
-                            &param_infos,
+                            &param_catalog,
                             midi_output_ports,
                             block_u32,
                         )
@@ -1352,11 +1388,19 @@ impl<P: PluginExport> PluginDriver<P> {
                 );
             }
             if self.capture.block_snapshots {
-                let infos = plugin.params().param_infos();
                 block_snapshots.push(
-                    infos
+                    param_catalog
                         .iter()
-                        .map(|pi| (pi.id, plugin.params().get_plain(pi.id).unwrap_or(0.0)))
+                        .enumerate()
+                        .map(|(idx, pi)| {
+                            (
+                                pi.id,
+                                plugin
+                                    .params()
+                                    .get_plain_by_index(idx, pi.id)
+                                    .unwrap_or(0.0),
+                            )
+                        })
                         .collect(),
                 );
             }
@@ -1381,7 +1425,7 @@ impl<P: PluginExport> PluginDriver<P> {
             MeterCapture::PerBlock => MeterReadings::PerBlock(per_block_meters),
         };
 
-        DriverResult {
+        Ok(DriverResult {
             output,
             sample_rate: self.sample_rate,
             block_size: self.block_size,
@@ -1391,38 +1435,47 @@ impl<P: PluginExport> PluginDriver<P> {
             output_sysex: output_sysex_capture,
             block_snapshots,
             plugin,
-        }
+        })
     }
 }
 
-/// Sort the script's events by sample offset, rescale them if the
-/// driver's sample rate differs from the script's build-time rate, and
-/// warn loudly about events scheduled past `total_frames`.
-///
-/// A builder order like `.script(...).sample_rate(48000).run()` would
-/// otherwise emit events at offsets computed against the old SR -
-/// `wait_ms(100)` produced `4410` at 44100 Hz but the run uses 48000,
-/// putting "100ms" at 91.875ms instead.
-type ScriptEvents = (Vec<(usize, EventBody)>, Vec<(usize, Vec<u8>)>);
+fn denormalize_script_param(
+    params: &dyn Params,
+    catalog: &ParamCatalog,
+    id: u32,
+    normalized: f64,
+) -> f64 {
+    assert!(
+        (0.0..=1.0).contains(&normalized),
+        "moose-driver: Script::set_param({id}, {normalized}) expects normalized [0.0, 1.0]; \
+         use set_param_plain for plain values"
+    );
+    let range = params
+        .live_param_range(id)
+        .or_else(|| catalog.by_id(id).map(|info| info.range))
+        .unwrap_or_else(|| panic!("moose-driver: Script::set_param unknown parameter id {id}"));
+    range.denormalize(normalized)
+}
 
+#[cfg(test)]
 fn count_dropped_script_events(script: &Script, total_frames: usize) -> usize {
     script
-        .events
+        .entries
         .iter()
-        .map(|(off, _)| *off)
-        .chain(script.sysex.iter().map(|(off, _)| *off))
-        .filter(|off| *off >= total_frames)
+        .filter(|(off, _)| *off >= total_frames)
         .count()
 }
 
-// usize → f64 widening on sample offsets - driver test runs are
-// bounded well below 2^52 frames.
+/// Rescale offsets if sample rate changed, stably sort (preserving `SysEx`
+/// interleaving), warn on events past `total_frames`, and compute single-block
+/// event and `SysEx` pool capacities in one linear pass.
 #[allow(clippy::cast_precision_loss)]
 fn prepare_script_events(
     script: &mut Script,
     sample_rate: f64,
+    block_size: usize,
     total_frames: usize,
-) -> ScriptEvents {
+) -> (Vec<(usize, ScriptEvent)>, usize, usize) {
     let build_sr = script.sample_rate;
     if build_sr.is_finite()
         && build_sr > 0.0
@@ -1431,18 +1484,19 @@ fn prepare_script_events(
         && (build_sr - sample_rate).abs() > f64::EPSILON
     {
         let scale = sample_rate / build_sr;
-        for (off, _) in &mut script.events {
-            *off = sample_count_usize(((*off as f64) * scale).round());
-        }
-        for (off, _) in &mut script.sysex {
+        for (off, _) in &mut script.entries {
             *off = sample_count_usize(((*off as f64) * scale).round());
         }
     }
     script.sample_rate = sample_rate;
-    script.events.sort_by_key(|(off, _)| *off);
-    script.sysex.sort_by_key(|(off, _)| *off);
 
-    let dropped = count_dropped_script_events(script, total_frames);
+    let mut entries = std::mem::take(&mut script.entries);
+    if !entries.is_sorted_by_key(|(off, _)| *off) {
+        entries.sort_by_key(|(off, _)| *off);
+    }
+
+    let deliverable = entries.partition_point(|(off, _)| *off < total_frames);
+    let dropped = entries.len() - deliverable;
     if dropped > 0 {
         eprintln!(
             "[moose-driver] warning: {dropped} script event(s) scheduled past \
@@ -1450,10 +1504,26 @@ fn prepare_script_events(
              `.duration(...)` vs `wait_ms`/`wait_samples` calls in your script."
         );
     }
-    (
-        std::mem::take(&mut script.events),
-        std::mem::take(&mut script.sysex),
-    )
+    entries.truncate(deliverable);
+
+    let (mut max_events, mut max_sysex) = (0usize, 0usize);
+    for block in entries.chunk_by(|a, b| a.0 / block_size == b.0 / block_size) {
+        max_events = max_events.max(block.len());
+        let sysex_bytes = block
+            .iter()
+            .try_fold(0usize, |acc, (_, ev)| match ev {
+                ScriptEvent::SysEx(bytes) => acc.checked_add(bytes.len()),
+                _ => Some(acc),
+            })
+            .expect("single-block SysEx payload size exceeds addressable capacity");
+        max_sysex = max_sysex.max(sysex_bytes);
+    }
+    assert!(
+        u32::try_from(max_events).is_ok() && u32::try_from(max_sysex).is_ok(),
+        "moose-driver: single-block script capacity ({max_events} events, {max_sysex} SysEx bytes) exceeds u32::MAX"
+    );
+
+    (entries, max_events, max_sysex)
 }
 
 /// Refill effect-input scratch for one block. Constant / Silence
@@ -1711,8 +1781,12 @@ mod routing_tests {
             })
             .sample_rate(48_000.0)
             .script(|_| {});
-        assert_eq!(driver.script.sysex.len(), 1);
-        assert_eq!(driver.script.sysex[0].0, 4800);
+        assert_eq!(driver.script.entries.len(), 1);
+        assert_eq!(driver.script.entries[0].0, 4800);
+        assert!(matches!(
+            driver.script.entries[0].1,
+            ScriptEvent::SysEx(ref bytes) if bytes == &[0x7E, 0x01]
+        ));
     }
 
     #[test]

@@ -38,6 +38,13 @@ pub const fn validate_bridge_callbacks(reported_version: u32, cbs: &MooseAaxCall
     validate_abi_version(reported_version) && cbs.abi_version == MOOSE_AAX_ABI_VERSION
 }
 
+// Parameter timer updates.
+pub const MOOSE_AAX_UPDATE_VALUES: u32 = 1 << 0;
+pub const MOOSE_AAX_UPDATE_DIRTY: u32 = 1 << 1;
+pub const MOOSE_AAX_UPDATE_PRESENTATION: u32 = 1 << 2;
+pub const MOOSE_AAX_UPDATE_LATENCY: u32 = 1 << 3;
+pub type MooseAaxParameterUpdate = unsafe extern "C" fn(*mut c_void, u32, u32);
+
 // Parameter taper hints.
 pub const MOOSE_AAX_RANGE_LINEAR: u8 = 0;
 pub const MOOSE_AAX_RANGE_LOG: u8 = 1;

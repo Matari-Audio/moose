@@ -17,9 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use moose_core::export::{PluginExport, read_custom_state_offthread};
 use moose_core::presets::{PresetScope, PresetStore, mint_uuid, user_preset_root};
-use moose_core::state::{
-    apply_params, apply_state, hash_plugin_id, load_preset, save_user_preset, serialize_preset,
-};
+use moose_core::state::{hash_plugin_id, load_preset, save_user_preset, serialize_preset};
 use moose_utils::preset::write_preset_file;
 use moose_utils::safe_filename;
 
@@ -37,38 +35,13 @@ pub fn store<P: PluginExport>(presets_dir: Option<&std::path::Path>) -> PresetSt
     if let Some(root) = presets_dir
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
-        .or_else(installed_factory_root)
+        .or_else(|| {
+            moose_core::presets::standalone_factory_root(&std::env::current_exe().ok()?, info.name)
+        })
     {
         store = store.with_factory_root(root);
     }
     store
-}
-
-/// Factory presets shipped inside the host's own installed bundle.
-/// Standalone packages as `<Plugin>.app/Contents/MacOS/<bin>` on
-/// macOS, so `Contents/Resources/Presets/` is two levels up from the
-/// executable's directory; other platforms place the binary directly
-/// in the install tree, where a sibling `<bin>.presets/` directory
-/// carries them. Returns `None` when running from `target/` (no
-/// bundle) - the dev loop uses `--presets-dir` instead.
-fn installed_factory_root() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-
-    #[cfg(target_os = "macos")]
-    {
-        // .../Contents/MacOS/<bin> -> .../Contents/Resources/Presets
-        let resources = dir.parent()?.join("Resources/Presets");
-        if resources.is_dir() {
-            return Some(resources);
-        }
-    }
-
-    // Sibling `<bin>.presets/` next to the executable (Linux/Windows
-    // install trees, and a macOS fallback if the layout above misses).
-    let stem = exe.file_stem()?.to_string_lossy().into_owned();
-    let sibling = dir.join(format!("{stem}.presets"));
-    sibling.is_dir().then_some(sibling)
 }
 
 /// Resolve a preset by uri / uuid / name and apply it to `plugin`.
@@ -92,11 +65,10 @@ fn apply_selected_inner<P: PluginExport>(
     // v2 string IDs before anything touches the live params.
     match load_preset::<P>(store, plugin.params(), &preset.uri) {
         Ok(state) => {
-            // `apply_state` no longer touches `#[persist]` fields (they
-            // lock, so they're kept off the audio thread); apply them here
-            // on the calling thread. Harmless double-write of params.
-            apply_params(plugin.params(), &state);
-            apply_state(plugin, &state);
+            if let Err(err) = crate::state::apply_preset(plugin, &state) {
+                eprintln!("failed to apply preset {:?}: {err}", preset.name);
+                return None;
+            }
             plugin.snapshot_slot().mark_state_loaded();
             plugin.republish_snapshot();
             vlog!(

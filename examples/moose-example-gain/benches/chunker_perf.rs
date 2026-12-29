@@ -42,7 +42,7 @@ fn main() {
     if !bench_mode {
         let _ = time_render(2, |s| {
             s.wait_samples(64);
-            s.set_param(moose_example_gain::GainParamsParamId::Gain, -10.0);
+            s.set_param_plain(moose_example_gain::GainParamsParamId::Gain, -10.0);
         });
         return;
     }
@@ -61,7 +61,7 @@ fn main() {
         // 32`, so every one triggers a sub-block split.
         for _ in 0..(blocks * 4) {
             s.wait_samples(64);
-            s.set_param(moose_example_gain::GainParamsParamId::Gain, -10.0);
+            s.set_param_plain(moose_example_gain::GainParamsParamId::Gain, -10.0);
         }
     });
 

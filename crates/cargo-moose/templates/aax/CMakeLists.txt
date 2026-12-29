@@ -76,6 +76,12 @@ add_library(MooseAAXPlugin MODULE
     ${AAX_SDK_PATH}/Interfaces/AAX_Exports.cpp
 )
 
+# Use one deterministic path across single- and multi-config generators.
+# Never probe an old Release/ bundle before the current generator's output.
+set_target_properties(MooseAAXPlugin PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/artifacts"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/artifacts")
+
 target_include_directories(MooseAAXPlugin PRIVATE
     ${AAX_SDK_PATH}/Interfaces
     ${AAX_SDK_PATH}/Interfaces/ACF

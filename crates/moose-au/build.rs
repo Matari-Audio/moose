@@ -103,6 +103,7 @@ fn main() {
     println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_g_callbacks");
     println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_moose_au_param_snapshot_begin");
     println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_moose_au_param_snapshot_end");
+    println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_moose_au_reset_checked");
 
     if is_macos {
         // AU v2 factory + v2 cocoa-view class-name lookup. Both

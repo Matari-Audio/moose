@@ -1650,6 +1650,15 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
             }
         }
     });
+    let preset_impl = struct_attrs.prepare_preset_values.as_ref().map(|m| {
+        quote! {
+            fn prepare_preset_values(&self, values: &mut Vec<(u32, f64)>, persist: &[u8])
+                -> Result<(), &'static str>
+            {
+                self.#m(values, persist)
+            }
+        }
+    });
     let restore_impl = struct_attrs.restore_state.as_ref().map(|m| {
         quote! {
             fn restore_state(&self, values: &[(u32, f64)], persist: &[u8]) {
@@ -2073,6 +2082,7 @@ pub(crate) fn derive_params_tokens(ast: &DeriveInput) -> TokenStream2 {
             #validate_impl
             #validate_detail_impl
             #restore_impl
+            #preset_impl
             #prepare_stream_impl
 
             fn count(&self) -> usize {

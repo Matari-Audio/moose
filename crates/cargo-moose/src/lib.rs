@@ -13,6 +13,7 @@ mod format;
 mod install_scope;
 mod param_index;
 pub(crate) mod preset_codec;
+mod preset_pack;
 pub mod scaffold;
 mod templates;
 mod util;
@@ -145,10 +146,12 @@ pub fn run(args: &[String]) -> ExitCode {
         "uninstall" => commands::uninstall::cmd_uninstall(&args[1..]),
         "run" => commands::run::cmd_run(&args[1..]),
         "screenshot" => commands::screenshot::cmd_screenshot(&args[1..]),
+        "controls" => param_index::controls(&args[1..]),
         "status" => commands::status::cmd_status(&args[1..]),
         "reset-au" => commands::reset_au::cmd_reset_au(&args[1..]),
         "validate" => commands::validate::cmd_validate(&args[1..]),
         "preset" => commands::preset::cmd_preset(&args[1..]),
+        "pack-presets" => preset_pack::pack(&args[1..]),
         "doctor" => commands::doctor::cmd_doctor(&args[1..]),
         "log-stream-au" => commands::log_stream_au::cmd_log_stream_au(&args[1..]),
         other => Err(format!("unknown command: {other:?}").into()),

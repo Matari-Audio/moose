@@ -24,13 +24,15 @@ pub(crate) const VST3_EVENT_EMITTED: u32 = 1;
 pub(crate) const VST3_EVENT_UNSUPPORTED: u32 = 2;
 pub(crate) const VST3_EVENT_INVALID: u32 = 3;
 pub(crate) const VST3_EVENT_QUEUE_FULL: u32 = 4;
-/// The typed/exact pair was refused to preserve automation headroom.
+/// This event was refused to preserve space for later releases.
 pub(crate) const VST3_EVENT_RESERVED: u32 = 5;
 pub(crate) const VST3_EVENT_IS_LIVE: u32 = 1;
 
 impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn begin_input_events_impl(audio: &mut Vst3Scratch<P>, num_frames: u32) {
         audio.event_list.clear();
+        audio.event_list.clear_overflow();
+        audio.sub_event_scratch.clear_overflow();
         audio.input_num_frames = num_frames;
     }
 
@@ -56,12 +58,16 @@ impl<P: PluginExport> Vst3Instance<P> {
         let Ok(sample_offset) = u32::try_from(sample_offset) else {
             return false;
         };
-        let linear = matches!(
-            self.param_ranges
-                .binary_search_by_key(&id, |(i, _)| *i)
-                .map(|at| self.param_ranges[at].1),
-            Ok(ParamRange::Linear { .. })
-        );
+        let linear = self.automation == moose_core::Automation::PerSample
+            && matches!(
+                self.params_arc.live_param_range(id).or_else(|| {
+                    self.param_ranges
+                        .binary_search_by_key(&id, |(i, _)| *i)
+                        .ok()
+                        .map(|at| self.param_ranges[at].1)
+                }),
+                Some(ParamRange::Linear { .. })
+            );
         let ramp_from = u32::try_from(from_offset)
             .ok()
             .filter(|from| linear && *from <= sample_offset)
@@ -82,8 +88,13 @@ pub(crate) fn push_vst3_param_change<P: PluginExport>(
     ramp_from: Option<(u32, f64)>,
 ) -> bool {
     let list = &mut audio.event_list;
+    let limit = param_typed_limit(list, audio.midi_input_ports);
     if let Some((port, channel, controller)) = allocated_midi_proxy_decode(&inst.midi_proxy_ids, id)
     {
+        if list.len().saturating_add(1) > limit {
+            list.record_overflow(PushError::EventFull);
+            return false;
+        }
         #[allow(clippy::cast_possible_truncation)]
         let normalized = value.clamp(0.0, 1.0) as f32;
         return list
@@ -95,7 +106,7 @@ pub(crate) fn push_vst3_param_change<P: PluginExport>(
             .is_ok();
     }
     let mapped = inst.midi_maps.binary_search_by_key(&id, |(id, _)| *id).ok();
-    if list.len() + 1 + usize::from(mapped.is_some()) > list.capacity() {
+    if list.len().saturating_add(1 + usize::from(mapped.is_some())) > limit {
         list.record_overflow(PushError::EventFull);
         return false;
     }
@@ -120,8 +131,7 @@ pub(crate) fn push_vst3_param_change<P: PluginExport>(
     true
 }
 
-/// Host input events (notes, pressure, `SysEx`) may fill the typed event
-/// lane only up to `capacity - capacity / VST3_AUTOMATION_RESERVE_DIVISOR`.
+/// Non-release host events must leave part of the exact lane for releases.
 pub(crate) const VST3_AUTOMATION_RESERVE_DIVISOR: usize = 4;
 
 /// Typed-lane slots host input events may use in a list of `capacity`.
@@ -129,8 +139,27 @@ pub(crate) const fn input_event_typed_limit(capacity: usize) -> usize {
     capacity - capacity / VST3_AUTOMATION_RESERVE_DIVISOR
 }
 
+/// Typed-lane ceiling for host parameter changes, preserving room for any
+/// remaining host input events (including note releases) on MIDI-capable
+/// plugins.
+fn param_typed_limit(list: &EventList, midi_input_ports: u8) -> usize {
+    if midi_input_ports == 0 {
+        return list.capacity();
+    }
+    let exact_remaining = list.exact_capacity().saturating_sub(list.exact_len());
+    let note_budget_left =
+        input_event_typed_limit(list.capacity()).saturating_sub(list.exact_len());
+    let note_reserve = exact_remaining.min(note_budget_left);
+    list.capacity().saturating_sub(note_reserve)
+}
+
 fn input_event_lane_full(list: &mut EventList) -> bool {
-    if list.len() < input_event_typed_limit(list.capacity()) {
+    // Cap non-release input events in the exact lane so bursts leave room for
+    // later releases (both paired and exact-only) without letting dense
+    // automation in the typed lane starve note input.
+    if list.len() < list.capacity()
+        && list.exact_len() < input_event_typed_limit(list.exact_capacity())
+    {
         return false;
     }
     list.record_overflow(PushError::EventFull);
@@ -149,9 +178,12 @@ fn push_input_pair(
     list: &mut EventList,
     typed: Option<Event>,
     exact: ExactEvent,
+    is_release: bool,
 ) -> Result<(), PushError> {
+    if !is_release && input_event_lane_full(list) {
+        return Err(PushError::EventFull);
+    }
     match typed {
-        Some(_) if input_event_lane_full(list) => Err(PushError::EventFull),
         Some(typed) => list.try_push_with_exact(typed, exact),
         None => list.try_push_exact(exact),
     }
@@ -194,7 +226,7 @@ pub(crate) fn push_vst3_input_event<P: PluginExport>(
     let Ok(port) = u8::try_from(event.bus_index) else {
         return VST3_EVENT_INVALID;
     };
-    if sample_offset >= audio.input_num_frames || port >= P::info().midi_input_ports {
+    if sample_offset >= audio.input_num_frames || port >= audio.midi_input_ports {
         return VST3_EVENT_INVALID;
     }
     let Some((qualifiers, metadata)) = vst3_exact_provenance(event) else {
@@ -234,7 +266,12 @@ pub(crate) fn push_vst3_input_event<P: PluginExport>(
             .with_metadata(ExactEventMetadata::Vst3(metadata));
             let typed = faithful_typed_note(event, channel, pitch, kind)
                 .map(|body| Event::on_port(sample_offset, port, body));
-            push_input_pair(&mut audio.event_list, typed, exact)
+            push_input_pair(
+                &mut audio.event_list,
+                typed,
+                exact,
+                kind == ExactNoteKind::Off,
+            )
         }
         VST3_EVENT_POLY_PRESSURE => {
             let Some((channel, pitch)) = valid_note_axes(event.channel, event.pitch) else {
@@ -273,7 +310,7 @@ pub(crate) fn push_vst3_input_event<P: PluginExport>(
                         },
                     )
                 });
-            push_input_pair(&mut audio.event_list, typed, exact)
+            push_input_pair(&mut audio.event_list, typed, exact, false)
         }
         VST3_EVENT_NOTE_EXPRESSION => {
             if !valid_unit_f64(event.value) || event.note_id == -1 {
@@ -294,7 +331,7 @@ pub(crate) fn push_vst3_input_event<P: PluginExport>(
             )
             .with_qualifiers(qualifiers)
             .with_metadata(ExactEventMetadata::Vst3(metadata));
-            audio.event_list.try_push_exact(exact)
+            push_input_pair(&mut audio.event_list, None, exact, false)
         }
         VST3_EVENT_DATA => {
             if event.type_id != 0 {

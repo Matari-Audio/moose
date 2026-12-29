@@ -279,6 +279,12 @@ fn clang_bundle_single(
     // via clang's driver defaults; libc++ is the one extra runtime we
     // have to ask for by name.
     cmd.arg("-lc++");
+    // Exact-match glob patterns retain the optional Moose introspection
+    // exports under -dead_strip. Literal names would require older plugins
+    // to define them too. Mach-O adds one underscore to the C symbol.
+    for sym in ["___moose_control[s]", "___moose_param_inde[x]"] {
+        cmd.arg(format!("-Wl,-exported_symbol,{sym}"));
+    }
     for sym in exports {
         cmd.arg(format!("-Wl,-exported_symbol,{sym}"));
     }

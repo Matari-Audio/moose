@@ -361,7 +361,9 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // newest blob and the older one is dropped - preferred to
             // the audio thread chasing stale state across blocks.
             data.pending_state.record_audio_block();
-            let state_loaded = apply_queued_state(&mut *instance, &data.pending_state).is_some();
+            let recalled = apply_queued_state(&mut *instance, &data.pending_state)
+                .and_then(Result::ok)
+                .map(|()| data.pending_state.applied_generation());
 
             // Paranoid allocation check (the `rt-paranoid` feature): guard the
             // wrapper's per-block glue - event conversion, transport, process,
@@ -381,16 +383,27 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
 
             // Convert CLAP input events to our EventList - sort by
             // sample offset so the plugin sees them in time order.
-            // `state_loaded` causes ParamValue/ParamMod events to be
-            // dropped because they predate the state-load intent.
+            // Recall precedes surviving flushes, then all live host input.
+            scr.sub_event_scratch.clear_overflow();
             convert_input_events::<P>(
                 scr,
                 &data.info,
                 proc.in_events,
                 true,
-                state_loaded,
+                recalled,
                 Some(proc.frames_count),
             );
+
+            if let Some(error) = scr.event_list.overflow() {
+                data.report_input_overflow();
+                // Voice stealing preserves the exact stream and delivers both
+                // typed transitions. Other losses would corrupt a bounce.
+                if process_mode.is_offline()
+                    && error != moose_core::events::PushError::VoiceTrackerFull
+                {
+                    return CLAP_PROCESS_ERROR;
+                }
+            }
 
             // Track polyphonic modulation ranges and wake any open 0 Hz editor on
             // host automation or modulation events (RT-safe: pure atomics, zero allocs).
@@ -414,11 +427,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                     _ => {}
                 }
             }
-            if !saw_poly_mod
-                && scr.sounding_notes.voices.is_empty()
-                && scr.sounding_notes.complete
-                && data.feedback.clear_poly_mod()
-            {
+            if !saw_poly_mod && !scr.sounding_notes.has_active() && data.feedback.clear_poly_mod() {
                 wake_editor = true;
             }
             if wake_editor && data.feedback.has_waker() {

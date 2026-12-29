@@ -170,7 +170,7 @@ fn sync_pending_host_scale<P: PluginExport>(
     inst.scale.set_applied_host_scale(scale);
     let (lw, lh) = editor.size();
     let (pw, ph) = logical_to_phys(lw, lh, inst.scale.view_rect_scale());
-    inst.store_phys_size(pw, ph);
+    // This is a proposal. Keep the committed rect until the host responds.
     (lw > 0 && lh > 0).then_some((pw, ph))
 }
 
@@ -208,16 +208,20 @@ impl<P: PluginExport> Vst3Instance<P> {
 
     pub(crate) fn gui_get_size_impl(&self) -> (u32, u32) {
         run_extern_callback_with::<P, (u32, u32)>("vst3", "gui_get_size", (0, 0), || {
-            let Some(mut gui) = self.gui.try_enter() else {
-                return self.scale.busy_phys_size().unwrap_or((0, 0));
+            // IPlugView::getSize reports the previous rect until onSize
+            // acknowledges a request, including re-entry from resizeView.
+            let committed = || {
+                self.scale
+                    .peek_pending_resize()
+                    .or_else(|| self.scale.last_phys_size())
+                    .unwrap_or((0, 0))
             };
-            // While a plugin-initiated `IPlugFrame::resizeView` is still
-            // unacked (`onSize` clears `in_flight_request_phys`), return the
-            // requested physical dimensions rather than draining a stale
-            // pre-request `pending_resize` or reporting stale `editor.size()`.
-            if let Some((ipw, iph)) = self.scale.in_flight_request_phys() {
-                return (ipw, iph);
+            if self.scale.in_flight_request_phys().is_some() {
+                return committed();
             }
+            let Some(mut gui) = self.gui.try_enter() else {
+                return committed();
+            };
             if self.scale.has_pending_host_scale() {
                 self.host_queue.signal(HostSignal::EDITOR_WAKE);
             }
@@ -459,7 +463,12 @@ impl<P: PluginExport> Vst3Instance<P> {
         let diag = self.diagnostics.handle();
         moose_core::diagnostics::with_active_session(&diag, || {
             run_extern_callback_with::<P, bool>("vst3", "gui_open", false, || {
-                let mut gui = self.gui.enter();
+                // A host may attach a replacement before removing the old
+                // view. Release the old parent before opening on the new one.
+                self.gui_close_impl();
+                let Some(mut gui) = self.gui.enter_unless_reentrant() else {
+                    return false;
+                };
                 let Some(ref mut editor) = gui.editor else {
                     return false;
                 };

@@ -1,6 +1,6 @@
 //! Per-instance state behind the AU shim's opaque context.
 
-use crate::catalog::{AuExposedParams, RenderCatalog};
+use crate::catalog::AuExposedParams;
 use crate::host_drain::{self, HostSink};
 use crate::output_events::NthCursor;
 use crate::output_events::UmpDrainCursor;
@@ -21,7 +21,7 @@ use moose_core::tasks::AnyTaskSpawner;
 use moose_core::thread::MainThreadCell;
 use moose_core::ump::SysExAssembler;
 use moose_core::wrapper::PluginCell;
-use moose_params::{CatalogSignal, ParamCatalog, PersistChangeSignal};
+use moose_params::{CatalogSignal, ParamCatalog, PersistChangeSignal, RenderCatalog};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

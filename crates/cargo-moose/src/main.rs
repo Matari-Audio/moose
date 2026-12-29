@@ -52,9 +52,8 @@ fn main() -> ExitCode {
         },
         // Build/install commands - forwarded to the engine in lib.rs.
         "install" | "build" | "package" | "uninstall" | "run" | "screenshot" | "status"
-        | "reset-au" | "validate" | "doctor" | "log-stream-au" | "preset" => {
-            cargo_moose::run(&args)
-        }
+        | "controls" | "reset-au" | "validate" | "doctor" | "log-stream-au" | "preset"
+        | "pack-presets" => cargo_moose::run(&args),
 
         "help" | "--help" | "-h" => {
             print_help();
@@ -103,6 +102,11 @@ Scaffold:
         --no-standalone             Skip the standalone feature + host bin in every plugin
         --no-ci                     Skip generating .github/workflows/ci.yml
         --type:<plugin>=<kind>      Per-plugin type override (effect, instrument, midi)
+
+Inspection:
+  controls <trusted-native-plugin-binary>
+      Print JSON with plugin identity, parameter IDs, descriptions, units,
+      plain values, choices, flags and automation mode. Loads native code.
 
 Build / Install / Package:
   install [--clap] [--vst3] [--au2] [--au3] [--user|--system] [--shell] [--debug|--fast|--profile <name>] [--no-build] [-p <crate>] [--target-cpu <value>]
@@ -219,6 +223,8 @@ Build / Install / Package:
       --yes        Skip confirmation prompt
 
 Presets:
+  pack-presets <factory.presets> <output.zip>
+      Archive an installed factory bank for extraction beside the plugin.
   preset <list|init|convert|import|export|pull> [...]
       Preset library management, format conversion, and the in-DAW
       authoring round-trip (`pull` harvests host-saved presets into

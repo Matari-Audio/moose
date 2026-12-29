@@ -89,11 +89,16 @@ unsafe fn state_save_with_context<P: PluginExport>(
             }
             return true;
         }
+        // A stopped save can otherwise drain an active recall without
+        // replaying newer flushes. Save the queued custom bytes and live
+        // parameter values, leaving the drain to process or deactivate.
+        let can_own =
+            !data.processing.load(Ordering::Acquire) && data.pending_state.unapplied().is_none();
         let extra = custom_state_for_save_with_context(
             &data.plugin,
             &data.snapshot,
             &data.pending_state,
-            !data.processing.load(Ordering::Acquire),
+            can_own,
             context,
         );
         write_snapshot::<P>(data.plugin_id_hash, &data.params_arc, &extra, |bytes| {
@@ -234,13 +239,15 @@ pub(crate) fn load_custom_state_with_context<P: PluginExport>(
     backup: &state::ParamsBackup,
     context: StateContext,
 ) -> bool {
-    let can_own = !data.processing.load(Ordering::Acquire);
-    if can_own && let Some(mut audio) = data.audio.try_enter() {
-        // A stopped-transport params.flush may have queued a value for the
-        // next block. Recall supersedes it just as active recall supersedes
-        // deferred events in convert_input_events.
-        audio.deferred_params.clear();
-    }
+    // A stopped flush owns audio scratch but never enters the plugin.
+    // If it overlaps recall, queue the load so its generation also
+    // supersedes edits the flush has yet to append. Release scratch
+    // before decoding or invoking plugin code so later flushes can run.
+    let can_own = !data.processing.load(Ordering::Acquire)
+        && data.audio.try_enter().is_some_and(|mut audio| {
+            audio.deferred_params.clear();
+            true
+        });
     match apply_or_queue_state_with_context(
         &data.plugin,
         &*data.params_arc,
@@ -368,20 +375,41 @@ pub(crate) unsafe extern "C" fn preset_load_from_location<P: PluginExport>(
         let max_bytes = P::max_host_state_bytes()
             .saturating_add(PRESET_METADATA_HEADROOM_BYTES)
             .max(MAX_PRESET_FILE_BYTES);
-        let Some(bytes) = read_preset_file_bounded(Path::new(path), max_bytes) else {
+        let path = Path::new(path);
+        let selected;
+        let (path, load_key) = if path.is_dir() {
+            if load_key.is_null() {
+                return false;
+            }
+            // SAFETY: the host supplied a non-null CLAP string for this call.
+            let Ok(key) = unsafe { CStr::from_ptr(load_key) }.to_str() else {
+                return false;
+            };
+            let Some(preset) = crate::presets::directory_presets::<P>(path).find(|p| p.uuid == key)
+            else {
+                return false;
+            };
+            selected = preset.path;
+            (selected.as_path(), load_key)
+        } else {
+            // Older browsers may still send the UUID for a single-preset
+            // file. Accept the location and notify the host with a null key.
+            (path, std::ptr::null())
+        };
+        let Some(bytes) = read_preset_file_bounded(path, max_bytes) else {
             return false;
         };
         let Some((_, blob)) = parse_preset_file(&bytes) else {
             return false;
         };
-        let Some(mut deserialized) =
-            state::parse_or_migrate::<P>(&blob, data.plugin_id_hash, PluginFormat::Clap, None)
-        else {
+        let Some(deserialized) = state::parse_preset::<P>(
+            &*data.params_arc,
+            &blob,
+            data.plugin_id_hash,
+            PluginFormat::Clap,
+        ) else {
             return false;
         };
-        if !deserialized.named_params.is_empty() {
-            state::resolve_named_params(&mut deserialized, &data.params_arc.param_catalog());
-        }
 
         let backup = state::ParamsBackup::capture(&*data.params_arc);
         let rollback = state::ParamsRollbackGuard::new(&backup, &*data.params_arc);

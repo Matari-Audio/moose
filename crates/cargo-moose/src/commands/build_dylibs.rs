@@ -31,7 +31,7 @@ const LINUX_VST3_EXPORTS: &[&str] = &["GetPluginFactory", "ModuleEntry", "Module
 /// Dynamic symbols every `moose::plugin!` binary exports beside its format
 /// entry points: `cargo moose` reads the param index through it.
 #[cfg(any(target_os = "linux", test))]
-const LINUX_MOOSE_EXPORTS: &[&str] = &["__moose_param_index"];
+const LINUX_MOOSE_EXPORTS: &[&str] = &["__moose_param_index", "__moose_controls"];
 
 /// Standard linker-injected ELF symbols permitted in Linux cdylib `.dynsym`.
 #[cfg(any(target_os = "linux", test))]

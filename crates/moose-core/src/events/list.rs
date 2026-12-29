@@ -252,6 +252,26 @@ impl EventList {
         }
     }
 
+    /// Prepare input and rebasing lists for four sample-rate lanes or a
+    /// catalog-wide change every eight samples. Keep space for one endpoint
+    /// per control plus the original note budget. Bound the extra storage
+    /// even for hosts advertising huge offline blocks. No additional exact
+    /// payloads or `SysEx` bytes are needed for automation.
+    pub fn reserve_automation(&mut self, max_frames: usize, params: usize) {
+        let dense = max_frames
+            .saturating_mul(4)
+            .max(max_frames.div_ceil(8).saturating_mul(params))
+            .clamp(EVENT_LIST_PREALLOC, 32_768);
+        let capacity = self
+            .exact_capacity()
+            .saturating_add(params)
+            .saturating_add(dense);
+        self.typed
+            .reserve_exact(capacity.saturating_sub(self.typed.len()));
+        self.typed_order
+            .reserve_exact(capacity.saturating_sub(self.typed_order.len()));
+    }
+
     /// Append an event. Note: `sample_offset` is **not** bounds-checked
     /// against any block size - callers that build event lists per
     /// block must validate `sample_offset < num_samples` themselves
@@ -262,7 +282,7 @@ impl EventList {
     }
 
     /// Fallible form of [`Self::push`]. No lane grows beyond the capacity
-    /// reserved at construction.
+    /// reserved at construction or preparation.
     ///
     /// # Errors
     /// [`PushError::EventFull`] when the typed lane is full.

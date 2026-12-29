@@ -35,7 +35,7 @@ public:
         const void* inNotificationData,
         uint32_t inNotificationDataSize) override;
 
-    // Drains the Rust HostQueue + GestureQueue via MooseAaxHostSink.
+    // Parameter timer may run off the GUI thread.
     AAX_Result TimerWakeup() override;
 
     // State chunks + dirty comparison.
@@ -55,13 +55,14 @@ private:
     static void SinkTouchParam(void* user_data, uint32_t param_id);
     static void SinkSetParamNormalized(void* user_data, uint32_t param_id, double normalized);
     static void SinkReleaseParam(void* user_data, uint32_t param_id);
-    static void SinkLatencyChanged(void* user_data, uint32_t samples);
     void SubmitLatency();
     static void SinkStateDirty(void* user_data);
     static void SinkParamValuesChanged(void* user_data);
     static void SinkParamPresentationChanged(void* user_data);
     static int32_t SinkRequestResize(void* user_data, uint32_t width, uint32_t height);
 
+    const MooseAaxDescriptor* mDescriptor = nullptr;
+    const MooseAaxCallbacks* mCallbacks = nullptr;
     void* mRustCtx;
     MooseAAX_GUI* mActiveGUI;
     std::vector<uint32_t> mParamIDs;

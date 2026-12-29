@@ -5,6 +5,7 @@ pub mod bus_routing;
 pub mod c_abi_driver;
 pub mod chunked_process;
 pub mod config;
+pub mod controls;
 pub mod custom_state;
 pub mod delay;
 pub mod denormal;

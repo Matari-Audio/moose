@@ -251,6 +251,8 @@ pub(crate) struct ClapPluginData<P: PluginExport> {
     /// Queue of GUI-initiated parameter changes to emit as output events.
     pub(crate) gui_changes: Arc<GuiChangeQueue>,
     pub(crate) gui_overflow: Arc<AtomicBool>,
+    /// Coalesce input staging failures until the host services its callback.
+    pub(crate) input_overflow: AtomicBool,
     /// Bounded SPSC handoff for state loads. Host (`state_load`) and
     /// editor (`set_state` callback) deserialize on their thread and
     /// push the result; the audio thread pops at the top of
@@ -343,7 +345,7 @@ pub(crate) struct ClapAudio<P: PluginExport> {
     /// block, so the plugin sees the host's explicit events (including
     /// same-value ones) rather than only a changed snapshot. Capacity is
     /// the param count, so it never grows.
-    pub(crate) deferred_params: Vec<(u32, f64)>,
+    pub(crate) deferred_params: Vec<(u32, f64, u64)>,
     /// Current sample rate.
     pub(crate) sample_rate: f64,
     /// Current max block size.
@@ -408,6 +410,16 @@ pub(crate) struct ClapGui {
 }
 
 impl<P: PluginExport> ClapPluginData<P> {
+    pub(crate) fn report_input_overflow(&self) {
+        if !self
+            .input_overflow
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            // SAFETY: called with a live instance. request_callback is thread-safe.
+            unsafe { self.host.on_audio_thread().as_any().request_callback() };
+        }
+    }
+
     /// Run `f` on the plugin's main-thread hooks. `None` on a re-entrant
     /// host call that arrives while the hooks are already in use.
     pub(crate) fn with_hooks<R>(

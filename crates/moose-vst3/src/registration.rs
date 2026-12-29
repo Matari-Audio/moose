@@ -192,10 +192,20 @@ pub(crate) fn register_vst3_inner<P: PluginExport>(num_inputs: u32, num_outputs:
         }
     }
 
+    // Some manifests already supply the primary VST3 category.
+    let categories = |primary: &str, sub: &str| {
+        std::iter::once(primary)
+            .chain(
+                sub.split('|')
+                    .filter(|part| !part.is_empty() && *part != primary),
+            )
+            .collect::<Vec<_>>()
+            .join("|")
+    };
     let subcategories = match (info.category, info.vst3_subcategory) {
-        (PluginCategory::Instrument, Some(sub)) => format!("Instrument|{sub}"),
+        (PluginCategory::Instrument, Some(sub)) => categories("Instrument", sub),
         (PluginCategory::Instrument, None) => "Instrument|Synth".to_string(),
-        (PluginCategory::Effect, Some(sub)) => format!("Fx|{sub}"),
+        (PluginCategory::Effect, Some(sub)) => categories("Fx", sub),
         (PluginCategory::Effect, None) => "Fx".to_string(),
         (PluginCategory::NoteEffect, _) => "Fx|Event".to_string(),
         (PluginCategory::Analyzer, _) => "Fx|Analyzer".to_string(),

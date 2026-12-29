@@ -241,6 +241,18 @@ extern uint32_t moose_aax_abi_version(void);
 extern const MooseAaxDescriptor* moose_aax_descriptor(void);
 extern const MooseAaxCallbacks* moose_aax_callbacks(void);
 
+/* Additive static-link helpers. The v2 table and reset signature stay intact.
+ * The worker callback runs synchronously while the instance queue is open.
+ * Only the GUI timer may invoke drain_host_queue or operate on the editor. */
+#define MOOSE_AAX_UPDATE_VALUES       (1u << 0)
+#define MOOSE_AAX_UPDATE_DIRTY        (1u << 1)
+#define MOOSE_AAX_UPDATE_PRESENTATION (1u << 2)
+#define MOOSE_AAX_UPDATE_LATENCY      (1u << 3)
+typedef void (*MooseAaxParameterUpdate)(void* user_data, uint32_t flags, uint32_t latency);
+extern int32_t moose_aax_reset_checked(void* ctx, double sample_rate, uint32_t max_frames);
+extern void moose_aax_drain_host_queue_parameters(
+    void* ctx, void* user_data, MooseAaxParameterUpdate update);
+
 #ifdef __cplusplus
 }
 #endif

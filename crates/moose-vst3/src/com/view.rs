@@ -5,7 +5,7 @@
 //! component interfaces.
 
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use moose_core::{HostKeyEvent, HostKeyModifiers, HostViewEvent, HostVirtualKey};
@@ -20,7 +20,7 @@ use super::{com_guard, com_teardown, retain};
 pub(super) struct View {
     host: Arc<Host>,
     /// This view's own interface pointer, for identity and `resizeView`.
-    id: AtomicUsize,
+    ptr: AtomicPtr<IPlugView>,
     frame: Mutex<Option<ComPtr<IPlugFrame>>>,
     #[cfg(target_os = "linux")]
     wayland: Mutex<WaylandState>,
@@ -164,7 +164,7 @@ impl View {
         }
         let wrapper = ComWrapper::new(View {
             host: host.clone(),
-            id: AtomicUsize::new(0),
+            ptr: AtomicPtr::new(std::ptr::null_mut()),
             frame: Mutex::new(None),
             #[cfg(target_os = "linux")]
             wayland: Mutex::new(WaylandState::Detached),
@@ -178,18 +178,36 @@ impl View {
         let Some(ptr) = wrapper.to_com_ptr::<IPlugView>() else {
             return std::ptr::null_mut();
         };
-        wrapper.id.store(ptr.as_ptr() as usize, Ordering::Relaxed);
-        host.set_current_view(ptr.as_ptr() as usize, ptr.as_ptr());
-        // SAFETY: `None` carries no pointer.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            host.update_run_loop_registration(None);
+        wrapper.ptr.store(ptr.as_ptr(), Ordering::Relaxed);
+        // A host can create the replacement before removing the old view.
+        // Keep the attached editor's frame and run loop until handoff.
+        if !host.has_attached_view() {
+            wrapper.make_current();
         }
         ptr.into_raw()
     }
 
+    fn make_current(&self) {
+        if self.host.is_current_view(self.id()) {
+            return;
+        }
+        let frame = self
+            .frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.host
+            .set_current_view(self.ptr.load(Ordering::Relaxed), frame.clone());
+        // SAFETY: the local strong reference retains the frame across registration.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            self.host
+                .update_run_loop_registration(frame.as_ref().map(|f| f.as_ptr().cast()));
+        }
+    }
+
     fn id(&self) -> usize {
-        self.id.load(Ordering::Relaxed)
+        self.ptr.load(Ordering::Relaxed).addr()
     }
 
     #[cfg(target_os = "linux")]
@@ -267,6 +285,10 @@ impl View {
         };
         let backend = self.host.backend();
         self.host.attach_view(self.id());
+        self.make_current();
+        if !self.host.is_attached_view(self.id()) {
+            return false;
+        }
         self.wayland_attached.store(true, Ordering::Release);
         // SAFETY: `connection` keeps the display open and `surface` is the host's parent surface.
         // Both are stored in `WaylandState::Attached` and torn down in `removed` only after
@@ -358,8 +380,9 @@ impl View {
         if slot.as_ref().map(ComPtr::as_ptr) == frame.as_ref().map(ComPtr::as_ptr) {
             return;
         }
-        slot.clone_from(&frame);
+        let previous = std::mem::replace(&mut *slot, frame.clone());
         drop(slot);
+        drop(previous);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let frame_for_timer = frame.clone();
         if self.host.is_current_view(self.id()) {
@@ -494,6 +517,10 @@ impl IPlugViewTrait for View {
                 }
             }
             self.host.attach_view(self.id());
+            self.make_current();
+            if !self.host.is_attached_view(self.id()) {
+                return kResultFalse;
+            }
             // SAFETY: `parent` is non-null and is the host's native window for this platform, which the
             // host keeps alive until `removed`, i.e. for the editor session `gui_open` requires.
             if !unsafe { self.host.backend().gui_open(parent) } {
@@ -1608,15 +1635,15 @@ mod resize_contract_tests {
         assert!(ctx.request_resize(1000, 750));
         assert_eq!(*h.set_size_log.lock().unwrap(), vec![(1000, 750)]);
 
-        // (c) Synchronous `getSize` re-entry during `resizeView` returns requested size
-        //     rather than stale `last_phys_size` (both free and contended `gui` cell).
+        // (c) The SDK requires the last committed rect before onSize,
+        //     both with a free and a contended GUI cell.
         *h.frame.mode.lock().unwrap() = FrameMode::SilentOkWithGetSize;
         *h.frame.reentrant_get_size.lock().unwrap() = None;
         assert!(ctx.request_resize(1120, 840));
         assert_eq!(
             *h.frame.reentrant_get_size.lock().unwrap(),
-            Some((1120, 840)),
-            "re-entrant getSize during free resizeView must report in-flight requested size"
+            Some((1000, 750)),
+            "getSize must still report the preceding onSize"
         );
         *h.frame.reentrant_get_size.lock().unwrap() = None;
         {
@@ -1624,8 +1651,8 @@ mod resize_contract_tests {
             assert!(ctx.request_resize(1160, 870));
             assert_eq!(
                 *h.frame.reentrant_get_size.lock().unwrap(),
-                Some((1160, 870)),
-                "re-entrant getSize during contended resizeView must report in-flight requested size"
+                Some((1120, 840)),
+                "getSize must report the last adopted rect even during re-entry"
             );
         }
         h.inst.drain_host_queue_impl();
@@ -1642,15 +1669,14 @@ mod resize_contract_tests {
         );
         assert_eq!(h.inst.scale.last_phys_size(), Some((700, 525)));
 
-        // (d) Host `kResultFalse` rejection sees in-flight size during the call, then
-        //     restores cleanly without adopting.
+        // (d) Rejection leaves the committed rect unchanged throughout.
         h.set_size_log.lock().unwrap().clear();
         *h.frame.mode.lock().unwrap() = FrameMode::RejectWithGetSize;
         *h.frame.reentrant_get_size.lock().unwrap() = None;
         assert!(!ctx.request_resize(1400, 1050));
         assert_eq!(
             *h.frame.reentrant_get_size.lock().unwrap(),
-            Some((1400, 1050))
+            Some((700, 525))
         );
         assert!(
             h.set_size_log.lock().unwrap().is_empty(),

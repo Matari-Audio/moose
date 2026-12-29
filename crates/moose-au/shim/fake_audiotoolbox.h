@@ -152,8 +152,18 @@ typedef OSStatus (*AudioComponentMethod)(void *self, ...);
 
 #define kAudioFormatLinearPCM 0x6C70636Du
 #define kAudioFormatFlagIsFloat (1u << 0)
+#define kAudioFormatFlagIsBigEndian (1u << 1)
+#define kAudioFormatFlagIsSignedInteger (1u << 2)
+#define kAudioFormatFlagIsPacked (1u << 3)
+#define kAudioFormatFlagIsAlignedHigh (1u << 4)
 #define kAudioFormatFlagIsNonInterleaved (1u << 5)
-#define kAudioFormatFlagsNativeFloatPacked (kAudioFormatFlagIsFloat | (1u << 3))
+#define kAudioFormatFlagIsNonMixable (1u << 6)
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define kAudioFormatFlagsNativeEndian kAudioFormatFlagIsBigEndian
+#else
+#define kAudioFormatFlagsNativeEndian 0u
+#endif
+#define kAudioFormatFlagsNativeFloatPacked (kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked)
 
 #define kAudioTimeStampSampleTimeValid (1u << 0)
 

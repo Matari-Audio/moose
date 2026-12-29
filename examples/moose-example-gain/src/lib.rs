@@ -423,18 +423,15 @@ mod tests {
             .input(InputSource::Constant(1.0))
             // Pre-load +6 dB so the run starts already snapped to the
             // max of the gain range (avoids the first-block ramp from
-            // the default into the test's starting target). The
-            // `PluginDriver::set_param` setter goes through
-            // `Params::set_normalized` (normalized [0, 1]); the
-            // script-side `Script::set_param` below pushes a
-            // `ParamChange` event whose value the chunker delivers
-            // to `Params::set_plain` (plain units - matches the CLAP
-            // / VST3 wire convention).
+            // the default into the test's starting target). Both
+            // `PluginDriver::set_param` and `Script::set_param` take
+            // normalized `[0, 1]`; `Script::set_param_plain` below pushes
+            // plain units (`-60.0` dB) directly to `Params::set_plain`.
             .set_param(P::Gain, 1.0)
             // Schedule a step to -60 dB at sample 4800.
             .script(|s| {
                 s.wait_samples(4800);
-                s.set_param(P::Gain, -60.0);
+                s.set_param_plain(P::Gain, -60.0);
             })
             .run();
 

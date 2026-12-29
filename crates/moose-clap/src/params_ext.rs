@@ -272,10 +272,12 @@ pub(crate) unsafe extern "C" fn params_flush<P: PluginExport>(
         // params_flush only forwards param values to the plugin and
         // sweeps GUI-driven changes outward; it doesn't iterate the
         // event list in time order, so skip the sort.
-        // params_flush is a non-audio-thread param sweep; no state-load
-        // race possible here, so the drain flag stays false.
+        let generation = data.pending_state.load_generation();
         // SAFETY: `in_events` is null or the host's input event list for this call.
-        unsafe { convert_input_events::<P>(scr, &data.info, in_events, false, false, None) };
+        unsafe { convert_input_events::<P>(scr, &data.info, in_events, false, None, None) };
+        if scr.event_list.overflow().is_some() {
+            data.report_input_overflow();
+        }
         // `flush` doesn't enter `process()`, so the chunker's deferred
         // `set_plain` apply pass never runs. Apply `ParamChange` events
         // synchronously here so host-thread param sweeps (preset
@@ -293,7 +295,7 @@ pub(crate) unsafe extern "C" fn params_flush<P: PluginExport>(
                         Some(index) => params.set_plain_by_index(index, id, value),
                         None => params.set_plain(id, value),
                     }
-                    defer_param_change(&mut scr.deferred_params, id, value);
+                    defer_param_change(&mut scr.deferred_params, id, value, generation);
                     wake_editor = true;
                 }
                 // Conversion accepts wildcard note IDs only for fully global

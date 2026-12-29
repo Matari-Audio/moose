@@ -33,7 +33,7 @@ pub(crate) static FACTORY_PRESETS: OnceLock<Vec<FactoryPresetEntry>> = OnceLock:
 
 pub(crate) fn factory_presets<P: PluginExport>() -> &'static [FactoryPresetEntry] {
     FACTORY_PRESETS.get_or_init(|| {
-        let Some(root) = component_presets_root::<P>() else {
+        let Some(root) = component_presets_root() else {
             return Vec::new();
         };
         let info = P::info();
@@ -80,73 +80,10 @@ pub(crate) fn factory_presets<P: PluginExport>() -> &'static [FactoryPresetEntry
     })
 }
 
-/// Mirrors the layout `<libc/dlfcn.h>` defines; bound directly like
-/// the `malloc` / `free` externs above to keep the crate free of a
-/// libc dependency. Field names keep dlfcn's `dli_` prefix so they
-/// line up with the C declaration they shadow.
-#[cfg(unix)]
-#[repr(C)]
-#[allow(clippy::struct_field_names)]
-pub(crate) struct DlInfo {
-    pub(crate) dli_fname: *const c_char,
-    pub(crate) dli_fbase: *mut std::ffi::c_void,
-    pub(crate) dli_sname: *const c_char,
-    pub(crate) dli_saddr: *mut std::ffi::c_void,
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    pub(crate) fn dladdr(addr: *const std::ffi::c_void, info: *mut DlInfo) -> i32;
-}
-
-/// Resolve the factory-presets directory of the bundle this code lives
-/// in, via `dladdr` on one of our own functions. Three layouts exist:
-///
-/// - AU v2 component (macOS): `<X>.component/Contents/MacOS/<X>` with
-///   presets in `Contents/Resources/Presets/` (two levels up).
-/// - AU v3 framework (macOS): `<F>.framework/Versions/A/<F>` with presets
-///   in `Versions/A/Resources/Presets/` (one level up).
-/// - AU v3 framework (iOS): `<F>.framework/<F>` - a shallow bundle, so
-///   presets live in a flat `<F>.framework/Presets/` (one level up; a
-///   `Resources/` subdir would make iOS installd reject the framework).
-#[cfg(unix)]
-pub(crate) fn component_presets_root<P: PluginExport>() -> Option<std::path::PathBuf> {
-    let mut info = DlInfo {
-        dli_fname: std::ptr::null(),
-        dli_fbase: std::ptr::null_mut(),
-        dli_sname: std::ptr::null(),
-        dli_saddr: std::ptr::null_mut(),
-    };
-    let probe = cb_factory_preset_count::<P> as *const std::ffi::c_void;
-    // SAFETY: `probe` is a function in this image; `dladdr` only
-    // writes into the out-struct on success.
-    if unsafe { dladdr(probe, &raw mut info) } == 0 || info.dli_fname.is_null() {
-        return None;
-    }
-    // SAFETY: `dli_fname` is a NUL-terminated path owned by dyld.
-    let exe = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
-    let exe = std::path::Path::new(exe.to_str().ok()?);
-    let parent = exe.parent()?;
-    // Probe order: macOS `Resources/Presets` two levels up (AU v2
-    // component) and one level up (AU v3 framework), then the iOS flat
-    // `Presets/` one level up.
-    [
-        parent.parent().map(|d| d.join("Resources/Presets")),
-        Some(parent.join("Resources/Presets")),
-        Some(parent.join("Presets")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|root| root.is_dir())
-}
-
-#[cfg(not(unix))]
-#[allow(
-    clippy::extra_unused_type_parameters,
-    reason = "matches the Unix implementation, which uses P to locate the plugin image"
-)]
-pub(crate) fn component_presets_root<P: PluginExport>() -> Option<std::path::PathBuf> {
-    None
+/// AU v2 component and AU v3 macOS / iOS framework layouts.
+fn component_presets_root() -> Option<std::path::PathBuf> {
+    let exe = moose_core::tasks::own_module_path()?;
+    moose_core::presets::factory_path(&exe).filter(|root| root.is_dir())
 }
 
 pub(crate) unsafe extern "C" fn cb_factory_preset_count<P: PluginExport>(

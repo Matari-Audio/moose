@@ -2571,9 +2571,22 @@ fn dense_notes_and_automation_keep_exact_order<H: Harness>() {
     let _ = fixture::take_seen();
     let out = h.process(256, 1.0, &events);
     let seen = fixture::take_seen();
-    let params_sent = events
+    let mut expected = expected_seen(&events);
+    if H::NAME == "VST3" {
+        // The supplied queue points are endpoints of linear segments, not
+        // steps. Include each interior 32-sample split and preserve the
+        // original note-before-queue tie order (gain before mix).
+        for (id, offsets) in [
+            (GAIN, &[35, 96, 132, 164, 196, 231][..]),
+            (MIX, &[33, 96, 128, 160, 192, 224][..]),
+        ] {
+            expected.extend(offsets.iter().map(|&at| Seen::Param { at, id }));
+        }
+        expected.sort_by_key(at_of);
+    }
+    let params_sent = expected
         .iter()
-        .filter(|e| matches!(e, HostEvent::Param { .. }))
+        .filter(|e| matches!(e, Seen::Param { .. }))
         .count();
     let params_seen = seen
         .iter()
@@ -2590,12 +2603,7 @@ fn dense_notes_and_automation_keep_exact_order<H: Harness>() {
         "{}: sample offsets non-decreasing: {seen:?}",
         H::NAME
     );
-    assert_eq!(
-        seen,
-        expected_seen(&events),
-        "{}: exact delivery order",
-        H::NAME
-    );
+    assert_eq!(seen, expected, "{}: exact delivery order", H::NAME);
     // The last gain point wins by block end.
     assert!(
         close(h.get_plain(GAIN), 0.6),
