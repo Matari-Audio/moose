@@ -17,7 +17,7 @@ use moose_core::Float;
 use moose_core::cast::len_u32;
 use moose_core::events::{
     Event, EventBody, EventList, ExactEventBody, ExactEventMetadata, ExactEventQualifiers,
-    LosslessEventCursor, LosslessEventRef, OutputEventStatus, RawMidi1,
+    LosslessEventCursor, LosslessEventRef, OutputEventStatus,
 };
 use moose_core::export::PluginExport;
 use moose_core::info::MidiDialect;
@@ -28,7 +28,7 @@ use moose_core::ump::{
     decode_ump_channel_voice_2, encode_sysex7_packet, encode_ump_channel_voice_1,
     encode_ump_channel_voice_2, sysex7_packet_count,
 };
-use moose_core::wrapper::run_extern_callback_with;
+use moose_core::wrapper::{raw_midi1_valid, run_extern_callback_with, valid_midi1_channel_voice};
 use moose_params::Params;
 use std::slice;
 
@@ -532,74 +532,11 @@ pub(crate) enum NativeEncodeResult {
 }
 
 pub(crate) fn typed_midi1_bytes(body: &EventBody) -> Option<([u8; 3], u32)> {
-    let (bytes, len) = match *body {
-        EventBody::NoteOn {
-            group: 0,
-            channel,
-            note,
-            velocity,
-        } if channel < 16 && note < 128 && velocity < 128 => ([0x90 | channel, note, velocity], 3),
-        EventBody::NoteOff {
-            group: 0,
-            channel,
-            note,
-            velocity,
-        } if channel < 16 && note < 128 && velocity < 128 => ([0x80 | channel, note, velocity], 3),
-        EventBody::ControlChange {
-            group: 0,
-            channel,
-            cc,
-            value,
-        } if channel < 16 && cc < 128 && value < 128 => ([0xB0 | channel, cc, value], 3),
-        EventBody::Aftertouch {
-            group: 0,
-            channel,
-            note,
-            pressure,
-        } if channel < 16 && note < 128 && pressure < 128 => ([0xA0 | channel, note, pressure], 3),
-        EventBody::ChannelPressure {
-            group: 0,
-            channel,
-            pressure,
-        } if channel < 16 && pressure < 128 => ([0xD0 | channel, pressure, 0], 2),
-        EventBody::ProgramChange {
-            group: 0,
-            channel,
-            program,
-        } if channel < 16 && program < 128 => ([0xC0 | channel, program, 0], 2),
-        EventBody::PitchBend {
-            group: 0,
-            channel,
-            value,
-        } if channel < 16 && value <= 0x3FFF => {
-            let (lsb, msb) = pitch_bend_to_bytes(value);
-            ([0xE0 | channel, lsb, msb], 3)
-        }
-        _ => return None,
-    };
-    Some((bytes, len))
-}
-
-pub(crate) fn midi1_message_len(status: u8) -> Option<usize> {
-    if (0x80..=0xEF).contains(&status) {
-        return Some(if matches!(status & 0xF0, 0xC0 | 0xD0) {
-            2
-        } else {
-            3
-        });
+    if !valid_midi1_channel_voice(body) {
+        return None;
     }
-    match status {
-        0xF1 | 0xF3 => Some(2),
-        0xF2 => Some(3),
-        0xF6 | 0xF8 | 0xFA | 0xFB | 0xFC | 0xFE | 0xFF => Some(1),
-        _ => None,
-    }
-}
-
-pub(crate) fn raw_midi1_valid(message: RawMidi1) -> bool {
-    let bytes = message.bytes();
-    midi1_message_len(bytes[0]) == Some(bytes.len())
-        && bytes.iter().skip(1).all(|byte| byte & 0x80 == 0)
+    let (len, bytes) = event_to_midi1(body)?;
+    Some((bytes, len_u32(len)))
 }
 
 pub(crate) fn output_port<P: PluginExport>(port: u16) -> Option<u16> {

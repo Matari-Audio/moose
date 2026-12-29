@@ -51,7 +51,7 @@ use moose_core::events::{EventBody, LosslessEventRef, OutputEventStatus, Transpo
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
 use moose_core::info::MidiDialect;
-use moose_core::midi::pitch_bend_to_bytes;
+use moose_core::midi::event_to_midi1;
 use moose_core::process::ProcessStatus;
 use moose_core::rt::{RtSection, audit};
 use moose_core::ump::encode_ump_channel_voice_2;
@@ -802,24 +802,8 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                             note,
                             velocity,
                             ..
-                        } => {
-                            let ev = clap_event_note {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_note>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_NOTE_ON,
-                                    flags: 0,
-                                },
-                                note_id: -1,
-                                port_index: i16::from(out_port),
-                                channel: i16::from(*channel),
-                                key: i16::from(*note),
-                                velocity: f64::from(*velocity) / 127.0,
-                            };
-                            push_output!(queue_open, &raw const ev.header);
                         }
-                        EventBody::NoteOff {
+                        | EventBody::NoteOff {
                             channel,
                             note,
                             velocity,
@@ -830,7 +814,11 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                                     size: size_of_u32::<clap_event_note>(),
                                     time: event.sample_offset,
                                     space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_NOTE_OFF,
+                                    type_: if matches!(event.body, EventBody::NoteOn { .. }) {
+                                        CLAP_EVENT_NOTE_ON
+                                    } else {
+                                        CLAP_EVENT_NOTE_OFF
+                                    },
                                     flags: 0,
                                 },
                                 note_id: -1,
@@ -841,33 +829,15 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                             };
                             push_output!(queue_open, &raw const ev.header);
                         }
-                        // CLAP carries MIDI 1.0 control / channel events as
-                        // `CLAP_EVENT_MIDI` 3-byte packets. The host
-                        // demuxes them on the receiving side; we just
-                        // build the standard MIDI status byte and pass
-                        // the data bytes through.
-                        EventBody::ControlChange {
-                            channel, cc, value, ..
-                        } => {
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xB0 | *channel, *cc, *value],
+                        EventBody::ControlChange { .. }
+                        | EventBody::Aftertouch { .. }
+                        | EventBody::ChannelPressure { .. }
+                        | EventBody::PitchBend { .. }
+                        | EventBody::ProgramChange { .. } => {
+                            let Some((_, bytes)) = event_to_midi1(&event.body) else {
+                                output_status = OutputEventStatus::Invalid;
+                                break 'output_events;
                             };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::Aftertouch {
-                            channel,
-                            note,
-                            pressure,
-                            ..
-                        } => {
                             let ev = clap_event_midi {
                                 header: clap_event_header {
                                     size: size_of_u32::<clap_event_midi>(),
@@ -877,54 +847,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                                     flags: 0,
                                 },
                                 port_index: u16::from(out_port),
-                                data: [0xA0 | *channel, *note, *pressure],
-                            };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::ChannelPressure {
-                            channel, pressure, ..
-                        } => {
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xD0 | *channel, *pressure, 0],
-                            };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::PitchBend { channel, value, .. } => {
-                            let (lsb, msb) = pitch_bend_to_bytes(*value);
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xE0 | *channel, lsb, msb],
-                            };
-                            push_output!(queue_open, &raw const ev.header);
-                        }
-                        EventBody::ProgramChange {
-                            channel, program, ..
-                        } => {
-                            let ev = clap_event_midi {
-                                header: clap_event_header {
-                                    size: size_of_u32::<clap_event_midi>(),
-                                    time: event.sample_offset,
-                                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                                    type_: CLAP_EVENT_MIDI,
-                                    flags: 0,
-                                },
-                                port_index: u16::from(out_port),
-                                data: [0xC0 | *channel, *program, 0],
+                                data: bytes,
                             };
                             push_output!(queue_open, &raw const ev.header);
                         }
