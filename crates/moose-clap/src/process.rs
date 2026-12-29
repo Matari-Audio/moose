@@ -342,7 +342,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // Panicked earlier and not re-activated since: don't re-enter a
             // plugin in an unknown state. Silence; the error was reported once.
             if data.panic_latch.is_failed() {
-                zero_clap_output_buffers(process);
+                zero_clap_output_buffers(process, u32::MAX);
                 return CLAP_PROCESS_SLEEP;
             }
 
@@ -350,7 +350,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             // parking the audio thread. If a misbehaving host overlaps a
             // main-thread callback with `process`, output silence for this block.
             let Some(mut instance) = data.plugin.try_enter() else {
-                zero_clap_output_buffers(process);
+                zero_clap_output_buffers(process, u32::MAX);
                 return CLAP_PROCESS_CONTINUE;
             };
 
@@ -483,12 +483,24 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             }
             let mut flat_in_idx = 0usize;
             let bus_routing = scr.bus_routing;
+            let inactive_inputs = data.ports_inactive[0].load(Ordering::Relaxed);
             for bus_idx in 0..proc.audio_inputs_count {
                 let buf = &*proc.audio_inputs.add(bus_idx as usize);
                 let bus_is_f64 = !buf.data64.is_null();
                 for ch in 0..buf.channel_count {
                     let scratch = &mut scr.input_widen[flat_in_idx];
-                    let slice: &'static [P::Sample] = if bus_is_f64 {
+                    let slice: &'static [P::Sample] = if inactive_inputs & (1 << bus_idx) != 0
+                        || (buf.data32.is_null() && !bus_is_f64)
+                    {
+                        // Inactive or disconnected input. Never clear host memory
+                        // here: the input may alias an active output.
+                        input_channel_slice::<P::Sample, f32>(
+                            ptr::null(),
+                            num_frames,
+                            scratch,
+                            false,
+                        )
+                    } else if bus_is_f64 {
                         let host_ptr: *const f64 = *buf.data64.add(ch as usize);
                         input_channel_slice::<P::Sample, f64>(
                             host_ptr,
@@ -499,15 +511,6 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
                                 num_frames * size_of::<f64>(),
                                 proc,
                             ),
-                        )
-                    } else if buf.data32.is_null() {
-                        // Whole input port disconnected (null channel-pointer
-                        // array): feed this channel block-length silence.
-                        input_channel_slice::<P::Sample, f32>(
-                            std::ptr::null(),
-                            num_frames,
-                            scratch,
-                            false,
                         )
                     } else {
                         let host_ptr: *const f32 = *buf.data32.add(ch as usize);
@@ -537,6 +540,7 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             let mut flat_out_idx = 0usize;
             for bus_idx in 0..proc.audio_outputs_count {
                 let buf = &mut *proc.audio_outputs.add(bus_idx as usize);
+                buf.constant_mask = 0;
                 let bus_is_f64 = !buf.data64.is_null();
                 for ch in 0..buf.channel_count {
                     let scratch = &mut scr.output_narrow[flat_out_idx];
@@ -1050,6 +1054,12 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
             scr.input_slices.clear();
             scr.output_slices.clear();
 
+            // DSP may write every bus. Silence disabled ports after wire conversion.
+            let inactive_outputs = data.ports_inactive[1].load(Ordering::Relaxed);
+            if inactive_outputs != 0 {
+                zero_clap_output_buffers(process, inactive_outputs);
+            }
+
             match status {
                 ProcessStatus::Normal | ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
                 ProcessStatus::Tail(0) => CLAP_PROCESS_SLEEP,
@@ -1073,19 +1083,17 @@ pub(crate) unsafe extern "C" fn clap_plugin_process<P: PluginExport>(
     if result == CLAP_PROCESS_ERROR && audio_buffers_valid {
         // SAFETY: `audio_buffers_valid` means `process` passed validation, so its output buffers
         // hold `frames_count` samples.
-        unsafe { zero_clap_output_buffers(process) };
+        unsafe { zero_clap_output_buffers(process, u32::MAX) };
     }
     result
 }
 
-/// Zero every output-buffer channel in `process` (both `f32` and `f64` wires).
-/// Used on the process error path so a caught panic doesn't leak stale samples
-/// into the host's speakers.
+/// Silence the selected output ports, or all ports on process failure.
 ///
 /// # Safety
 /// `process`, when non-null, must be a valid `clap_process` whose output
 /// buffers are sized to `frames_count`.
-pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process) {
+pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process, ports: u32) {
     if process.is_null() {
         return;
     }
@@ -1098,7 +1106,14 @@ pub(crate) unsafe fn zero_clap_output_buffers(process: *const clap_process) {
             return;
         }
         for bus_idx in 0..proc.audio_outputs_count {
-            let buf = &*proc.audio_outputs.add(bus_idx as usize);
+            if ports & (1 << bus_idx) == 0 {
+                continue;
+            }
+            let buf = &mut *proc.audio_outputs.add(bus_idx as usize);
+            buf.constant_mask = 1u64
+                .checked_shl(buf.channel_count)
+                .unwrap_or(0)
+                .wrapping_sub(1);
             let ch_count = buf.channel_count as usize;
             if !buf.data32.is_null() {
                 for ch in 0..ch_count {

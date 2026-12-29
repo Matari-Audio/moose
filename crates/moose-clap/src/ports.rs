@@ -581,17 +581,19 @@ pub(crate) unsafe extern "C" fn ports_activation_set_active<P: PluginExport>(
     is_input: bool,
     port_index: u32,
     is_active: bool,
-    _sample_size: u32,
+    sample_size: u32,
 ) -> bool {
     // SAFETY: `plugin` is null or our live instance.
     let Some(data) = (unsafe { try_data_from_plugin::<P>(plugin) }) else {
         return false;
     };
     run_latched_main_callback::<P, bool>(data, "ports_activation_set_active", false, || {
-        // We advertise `can_activate_while_processing == false`: reject any
-        // hostile host calling `set_active` while processing is running so
-        // we never contend on `data.audio` against the audio thread.
-        if data.processing.load(Ordering::Acquire) {
+        // Stopping processing does not deactivate the plugin. Accept only
+        // unspecified precision or a wire format advertised by audio_ports_get.
+        if data.active.load(Ordering::Acquire)
+            || !(matches!(sample_size, 0 | 32)
+                || (sample_size == 64 && <P as PluginRuntime>::Sample::IS_F64))
+        {
             return false;
         }
         let layouts = P::bus_layouts();
@@ -607,26 +609,11 @@ pub(crate) unsafe extern "C" fn ports_activation_set_active<P: PluginExport>(
         if port_index >= 32 || port_index as usize >= buses.iter().filter(|b| b.enabled).count() {
             return false;
         }
-        // Active but not processing: route the change into this block's
-        // routing now via `try_enter` (never blocking a misbehaving host's
-        // concurrent audio thread); otherwise `activate` applies it.
-        let mut audio_guard = if data.active.load(Ordering::Acquire) {
-            let Some(audio) = data.audio.try_enter() else {
-                return false;
-            };
-            Some(audio)
-        } else {
-            None
-        };
         let mask = &data.ports_inactive[usize::from(!is_input)];
         if is_active {
             mask.fetch_and(!(1 << port_index), Ordering::Relaxed);
         } else {
             mask.fetch_or(1 << port_index, Ordering::Relaxed);
-        }
-        data.ports_activation_used.store(true, Ordering::Relaxed);
-        if let Some(ref mut audio) = audio_guard {
-            apply_port_activation(&mut audio.bus_routing, data, layout);
         }
         true
     })
@@ -640,9 +627,6 @@ pub(crate) fn apply_port_activation<P: PluginExport>(
     data: &ClapPluginData<P>,
     layout: &BusLayout,
 ) {
-    if !data.ports_activation_used.load(Ordering::Relaxed) {
-        return;
-    }
     for (dir, buses) in [&layout.inputs, &layout.outputs].into_iter().enumerate() {
         let inactive = data.ports_inactive[dir].load(Ordering::Relaxed);
         let enabled = buses.iter().enumerate().filter(|(_, bus)| bus.enabled);
