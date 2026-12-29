@@ -66,7 +66,29 @@ private:
     void* mRustCtx;
     MooseAAX_GUI* mActiveGUI;
     std::vector<uint32_t> mParamIDs;
-    mutable std::vector<uint8_t> mPendingChunk;
+    struct StateChunk {
+        StateChunk() = default;
+        StateChunk(const StateChunk&) = delete;
+        StateChunk& operator=(const StateChunk&) = delete;
+        ~StateChunk() { Clear(); }
+
+        bool Save(const MooseAaxCallbacks* callbacks, void* ctx);
+        void Clear() {
+            if (data) owner->state_free(data, size);
+            data = nullptr;
+        }
+
+        const MooseAaxCallbacks* owner = nullptr;
+        uint8_t* data = nullptr;
+        uint32_t size = 0;
+    };
+
+    // AAX supplies no request token. Allow one outstanding size/write pair
+    // per instance, even if the callbacks arrive on different threads.
+    enum class ChunkPhase { Empty, Busy, Ready };
+    mutable std::atomic<ChunkPhase> mChunkPhase{ChunkPhase::Empty};
+    mutable StateChunk mPendingChunk;
+    mutable uint64_t mPendingGeneration = 0;
     uint32_t mMaxBlockSize = 0;
     uint32_t mNumInputChannels = 0;
     uint32_t mNumOutputChannels = 0;
