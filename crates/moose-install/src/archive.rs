@@ -3,44 +3,52 @@
 use std::path::{Path, PathBuf};
 
 use crate::bundles::Bundle;
+use crate::error::{InstallError, InstallStage};
 
 const MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Unpacks `archive` into the new folder `to`. A macOS release is an installer package inside
 /// the archive; the system unpacks that without running it.
-pub fn unpack(archive: &Path, to: &Path) -> Result<PathBuf, String> {
+pub fn unpack(archive: &Path, to: &Path) -> Result<PathBuf, InstallError> {
     unpack_within(archive, to, MAX_UNPACKED_BYTES)
 }
 
-pub fn unpack_within(archive: &Path, to: &Path, limit: u64) -> Result<PathBuf, String> {
-    let io = |error: std::io::Error| error.to_string();
-    std::fs::create_dir_all(to).map_err(io)?;
-    let file = std::fs::File::open(archive).map_err(io)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+pub fn unpack_within(archive: &Path, to: &Path, limit: u64) -> Result<PathBuf, InstallError> {
+    let io = |op: &'static str| {
+        move |error: std::io::Error| InstallError::io(InstallStage::Unpack, op, &error, None)
+    };
+    std::fs::create_dir_all(to).map_err(io("create_unpack_dir"))?;
+    let file = std::fs::File::open(archive).map_err(io("open_archive"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|error| zip_error("read_zip", error))?;
     let mut left = limit;
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|error| zip_error("read_zip_entry", error))?;
         let path = entry
             .enclosed_name()
-            .ok_or("the archive has an unsafe path")?;
+            .ok_or_else(|| InstallError::message(InstallStage::Unpack, "unsafe_archive_path"))?;
         let target = to.join(path);
         if entry.is_dir() {
-            std::fs::create_dir_all(&target).map_err(io)?;
+            std::fs::create_dir_all(&target).map_err(io("create_entry_dir"))?;
             continue;
         }
         if entry.is_symlink() {
-            return Err("the archive has a link in it".into());
+            return Err(InstallError::message(
+                InstallStage::Unpack,
+                "archive_contains_symlink",
+            ));
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent).map_err(io("create_entry_parent"))?;
         }
-        let mut out = std::fs::File::create_new(&target).map_err(io)?;
+        let mut out = std::fs::File::create_new(&target).map_err(io("create_entry_file"))?;
         // Counted while writing: an archive can lie about its sizes.
         let mut limited = std::io::Read::take(&mut entry, left + 1);
-        let written = std::io::copy(&mut limited, &mut out).map_err(io)?;
+        let written = std::io::copy(&mut limited, &mut out).map_err(io("copy_entry"))?;
         left = left
             .checked_sub(written)
-            .ok_or("the archive unpacks to too much")?;
+            .ok_or_else(|| InstallError::message(InstallStage::Unpack, "archive_exceeds_limit"))?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -48,21 +56,28 @@ pub fn unpack_within(archive: &Path, to: &Path, limit: u64) -> Result<PathBuf, S
                 &target,
                 std::fs::Permissions::from_mode(mode & 0o755 | 0o600),
             )
-            .map_err(io)?;
+            .map_err(io("set_permissions"))?;
         }
     }
     if cfg!(target_os = "macos")
         && let Some(package) = package(to)
     {
         let expanded = to.join("expanded");
-        let done = std::process::Command::new("/usr/sbin/pkgutil")
+        let run = std::process::Command::new("/usr/sbin/pkgutil")
             .arg("--expand-full")
             .args([&package, &expanded])
             .output()
-            .is_ok_and(|run| run.status.success());
-        return done
-            .then_some(expanded)
-            .ok_or_else(|| "the installer package could not be unpacked".into());
+            .map_err(io("spawn_pkgutil"))?;
+        return if run.status.success() {
+            Ok(expanded)
+        } else {
+            Err(InstallError::process(
+                InstallStage::Unpack,
+                "pkgutil",
+                run.status.code(),
+                &run.stderr,
+            ))
+        };
     }
     Ok(to.into())
 }
@@ -122,24 +137,37 @@ pub fn binary_in(bundle: &Path, stem: &str) -> PathBuf {
 
 /// The new bundle holds a library this system can load, so a wrong upload can't replace a
 /// working plugin.
-pub fn check_binary(new: &Path, installed: &Bundle) -> Result<(), String> {
+pub fn check_binary(new: &Path, installed: &Bundle) -> Result<(), InstallError> {
     let binary = binary_in(new, &installed.stem);
     let mut head = vec![0; 4096];
     let read = std::fs::File::open(&binary)
         .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
-        .map_err(|_| {
-            format!(
-                "the new {} has no binary for this system",
-                installed.file_name()
-            )
-        })?;
+        .map_err(|error| InstallError::io(InstallStage::Verify, "read_binary", &error, None))?;
     if is_loadable(&head[..read]) {
         Ok(())
     } else {
-        Err(format!(
-            "the new {} is not for this system",
-            installed.file_name()
+        Err(InstallError::message(
+            InstallStage::Verify,
+            "binary_not_loadable_for_platform",
         ))
+    }
+}
+
+pub(crate) fn zip_error(op: &'static str, error: zip::result::ZipError) -> InstallError {
+    match error {
+        zip::result::ZipError::Io(io_err) => {
+            InstallError::io(InstallStage::Unpack, op, &io_err, None)
+        }
+        zip::result::ZipError::InvalidArchive(_) => {
+            InstallError::message(InstallStage::Unpack, "invalid_zip_archive")
+        }
+        zip::result::ZipError::UnsupportedArchive(_) => {
+            InstallError::message(InstallStage::Unpack, "unsupported_zip_archive")
+        }
+        zip::result::ZipError::FileNotFound => {
+            InstallError::message(InstallStage::Unpack, "zip_entry_not_found")
+        }
+        _ => InstallError::message(InstallStage::Unpack, "zip_error"),
     }
 }
 

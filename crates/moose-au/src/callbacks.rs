@@ -335,6 +335,10 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             host_sink,
         });
         let raw = Box::into_raw(instance);
+        // SAFETY: `raw` is live until `finalize_destroy` unregisters and drops it.
+        unsafe {
+            crate::gui::register_diag_session(raw.cast::<c_void>(), (*raw).diagnostics.handle());
+        }
         // SAFETY: `raw` came from `Box::into_raw` above and nothing else has seen it yet.
         // `activate` binds it to the dispatch source, whose drains dereference it only inside
         // `HostQueue::with_open`, and `finalize_destroy` closes that queue before freeing the
@@ -400,6 +404,7 @@ pub(crate) unsafe fn finalize_destroy<P: PluginExport>(raw: *mut AuInstance<P>) 
                 close_editor_in_session(&*raw, editor.as_mut());
             }
             (*raw).diagnostics.disarm_audio_process();
+            crate::gui::unregister_diag_session(raw.cast::<c_void>());
             (*raw).host_queue.close();
             // Dropping `AuInstance` tears down dispatch sources, plugin, and
             // finally `host_sink` (invoking `release_user_data` last, after

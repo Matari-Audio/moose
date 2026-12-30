@@ -28,8 +28,15 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 
 #include "au_shim_types.h"
+
+extern void moose_au_diag_view_event(void *ctx, int32_t is_error, const char *stage, const char *detail);
+
+static void recordViewDiag(void *ctx, BOOL isError, const char *stage, const char *detail) {
+    moose_au_diag_view_event(ctx, isError ? 1 : 0, stage, detail);
+}
 
 // Pin the Mach-O image containing registered Objective-C classes so a host
 // calling `dlclose` / `CFBundleUnloadExecutable` can never unmap live
@@ -228,14 +235,32 @@ static void moose_au_v2_view_init(void) {
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if (![self isAttached] || self.window == nil || _inWindowSync) return;
+    NSRect bounds = self.bounds;
+    BOOL hasScreen = self.window.screen != nil;
+    BOOL isHidden = [self isHidden];
     if (!self.editorOpen) {
         self.editorOpen = self.callbacks->gui_open(self.rustCtx, (__bridge void *)self) != 0;
         if (!self.editorOpen) {
-            os_log_error(OS_LOG_DEFAULT, "Moose AU reopen failed window=1");
+            char detail[192];
+            snprintf(detail, sizeof(detail),
+                     "bounds=%.1fx%.1f window=1 screen=%d hidden=%d main=%d",
+                     (double)bounds.size.width, (double)bounds.size.height,
+                     hasScreen ? 1 : 0, isHidden ? 1 : 0, pthread_main_np() != 0 ? 1 : 0);
+            os_log_error(OS_LOG_DEFAULT, "Moose AU reopen failed %{public}s", detail);
+            recordViewDiag(self.rustCtx, YES, "au.view.reopen_failed", detail);
             return;
         }
     }
-    if ([self isHidden]) {
+    {
+        char detail[192];
+        snprintf(detail, sizeof(detail),
+                 "bounds=%.1fx%.1f screen=%d hidden=%d editor_open=%d main=%d",
+                 (double)bounds.size.width, (double)bounds.size.height,
+                 hasScreen ? 1 : 0, isHidden ? 1 : 0, self.editorOpen ? 1 : 0,
+                 pthread_main_np() != 0 ? 1 : 0);
+        recordViewDiag(self.rustCtx, NO, "au.view.window_attach", detail);
+    }
+    if (isHidden) {
         [self notifyEditorVisible:NO];
     } else {
         [self showEditorInWindow];
@@ -344,53 +369,92 @@ void moose_au_view_fit(void *view, uint32_t w, uint32_t h) {
 }
 
 // Some factory failures precede a usable Rust instance. Keep this local
-// diagnostic limited to the stage and geometry, with no document metadata.
-static NSView *viewFailure(const char *stage, NSSize preferred, uint32_t w, uint32_t h) {
+// diagnostic limited to stage, OSStatus, and geometry, with no document metadata or paths.
+static NSView *viewFailure(void *ctx, const char *stage, const char *diagStage, OSStatus status,
+                           BOOL canResize, BOOL hasWindow, NSSize preferred,
+                           uint32_t w, uint32_t h) {
+    char detail[192];
+    snprintf(detail, sizeof(detail),
+             "status=%d preferred=%.1fx%.1f fitted=%ux%u can_resize=%d window=%d main=%d",
+             (int)status, (double)preferred.width, (double)preferred.height, w, h,
+             canResize ? 1 : 0, hasWindow ? 1 : 0, pthread_main_np() != 0 ? 1 : 0);
     os_log_error(OS_LOG_DEFAULT,
-                 "Moose AU open failed stage=%{public}s preferred=%.1f×%.1f fitted=%u×%u returned=nil",
-                 stage, preferred.width, preferred.height, w, h);
+                 "Moose AU open failed stage=%{public}s %{public}s returned=nil",
+                 stage, detail);
+    recordViewDiag(ctx, YES, diagStage, detail);
     return nil;
 }
 
 - (NSView *)uiViewForAudioUnit:(AudioUnit)au withSize:(NSSize)preferredSize {
     void *ctx = NULL;
     UInt32 ctxSize = sizeof(ctx);
-    if (AudioUnitGetProperty(au, kMoosePrivateProperty_RustContext,
-            kAudioUnitScope_Global, 0, &ctx, &ctxSize) != noErr || !ctx) {
-        return viewFailure("context", preferredSize, 0, 0);
+    OSStatus ctxStatus = AudioUnitGetProperty(au, kMoosePrivateProperty_RustContext,
+            kAudioUnitScope_Global, 0, &ctx, &ctxSize);
+    void *diagCtx = (ctxStatus == noErr) ? ctx : NULL;
+    {
+        char detail[128];
+        snprintf(detail, sizeof(detail), "preferred=%.1fx%.1f main=%d",
+                 (double)preferredSize.width, (double)preferredSize.height,
+                 pthread_main_np() != 0 ? 1 : 0);
+        os_log_info(OS_LOG_DEFAULT, "Moose AU view factory enter %{public}s", detail);
+        recordViewDiag(diagCtx, NO, "au.view_factory.enter", detail);
+    }
+
+    if (ctxStatus != noErr || !ctx) {
+        return viewFailure(NULL, "context", "au.view_factory.context", ctxStatus, NO, NO,
+                           preferredSize, 0, 0);
     }
 
     const AuCallbacks *cb = NULL;
     UInt32 cbSize = sizeof(cb);
-    if (AudioUnitGetProperty(au, kMoosePrivateProperty_AuCallbacks,
-            kAudioUnitScope_Global, 0, &cb, &cbSize) != noErr || !cb) {
-        return viewFailure("callbacks", preferredSize, 0, 0);
+    OSStatus cbStatus = AudioUnitGetProperty(au, kMoosePrivateProperty_AuCallbacks,
+            kAudioUnitScope_Global, 0, &cb, &cbSize);
+    if (cbStatus != noErr || !cb) {
+        return viewFailure(ctx, "callbacks", "au.view_factory.callbacks", cbStatus, NO, NO,
+                           preferredSize, 0, 0);
     }
 
-    if (!cb->gui_has_editor(ctx)) return viewFailure("no-editor", preferredSize, 0, 0);
+    if (!cb->gui_has_editor(ctx)) {
+        return viewFailure(ctx, "no-editor", "au.view_factory.no_editor", noErr, NO, NO,
+                           preferredSize, 0, 0);
+    }
 
     BOOL canResize = (cb->gui_can_resize != NULL && cb->gui_can_resize(ctx) != 0);
     // AUCocoaUIBase supplies a preference. Start at the editor's restored
     // size and accept actual host resizes through setFrameSize:.
     uint32_t w = 0, h = 0;
     cb->gui_get_size(ctx, &w, &h);
-    if (w == 0 || h == 0) return viewFailure("size", preferredSize, w, h);
+    if (w == 0 || h == 0) {
+        return viewFailure(ctx, "size", "au.view_factory.size", noErr, canResize, NO,
+                           preferredSize, w, h);
+    }
 
     NSRect frame = NSMakeRect(0, 0, w, h);
     MOOSE_AU_FIXED_CONTAINER_NAME *container =
         [[MOOSE_AU_FIXED_CONTAINER_NAME alloc] initWithFrame:frame];
-    if (!container) return viewFailure("container", preferredSize, w, h);
+    if (!container) {
+        return viewFailure(ctx, "container", "au.view_factory.container", noErr, canResize, NO,
+                           preferredSize, w, h);
+    }
     container.autoresizingMask =
         canResize ? (NSViewWidthSizable | NSViewHeightSizable) : NSViewNotSizable;
     container.rustCtx = ctx;
     container.callbacks = cb;
     if (!cb->gui_open(ctx, (__bridge void *)container)) {
-        return viewFailure("gui-open", preferredSize, w, h);
+        return viewFailure(ctx, "gui-open", "au.view_factory.gui_open", noErr, canResize,
+                           container.window != nil, preferredSize, w, h);
     }
-    os_log_debug(OS_LOG_DEFAULT,
-                 "Moose AU open preferred=%.1f×%.1f fitted=%u×%u returned=%.1f×%.1f window=%d",
-                 preferredSize.width, preferredSize.height, w, h, container.frame.size.width,
-                 container.frame.size.height, container.window != nil);
+    {
+        char detail[224];
+        snprintf(detail, sizeof(detail),
+                 "preferred=%.1fx%.1f fitted=%ux%u returned=%.1fx%.1f can_resize=%d window=%d hidden=%d main=%d",
+                 (double)preferredSize.width, (double)preferredSize.height, w, h,
+                 (double)container.frame.size.width, (double)container.frame.size.height,
+                 canResize ? 1 : 0, container.window != nil ? 1 : 0,
+                 [container isHidden] ? 1 : 0, pthread_main_np() != 0 ? 1 : 0);
+        os_log_info(OS_LOG_DEFAULT, "Moose AU open ok %{public}s", detail);
+        recordViewDiag(ctx, NO, "au.view_factory.ok", detail);
+    }
     container.editorOpen = YES;
     container.editorHidden = NO;
     return container;

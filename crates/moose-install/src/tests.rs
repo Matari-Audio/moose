@@ -393,19 +393,40 @@ fn only_formats_the_administrator_step_replaced_count() {
     let vst3 = Bundle::holding(&folder.file(&vst3_binary(), b"old")).unwrap();
     let both = || vec![clap.clone(), vst3.clone()];
     let replaced = crate::changed_by(both(), |targets| {
-        std::fs::write(&targets[0].path, b"new").map_err(|error| error.to_string())
+        std::fs::write(&targets[0].path, b"new").map_err(|error| {
+            crate::error::InstallError::io(
+                crate::error::InstallStage::Elevate,
+                "write_test",
+                &error,
+                None,
+            )
+        })
     });
     assert_eq!(replaced, Ok(vec![clap.clone()]));
     // The release may already be there: the same content in a new file counts.
     let again = crate::changed_by(both(), |targets| {
         let copy = folder.file("copy", b"new");
-        std::fs::rename(copy, &targets[0].path).map_err(|error| error.to_string())
+        std::fs::rename(copy, &targets[0].path).map_err(|error| {
+            crate::error::InstallError::io(
+                crate::error::InstallStage::Elevate,
+                "rename_test",
+                &error,
+                None,
+            )
+        })
     });
     assert_eq!(again, Ok(vec![clap.clone()]));
     // The Windows step reports a plugin it did not replace by itself.
     let untouched = crate::changed_by(both(), |_| Ok(()));
     assert_eq!(untouched.is_err(), cfg!(unix));
-    assert!(crate::changed_by(both(), |_| Err("declined".into())).is_err());
+    assert!(
+        crate::changed_by(both(), |_| Err(crate::error::InstallError::cancelled(
+            crate::error::InstallStage::Elevate,
+            "osascript",
+            Some(-128),
+        )))
+        .is_err()
+    );
 }
 
 #[test]
@@ -642,4 +663,378 @@ fn the_administrator_step_installs_on_macos() {
     assert!(worked && again);
     assert_ne!(first, second);
     assert_eq!(content.unwrap(), b"new");
+}
+
+#[test]
+fn installer_error_formatting_preserves_stage_raw_os_error_and_rollback_without_paths() {
+    use crate::error::{InstallError, InstallStage, RollbackStatus};
+
+    // Simulated Windows OS error 183 (ERROR_ALREADY_EXISTS) during VST3 file swap with ok rollback.
+    let err_183 = std::io::Error::from_raw_os_error(183);
+    let swap_err = InstallError::io(
+        InstallStage::Swap,
+        "rename_staged_to_live",
+        &err_183,
+        Some("file"),
+    )
+    .with_rollback(Some(RollbackStatus::Ok));
+    assert_eq!(swap_err.stage(), InstallStage::Swap);
+    assert_eq!(swap_err.raw_os_error(), Some(183));
+    let formatted = swap_err.for_bundle("/Users/alice/Library/Audio/Plug-Ins/VST3/SYNTH.vst3");
+    assert!(formatted.starts_with("SYNTH.vst3: "), "{formatted}");
+    assert!(formatted.contains("stage=swap"), "{formatted}");
+    assert!(
+        formatted.contains("op=rename_staged_to_live"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("os_error=183"), "{formatted}");
+    assert!(formatted.contains("shape=file"), "{formatted}");
+    assert!(formatted.contains("rollback=ok"), "{formatted}");
+    assert!(
+        !formatted.contains("alice") && !formatted.contains("Library"),
+        "bundle prefix must never leak directory path: {formatted}"
+    );
+
+    // Rollback failure preserves both primary error and rollback stage + OS code.
+    let rb_io = std::io::Error::from_raw_os_error(5);
+    let backup_err = InstallError::io(
+        InstallStage::Backup,
+        "rename_live_to_old",
+        &err_183,
+        Some("dir"),
+    )
+    .with_rollback(Some(RollbackStatus::failed(&rb_io)));
+    let rb_text = backup_err.to_string();
+    assert!(rb_text.contains("stage=backup"), "{rb_text}");
+    assert!(rb_text.contains("os_error=183"), "{rb_text}");
+    assert!(rb_text.contains("stage=rollback"), "{rb_text}");
+    assert!(rb_text.contains("rollback=failed"), "{rb_text}");
+    assert!(rb_text.contains("rollback_os_error=5"), "{rb_text}");
+
+    // Unpack and verify stages stay distinct in real operations.
+    let folder = Folder::new("stage-errors");
+    let bad_zip = folder.file("bad.zip", b"not a zip");
+    let unpack_err = archive::unpack(&bad_zip, &folder.0.join("out")).unwrap_err();
+    assert_eq!(unpack_err.stage(), InstallStage::Unpack);
+    assert!(unpack_err.to_string().contains("stage=unpack"));
+
+    let live = folder.0.join("SYNTH.vst3");
+    folder.file("SYNTH.vst3/Contents/a.txt", b"old a");
+    folder.file("SYNTH.vst3/Contents/win/SYNTH.vst3", b"old");
+    folder.file("bad/Contents/a.txt", b"new a");
+    folder.file("bad/Contents/win/SYNTH.vst3/blocked", b"new");
+    let replace_err = swap::replace_files(&live, &folder.0.join("bad")).unwrap_err();
+    assert_eq!(replace_err.stage(), InstallStage::Swap);
+    assert!(
+        replace_err.raw_os_error().is_some(),
+        "real OS error code must be preserved: {replace_err}"
+    );
+    let replace_text = replace_err.to_string();
+    assert!(replace_text.contains("stage=swap"), "{replace_text}");
+    assert!(replace_text.contains("os_error="), "{replace_text}");
+    assert!(
+        !replace_text.contains(&folder.0.to_string_lossy().to_string()),
+        "swap error must not leak temp/user path: {replace_text}"
+    );
+
+    // Backup stage failure in two-step exchange when `live` does not exist.
+    let missing_live = folder.0.join("missing.clap");
+    let staged = folder.file("staged.clap", b"new");
+    let backup_fail = swap::exchange_in_two(&missing_live, &staged).unwrap_err();
+    assert_eq!(backup_fail.stage(), InstallStage::Backup);
+    assert!(backup_fail.raw_os_error().is_some());
+    assert!(backup_fail.to_string().contains("stage=backup"));
+}
+
+#[test]
+fn telemetry_sanitizer_strips_user_paths_and_emails_while_keeping_codes() {
+    use crate::error::sanitize_telemetry_text;
+
+    let cases = [
+        (
+            "cp: /Users/Alice Smith/Library/Application Support/Vendor/archive.zip: Permission denied (1)",
+            &[
+                "Alice",
+                "Smith",
+                "Library",
+                "Application Support",
+                "archive.zip",
+            ][..],
+            &["Permission denied", "(1)"][..],
+        ),
+        (
+            "open '/home/bob/.cache/plugin/work/a.zip' failed for bob@example.com",
+            &["bob", ".cache", "example.com"][..],
+            &["<path>", "<email>"][..],
+        ),
+        (
+            r"Move-Item : Cannot create C:\Users\Carol\AppData\Local\Temp\SYNTH.vst3\x.dll (os error 183)",
+            &["Carol", "AppData", "SYNTH.vst3"][..],
+            &["183", "<path>"][..],
+        ),
+        (
+            r"Error replacing C:\Program Files\Common Files\VST3\Vendor Plugin.vst3: Access denied",
+            &["Program Files", "Common Files", "Vendor"][..],
+            &["Access denied", "<path>"][..],
+        ),
+        (
+            r"failed reading \\fileserver\studio\plugins\SYNTH.clap and ~/Desktop/file.zip and file:///Users/dave/a.pkg",
+            &["fileserver", "studio", "Desktop", "dave"][..],
+            &["<path>"][..],
+        ),
+        (
+            "cp: /Users/O'Connor/Library/private.pkg: Permission denied (1)",
+            &["O'Connor", "Connor", "Library", "private.pkg"][..],
+            &["Permission denied", "(1)", "<path>"][..],
+        ),
+        (
+            r"Move-Item : C:\Users\O'Connor\AppData\Local\secret.vst3: Access denied (5)",
+            &["O'Connor", "Connor", "AppData", "secret.vst3"][..],
+            &["Access denied", "(5)", "<path>"][..],
+        ),
+        (
+            "open '/Users/O'Connor/Library/private.pkg' failed",
+            &["O'Connor", "Connor", "Library", "private.pkg"][..],
+            &["<path>", "failed"][..],
+        ),
+    ];
+
+    for (raw, forbidden, expected) in cases {
+        let clean = sanitize_telemetry_text(raw);
+        for bad in forbidden {
+            assert!(
+                !clean.contains(bad),
+                "sanitized text leaked `{bad}`: {clean:?} (from {raw:?})"
+            );
+        }
+        for good in expected {
+            assert!(
+                clean.contains(good),
+                "sanitized text lost `{good}`: {clean:?} (from {raw:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn macos_and_windows_elevation_cancel_detection_distinguishes_cancel_from_failure() {
+    use crate::error::InstallStage;
+
+    // English macOS osascript user cancellation (-128).
+    let en_cancel = elevate::classify_macos_failure(
+        Some(1),
+        b"35:98: execution error: User canceled. (-128)\n",
+    );
+    assert!(en_cancel.is_cancelled());
+    assert_eq!(en_cancel.stage(), InstallStage::Elevate);
+    let en_text = en_cancel.to_string();
+    assert!(en_text.contains("outcome=cancelled"), "{en_text}");
+    assert!(en_text.contains("code=-128"), "{en_text}");
+
+    // Localized macOS osascript user cancellation still carries (-128).
+    let de_cancel = elevate::classify_macos_failure(
+        Some(1),
+        "35:98: execution error: Benutzerabbruch. (-128)\n".as_bytes(),
+    );
+    assert!(de_cancel.is_cancelled());
+
+    // Genuine macOS installer failure is NOT misclassified as cancelled, and emits only
+    // allow-listed tokens/codes (zero user paths or arbitrary stderr echoed back).
+    let pkg_fail = elevate::classify_macos_failure(
+        Some(1),
+        b"execution error: installer: Error - /Users/O'Connor/Library/private.pkg failed with exit (1)\n",
+    );
+    assert!(!pkg_fail.is_cancelled());
+    assert_eq!(pkg_fail.stage(), InstallStage::Elevate);
+    let pkg_text = pkg_fail.to_string();
+    assert!(pkg_text.contains("stage=elevate"), "{pkg_text}");
+    assert!(pkg_text.contains("tool=osascript"), "{pkg_text}");
+    assert!(pkg_text.contains("exit=1"), "{pkg_text}");
+    assert!(pkg_text.contains("reason=installer_failed"), "{pkg_text}");
+    assert!(pkg_text.contains("code=1"), "{pkg_text}");
+    assert!(
+        !pkg_text.contains("Connor") && !pkg_text.contains("private.pkg"),
+        "process telemetry must never echo raw paths: {pkg_text}"
+    );
+
+    // Non-`-128` stderr containing the substring "user canceled" MUST NOT be misclassified
+    // as user cancellation!
+    for non_cancel_stderr in [
+        &b"35:98: execution error: installer: user canceled preflight check (1)\n"[..],
+        &b"35:98: execution error: User canceled. (-128) followed by cleanup failure (2)\n"[..],
+        &b"execution error: user canceled without trailing code\n"[..],
+        &b"35:98: execution error: User cancelled helper (-1708)\n"[..],
+    ] {
+        let err = elevate::classify_macos_failure(Some(1), non_cancel_stderr);
+        assert!(
+            !err.is_cancelled(),
+            "non-(-128) stderr must not be misclassified as cancelled: {err}"
+        );
+    }
+
+    // Windows UAC cancellation (1223) vs real failure.
+    let win_cancel = elevate::classify_windows_failure(
+        Some(1),
+        b"Start-Process : This command cannot be run due to the error: The operation was canceled by the user.\n",
+    );
+    assert!(win_cancel.is_cancelled());
+    assert_eq!(win_cancel.stage(), InstallStage::Elevate);
+
+    let win_fail = elevate::classify_windows_failure(
+        Some(183),
+        br"Cannot create C:\Users\O'Connor\AppData\Local\secret.vst3 because it already exists",
+    );
+    assert!(!win_fail.is_cancelled());
+    let win_text = win_fail.to_string();
+    assert!(win_text.contains("exit=183"), "{win_text}");
+    assert!(win_text.contains("reason=already_exists"), "{win_text}");
+    assert!(
+        !win_text.contains("Connor") && !win_text.contains("secret.vst3"),
+        "{win_text}"
+    );
+}
+
+#[test]
+fn verify_and_zip_unpack_preserve_raw_os_error_codes() {
+    use crate::error::InstallStage;
+    use crate::record::Asset;
+
+    let folder = Folder::new("os-error-preserve");
+    let missing = folder.0.join("does-not-exist.zip");
+    let asset = Asset {
+        sha256: [0; 32],
+        bytes: 42,
+        key: "synth.zip".into(),
+    };
+
+    // Verification open failure preserves raw OS error code and stage=verify.
+    let verify_err = asset.check(&missing).unwrap_err();
+    assert_eq!(verify_err.stage(), InstallStage::Verify);
+    assert!(
+        verify_err.raw_os_error().is_some(),
+        "verification open failure must preserve raw OS error code: {verify_err}"
+    );
+    let verify_text = verify_err.to_string();
+    assert!(verify_text.contains("stage=verify"), "{verify_text}");
+    assert!(verify_text.contains("op=open_download"), "{verify_text}");
+    assert!(verify_text.contains("os_error="), "{verify_text}");
+    assert!(
+        !verify_text.contains(&folder.0.to_string_lossy().to_string()),
+        "verify error must not leak path: {verify_text}"
+    );
+
+    // Reading a directory as a file exercises read_download / open_download IO error preservation.
+    let dir_as_file = folder.0.join("a-dir");
+    std::fs::create_dir_all(&dir_as_file).unwrap();
+    let dir_err = asset.check(&dir_as_file).unwrap_err();
+    assert_eq!(dir_err.stage(), InstallStage::Verify);
+    assert!(dir_err.raw_os_error().is_some());
+
+    // ZipError::Io preserves raw OS error code end-to-end under stage=unpack.
+    let zip_io = archive::zip_error(
+        "read_zip_entry",
+        zip::result::ZipError::Io(std::io::Error::from_raw_os_error(183)),
+    );
+    assert_eq!(zip_io.stage(), InstallStage::Unpack);
+    assert_eq!(zip_io.raw_os_error(), Some(183));
+    let zip_text = zip_io.to_string();
+    assert!(zip_text.contains("stage=unpack"), "{zip_text}");
+    assert!(zip_text.contains("op=read_zip_entry"), "{zip_text}");
+    assert!(zip_text.contains("os_error=183"), "{zip_text}");
+}
+
+#[test]
+fn cancelled_elevation_returns_needs_permission_without_error_report_while_failure_reports() {
+    use moose_core::HostFormat;
+    use moose_core::diagnostics::{
+        ReportKind, SessionGuard, SessionInfo, flush_diagnostics, take_pending_crash_reports_in,
+        with_active_session,
+    };
+
+    use crate::error::{InstallError, InstallStage};
+
+    let folder = Folder::new("cancel-telemetry");
+    let clap = folder.file("plugins/SYNTH.clap", b"old");
+    let own = Bundle::holding(&clap).unwrap();
+    let diag_dir = folder.0.join("diag");
+    let plugin_id = "com.example.install.cancel";
+    let guard = SessionGuard::begin_in(
+        &diag_dir,
+        SessionInfo {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: "Synth".to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: "test-sha".to_owned(),
+            format: HostFormat::Au,
+            host_name: "LUNA".to_owned(),
+        },
+    );
+    let handle = guard.handle();
+
+    // User cancellation must return NeedsPermission and record only a breadcrumb (no error report).
+    let cancelled =
+        elevate::classify_macos_failure(Some(1), b"execution error: User canceled. (-128)\n");
+    let cancel_outcome =
+        with_active_session(&handle, || crate::finish_install(&own, Err(cancelled)));
+    assert_eq!(cancel_outcome, InstallOutcome::NeedsPermission);
+    assert!(flush_diagnostics());
+    assert!(
+        take_pending_crash_reports_in(&diag_dir, plugin_id).is_empty(),
+        "user-cancelled elevation must not emit an error report"
+    );
+    assert!(
+        handle
+            .snapshot()
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "updates.install" && b.detail.contains("outcome=cancelled")),
+        "cancellation breadcrumb must be preserved"
+    );
+
+    // Real swap failure emits an error report with stage and raw OS error code (and zero paths).
+    let err_183 = std::io::Error::from_raw_os_error(183);
+    let swap_err = InstallError::io(
+        InstallStage::Swap,
+        "rename_staged_to_live",
+        &err_183,
+        Some("file"),
+    );
+    let fail_outcome = with_active_session(&handle, || crate::finish_install(&own, Err(swap_err)));
+    assert_eq!(fail_outcome, InstallOutcome::Failed);
+    assert!(flush_diagnostics());
+    let reports = take_pending_crash_reports_in(&diag_dir, plugin_id);
+    let err_report = reports
+        .iter()
+        .find(|p| p.report.kind == ReportKind::Error)
+        .expect("real installer failure must emit an error report");
+    let err_crumb = err_report
+        .report
+        .breadcrumbs
+        .iter()
+        .find(|b| b.milestone == "error:updates.install")
+        .expect("updates.install error breadcrumb");
+    assert!(
+        err_crumb.detail.contains("SYNTH.clap:"),
+        "{}",
+        err_crumb.detail
+    );
+    assert!(
+        err_crumb.detail.contains("stage=swap"),
+        "{}",
+        err_crumb.detail
+    );
+    assert!(
+        err_crumb.detail.contains("os_error=183"),
+        "{}",
+        err_crumb.detail
+    );
+    assert!(
+        !err_crumb
+            .detail
+            .contains(&folder.0.to_string_lossy().to_string()),
+        "error report must not leak filesystem path: {}",
+        err_crumb.detail
+    );
+
+    drop(guard);
 }

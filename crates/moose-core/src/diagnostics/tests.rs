@@ -5024,3 +5024,394 @@ fn ui_health_v1_post_envelope_opt_out_aborts_detached_upload() {
     assert!(sent_fresh);
     assert_eq!(send_calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn unrecovered_hang_promotes_sentinel_to_freeze_or_crash() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("hang-unrecovered");
+    let plugin_id = "com.example.hang.unrecovered";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+
+    guard.milestone(Milestone::EditorOpenEnter, "au");
+    guard.milestone(Milestone::FirstFrameSubmitted, "frame-1");
+    super::record_hang(
+        &handle,
+        "ui.frame",
+        Some("gpu.pso_create"),
+        5_022,
+        &[16, 17],
+        &[],
+    );
+    assert!(super::flush_diagnostics());
+
+    // Simulate a process that died while the hang was still active (no recovery recorded).
+    let mut dead = handle.snapshot();
+    assert_eq!(dead.last_milestone, "hang:ui.frame:gpu.pso_create");
+    assert_eq!(dead.recovered_after_ms, None);
+    dead.process_start_id ^= 0xDEAD_BEEF;
+    let dir = tmp.0.join(plugin_id);
+    let sentinel = dir.join(format!("active-{}-901.json", dead.pid));
+    fs::write(&sentinel, dead.to_json()).expect("write dead sentinel");
+
+    // Cleanly drop live guard before scanning the simulated dead sentinel.
+    drop(guard);
+    assert!(super::flush_diagnostics());
+
+    let promoted: Vec<_> = take_pending_crash_reports_in(&tmp.0, plugin_id)
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::FreezeOrCrash)
+        .collect();
+    assert_eq!(
+        promoted.len(),
+        1,
+        "genuine unrecovered hang must promote to freeze_or_crash"
+    );
+    assert_eq!(
+        promoted[0].report.last_milestone,
+        "hang:ui.frame:gpu.pso_create"
+    );
+    assert_eq!(promoted[0].report.recovered_after_ms, None);
+    assert!(!sentinel.exists());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn recovered_hang_clears_active_hang_milestone_and_clean_exit_has_no_false_freeze_or_crash() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("hang-recovered-clean");
+    let plugin_id = "com.example.hang.recovered.clean";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+
+    guard.milestone(Milestone::EditorOpenEnter, "au");
+    guard.milestone(Milestone::FirstFrameSubmitted, "frame-1");
+    super::record_hang(
+        &handle,
+        "ui.frame",
+        Some("gpu.pso_create"),
+        5_022,
+        &[16, 17],
+        &[],
+    );
+
+    // An unrelated stage recovery must NOT clear the active `ui.frame` hang milestone.
+    super::record_hang_recovery(&handle, "audio.process", 2_000);
+    assert_eq!(
+        handle.snapshot().last_milestone,
+        "hang:ui.frame:gpu.pso_create"
+    );
+
+    // Matching stage recovery clears the active hang milestone while preserving stall history.
+    super::record_hang_recovery(&handle, "ui.frame", 16_577);
+    assert!(super::flush_diagnostics());
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.last_milestone, "hang_recovered:ui.frame");
+    assert_eq!(snap.recovered_after_ms, Some(16_577));
+    assert!(
+        snap.breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "hang:ui.frame:gpu.pso_create"),
+        "historical hang breadcrumb must be preserved"
+    );
+    assert!(
+        snap.breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "hang_recovered:ui.frame"
+                && b.detail.contains("recovered_after_ms=16577")),
+        "hang recovery breadcrumb must be preserved"
+    );
+
+    // Sentinel persisted on disk must also reflect the cleared active-hang milestone.
+    let sentinel_bytes = fs::read(guard.sentinel_path()).expect("read active sentinel");
+    let persisted = DiagnosticsReport::from_json(&sentinel_bytes).expect("parse sentinel");
+    assert_eq!(persisted.last_milestone, "hang_recovered:ui.frame");
+    assert_eq!(persisted.recovered_after_ms, Some(16_577));
+
+    // Even if a dead-PID sentinel captured right after recovery remained on disk (or a legacy
+    // sentinel still had `last_milestone = hang:ui.frame:gpu.pso_create` with a later matching
+    // `hang_recovered:ui.frame` breadcrumb), promotion must NOT emit a false `freeze_or_crash`.
+    let dir = tmp.0.join(plugin_id);
+    let mut dead_recovered = persisted.clone();
+    dead_recovered.process_start_id ^= 0xDEAD_BEEF;
+    let recovered_sentinel = dir.join(format!("active-{}-902.json", dead_recovered.pid));
+    fs::write(&recovered_sentinel, dead_recovered.to_json()).expect("write recovered sentinel");
+
+    let mut legacy_recovered = dead_recovered;
+    legacy_recovered.last_milestone = "hang:ui.frame:gpu.pso_create".to_owned();
+    let legacy_sentinel = dir.join(format!("active-{}-903.json", legacy_recovered.pid));
+    fs::write(&legacy_sentinel, legacy_recovered.to_json()).expect("write legacy sentinel");
+
+    // Clean exit removes the live sentinel.
+    guard.milestone(Milestone::FirstFramePresentOk, "shown");
+    drop(guard);
+    assert!(super::flush_diagnostics());
+
+    let pending = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert!(
+        pending
+            .iter()
+            .all(|p| p.report.kind != ReportKind::FreezeOrCrash),
+        "recovered hang followed by clean exit must never emit freeze_or_crash: {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|p| p.report.kind == ReportKind::Hang),
+        "live hang report from the stall itself must still be preserved"
+    );
+    assert!(!recovered_sentinel.exists());
+    assert!(!legacy_sentinel.exists());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn recovered_hang_then_later_unrelated_unclean_exit_classifies_independently_with_history() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("hang-recovered-unclean");
+    let plugin_id = "com.example.hang.recovered.unclean";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+
+    guard.milestone(Milestone::EditorOpenEnter, "au");
+    guard.milestone(Milestone::FirstFrameSubmitted, "frame-1");
+    super::record_hang(
+        &handle,
+        "ui.frame",
+        Some("gpu.pso_create"),
+        5_022,
+        &[16, 17],
+        &[],
+    );
+    super::record_hang_recovery(&handle, "ui.frame", 16_577);
+    guard.milestone(Milestone::FirstFramePresentOk, "shown");
+
+    // Later unrelated activity enters audio processing, then the host exits uncleanly without
+    // any native crash, panic, or new hang.
+    guard.milestone(Milestone::AudioProcessEnter, "au");
+    assert!(super::flush_diagnostics());
+
+    let mut dead = handle.snapshot();
+    assert_eq!(dead.last_milestone, Milestone::AudioProcessEnter.as_str());
+    dead.process_start_id ^= 0xDEAD_BEEF;
+    let dir = tmp.0.join(plugin_id);
+    let sentinel = dir.join(format!("active-{}-904.json", dead.pid));
+    fs::write(&sentinel, dead.to_json()).expect("write dead sentinel");
+
+    drop(guard);
+    assert!(super::flush_diagnostics());
+
+    let promoted: Vec<_> = take_pending_crash_reports_in(&tmp.0, plugin_id)
+        .into_iter()
+        .filter(|p| p.report.kind != ReportKind::Hang)
+        .collect();
+    assert_eq!(
+        promoted.len(),
+        1,
+        "unrelated unclean exit after hang recovery must produce one promoted report"
+    );
+    assert_eq!(
+        promoted[0].report.kind,
+        ReportKind::UncleanExit,
+        "later unrelated unclean exit must not be promoted into freeze_or_crash"
+    );
+    assert_eq!(
+        promoted[0].report.last_milestone,
+        Milestone::AudioProcessEnter.as_str()
+    );
+    assert_eq!(promoted[0].report.recovered_after_ms, Some(16_577));
+    assert!(
+        promoted[0]
+            .report
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "hang:ui.frame:gpu.pso_create"),
+        "stall breadcrumb must be preserved in later unclean exit report"
+    );
+    assert!(
+        promoted[0]
+            .report
+            .breadcrumbs
+            .iter()
+            .any(|b| b.milestone == "hang_recovered:ui.frame"),
+        "recovery breadcrumb must be preserved in later unclean exit report"
+    );
+    assert!(!sentinel.exists());
+}
+
+#[test]
+fn record_breadcrumb_redacts_detail_without_mutating_last_milestone() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("diag-crumb");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.crumb"));
+    let handle = guard.handle();
+
+    with_active_session(&handle, || {
+        super::record_breadcrumb(
+            "au.view_factory.enter",
+            "preferred=800x600 path=/Users/alice/secret.txt",
+        );
+    });
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.last_milestone, Milestone::PluginCreate.as_str());
+    let crumb = snap.breadcrumbs.last().expect("breadcrumb recorded");
+    assert_eq!(crumb.milestone, "au.view_factory.enter");
+    assert!(crumb.detail.contains("preferred=800x600"));
+    assert!(
+        !crumb.detail.contains("alice"),
+        "breadcrumb detail must redact paths: {}",
+        crumb.detail
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn overlapping_hangs_recover_b_keeps_a_active_and_recover_both_clears_cleanly() {
+    let _global = read_global_state();
+    let tmp = TempDir::new("hang-overlapping");
+    let plugin_id = "com.example.hang.overlapping";
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let handle = guard.handle();
+
+    guard.milestone(Milestone::EditorOpenEnter, "au");
+    guard.milestone(Milestone::FirstFrameSubmitted, "frame-1");
+
+    // Hang A, then Hang B, then recover B -> A is still unresolved!
+    super::record_hang(
+        &handle,
+        "ui.frame",
+        Some("gpu.pso_create"),
+        5_022,
+        &[16, 17],
+        &[],
+    );
+    super::record_hang(&handle, "audio.process", None, 2_100, &[], &[]);
+    assert_eq!(handle.snapshot().last_milestone, "hang:audio.process");
+
+    super::record_hang_recovery(&handle, "audio.process", 2_500);
+    assert!(super::flush_diagnostics());
+
+    let after_recover_b = handle.snapshot();
+    assert_eq!(
+        after_recover_b.last_milestone, "hang:ui.frame:gpu.pso_create",
+        "recovering hang B while hang A is unresolved must restore hang A as active milestone"
+    );
+
+    // Simulating a dead process right here must still classify unresolved hang A as freeze_or_crash.
+    let dir = tmp.0.join(plugin_id);
+    let mut dead_a_active = after_recover_b.clone();
+    dead_a_active.process_start_id ^= 0xDEAD_BEEF;
+    let sentinel_a = dir.join(format!("active-{}-910.json", dead_a_active.pid));
+    fs::write(&sentinel_a, dead_a_active.to_json()).expect("write sentinel with unresolved A");
+
+    let promoted_a: Vec<_> = take_pending_crash_reports_in(&tmp.0, plugin_id)
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::FreezeOrCrash)
+        .collect();
+    assert_eq!(
+        promoted_a.len(),
+        1,
+        "unresolved hang A must still promote to freeze_or_crash after hang B recovered"
+    );
+    assert_eq!(
+        promoted_a[0].report.last_milestone,
+        "hang:ui.frame:gpu.pso_create"
+    );
+    assert!(!sentinel_a.exists());
+
+    // Now recover A as well -> zero active hangs remain -> sentinel clears to hang_recovered:ui.frame.
+    super::record_hang_recovery(&handle, "ui.frame", 16_577);
+    assert!(super::flush_diagnostics());
+    let after_recover_both = handle.snapshot();
+    assert_eq!(after_recover_both.last_milestone, "hang_recovered:ui.frame");
+
+    let mut dead_both_recovered = after_recover_both;
+    dead_both_recovered.process_start_id ^= 0xDEAD_BEEF;
+    let sentinel_clean = dir.join(format!("active-{}-911.json", dead_both_recovered.pid));
+    fs::write(&sentinel_clean, dead_both_recovered.to_json())
+        .expect("write sentinel with both hangs recovered");
+
+    guard.milestone(Milestone::FirstFramePresentOk, "shown");
+    drop(guard);
+    assert!(super::flush_diagnostics());
+
+    let promoted_after_both: Vec<_> = take_pending_crash_reports_in(&tmp.0, plugin_id)
+        .into_iter()
+        .filter(|p| p.report.kind == ReportKind::FreezeOrCrash)
+        .collect();
+    assert!(
+        promoted_after_both.is_empty(),
+        "recovering both hangs must leave zero freeze_or_crash reports: {promoted_after_both:?}"
+    );
+    assert!(!sentinel_clean.exists());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn persisted_hang_recovered_b_sentinel_still_promotes_unresolved_hang_a_and_ignores_all_recovered()
+{
+    let _global = read_global_state();
+    let tmp = TempDir::new("hang-persisted-fallback");
+    let plugin_id = "com.example.hang.persisted.fallback";
+    let dir = tmp.0.join(plugin_id);
+    fs::create_dir_all(&dir).expect("create plugin diag dir");
+
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info(plugin_id));
+    let mut base = guard.handle().snapshot();
+    drop(guard);
+    assert!(super::flush_diagnostics());
+    base.process_start_id ^= 0xDEAD_BEEF;
+
+    // Persisted sentinel whose last milestone is `hang_recovered:B` while breadcrumbs are
+    // `[hang:A, hang:B, hang_recovered:B]` -> hang A is still unresolved and must promote.
+    let mut unresolved_a = base.clone();
+    unresolved_a.last_milestone = "hang_recovered:audio.process".to_owned();
+    unresolved_a.breadcrumbs = vec![
+        super::Breadcrumb {
+            ts_ms: base.started_at_ms + 1_000,
+            milestone: "hang:ui.frame:gpu.pso_create".to_owned(),
+            detail: "stalled_ms=5022".to_owned(),
+        },
+        super::Breadcrumb {
+            ts_ms: base.started_at_ms + 2_000,
+            milestone: "hang:audio.process".to_owned(),
+            detail: "stalled_ms=2100".to_owned(),
+        },
+        super::Breadcrumb {
+            ts_ms: base.started_at_ms + 2_500,
+            milestone: "hang_recovered:audio.process".to_owned(),
+            detail: "recovered_after_ms=2500".to_owned(),
+        },
+    ];
+    let unresolved_sentinel = dir.join(format!("active-{}-920.json", unresolved_a.pid));
+    fs::write(&unresolved_sentinel, unresolved_a.to_json())
+        .expect("write persisted unresolved-A sentinel");
+
+    // Persisted sentinel with `last_milestone = hang_recovered:B` where every hang stage has a
+    // subsequent matching recovery `[hang:A, hang:B, hang_recovered:B, hang_recovered:A]` -> clean.
+    let mut all_recovered = unresolved_a;
+    all_recovered.breadcrumbs.push(super::Breadcrumb {
+        ts_ms: base.started_at_ms + 3_000,
+        milestone: "hang_recovered:ui.frame".to_owned(),
+        detail: "recovered_after_ms=16577".to_owned(),
+    });
+    let recovered_sentinel = dir.join(format!("active-{}-921.json", all_recovered.pid));
+    fs::write(&recovered_sentinel, all_recovered.to_json())
+        .expect("write persisted all-recovered sentinel");
+
+    let promoted = take_pending_crash_reports_in(&tmp.0, plugin_id);
+    assert_eq!(
+        promoted.len(),
+        1,
+        "only the sentinel with unresolved hang A should promote: {promoted:?}"
+    );
+    assert_eq!(promoted[0].report.kind, ReportKind::FreezeOrCrash);
+    assert_eq!(
+        promoted[0].report.last_milestone,
+        "hang_recovered:audio.process"
+    );
+    assert_eq!(promoted[0].report.breadcrumbs.len(), 3);
+    assert!(!unresolved_sentinel.exists());
+    assert!(!recovered_sentinel.exists());
+}

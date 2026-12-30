@@ -21,6 +21,7 @@
 mod archive;
 mod bundles;
 mod elevate;
+mod error;
 mod record;
 mod swap;
 
@@ -29,6 +30,7 @@ use std::path::Path;
 use moose_core::updates::{self, InstallOutcome, InstallRequest};
 
 use bundles::Bundle;
+use error::{InstallError, InstallStage};
 use record::{Asset, Record};
 
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -72,11 +74,24 @@ fn install_over(
     keys: &[[u8; 32]],
     download: Download<'_>,
 ) -> InstallOutcome {
-    let outcome = try_install(own, request, keys, download);
-    if let Err(error) = &outcome {
-        moose_core::diagnostics::record_error("updates.install", error);
+    finish_install(own, try_install(own, request, keys, download))
+}
+
+fn finish_install(own: &Bundle, outcome: Result<InstallOutcome, InstallError>) -> InstallOutcome {
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_cancelled() => {
+            moose_core::diagnostics::record_breadcrumb("updates.install", &error.to_string());
+            InstallOutcome::NeedsPermission
+        }
+        Err(error) => {
+            moose_core::diagnostics::record_error(
+                "updates.install",
+                &error.for_bundle(&own.file_name()),
+            );
+            InstallOutcome::Failed
+        }
     }
-    outcome.unwrap_or(InstallOutcome::Failed)
 }
 
 fn try_install(
@@ -84,11 +99,14 @@ fn try_install(
     request: &InstallRequest<'_>,
     keys: &[[u8; 32]],
     download: Download<'_>,
-) -> Result<InstallOutcome, String> {
+) -> Result<InstallOutcome, InstallError> {
     let release = request.release;
     let record = Record::verify(&release.record, &release.signature, keys)?;
     if record.version != release.version {
-        return Err("the signed record is for another version".into());
+        return Err(InstallError::message(
+            InstallStage::Verify,
+            "signed_record_version_mismatch",
+        ));
     }
     if record.bundle != own.stem || own.is_linked() {
         return Ok(InstallOutcome::Unsupported);
@@ -106,17 +124,24 @@ fn try_install(
     }
     let asset = record.asset()?;
 
-    let io = |error: std::io::Error| error.to_string();
-    std::fs::create_dir_all(request.work_dir).map_err(io)?;
-    let lock = std::fs::File::create(request.work_dir.join("lock")).map_err(io)?;
+    let io = |stage: InstallStage, op: &'static str| {
+        move |error: std::io::Error| InstallError::io(stage, op, &error, None)
+    };
+    std::fs::create_dir_all(request.work_dir)
+        .map_err(io(InstallStage::Prepare, "create_work_dir"))?;
+    let lock = std::fs::File::create(request.work_dir.join("lock"))
+        .map_err(io(InstallStage::Prepare, "create_lock"))?;
     // Another host may be at it: wait, and use what it installed.
-    lock.lock().map_err(io)?;
+    lock.lock()
+        .map_err(io(InstallStage::Prepare, "lock_work_dir"))?;
     if done.matches(&record.version) {
         return Ok(InstallOutcome::Installed);
     }
-    let work = Workspace::new(request.work_dir).map_err(io)?;
+    let work =
+        Workspace::new(request.work_dir).map_err(io(InstallStage::Prepare, "create_workspace"))?;
     let archive = work.0.join("archive.zip");
-    download(&format!("{}{}", release.download_base, asset.key), &archive).map_err(io)?;
+    download(&format!("{}{}", release.download_base, asset.key), &archive)
+        .map_err(io(InstallStage::Download, "download_archive"))?;
     asset.check(&archive)?;
 
     for installed in install_formats(&own.installed_formats(), asset, &archive, &work.0)? {
@@ -133,7 +158,7 @@ fn install_formats(
     asset: &Asset,
     archive: &Path,
     work: &Path,
-) -> Result<Vec<Bundle>, String> {
+) -> Result<Vec<Bundle>, InstallError> {
     let (writable, protected): (Vec<_>, Vec<_>) =
         targets.iter().cloned().partition(Bundle::is_writable);
     let own = &targets[0].path;
@@ -151,18 +176,17 @@ fn install_formats(
     for target in writable {
         let name = target.file_name();
         let result = unpacked.as_ref().map_err(Clone::clone).and_then(|folder| {
-            let new = archive::find(folder, &name).ok_or("the archive doesn't have it")?;
+            let new = archive::find(folder, &name).ok_or_else(|| {
+                InstallError::message(InstallStage::Verify, "bundle_missing_from_archive")
+            })?;
             archive::check_binary(&new, &target)?;
-            swap::replace(&target.path, &new).map_err(|error| error.to_string())
+            swap::replace(&target.path, &new)
         });
         match result {
             Ok(()) => replaced.push(target),
-            Err(error) if target.path == *own => return Err(format!("{name}: {error}")),
+            Err(error) if target.path == *own => return Err(error),
             Err(error) => {
-                moose_core::diagnostics::record_error(
-                    "updates.install",
-                    &format!("{name}: {error}"),
-                );
+                moose_core::diagnostics::record_error("updates.install", &error.for_bundle(&name));
             }
         }
     }
@@ -173,8 +197,8 @@ fn install_formats(
 /// first must be one of them; the release may not have the others.
 fn changed_by(
     mut targets: Vec<Bundle>,
-    step: impl FnOnce(&[Bundle]) -> Result<(), String>,
-) -> Result<Vec<Bundle>, String> {
+    step: impl FnOnce(&[Bundle]) -> Result<(), InstallError>,
+) -> Result<Vec<Bundle>, InstallError> {
     let state = |target: &Bundle| {
         let binary = archive::binary_in(&target.path, &target.stem);
         (record::sha256(&binary), file_id(&binary))
@@ -192,7 +216,10 @@ fn changed_by(
     if targets.first() == own.as_ref() {
         Ok(targets)
     } else {
-        Err("the plugin was not replaced".into())
+        Err(InstallError::message(
+            InstallStage::Verify,
+            "plugin_not_replaced",
+        ))
     }
 }
 
