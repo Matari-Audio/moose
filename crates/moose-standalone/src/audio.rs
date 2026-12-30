@@ -659,9 +659,11 @@ fn api_name(id: cpal::HostId) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioOpened {
-    /// Audio API name (`"ALSA"`, `"JACK"`, `"CoreAudio"`, `"WASAPI"`, or custom provider label).
+    /// Audio API name (`"ALSA"`, `"JACK"`, `"CoreAudio"`, `"WASAPI"`,
+    /// `"WASAPI (Exclusive)"`, or custom provider label).
     pub api: &'static str,
-    /// Stable backend identifier string (e.g. `"alsa"`, `"jack"`, `"coreaudio"`, `"wasapi"`, or custom ID).
+    /// Stable backend identifier string (e.g. `"alsa"`, `"jack"`,
+    /// `"coreaudio"`, `"wasapi"`, `"wasapi-exclusive"`, or custom ID).
     pub backend_id: String,
     /// Output device name, when the backend reports one.
     pub output_device: Option<String>,

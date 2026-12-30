@@ -41,11 +41,23 @@ rfd = { version = "0.15", default-features = false, optional = true }
 # `Win32_System_Console` is needed unconditionally for the
 # `AttachConsole` shim that re-binds stdout/stderr to the parent
 # terminal when a `windows_subsystem = "windows"` release build is
-# launched from cmd / PowerShell. The remaining UI / Shell features
-# are only used by the `gui`-feature menu bridge and get pulled in
-# via the `gui` feature below.
+# launched from cmd / PowerShell. The Media / COM / Threading
+# features power the built-in native WASAPI Exclusive audio backend.
+# The remaining UI / Shell features are only used by the `gui`-feature
+# menu bridge and get pulled in via the `gui` feature below.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
 # Native save / open file dialogs (Windows IFileDialog).
 rfd = { version = "0.15", default-features = false, optional = true }
 
