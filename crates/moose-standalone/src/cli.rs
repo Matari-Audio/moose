@@ -20,7 +20,7 @@ pub struct Options {
     pub headless: bool,
     pub list_devices: bool,
     pub list_midi: bool,
-    /// cpal host API by name (`--audio-api`, e.g. `alsa`, `jack`, `asio`).
+    /// Audio backend API by name (`--audio-api`, e.g. `alsa`, `jack`, `wasapi`, `wasapi-exclusive`, `asio`).
     pub audio_api: Option<String>,
     pub output_device: Option<String>,
     pub input_device: Option<String>,
@@ -119,8 +119,8 @@ OPTIONS:
   --headless                Run audio only; no window
   --list-devices            List audio output + input devices and exit
   --list-midi               List MIDI input devices and exit
-  --audio-api <name>        Audio API (cpal host, e.g. alsa, jack,
-                            coreaudio, wasapi, asio; default: the
+  --audio-api <name>        Audio API (e.g. alsa, jack, coreaudio,
+                            wasapi, wasapi-exclusive, asio; default: the
                             platform default). `jack` needs the
                             `jack` cargo feature.
   --output <name>           Audio output device (substring match)

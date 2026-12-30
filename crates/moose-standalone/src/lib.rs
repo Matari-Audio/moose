@@ -50,6 +50,7 @@ pub mod playback;
 pub mod presets;
 pub mod state;
 pub mod transport;
+mod wasapi_exclusive;
 
 #[cfg(feature = "gui")]
 pub mod windowed;

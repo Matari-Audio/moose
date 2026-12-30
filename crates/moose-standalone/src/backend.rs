@@ -31,14 +31,14 @@ use crate::audio::{ChannelRoute, MAX_BUFFER_FRAMES, MAX_SAMPLE_RATE};
 
 /// Standard audio sample rates probed against advertised device ranges when
 /// populating [`AudioRatePeriodSupport::supported_sample_rates`].
-const STANDARD_SAMPLE_RATES: &[u32] = &[
+pub(crate) const STANDARD_SAMPLE_RATES: &[u32] = &[
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
 
 /// Standard power-of-two period sizes probed against an advertised, valid
 /// [`BufferFrameRange`] when populating
 /// [`AudioRatePeriodSupport::supported_buffer_frames`].
-const STANDARD_BUFFER_FRAMES: &[u32] = &[32, 64, 128, 256, 512, 1024, 2048, 4096];
+pub(crate) const STANDARD_BUFFER_FRAMES: &[u32] = &[32, 64, 128, 256, 512, 1024, 2048, 4096];
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -54,6 +54,8 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub enum AudioApi {
     /// Windows WASAPI (built-in shared mode).
     Wasapi,
+    /// Windows WASAPI (built-in exclusive mode).
+    WasapiExclusive,
     /// macOS `CoreAudio`.
     CoreAudio,
     /// Linux ALSA.
@@ -72,6 +74,12 @@ impl AudioApi {
         let trimmed = id.trim();
         if trimmed.eq_ignore_ascii_case("wasapi") {
             Self::Wasapi
+        } else if trimmed.eq_ignore_ascii_case("wasapi-exclusive")
+            || trimmed.eq_ignore_ascii_case("wasapi_exclusive")
+            || trimmed.eq_ignore_ascii_case("exclusive")
+            || trimmed.eq_ignore_ascii_case("wasapi (exclusive)")
+        {
+            Self::WasapiExclusive
         } else if trimmed.eq_ignore_ascii_case("coreaudio") {
             Self::CoreAudio
         } else if trimmed.eq_ignore_ascii_case("alsa") {
@@ -83,12 +91,14 @@ impl AudioApi {
         }
     }
 
-    /// Stable lowercase backend identifier string (e.g. `"wasapi"`, `"alsa"`,
-    /// `"coreaudio"`, `"jack"`, or a custom backend ID).
+    /// Stable lowercase backend identifier string (e.g. `"wasapi"`,
+    /// `"wasapi-exclusive"`, `"alsa"`, `"coreaudio"`, `"jack"`, or a custom
+    /// backend ID).
     #[must_use]
     pub fn id(&self) -> &str {
         match self {
             Self::Wasapi => "wasapi",
+            Self::WasapiExclusive => "wasapi-exclusive",
             Self::CoreAudio => "coreaudio",
             Self::Alsa => "alsa",
             Self::Jack => "jack",
@@ -101,6 +111,7 @@ impl AudioApi {
     pub fn display_name(&self) -> &str {
         match self {
             Self::Wasapi => "WASAPI",
+            Self::WasapiExclusive => "WASAPI (Exclusive)",
             Self::CoreAudio => "CoreAudio",
             Self::Alsa => "ALSA",
             Self::Jack => "JACK",
@@ -352,8 +363,11 @@ impl AudioCatalog {
     #[must_use]
     pub fn backend(&self, id_or_name: &str) -> Option<&AudioBackendEntry> {
         let needle = id_or_name.trim();
+        let canonical = AudioApi::from_id(needle);
         self.backends.iter().find(|b| {
-            b.id.eq_ignore_ascii_case(needle) || b.display_name.eq_ignore_ascii_case(needle)
+            b.id.eq_ignore_ascii_case(needle)
+                || b.id.eq_ignore_ascii_case(canonical.id())
+                || b.display_name.eq_ignore_ascii_case(needle)
         })
     }
 
@@ -1131,6 +1145,21 @@ impl BackendRegistry {
                         )
                     })
                     .collect();
+                #[cfg(target_os = "windows")]
+                {
+                    providers.push((
+                        crate::wasapi_exclusive::WASAPI_EXCLUSIVE_BACKEND_ID.to_owned(),
+                        Arc::new(crate::wasapi_exclusive::WasapiExclusiveBackendProvider::new())
+                            as Arc<dyn StandaloneAudioBackendProvider>,
+                    ));
+                    if !providers.iter().any(|(id, _)| id == "asio") {
+                        providers.push((
+                            "asio".to_owned(),
+                            Arc::new(UnavailableAsioBackendProvider)
+                                as Arc<dyn StandaloneAudioBackendProvider>,
+                        ));
+                    }
+                }
                 let external = lock_unpoisoned(&EXTERNAL_BACKENDS).clone();
                 for (ext_id, ext_provider) in external {
                     if let Some((_, slot)) = providers.iter_mut().find(|(id, _)| *id == ext_id) {
@@ -1269,10 +1298,12 @@ fn find_provider_in(
     id_or_name: &str,
 ) -> Option<Arc<dyn StandaloneAudioBackendProvider>> {
     let needle = id_or_name.trim();
+    let canonical = AudioApi::from_id(needle);
     providers
         .iter()
         .find(|(id, p)| {
             id.eq_ignore_ascii_case(needle)
+                || id.eq_ignore_ascii_case(canonical.id())
                 || p.descriptor().display_name.eq_ignore_ascii_case(needle)
         })
         .map(|(_, p)| Arc::clone(p))
@@ -1311,6 +1342,61 @@ pub fn list_audio_backends() -> Vec<AudioBackendEntry> {
 pub fn open_device_control_panel(backend_id: &str, device_id: &str) -> Result<(), String> {
     let provider = BackendRegistry::global().resolve(Some(backend_id))?;
     provider.open_control_panel(device_id)
+}
+
+// ---------------------------------------------------------------------------
+// Honest ASIO availability placeholder (Windows, overridden by external ASIO)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const ASIO_UNAVAILABLE_REASON: &str =
+    "ASIO is unavailable unless an external ASIO backend provider is registered";
+
+/// Built-in Windows placeholder that reports ASIO honestly as
+/// [`AudioBackendAvailability::Unavailable`] without shipping or loading any
+/// third-party ASIO SDK. Downstream binaries that register a real `"asio"`
+/// provider via [`register_audio_backend`] replace this entry in place.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) struct UnavailableAsioBackendProvider;
+
+#[cfg(any(target_os = "windows", test))]
+impl StandaloneAudioBackendProvider for UnavailableAsioBackendProvider {
+    fn descriptor(&self) -> AudioBackendEntry {
+        AudioBackendEntry {
+            api: AudioApi::Custom("asio".to_owned()),
+            id: "asio".to_owned(),
+            display_name: "ASIO".to_owned(),
+            availability: AudioBackendAvailability::Unavailable {
+                reason: ASIO_UNAVAILABLE_REASON.to_owned(),
+            },
+            coupled_duplex: true,
+            is_default: false,
+            fixed_clock: false,
+        }
+    }
+
+    fn api_static_name(&self) -> &'static str {
+        "ASIO"
+    }
+
+    fn enumerate_devices(&self) -> Result<Vec<AudioDeviceEntry>, String> {
+        Err(ASIO_UNAVAILABLE_REASON.to_owned())
+    }
+
+    fn probe_output_config(
+        &self,
+        _req: &BackendStreamRequest,
+    ) -> Result<NegotiatedStreamConfig, String> {
+        Err(ASIO_UNAVAILABLE_REASON.to_owned())
+    }
+
+    fn open_output_stream(
+        &self,
+        _req: &BackendStreamRequest,
+        _build_callback: StandaloneCallbackFactory<'_>,
+    ) -> Result<Box<dyn StandaloneAudioStream>, String> {
+        Err(ASIO_UNAVAILABLE_REASON.to_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
