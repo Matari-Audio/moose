@@ -17,10 +17,8 @@
 //!   audio callback keeps running unchanged.
 
 use crossbeam_queue::ArrayQueue;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
-
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use moose_core::buffer::RawBufferScratch;
 use moose_core::bus_routing::{BusActivation, BusRouting, bus_layout_fits_routing};
@@ -38,6 +36,19 @@ use moose_core::wrapper::{
 };
 use moose_params::{ParamCatalog, Params};
 
+use crate::backend::BackendRegistry;
+#[cfg(test)]
+use crate::backend::cpal_api_name;
+pub use crate::backend::{
+    AudioApi, AudioBackendAvailability, AudioBackendEntry, AudioCatalog, AudioDeviceDirections,
+    AudioDeviceEntry, AudioDeviceStatus, AudioRatePeriodSupport, AudioRequestedState,
+    AudioRuntimeState, AudioSwitchRequest, BackendStreamRequest, BufferFrameRange,
+    NegotiatedStreamConfig, OpenedInputStream, SampleRateRange, StandaloneAudioBackendProvider,
+    StandaloneAudioCallback, StandaloneAudioStream, StandaloneCallbackFactory,
+    StandaloneInputCallback, SwitchCompletionOutcome, SwitchCoordinator, inspect_audio_catalog,
+    list_audio_backends, open_device_control_panel, period_ms, register_audio_backend,
+    unregister_audio_backend,
+};
 use crate::cli::Options;
 
 /// GAP-1 identity of the standalone runner (it is its own host).
@@ -564,6 +575,15 @@ pub struct AudioHandles<P: PluginExport> {
     _live: LiveAudio,
 }
 
+impl<P: PluginExport> AudioHandles<P> {
+    /// Snapshot of the current requested vs effective standalone audio state,
+    /// including the live measured callback period when audio callbacks have run.
+    #[must_use]
+    pub fn runtime_state(&self) -> AudioRuntimeState {
+        self.output.runtime_state()
+    }
+}
+
 impl<P: PluginExport> Drop for AudioHandles<P> {
     fn drop(&mut self) {
         // Explicit shutdown stops both workers even if leaked UI handles (e.g.
@@ -589,10 +609,10 @@ impl<P: PluginExport> Drop for AudioHandles<P> {
 /// packed encoding (so it can't overflow) far above any real interface.
 pub const MAX_ROUTE_CHANNEL: usize = 4096;
 /// Highest `--sample-rate` accepted.
-const MAX_SAMPLE_RATE: u32 = 1_536_000;
+pub(crate) const MAX_SAMPLE_RATE: u32 = 1_536_000;
 /// Highest `--buffer` accepted (matches the largest advertised device
 /// maximum the preparation contract trusts).
-const MAX_BUFFER_FRAMES: u32 = 32_768;
+pub(crate) const MAX_BUFFER_FRAMES: u32 = 32_768;
 
 const WORKER_GONE: &str = "the standalone audio worker has stopped";
 
@@ -607,6 +627,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///
 /// Names the compiled-in APIs when `name` matches none (JACK needs the
 /// `jack` feature, ASIO cpal's `asio` feature).
+#[cfg(test)]
 fn parse_audio_api(name: Option<&str>) -> Result<Option<cpal::HostId>, String> {
     let Some(name) = name else {
         return Ok(None);
@@ -626,25 +647,11 @@ fn parse_audio_api(name: Option<&str>) -> Result<Option<cpal::HostId>, String> {
         })
 }
 
-/// Open the cpal host for `api`. An unavailable API (e.g. a stopped JACK
-/// server) is an error, so a switch onto it fails and is rolled back.
-/// The documented name of an audio API. cpal names JACK `"Jack"`; embedders
-/// match the conventional `"JACK"`.
+/// The documented name of a built-in cpal audio API. cpal names JACK `"Jack"`;
+/// embedders match the conventional `"JACK"`.
+#[cfg(test)]
 fn api_name(id: cpal::HostId) -> &'static str {
-    let name = id.name();
-    if name.eq_ignore_ascii_case("jack") {
-        "JACK"
-    } else {
-        name
-    }
-}
-
-fn open_host(api: Option<cpal::HostId>) -> Result<cpal::Host, String> {
-    match api {
-        None => Ok(cpal::default_host()),
-        Some(id) => cpal::host_from_id(id)
-            .map_err(|e| format!("audio API {} is unavailable: {e}", id.name())),
-    }
+    cpal_api_name(id)
 }
 
 /// The configuration a standalone audio open committed, reported through
@@ -652,36 +659,75 @@ fn open_host(api: Option<cpal::HostId>) -> Result<cpal::Host, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioOpened {
-    /// Audio API name (`"ALSA"`, `"JACK"`, `"CoreAudio"`, ...).
+    /// Audio API name (`"ALSA"`, `"JACK"`, `"CoreAudio"`, `"WASAPI"`, or custom provider label).
     pub api: &'static str,
+    /// Stable backend identifier string (e.g. `"alsa"`, `"jack"`, `"coreaudio"`, `"wasapi"`, or custom ID).
+    pub backend_id: String,
     /// Output device name, when the backend reports one.
     pub output_device: Option<String>,
-    /// Stream sample rate in Hz.
+    /// Active input device name, when capture is enabled.
+    pub input_device: Option<String>,
+    /// Effective stream sample rate in Hz (alias for `effective_sample_rate`).
     pub sample_rate: u32,
     /// Fixed period in frames; `None` = the device default.
     pub buffer_size: Option<u32>,
+    /// Requested sample rate in Hz (`None` = device default).
+    pub requested_sample_rate: Option<u32>,
+    /// Requested buffer size in frames (`None` = device default).
+    pub requested_buffer_frames: Option<u32>,
+    /// Effective negotiated sample rate in Hz actually running on the backend.
+    pub effective_sample_rate: u32,
+    /// Effective negotiated buffer size in frames actually running on the backend, when known.
+    pub effective_buffer_frames: Option<u32>,
+    /// Reported hardware / driver latency in frames, when known.
+    pub hardware_latency_frames: Option<u32>,
     /// Device output stream width.
     pub output_channels: u16,
     /// Capture stream width; `None` = input closed.
     pub input_channels: Option<u16>,
     /// The plugin's active bus-layout index (into `bus_layouts()`).
     pub bus_layout: usize,
+    /// Monotonic switch generation ID that committed this configuration.
+    pub switch_generation: u64,
+    /// Present when cold launch fell back to output-only default Shared output;
+    /// carries the exact failure reason of the requested launch configuration.
+    pub fallback_error: Option<String>,
+}
+
+impl AudioOpened {
+    /// Nominal period in milliseconds from `effective_buffer_frames` and
+    /// `effective_sample_rate`, when both are known.
+    #[must_use]
+    pub fn measured_period_ms(&self) -> Option<f64> {
+        self.effective_buffer_frames
+            .filter(|&frames| frames > 0 && self.effective_sample_rate > 0)
+            .map(|frames| period_ms(frames, self.effective_sample_rate))
+    }
 }
 
 type AudioOpenedFn = dyn Fn(Result<AudioOpened, String>) + Send + Sync;
+type AudioStateChangedFn = dyn Fn(AudioRuntimeState) + Send + Sync;
 
 static AUDIO_OPENED: Mutex<Option<Arc<AudioOpenedFn>>> = Mutex::new(None);
+static AUDIO_STATE_CHANGED: Mutex<Option<Arc<AudioStateChangedFn>>> = Mutex::new(None);
 
 /// Register `f` to receive exactly one terminal result per audio request:
 /// the launch (`start_audio`, including startup failures), every controller
-/// or menu change, and every [`reopen_audio`]. `Ok` carries the complete
-/// configuration that was committed. `Err` means nothing from the request
-/// was applied: the previous configuration was restored, and the message
-/// says if restoring failed too. An explicitly requested input that can't
-/// open fails its request. Called on the audio worker thread; a panic in
+/// or menu change, and every [`reopen_audio`] / [`request_audio_switch`]. `Ok`
+/// carries the complete configuration that was committed. `Err` means nothing
+/// from the request was applied: the previous configuration was restored, and
+/// the message says if restoring failed too. An explicitly requested input that
+/// can't open fails its request. Called on the audio worker thread; a panic in
 /// `f` is caught there. Replaces any earlier callback.
 pub fn on_audio_opened(f: impl Fn(Result<AudioOpened, String>) + Send + Sync + 'static) {
     *lock(&AUDIO_OPENED) = Some(Arc::new(f));
+}
+
+/// Register `f` to receive updated [`AudioRuntimeState`] snapshots whenever the
+/// standalone audio engine commits a switch, rolls back a failed switch, or
+/// activates a cold-launch fallback. Replaces any earlier callback.
+pub fn on_audio_state_changed(f: impl Fn(AudioRuntimeState) + Send + Sync + 'static) {
+    *lock(&AUDIO_STATE_CHANGED) = Some(Arc::new(f));
 }
 
 fn notify_audio_opened(result: Result<AudioOpened, String>) {
@@ -694,12 +740,21 @@ fn notify_audio_opened(result: Result<AudioOpened, String>) {
     }
 }
 
+fn notify_audio_state_changed(state: AudioRuntimeState) {
+    let f = lock(&AUDIO_STATE_CHANGED).clone();
+    if let Some(f) = f
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(state))).is_err()
+    {
+        eprintln!("moose-standalone: the on_audio_state_changed callback panicked");
+    }
+}
+
 /// Audio arguments validated before anything is applied. Audio API and
 /// device names always apply (`None` = the default); every other `None`
 /// keeps the running value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AudioPatch {
-    api: Option<cpal::HostId>,
+    api: Option<String>,
     output_device: Option<String>,
     input_device: Option<String>,
     sample_rate: Option<u32>,
@@ -713,6 +768,10 @@ struct AudioPatch {
 
 impl AudioPatch {
     fn from_options(opts: &Options) -> Result<Self, String> {
+        Self::from_options_in(opts, &BackendRegistry::global())
+    }
+
+    fn from_options_in(opts: &Options, registry: &BackendRegistry) -> Result<Self, String> {
         let route = |spec: Option<&str>, flag: &str| {
             spec.map(|s| {
                 ChannelRoute::parse(s).ok_or_else(|| {
@@ -729,7 +788,7 @@ impl AudioPatch {
             value => Ok(value),
         };
         Ok(Self {
-            api: parse_audio_api(opts.audio_api.as_deref())?,
+            api: registry.validate_backend_id(opts.audio_api.as_deref())?,
             output_device: opts.output_device.clone(),
             input_device: opts.input_device.clone(),
             sample_rate: bounded(opts.sample_rate, "--sample-rate", MAX_SAMPLE_RATE)?,
@@ -741,12 +800,34 @@ impl AudioPatch {
             input_enabled: opts.input_enabled,
         })
     }
+
+    fn from_switch_request(
+        req: AudioSwitchRequest,
+        registry: &BackendRegistry,
+    ) -> Result<Self, String> {
+        let bounded = |value: Option<u32>, field: &str, max: u32| match value {
+            Some(n) if n == 0 || n > max => Err(format!("{field}: {n} is outside 1..={max}")),
+            value => Ok(value),
+        };
+        Ok(Self {
+            api: registry.validate_backend_id(req.backend_id.as_deref())?,
+            output_device: req.output_device,
+            input_device: req.input_device,
+            sample_rate: bounded(req.sample_rate, "sample_rate", MAX_SAMPLE_RATE)?,
+            buffer_size: bounded(req.buffer_frames, "buffer_frames", MAX_BUFFER_FRAMES)?,
+            layout: req.bus_layout,
+            output_route: req.output_route,
+            input_route: req.input_route,
+            output_enabled: req.output_enabled,
+            input_enabled: req.input_enabled,
+        })
+    }
 }
 
 /// One complete stream configuration: what the audio worker opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AudioRequest {
-    api: Option<cpal::HostId>,
+    api: Option<String>,
     output_device: Option<String>,
     input_device: Option<String>,
     sample_rate: Option<u32>,
@@ -758,7 +839,7 @@ struct AudioRequest {
 impl AudioRequest {
     fn patched(&self, p: &AudioPatch) -> Self {
         Self {
-            api: p.api,
+            api: p.api.clone(),
             output_device: p.output_device.clone(),
             input_device: p.input_device.clone(),
             sample_rate: p.sample_rate.or(self.sample_rate),
@@ -768,22 +849,65 @@ impl AudioRequest {
         }
     }
 
+    /// Cold-launch safe fallback: default Shared backend, default output,
+    /// device default rate/buffer, and input strictly OFF (never arming the
+    /// default microphone).
+    fn cold_launch_fallback(layout: usize) -> Self {
+        Self {
+            api: None,
+            output_device: None,
+            input_device: None,
+            sample_rate: None,
+            buffer_size: None,
+            layout,
+            input_enabled: false,
+        }
+    }
+
     /// Whether `other` runs on the same output stream (so only the capture
-    /// side needs reopening).
+    /// side needs reopening on non-duplex backends).
     fn same_output(&self, other: &Self) -> bool {
         (
-            self.api,
+            &self.api,
             &self.output_device,
             self.sample_rate,
             self.buffer_size,
             self.layout,
         ) == (
-            other.api,
+            &other.api,
             &other.output_device,
             other.sample_rate,
             other.buffer_size,
             other.layout,
         )
+    }
+
+    fn to_requested_state(&self, output_enabled: bool) -> AudioRequestedState {
+        let mut req = AudioRequestedState::default();
+        req.backend_id.clone_from(&self.api);
+        req.output_device.clone_from(&self.output_device);
+        req.input_device.clone_from(&self.input_device);
+        req.requested_sample_rate = self.sample_rate;
+        req.requested_buffer_frames = self.buffer_size;
+        req.bus_layout = self.layout;
+        req.input_enabled = self.input_enabled;
+        req.output_enabled = output_enabled;
+        req
+    }
+
+    fn to_backend_stream_request<P: PluginExport>(&self, is_effect: bool) -> BackendStreamRequest {
+        let (num_in, num_out, _) = layout_at_index::<P>(self.layout);
+        BackendStreamRequest {
+            output_device: self.output_device.clone(),
+            input_device: self.input_device.clone(),
+            sample_rate: self.sample_rate,
+            buffer_frames: self.buffer_size,
+            desired_output_channels: u16::try_from(num_out).ok().filter(|&c| c > 0),
+            desired_input_channels: (is_effect && self.input_enabled)
+                .then(|| u16::try_from(num_in).ok().filter(|&c| c > 0))
+                .flatten(),
+            input_enabled: is_effect && self.input_enabled,
+        }
     }
 }
 
@@ -802,6 +926,14 @@ impl Extras {
             output_route: p.output_route,
             input_route: p.input_route,
             output_enabled: p.output_enabled,
+        }
+    }
+
+    fn merged(self, newer: Self) -> Self {
+        Self {
+            output_route: newer.output_route.or(self.output_route),
+            input_route: newer.input_route.or(self.input_route),
+            output_enabled: newer.output_enabled.or(self.output_enabled),
         }
     }
 
@@ -843,12 +975,28 @@ impl Extras {
 
 /// A request to the audio worker, the single owner of both streams.
 enum EngineCmd {
-    /// [`reopen_audio`]: apply these arguments and reopen even if unchanged.
-    Reconfigure(AudioPatch),
-    OutputDevice(Option<String>),
-    InputDevice(Option<String>),
-    InputEnabled(bool),
-    Layout(usize),
+    /// [`reopen_audio`] / [`request_audio_switch`]: apply these arguments and
+    /// reopen even if unchanged.
+    Reconfigure {
+        generation: u64,
+        patch: AudioPatch,
+    },
+    OutputDevice {
+        generation: u64,
+        name: Option<String>,
+    },
+    InputDevice {
+        generation: u64,
+        name: Option<String>,
+    },
+    InputEnabled {
+        generation: u64,
+        enabled: bool,
+    },
+    Layout {
+        generation: u64,
+        index: usize,
+    },
     /// Tear down both streams and exit the worker thread cleanly.
     Shutdown,
 }
@@ -857,16 +1005,41 @@ enum EngineCmd {
 #[derive(Clone)]
 struct Engine {
     tx: mpsc::Sender<EngineCmd>,
+    /// Serializes `coordinator.begin_switch()` + `tx.send(...)` so channel
+    /// arrival order strictly matches monotonic generation order across
+    /// concurrent submitters.
+    submit_lock: Arc<Mutex<()>>,
     /// The plugin's bus-layout check, so non-generic callers validate a
     /// layout index before submitting.
     check_layout: fn(usize) -> Result<(), String>,
-    /// The committed audio API, for device listings.
-    api: Arc<Mutex<Option<cpal::HostId>>>,
+    /// The committed audio backend ID, for device listings.
+    api: Arc<Mutex<Option<String>>>,
+    /// Shared monotonic switch-generation coordinator and runtime-state store.
+    coordinator: Arc<SwitchCoordinator>,
 }
 
 impl Engine {
     fn send(&self, cmd: EngineCmd) -> Result<(), String> {
         self.tx.send(cmd).map_err(|_| WORKER_GONE.to_string())
+    }
+
+    /// Atomically reserve the next monotonic generation ID and enqueue the
+    /// corresponding worker command so concurrent submitters can never enqueue
+    /// generations out of order.
+    fn submit(&self, build: impl FnOnce(u64) -> EngineCmd) -> Result<u64, String> {
+        let _guard = lock(&self.submit_lock);
+        let generation = self.coordinator.begin_switch();
+        self.tx
+            .send(build(generation))
+            .map_err(|_| WORKER_GONE.to_string())?;
+        Ok(generation)
+    }
+
+    fn submit_reconfigure(&self, patch: AudioPatch) -> Result<u64, String> {
+        if let Some(layout) = patch.layout {
+            (self.check_layout)(layout)?;
+        }
+        self.submit(|generation| EngineCmd::Reconfigure { generation, patch })
     }
 }
 
@@ -916,6 +1089,34 @@ fn session_engine() -> Option<Engine> {
     lock(&SESSION).as_ref().and_then(|s| s.engine.clone())
 }
 
+/// Snapshot the running standalone audio engine's requested vs effective
+/// runtime state, including live measured callback period, `switch_generation`,
+/// and `last_switch_error`. Returns `None` when no standalone audio session is
+/// active.
+#[must_use]
+pub fn audio_runtime_state() -> Option<AudioRuntimeState> {
+    session_engine().map(|engine| engine.coordinator.snapshot())
+}
+
+/// Validate and submit a typed [`AudioSwitchRequest`] to the running
+/// standalone audio worker.
+///
+/// Assigns a strictly monotonic `switch_generation` ID so stale completions
+/// cannot overwrite newer switches. On failure the worker rolls back to the
+/// last-good stream and surfaces the exact error in
+/// [`AudioRuntimeState::last_switch_error`].
+///
+/// # Errors
+///
+/// Returns an error if the request names an unknown backend ID, gives an
+/// out-of-range sample rate, buffer size, or bus layout, or no standalone
+/// audio session is running.
+pub fn request_audio_switch(request: AudioSwitchRequest) -> Result<u64, String> {
+    let patch = AudioPatch::from_switch_request(request, &BackendRegistry::global())?;
+    let engine = session_engine().ok_or("no standalone audio is running")?;
+    engine.submit_reconfigure(patch)
+}
+
 /// Re-apply audio arguments to the running standalone: `--audio-api`,
 /// `--output`, `--input`, `--sample-rate`, `--buffer`, `--bus-layout`,
 /// `--output-enabled`, `--input-enabled`, `--output-channels`,
@@ -927,7 +1128,7 @@ fn session_engine() -> Option<Engine> {
 /// Everything is validated here, then submitted as one request to the
 /// audio worker, which reopens the streams (keeping the plugin instance
 /// and its state) and commits the whole configuration or none of it. The
-/// outcome arrives through [`on_audio_opened`].
+/// outcome arrives through [`on_audio_opened`] and [`on_audio_state_changed`].
 ///
 /// # Errors
 ///
@@ -942,10 +1143,7 @@ where
     let opts = crate::cli::parse_from(args)?;
     let patch = AudioPatch::from_options(&opts)?;
     let engine = session_engine().ok_or("no standalone audio is running")?;
-    if let Some(layout) = patch.layout {
-        (engine.check_layout)(layout)?;
-    }
-    engine.send(EngineCmd::Reconfigure(patch))
+    engine.submit_reconfigure(patch).map(|_| ())
 }
 
 /// Mic-ring frame width: the wider of the device output stream and the
@@ -1068,7 +1266,12 @@ impl InputController {
     ///
     /// Returns an error when the audio worker has stopped.
     pub fn set_enabled(&self, on: bool) -> Result<(), String> {
-        self.engine.send(EngineCmd::InputEnabled(on))
+        self.engine
+            .submit(|generation| EngineCmd::InputEnabled {
+                generation,
+                enabled: on,
+            })
+            .map(|_| ())
     }
 
     /// Read the current state. Source of truth for the audio
@@ -1086,7 +1289,9 @@ impl InputController {
     ///
     /// Returns an error when the audio worker has stopped.
     pub fn set_device(&self, name: Option<String>) -> Result<(), String> {
-        self.engine.send(EngineCmd::InputDevice(name))
+        self.engine
+            .submit(|generation| EngineCmd::InputDevice { generation, name })
+            .map(|_| ())
     }
 
     /// Currently-resolved input device name, if any.
@@ -1136,6 +1341,7 @@ impl OutputController {
     /// MIDI is consumed) while the speakers are silent.
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
+        self.engine.coordinator.set_output_enabled(on);
     }
 
     /// Read the current mute state. Source of truth for the audio
@@ -1153,7 +1359,9 @@ impl OutputController {
     ///
     /// Returns an error when the audio worker has stopped.
     pub fn set_device(&self, name: Option<String>) -> Result<(), String> {
-        self.engine.send(EngineCmd::OutputDevice(name))
+        self.engine
+            .submit(|generation| EngineCmd::OutputDevice { generation, name })
+            .map(|_| ())
     }
 
     /// Switch the plugin to the declared bus layout at `index`. The plugin
@@ -1167,7 +1375,15 @@ impl OutputController {
     /// worker has stopped.
     pub fn set_layout(&self, index: usize) -> Result<(), String> {
         (self.engine.check_layout)(index)?;
-        self.engine.send(EngineCmd::Layout(index))
+        self.engine
+            .submit(|generation| EngineCmd::Layout { generation, index })
+            .map(|_| ())
+    }
+
+    /// Snapshot the current requested vs effective standalone audio state.
+    #[must_use]
+    pub fn runtime_state(&self) -> AudioRuntimeState {
+        self.engine.coordinator.snapshot()
     }
 
     /// The plugin's active bus-layout index (into `P::bus_layouts()`).
@@ -1201,25 +1417,40 @@ impl OutputController {
 // ---------------------------------------------------------------------------
 
 /// Print the devices of `api` (`None` = the platform default). Used by
-/// `--list-devices`, which honors `--audio-api`.
+/// `--list-devices`, which honors `--audio-api` (including registered external
+/// backends).
 ///
 /// # Errors
 ///
-/// Returns an error when `api` names no compiled-in audio API or it can't
-/// be opened.
+/// Returns an error when `api` names no compiled-in or registered audio API or
+/// it can't be enumerated.
 pub fn list_devices(api: Option<&str>) -> Result<(), String> {
-    let host = open_host(parse_audio_api(api)?)?;
-    println!("Audio devices ({})", api_name(host.id()));
+    let registry = BackendRegistry::global();
+    let provider = registry.resolve(api)?;
+    let desc = provider.descriptor();
+    if let AudioBackendAvailability::Unavailable { reason } = &desc.availability {
+        return Err(reason.clone());
+    }
+    let devices = provider.enumerate_devices()?;
+    println!("Audio devices ({})", desc.display_name);
     for (label, output) in [("Output:", true), ("Input:", false)] {
         println!("{label}");
-        let (default, names) = enumerate_devices(&host, output);
-        for name in names {
-            let marker = if default.as_deref() == Some(name.as_str()) {
-                " (default)"
+        for dev in &devices {
+            let matches_dir = if output {
+                dev.directions.has_output()
             } else {
-                ""
+                dev.directions.has_input()
             };
-            println!("  {name}{marker}");
+            if !matches_dir {
+                continue;
+            }
+            let is_default = if output {
+                dev.is_default_output
+            } else {
+                dev.is_default_input
+            };
+            let marker = if is_default { " (default)" } else { "" };
+            println!("  {}{marker}", dev.name);
         }
     }
     Ok(())
@@ -1229,38 +1460,41 @@ pub fn list_devices(api: Option<&str>) -> Result<(), String> {
 /// (`(default_name, all_names)`).
 #[must_use]
 pub fn list_output_devices() -> (Option<String>, Vec<String>) {
-    enumerate_devices(&session_host(), true)
+    enumerate_session_device_names(true)
 }
 
 /// Snapshot of the running session's input devices
 /// (`(default_name, all_names)`).
 #[must_use]
 pub fn list_input_devices() -> (Option<String>, Vec<String>) {
-    enumerate_devices(&session_host(), false)
+    enumerate_session_device_names(false)
 }
 
-/// The running session's committed audio API (the default without one).
-fn session_host() -> cpal::Host {
-    session_engine()
-        .and_then(|engine| *lock(&engine.api))
-        .and_then(|id| cpal::host_from_id(id).ok())
-        .unwrap_or_else(cpal::default_host)
-}
-
-fn device_name(device: &cpal::Device) -> Option<String> {
-    device.description().map(|d| d.name().to_string()).ok()
-}
-
-fn enumerate_devices(host: &cpal::Host, output: bool) -> (Option<String>, Vec<String>) {
-    let (default, devices) = if output {
-        (host.default_output_device(), host.output_devices().ok())
-    } else {
-        (host.default_input_device(), host.input_devices().ok())
-    };
-    let names = devices
-        .map(|it| it.filter_map(|d| device_name(&d)).collect())
-        .unwrap_or_default();
-    (default.and_then(|d| device_name(&d)), names)
+fn enumerate_session_device_names(output: bool) -> (Option<String>, Vec<String>) {
+    let backend_id = session_engine().and_then(|engine| lock(&engine.api).clone());
+    let catalog = inspect_audio_catalog(backend_id.as_deref());
+    let mut default = None;
+    let mut names = Vec::new();
+    for dev in &catalog.devices {
+        let matches_dir = if output {
+            dev.directions.has_output()
+        } else {
+            dev.directions.has_input()
+        };
+        if !matches_dir {
+            continue;
+        }
+        let is_default = if output {
+            dev.is_default_output
+        } else {
+            dev.is_default_input
+        };
+        if is_default && default.is_none() {
+            default = Some(dev.name.clone());
+        }
+        names.push(dev.name.clone());
+    }
+    (default, names)
 }
 
 /// Background-refreshed cache of cpal device names.
@@ -1405,7 +1639,7 @@ fn start_audio_inner<P: PluginExport>(
     opts: &Options,
     diag: Option<&moose_core::diagnostics::SessionHandle>,
 ) -> Result<AudioHandles<P>, BoxErr> {
-    match start_session::<P>(opts, diag) {
+    match start_session_with_registry::<P>(opts, diag, BackendRegistry::global(), true) {
         Ok((handles, opened)) => {
             notify_audio_opened(Ok(opened));
             Ok(handles)
@@ -1418,27 +1652,60 @@ fn start_audio_inner<P: PluginExport>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn start_session<P: PluginExport>(
+fn start_session_with_registry<P: PluginExport>(
     opts: &Options,
     diag: Option<&moose_core::diagnostics::SessionHandle>,
+    registry: BackendRegistry,
+    register_global_session: bool,
 ) -> Result<(AudioHandles<P>, AudioOpened), String> {
     // Reserve first, so a concurrent second runner fails before it
     // touches devices or the registration of the running one.
-    let live = LiveAudio::reserve()?;
-    let patch = AudioPatch::from_options(opts)?;
-    let request = AudioRequest::default().patched(&patch);
-    check_layout::<P>(request.layout)?;
+    let live = if register_global_session {
+        LiveAudio::reserve()?
+    } else {
+        LiveAudio { id: 0 }
+    };
+    let patch = AudioPatch::from_options_in(opts, &registry)?;
+    let original_request = AudioRequest::default().patched(&patch);
+    check_layout::<P>(original_request.layout)?;
 
-    // Resolve the launch geometry here so the plugin is prepared (and its
-    // `--state` / `--preset` restored) before audio runs. The worker
-    // resolves again on its own thread (cpal streams are `!Send`).
-    let host = open_host(request.api)?;
-    let launch = resolve_output::<P>(&host, &request)?;
-    let sample_rate = f64::from(launch.config.sample_rate);
-    let channels = usize::from(launch.config.channels);
-    let (num_in, _, num_main_in) = layout_at_index::<P>(request.layout);
+    let (num_in, _, num_main_in) = layout_at_index::<P>(original_request.layout);
     // Keep the public field name for compatibility; this means audio-input capable.
     let is_effect = num_in > 0;
+    let fallback_request = AudioRequest::cold_launch_fallback(original_request.layout);
+
+    // Passively resolve initial geometry so the plugin is prepared (and its
+    // `--state` / `--preset` restored) before audio runs. If the requested
+    // backend/device/rate fails on cold launch, fall back cleanly to default
+    // Shared output-only with input strictly OFF (never arming the default mic)
+    // and preserve the original error for `last_switch_error`.
+    let probe_request = |req: &AudioRequest| -> Result<NegotiatedStreamConfig, String> {
+        let provider = registry.resolve(req.api.as_deref())?;
+        let desc = provider.descriptor();
+        if let AudioBackendAvailability::Unavailable { reason } = &desc.availability {
+            return Err(reason.clone());
+        }
+        provider.probe_output_config(&req.to_backend_stream_request::<P>(is_effect))
+    };
+
+    let (initial_request, launch_cfg, cold_launch_error) = match probe_request(&original_request) {
+        Ok(cfg) => (original_request.clone(), cfg, None),
+        Err(launch_err) if original_request != fallback_request => {
+            match probe_request(&fallback_request) {
+                Ok(fb_cfg) => (fallback_request.clone(), fb_cfg, Some(launch_err)),
+                Err(fb_err) => {
+                    return Err(format!(
+                        "{launch_err}; fallback to default output-only stream also failed: {fb_err}"
+                    ));
+                }
+            }
+        }
+        Err(launch_err) => return Err(launch_err),
+    };
+
+    let sample_rate = f64::from(launch_cfg.effective_sample_rate);
+    #[cfg(feature = "playback")]
+    let channels = usize::from(launch_cfg.output_channels);
 
     // Capacity 256: covers a generous MIDI burst within a single
     // audio callback period. ArrayQueue is lock-free MPMC - the MIDI
@@ -1448,7 +1715,8 @@ fn start_session<P: PluginExport>(
     // Dedicated QWERTY-to-MIDI queue isolated from hardware `force_push` so
     // hardware MIDI floods can never evict typing-keyboard Note-Offs.
     let qwerty_pending: Arc<ArrayQueue<MidiEvent>> = Arc::new(ArrayQueue::new(256));
-    let (max_frames, frame_bound) = launch.config.buffer_size_geometry(&launch.supported);
+    let max_frames = launch_cfg.frame_bound;
+    let frame_bound = launch_cfg.frame_bound_provenance;
     let (plugin, initial_state) = {
         let mut p = P::create_for(InstanceContext::new(standalone_host()));
         p.init();
@@ -1477,15 +1745,29 @@ fn start_session<P: PluginExport>(
         (Arc::new(Mutex::new(p)), initial_state)
     };
     let prepared = Prepared {
-        sample_rate: launch.config.sample_rate,
+        sample_rate: launch_cfg.effective_sample_rate,
         max_frames,
-        layout: request.layout,
+        layout: initial_request.layout,
     };
 
-    let input_device = is_effect
-        .then(|| resolve_device(&host, request.input_device.as_deref(), false).ok())
+    let catalog_for_input = registry.inspect_catalog(initial_request.api.as_deref());
+    let initial_input_name = is_effect
+        .then(|| {
+            if let Some(sel) = initial_request.input_device.as_deref() {
+                catalog_for_input
+                    .find_device(sel)
+                    .filter(|d| d.directions.has_input())
+                    .map(|d| d.name.clone())
+            } else {
+                catalog_for_input
+                    .input_devices()
+                    .find(|d| d.is_default_input)
+                    .or_else(|| catalog_for_input.input_devices().next())
+                    .map(|d| d.name.clone())
+            }
+        })
         .flatten();
-    let has_input_device = input_device.is_some();
+    let has_input_device = initial_input_name.is_some();
     if is_effect && !has_input_device {
         eprintln!("Note: no input device found - input-enable will fail.");
     }
@@ -1562,8 +1844,8 @@ fn start_session<P: PluginExport>(
     #[cfg(feature = "playback")]
     let fixed = FixedFormat {
         sample_rate: (playback.is_some() || sidechain_playback.is_some() || capture.is_some())
-            .then_some(launch.config.sample_rate),
-        channels: capture.is_some().then_some(launch.config.channels),
+            .then_some(launch_cfg.effective_sample_rate),
+        channels: capture.is_some().then_some(launch_cfg.output_channels),
     };
     #[cfg(not(feature = "playback"))]
     let fixed = FixedFormat::default();
@@ -1573,6 +1855,8 @@ fn start_session<P: PluginExport>(
     // sheds the stalest audio instead of growing.
     let ring_frames = (sample_count_usize(sample_rate) / 10).max(1);
     let panic_latch = Arc::new(PanicLatch::new());
+    let coordinator = Arc::new(SwitchCoordinator::new());
+    let launch_generation = coordinator.begin_switch();
     let res = OutputResources {
         plugin: Arc::clone(&plugin),
         panic_latch: Arc::clone(&panic_latch),
@@ -1582,12 +1866,13 @@ fn start_session<P: PluginExport>(
         input_enabled: Arc::new(AtomicBool::new(false)),
         output_enabled: Arc::new(AtomicBool::new(false)),
         transport: transport.clone(),
-        input_name: Arc::new(Mutex::new(input_device.as_ref().and_then(device_name))),
+        input_name: Arc::new(Mutex::new(initial_input_name)),
         output_name: Arc::new(Mutex::new(None)),
         input_channel_route: Arc::new(AtomicUsize::new(0)),
         output_channel_route: Arc::new(AtomicUsize::new(0)),
-        layout: Arc::new(AtomicUsize::new(request.layout)),
-        api: Arc::new(Mutex::new(request.api)),
+        layout: Arc::new(AtomicUsize::new(initial_request.layout)),
+        api: Arc::new(Mutex::new(initial_request.api.clone())),
+        measured_frames: coordinator.measured_frames_atomic(),
         diag: diag.cloned(),
         audio_started: Arc::new(AtomicBool::new(false)),
         #[cfg(feature = "playback")]
@@ -1604,8 +1889,10 @@ fn start_session<P: PluginExport>(
     let (tx, rx) = mpsc::channel::<EngineCmd>();
     let engine = Engine {
         tx,
+        submit_lock: Arc::new(Mutex::new(())),
         check_layout: check_layout::<P>,
         api: Arc::clone(&res.api),
+        coordinator: Arc::clone(&coordinator),
     };
     let input = InputController {
         enabled: Arc::clone(&res.input_enabled),
@@ -1622,21 +1909,31 @@ fn start_session<P: PluginExport>(
         layout: Arc::clone(&res.layout),
     };
 
-    let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<AudioOpened, String>>(1);
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<ColdLaunchOutcome>(1);
     let launch_extras = Extras::launch(&patch);
+    let worker_coordinator = Arc::clone(&coordinator);
     let worker_handle = std::thread::Builder::new()
         .name("moose-standalone-audio".into())
         .spawn(move || {
             let mut worker = Worker::<P> {
                 res,
+                registry,
+                coordinator: worker_coordinator,
                 is_effect,
                 fixed,
-                request: request.clone(),
+                request: initial_request.clone(),
                 prepared,
                 live: None,
+                pending_target: None,
             };
-            let first = worker.reconfigure(&request, launch_extras, true);
-            let opened = first.is_ok();
+            let first = worker.cold_launch(
+                launch_generation,
+                &original_request,
+                &initial_request,
+                launch_extras,
+                cold_launch_error,
+            );
+            let opened = first.result.is_ok();
             let _ = reply_tx.send(first);
             if opened {
                 worker.run(&rx);
@@ -1645,16 +1942,28 @@ fn start_session<P: PluginExport>(
         .map_err(|e| format!("could not spawn the audio worker: {e}"))?;
 
     // The worker reports the launch open synchronously, so a failure
-    // reaches `start_audio`'s caller.
-    let opened = match reply_rx
-        .recv()
-        .map_err(|_| "the audio worker exited before reporting".to_string())
-        .and_then(|r| r)
-    {
-        Ok(opened) => opened,
-        Err(e) => {
+    // reaches `start_audio`'s caller. Cold-launch state notifications are
+    // delivered on this thread AFTER `live.register(engine)` so reentrant
+    // observers can immediately read `audio_runtime_state()` and submit
+    // `request_audio_switch()`.
+    let (opened, initial_state_snap) = match reply_rx.recv() {
+        Ok(ColdLaunchOutcome {
+            result: Ok(opened),
+            state_snapshot,
+        }) => (opened, state_snapshot),
+        Ok(ColdLaunchOutcome {
+            result: Err(e),
+            state_snapshot,
+        }) => {
             let _ = worker_handle.join();
+            if let Some(snap) = state_snapshot {
+                notify_audio_state_changed(snap);
+            }
             return Err(e);
+        }
+        Err(_) => {
+            let _ = worker_handle.join();
+            return Err("the audio worker exited before reporting".to_string());
         }
     };
     let (state, state_worker) =
@@ -1666,7 +1975,12 @@ fn start_session<P: PluginExport>(
                 return Err(e);
             }
         };
-    live.register(engine);
+    if register_global_session {
+        live.register(engine);
+    }
+    if let Some(snap) = initial_state_snap {
+        notify_audio_state_changed(snap);
+    }
 
     if !output.is_enabled() {
         vlog!(
@@ -1697,8 +2011,8 @@ fn start_session<P: PluginExport>(
             qwerty_pending,
             state,
             plugin,
-            sample_rate,
-            channels,
+            sample_rate: f64::from(opened.effective_sample_rate),
+            channels: usize::from(opened.output_channels),
             is_effect,
             input,
             output,
@@ -1723,8 +2037,8 @@ fn start_session<P: PluginExport>(
 /// the same plugin / pending / transport state across reopens.
 struct OutputResources<P: PluginExport> {
     plugin: Arc<Mutex<P>>,
-    /// Per-instance audio-callback panic latch. Catches panics on the cpal
-    /// audio thread without printing/allocating or unwinding across C FFI,
+    /// Per-instance audio-callback panic latch. Catches panics on the audio
+    /// thread without printing/allocating or unwinding across C FFI,
     /// silencing outputs until the next successful `Worker::prepare`.
     panic_latch: Arc<PanicLatch>,
     pending: Arc<ArrayQueue<MidiEvent>>,
@@ -1743,10 +2057,12 @@ struct OutputResources<P: PluginExport> {
     output_channel_route: Arc<AtomicUsize>,
     /// The committed bus-layout index.
     layout: Arc<AtomicUsize>,
-    /// The committed audio API.
-    api: Arc<Mutex<Option<cpal::HostId>>>,
+    /// The committed audio backend ID.
+    api: Arc<Mutex<Option<String>>>,
+    /// Last callback's frame count, recorded lock-free on the audio thread.
+    measured_frames: Arc<AtomicU32>,
     /// Optional diagnostics session handle used to arm/disarm `AudioProcessEnter` strictly
-    /// when the real cpal audio callback runs/stops.
+    /// when the real audio callback runs/stops.
     diag: Option<moose_core::diagnostics::SessionHandle>,
     /// `true` once the live output callback has entered at least once since stream start.
     audio_started: Arc<AtomicBool>,
@@ -1780,35 +2096,38 @@ struct Prepared {
 
 /// The open streams of the committed configuration.
 struct Live {
-    host: cpal::Host,
-    output: cpal::Stream,
-    input: Option<cpal::Stream>,
+    provider: Arc<dyn StandaloneAudioBackendProvider>,
+    backend: AudioBackendEntry,
+    output: Box<dyn StandaloneAudioStream>,
+    input: Option<Box<dyn StandaloneAudioStream>>,
+    negotiated: NegotiatedStreamConfig,
     /// Mic-ring width of this output geometry; capture opens at it.
     ring_width: usize,
     opened: AudioOpened,
+    status: AudioDeviceStatus,
 }
 
 struct Worker<P: PluginExport> {
     res: OutputResources<P>,
+    registry: BackendRegistry,
+    coordinator: Arc<SwitchCoordinator>,
     is_effect: bool,
     fixed: FixedFormat,
     /// The committed request.
     request: AudioRequest,
     prepared: Prepared,
     live: Option<Live>,
-}
-
-/// Device and stream geometry a request resolves to.
-struct ResolvedOutput {
-    device: cpal::Device,
-    supported: cpal::SupportedStreamConfig,
-    config: cpal::StreamConfig,
+    /// Uncommitted partial target preserved across a stale mid-flight abort so
+    /// sequential partial commands (e.g. `set_device("Interface")` followed
+    /// immediately by `set_enabled(true)`) compose onto the intended target
+    /// instead of dropping the earlier parameter change.
+    pending_target: Option<(AudioRequest, Extras, bool)>,
 }
 
 /// The per-stream geometry the output callback runs at.
 #[derive(Clone, Copy)]
 struct StreamSpec {
-    /// Device interleave stride (= `config.channels`).
+    /// Device interleave stride (= `negotiated.output_channels`).
     channels: usize,
     /// The plugin bus `(num_in, num_out)`; mapped onto the device channels
     /// by the routes.
@@ -1823,30 +2142,229 @@ struct StreamSpec {
     is_effect: bool,
 }
 
+enum ReconfigureError {
+    Stale,
+    Failed(String),
+}
+
+enum ApplyOutcome {
+    Finished(Result<AudioOpened, String>),
+    Stale,
+}
+
+struct ColdLaunchOutcome {
+    result: Result<AudioOpened, String>,
+    state_snapshot: Option<AudioRuntimeState>,
+}
+
+enum InputNameUpdate {
+    Keep,
+    Set(Option<String>),
+}
+
 impl<P: PluginExport> Worker<P> {
-    fn run(mut self, rx: &mpsc::Receiver<EngineCmd>) {
-        while let Ok(cmd) = rx.recv() {
-            let mut next = self.request.clone();
-            let mut extras = Extras::default();
-            let mut force = false;
-            match cmd {
-                EngineCmd::Reconfigure(patch) => {
-                    next = next.patched(&patch);
-                    extras = Extras::from_patch(&patch);
-                    force = true;
+    /// Initial cold-launch open. If opening the requested stream fails, falls
+    /// back to output-only default Shared output with input strictly OFF
+    /// (never arming the default microphone) and records the exact failure
+    /// reason in `AudioRuntimeState::last_switch_error`.
+    ///
+    /// Returns the committed snapshot without firing `on_audio_state_changed`
+    /// directly; the launcher fires the callback after global session
+    /// registration completes.
+    fn cold_launch(
+        &mut self,
+        generation: u64,
+        original_requested: &AudioRequest,
+        initial_req: &AudioRequest,
+        launch_extras: Extras,
+        prior_probe_error: Option<String>,
+    ) -> ColdLaunchOutcome {
+        let output_enabled_req = launch_extras.output_enabled.unwrap_or(true);
+        let requested_state = original_requested.to_requested_state(output_enabled_req);
+        let fallback_req = AudioRequest::cold_launch_fallback(original_requested.layout);
+
+        match self.reconfigure_unchecked(
+            initial_req,
+            launch_extras,
+            true,
+            generation,
+            original_requested,
+        ) {
+            Ok((mut opened, status)) => {
+                let fallback_active = prior_probe_error.is_some();
+                opened.fallback_error.clone_from(&prior_probe_error);
+                let (_, state_snapshot) = self.coordinator.commit_completion(
+                    generation,
+                    requested_state,
+                    Some(status),
+                    prior_probe_error,
+                    fallback_active,
+                );
+                ColdLaunchOutcome {
+                    result: Ok(opened),
+                    state_snapshot,
                 }
-                EngineCmd::OutputDevice(name) => next.output_device = name,
-                EngineCmd::InputDevice(name) => next.input_device = name,
-                EngineCmd::InputEnabled(on) => next.input_enabled = on,
-                EngineCmd::Layout(index) => next.layout = index,
-                EngineCmd::Shutdown => break,
             }
-            let result =
-                check_layout::<P>(next.layout).and_then(|()| self.apply(&next, extras, force));
-            notify_audio_opened(result);
+            Err(open_err) if *initial_req != fallback_req => {
+                // Cold-launch failure: fall back to default Shared output-only
+                // with input strictly OFF (NEVER silently substituting the
+                // default microphone).
+                let effective_err = prior_probe_error.unwrap_or(open_err);
+                match self.reconfigure_unchecked(
+                    &fallback_req,
+                    launch_extras,
+                    true,
+                    generation,
+                    original_requested,
+                ) {
+                    Ok((mut opened, status)) => {
+                        opened.fallback_error = Some(effective_err.clone());
+                        let (_, state_snapshot) = self.coordinator.commit_completion(
+                            generation,
+                            requested_state,
+                            Some(status),
+                            Some(effective_err),
+                            true,
+                        );
+                        ColdLaunchOutcome {
+                            result: Ok(opened),
+                            state_snapshot,
+                        }
+                    }
+                    Err(fb_err) => {
+                        let combined = format!(
+                            "{effective_err}; fallback to default output-only stream also failed: {fb_err}"
+                        );
+                        let (_, state_snapshot) = self.coordinator.commit_completion(
+                            generation,
+                            requested_state,
+                            None,
+                            Some(combined.clone()),
+                            false,
+                        );
+                        ColdLaunchOutcome {
+                            result: Err(combined),
+                            state_snapshot,
+                        }
+                    }
+                }
+            }
+            Err(open_err) => {
+                let effective_err = prior_probe_error.unwrap_or(open_err);
+                let (_, state_snapshot) = self.coordinator.commit_completion(
+                    generation,
+                    requested_state,
+                    None,
+                    Some(effective_err.clone()),
+                    false,
+                );
+                ColdLaunchOutcome {
+                    result: Err(effective_err),
+                    state_snapshot,
+                }
+            }
         }
-        // Drop live streams explicitly before the worker exits so cpal stops
-        // callbacks before `AudioHandles::drop` releases `SESSION`.
+    }
+
+    fn cmd_generation(cmd: &EngineCmd) -> Option<u64> {
+        match cmd {
+            EngineCmd::Reconfigure { generation, .. }
+            | EngineCmd::OutputDevice { generation, .. }
+            | EngineCmd::InputDevice { generation, .. }
+            | EngineCmd::InputEnabled { generation, .. }
+            | EngineCmd::Layout { generation, .. } => Some(*generation),
+            EngineCmd::Shutdown => None,
+        }
+    }
+
+    fn apply_cmd(
+        cmd: EngineCmd,
+        next: &mut AudioRequest,
+        extras: &mut Extras,
+        force: &mut bool,
+    ) -> Option<u64> {
+        match cmd {
+            EngineCmd::Reconfigure { generation, patch } => {
+                *next = next.patched(&patch);
+                *extras = extras.merged(Extras::from_patch(&patch));
+                *force = true;
+                Some(generation)
+            }
+            EngineCmd::OutputDevice { generation, name } => {
+                next.output_device = name;
+                Some(generation)
+            }
+            EngineCmd::InputDevice { generation, name } => {
+                next.input_device = name;
+                Some(generation)
+            }
+            EngineCmd::InputEnabled {
+                generation,
+                enabled,
+            } => {
+                next.input_enabled = enabled;
+                Some(generation)
+            }
+            EngineCmd::Layout { generation, index } => {
+                next.layout = index;
+                Some(generation)
+            }
+            EngineCmd::Shutdown => None,
+        }
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<EngineCmd>) {
+        while let Ok(first_cmd) = rx.recv() {
+            let (mut next, mut extras, mut force) = self
+                .pending_target
+                .take()
+                .unwrap_or_else(|| (self.request.clone(), Extras::default(), false));
+            let Some(first_gen) = Self::cmd_generation(&first_cmd) else {
+                break;
+            };
+
+            // Drain any additional commands already queued in `rx`, sort by
+            // monotonic generation so even out-of-order enqueues compose in
+            // true causal order, and track the highest generation so an older
+            // generation can never clobber a newer one.
+            let mut batch: Vec<(u64, EngineCmd)> = vec![(first_gen, first_cmd)];
+            let mut shutdown_requested = false;
+            while let Ok(queued) = rx.try_recv() {
+                if let Some(cmd_gen) = Self::cmd_generation(&queued) {
+                    batch.push((cmd_gen, queued));
+                } else {
+                    shutdown_requested = true;
+                    break;
+                }
+            }
+            batch.sort_by_key(|(g, _)| *g);
+
+            let superseded_count = batch.len().saturating_sub(1);
+            let mut generation = 0u64;
+            for (cmd_gen, cmd) in batch {
+                let _ = Self::apply_cmd(cmd, &mut next, &mut extras, &mut force);
+                generation = generation.max(cmd_gen);
+            }
+            for _ in 0..superseded_count {
+                notify_audio_opened(Err("superseded by newer audio switch".to_string()));
+            }
+            if shutdown_requested {
+                notify_audio_opened(Err("superseded by audio shutdown".to_string()));
+                break;
+            }
+
+            match self.apply(generation, &next, extras, force) {
+                ApplyOutcome::Finished(result) => {
+                    notify_audio_opened(result);
+                }
+                ApplyOutcome::Stale => {
+                    self.pending_target = Some((next, extras, force));
+                    notify_audio_opened(Err("superseded by newer audio switch".to_string()));
+                }
+            }
+        }
+        // Drop live streams explicitly before the worker exits so audio
+        // callbacks stop before `AudioHandles::drop` releases `SESSION`.
         self.res.input_enabled.store(false, Ordering::Release);
         self.live = None;
         self.res.audio_started.store(false, Ordering::Release);
@@ -1856,67 +2374,571 @@ impl<P: PluginExport> Worker<P> {
         self.res.panic_latch.report();
     }
 
-    /// Commit `next` completely, or restore the previous configuration.
+    /// Returns `true` when `self.live` matches `self.request` (both output
+    /// stream, plugin DSP preparation geometry, and expected capture stream are
+    /// active and consistent).
+    fn is_live_intact(&self) -> bool {
+        let Some(live) = &self.live else {
+            return false;
+        };
+        if live.opened.effective_sample_rate != self.prepared.sample_rate
+            || live.opened.bus_layout != self.prepared.layout
+        {
+            return false;
+        }
+        if self.is_effect && self.request.input_enabled {
+            if live.backend.coupled_duplex {
+                live.negotiated.input_channels.is_some()
+                    && self.res.input_enabled.load(Ordering::Acquire)
+            } else {
+                live.input.is_some() && self.res.input_enabled.load(Ordering::Acquire)
+            }
+        } else {
+            true
+        }
+    }
+
+    /// Restore `prev` (the last-good committed request) into `self.live` if a
+    /// stale abort had to close the active output or capture stream before
+    /// attempting the replacement, keeping `self.live` consistent with
+    /// `SwitchCoordinator`'s committed effective stream.
+    fn restore_last_good_streams(&mut self, prev: &AudioRequest, generation: u64) {
+        if self.is_live_intact() {
+            return;
+        }
+        if self
+            .reconfigure_unchecked(
+                prev,
+                Extras::default(),
+                self.live.is_none(),
+                generation,
+                prev,
+            )
+            .is_ok()
+        {
+            return;
+        }
+        if prev.input_enabled {
+            let output_only = AudioRequest {
+                input_enabled: false,
+                input_device: None,
+                ..prev.clone()
+            };
+            let _ = self.reconfigure_unchecked(
+                &output_only,
+                Extras::default(),
+                self.live.is_none(),
+                generation,
+                &output_only,
+            );
+        }
+    }
+
+    /// Commit `next` completely under `generation`, or roll back cleanly to
+    /// the last-good effective configuration while surfacing the exact failure
+    /// reason in `last_switch_error`.
     fn apply(
         &mut self,
+        generation: u64,
         next: &AudioRequest,
         extras: Extras,
         force: bool,
-    ) -> Result<AudioOpened, String> {
+    ) -> ApplyOutcome {
         let prev = self.request.clone();
         let before = Extras::snapshot(&self.res);
-        let reopen_output = force || !prev.same_output(next);
-        let e = match self.reconfigure(next, extras, reopen_output) {
-            Ok(opened) => return Ok(opened),
-            Err(e) => e,
-        };
-        before.store(&self.res);
-        let restore_msg = match self.reconfigure(&prev, Extras::default(), false) {
-            Ok(_) => format!("{e} (the previous configuration was restored)"),
-            Err(e2) if prev.input_enabled => {
-                // Keep the output playing even if the old input is gone.
-                let output_only = AudioRequest {
-                    input_enabled: false,
-                    ..prev
-                };
-                match self.reconfigure(&output_only, Extras::default(), false) {
-                    Ok(_) => format!("{e} (the previous output was restored without input: {e2})"),
-                    Err(_) => format!("{e}; restoring the previous configuration failed too: {e2}"),
-                }
+        let requested_output_enabled = extras
+            .output_enabled
+            .unwrap_or_else(|| self.res.output_enabled.load(Ordering::Relaxed));
+        let requested_state = next.to_requested_state(requested_output_enabled);
+        if let Err(e) = check_layout::<P>(next.layout) {
+            self.restore_last_good_streams(&prev, generation);
+            let current_status = self.live.as_ref().map(|l| l.status.clone());
+            let (outcome, maybe_snap) = self.coordinator.commit_completion(
+                generation,
+                requested_state,
+                current_status,
+                Some(e.clone()),
+                false,
+            );
+            if let SwitchCompletionOutcome::RejectedStale { .. } = outcome {
+                return ApplyOutcome::Stale;
             }
-            Err(e2) => format!("{e}; restoring the previous configuration failed too: {e2}"),
+            if let Some(snap) = maybe_snap {
+                notify_audio_state_changed(snap);
+            }
+            return ApplyOutcome::Finished(Err(e));
+        }
+        let reopen_output = force
+            || !prev.same_output(next)
+            || self.live.is_none()
+            || self.live.as_ref().is_some_and(|l| l.backend.coupled_duplex);
+
+        let e = match self.reconfigure_and_commit(
+            next,
+            extras,
+            reopen_output,
+            generation,
+            requested_state.clone(),
+        ) {
+            Ok((opened, maybe_snap)) => {
+                if let Some(snap) = maybe_snap {
+                    notify_audio_state_changed(snap);
+                }
+                return ApplyOutcome::Finished(Ok(opened));
+            }
+            Err(ReconfigureError::Stale) => {
+                // Superseded before commit: `self.request` was never mutated;
+                // restore metadata and last-good streams if hardware required
+                // closing the previous stream before staging.
+                before.store(&self.res);
+                self.restore_last_good_streams(&prev, generation);
+                return ApplyOutcome::Stale;
+            }
+            Err(ReconfigureError::Failed(e)) => e,
         };
-        Err(restore_msg)
+
+        // If a newer generation superseded this request while the failing open
+        // was in flight, preserve `pending_target` and emit an explicit
+        // supersession error rather than masking it as a rollback failure.
+        if self.coordinator.is_stale(generation) {
+            before.store(&self.res);
+            self.restore_last_good_streams(&prev, generation);
+            return ApplyOutcome::Stale;
+        }
+
+        // Failure path: snapshot/restore previous extras and roll back to the
+        // last-good stream, keeping `effective` honest and surfacing `e` in
+        // `last_switch_error`.
+        before.store(&self.res);
+        let (restore_msg, restored_status) = if self.is_live_intact() {
+            (
+                format!("{e} (the previous configuration was restored)"),
+                self.live.as_ref().map(|l| l.status.clone()),
+            )
+        } else {
+            match self.reconfigure_unchecked(
+                &prev,
+                Extras::default(),
+                self.live.is_none(),
+                generation,
+                &prev,
+            ) {
+                Ok((_, status)) => (
+                    format!("{e} (the previous configuration was restored)"),
+                    Some(status),
+                ),
+                Err(e2) if prev.input_enabled => {
+                    // Keep the output playing even if the old input is gone —
+                    // strictly with input OFF (never arming the default mic).
+                    let output_only = AudioRequest {
+                        input_enabled: false,
+                        input_device: None,
+                        ..prev
+                    };
+                    match self.reconfigure_unchecked(
+                        &output_only,
+                        Extras::default(),
+                        self.live.is_none(),
+                        generation,
+                        &output_only,
+                    ) {
+                        Ok((_, status)) => (
+                            format!("{e} (the previous output was restored without input: {e2})"),
+                            Some(status),
+                        ),
+                        Err(_) => (
+                            format!("{e}; restoring the previous configuration failed too: {e2}"),
+                            None,
+                        ),
+                    }
+                }
+                Err(e2) => (
+                    format!("{e}; restoring the previous configuration failed too: {e2}"),
+                    None,
+                ),
+            }
+        };
+        let (outcome, maybe_snap) = self.coordinator.commit_completion(
+            generation,
+            requested_state,
+            restored_status,
+            Some(e),
+            false,
+        );
+        if let SwitchCompletionOutcome::RejectedStale { .. } = outcome {
+            return ApplyOutcome::Stale;
+        }
+        if let Some(snap) = maybe_snap {
+            notify_audio_state_changed(snap);
+        }
+        ApplyOutcome::Finished(Err(restore_msg))
     }
 
-    /// Close what `req` replaces, open it, and commit on success.
-    fn reconfigure(
+    fn open_independent_input(
+        &self,
+        staged_live: &Live,
+        req: &AudioRequest,
+        generation: u64,
+    ) -> Result<Option<OpenedInputStream>, ReconfigureError> {
+        if !(self.is_effect && req.input_enabled && !staged_live.backend.coupled_duplex) {
+            return Ok(None);
+        }
+        let ring_width = staged_live.ring_width;
+        let ring = Arc::clone(&self.res.input_ring);
+        let input_cb = build_input_callback(ring_width, ring);
+        let opened_in = staged_live
+            .provider
+            .open_input_stream(
+                req.input_device.as_deref(),
+                ring_width,
+                staged_live.opened.effective_sample_rate,
+                input_cb,
+            )
+            .map_err(|e| ReconfigureError::Failed(format!("input: {e}")))?;
+        if self.coordinator.is_stale(generation) {
+            return Err(ReconfigureError::Stale);
+        }
+        Ok(Some(opened_in))
+    }
+
+    fn close_live_for_reopen(&mut self) {
+        self.res.input_enabled.store(false, Ordering::Release);
+        if let Some(live) = &mut self.live {
+            live.input = None;
+        }
+        self.live = None;
+        self.coordinator.reset_measured_frames();
+        self.res.audio_started.store(false, Ordering::Release);
+        if let Some(diag) = &self.res.diag {
+            diag.disarm_audio_process();
+        }
+        while self.res.input_ring.pop().is_some() {}
+    }
+
+    /// Prepare/open the candidate output stream (or borrow the kept stream)
+    /// while preserving `self.live` whenever the replacement targets a
+    /// different non-duplex device at the same format.
+    fn stage_output_stream(
+        &mut self,
+        req: &AudioRequest,
+        reopen_output: bool,
+        generation: u64,
+    ) -> Result<(Live, bool), ReconfigureError> {
+        let must_close_before_open = reopen_output
+            && (self.live.is_none()
+                || self.live.as_ref().is_some_and(|l| l.backend.coupled_duplex)
+                || (req.api == self.request.api
+                    && req.output_device == self.request.output_device)
+                || req.sample_rate != self.request.sample_rate
+                || req.layout != self.request.layout);
+
+        if must_close_before_open {
+            self.close_live_for_reopen();
+        } else if !reopen_output {
+            // Output stays running. Close existing capture before open ONLY if
+            // reopening the same capture device (exclusive conflict) or turning
+            // capture off; switching to a different capture device keeps the
+            // old capture running across `open_input_stream`.
+            let close_old_input_early = !req.input_enabled
+                || (req.input_device == self.request.input_device
+                    && self.live.as_ref().is_some_and(|l| l.input.is_some()));
+            if close_old_input_early {
+                self.res.input_enabled.store(false, Ordering::Release);
+                if let Some(live) = &mut self.live {
+                    live.input = None;
+                }
+                while self.res.input_ring.pop().is_some() {}
+            }
+        }
+
+        if reopen_output {
+            let opened_out = match self.open_output(req, generation, req) {
+                Ok(live) => live,
+                Err(_) if self.coordinator.is_stale(generation) => {
+                    return Err(ReconfigureError::Stale);
+                }
+                Err(first_err) if self.live.is_some() => {
+                    // Backend may refuse a second concurrent output stream:
+                    // close the previous stream and retry once.
+                    self.close_live_for_reopen();
+                    if self.coordinator.is_stale(generation) {
+                        return Err(ReconfigureError::Stale);
+                    }
+                    self.open_output(req, generation, req)
+                        .map_err(|_| ReconfigureError::Failed(first_err))?
+                }
+                Err(err) => return Err(ReconfigureError::Failed(err)),
+            };
+            Ok((opened_out, true))
+        } else {
+            let Some(kept) = self.live.take() else {
+                return Err(ReconfigureError::Failed(
+                    "no active output stream to keep".to_string(),
+                ));
+            };
+            Ok((kept, false))
+        }
+    }
+
+    /// Stage replacement streams in local temporaries and atomically validate
+    /// `generation == latest_generation` inside [`SwitchCoordinator::commit_completion`]
+    /// BEFORE promoting `self.live` or `self.request`.
+    ///
+    /// Preserves the running `self.live` (and its capture stream) intact while
+    /// staging whenever the replacement targets a different non-duplex device
+    /// at the same format; closes first only when reopening the same device,
+    /// changing plugin format, or running on a coupled duplex backend.
+    fn reconfigure_and_commit(
         &mut self,
         req: &AudioRequest,
         extras: Extras,
         reopen_output: bool,
-    ) -> Result<AudioOpened, String> {
-        // Release the streams first: some backends refuse a second
-        // exclusive stream on one device.
+        generation: u64,
+        requested_state: AudioRequestedState,
+    ) -> Result<(AudioOpened, Option<AudioRuntimeState>), ReconfigureError> {
+        if self.coordinator.is_stale(generation) {
+            return Err(ReconfigureError::Stale);
+        }
+        let prev_transport_rate = f64::from(self.prepared.sample_rate);
+        let (mut staged_live, reopened) =
+            self.stage_output_stream(req, reopen_output, generation)?;
+
+        if self.coordinator.is_stale(generation) {
+            if !reopened {
+                self.live = Some(staged_live);
+            }
+            return Err(ReconfigureError::Stale);
+        }
+
+        let mut staged_input = match self.open_independent_input(&staged_live, req, generation) {
+            Ok(input) => input,
+            Err(err) => {
+                if !reopened {
+                    self.live = Some(staged_live);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(opened_in) = &mut staged_input {
+            // Stop any still-running previous capture stream right before
+            // starting the replacement so two capture callbacks never
+            // interleave in `input_ring`, while leaving the old capture
+            // untouched if staleness arrived during `open_input_stream`.
+            self.res.input_enabled.store(false, Ordering::Release);
+            if reopened {
+                if let Some(old_live) = &mut self.live {
+                    old_live.input = None;
+                }
+            } else {
+                staged_live.input = None;
+            }
+            while self.res.input_ring.pop().is_some() {}
+            if let Err(e) = opened_in.stream.start() {
+                drop(staged_input);
+                if !reopened {
+                    self.live = Some(staged_live);
+                }
+                return Err(ReconfigureError::Failed(format!(
+                    "input: could not start the capture stream: {e}"
+                )));
+            }
+        }
+
+        if self.coordinator.is_stale(generation) {
+            drop(staged_input);
+            if !reopened {
+                self.live = Some(staged_live);
+            }
+            return Err(ReconfigureError::Stale);
+        }
+
+        self.start_and_commit_staged_streams(
+            staged_live,
+            staged_input,
+            reopened,
+            req,
+            extras,
+            generation,
+            requested_state,
+            prev_transport_rate,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal commit boundary taking pre-staged stream state"
+    )]
+    fn start_and_commit_staged_streams(
+        &mut self,
+        mut staged_live: Live,
+        staged_input: Option<OpenedInputStream>,
+        reopened: bool,
+        req: &AudioRequest,
+        extras: Extras,
+        generation: u64,
+        requested_state: AudioRequestedState,
+        prev_transport_rate: f64,
+    ) -> Result<(AudioOpened, Option<AudioRuntimeState>), ReconfigureError> {
+        let prev_extras = Extras::snapshot(&self.res);
+        let prev_layout = self.res.layout.load(Ordering::Relaxed);
+        let prev_api = lock(&self.res.api).clone();
+        let prev_output_name = lock(&self.res.output_name).clone();
+        let prev_input_name = lock(&self.res.input_name).clone();
+        let prev_input_enabled = self.res.input_enabled.load(Ordering::Acquire);
+
+        let duplex_input_active = self.is_effect
+            && req.input_enabled
+            && staged_live.backend.coupled_duplex
+            && staged_live.negotiated.input_channels.is_some();
+
+        if reopened {
+            extras.store(&self.res);
+            self.res.layout.store(req.layout, Ordering::Relaxed);
+            self.res
+                .transport
+                .set_sample_rate(f64::from(staged_live.opened.effective_sample_rate));
+            *lock(&self.res.api) = Some(staged_live.backend.id.clone());
+            if duplex_input_active {
+                self.res.input_enabled.store(true, Ordering::Release);
+            }
+            if let Err(e) = staged_live.output.start() {
+                self.res
+                    .input_enabled
+                    .store(prev_input_enabled, Ordering::Release);
+                prev_extras.store(&self.res);
+                self.res.layout.store(prev_layout, Ordering::Relaxed);
+                self.res.transport.set_sample_rate(prev_transport_rate);
+                *lock(&self.res.api) = prev_api;
+                *lock(&self.res.output_name) = prev_output_name;
+                *lock(&self.res.input_name) = prev_input_name;
+                drop(staged_input);
+                return Err(ReconfigureError::Failed(format!(
+                    "could not start the output stream: {e}"
+                )));
+            }
+        }
+
+        let (opened, status, next_input_name) = build_staged_report(
+            &staged_live,
+            staged_input.as_ref(),
+            duplex_input_active,
+            req,
+            generation,
+            extras
+                .output_enabled
+                .unwrap_or_else(|| self.res.output_enabled.load(Ordering::Relaxed)),
+        );
+
+        let (outcome, maybe_snap) = self.coordinator.commit_completion(
+            generation,
+            requested_state,
+            Some(status.clone()),
+            None,
+            false,
+        );
+        if let SwitchCompletionOutcome::RejectedStale { .. } = outcome {
+            self.res
+                .input_enabled
+                .store(prev_input_enabled, Ordering::Release);
+            if reopened {
+                prev_extras.store(&self.res);
+                self.res.layout.store(prev_layout, Ordering::Relaxed);
+                self.res.transport.set_sample_rate(prev_transport_rate);
+                *lock(&self.res.api) = prev_api;
+                *lock(&self.res.output_name) = prev_output_name;
+                *lock(&self.res.input_name) = prev_input_name;
+            }
+            drop(staged_input);
+            if !reopened {
+                self.live = Some(staged_live);
+            }
+            return Err(ReconfigureError::Stale);
+        }
+
+        // Committed: release any kept previous output stream and reset live
+        // callback measurements before promoting the newly committed stream.
+        let mut snap_out = maybe_snap;
+        if reopened && self.live.is_some() {
+            self.live = None;
+            self.coordinator.reset_measured_frames();
+            self.res.audio_started.store(false, Ordering::Release);
+            if let Some(diag) = &self.res.diag {
+                diag.disarm_audio_process();
+            }
+            snap_out = Some(self.coordinator.snapshot());
+        }
+        if !reopened {
+            extras.store(&self.res);
+            self.res.layout.store(req.layout, Ordering::Relaxed);
+            self.res
+                .transport
+                .set_sample_rate(f64::from(staged_live.opened.effective_sample_rate));
+            *lock(&self.res.api) = Some(staged_live.backend.id.clone());
+        }
+        lock(&self.res.output_name).clone_from(&opened.output_device);
+        if let Some(OpenedInputStream { stream, .. }) = staged_input {
+            staged_live.input = Some(stream);
+            self.res.input_enabled.store(true, Ordering::Release);
+        } else if duplex_input_active {
+            self.res.input_enabled.store(true, Ordering::Release);
+        } else {
+            self.res.input_enabled.store(false, Ordering::Release);
+        }
+        if let InputNameUpdate::Set(name_update) = next_input_name {
+            *lock(&self.res.input_name) = name_update;
+        }
+        staged_live.opened = opened.clone();
+        staged_live.status = status;
+        self.live = Some(staged_live);
+        self.request = req.clone();
+        vlog!(
+            "Output: {} ({}) @ {} Hz, {} ch; input: {}",
+            opened.output_device.as_deref().unwrap_or("(unnamed)"),
+            opened.api,
+            opened.effective_sample_rate,
+            opened.output_channels,
+            opened
+                .input_channels
+                .map_or_else(|| "off".to_string(), |ch| format!("{ch} ch")),
+        );
+        Ok((opened, snap_out))
+    }
+
+    /// Reconfigure without stale-generation short-circuiting (used for
+    /// cold-launch and rollback paths).
+    fn reconfigure_unchecked(
+        &mut self,
+        req: &AudioRequest,
+        extras: Extras,
+        reopen_output: bool,
+        generation: u64,
+        requested_origin: &AudioRequest,
+    ) -> Result<(AudioOpened, AudioDeviceStatus), String> {
         self.res.input_enabled.store(false, Ordering::Release);
         if let Some(live) = &mut self.live {
             live.input = None;
         }
         if reopen_output {
             self.live = None;
+            self.coordinator.reset_measured_frames();
             self.res.audio_started.store(false, Ordering::Release);
             if let Some(diag) = &self.res.diag {
                 diag.disarm_audio_process();
             }
         }
-        // Frames captured at the old width must not reach the new layout.
         while self.res.input_ring.pop().is_some() {}
         let (mut live, reopened) = match self.live.take() {
             Some(live) => (live, false),
-            None => (self.open_output(req)?, true),
+            None => (self.open_output(req, generation, requested_origin)?, true),
         };
-        let result = self.open_input_and_commit(&mut live, req, extras, reopened);
-        // A kept output stays playing; a new, uncommitted one is dropped.
+        let result = self.open_input_and_commit(
+            &mut live,
+            req,
+            extras,
+            reopened,
+            generation,
+            requested_origin,
+        );
         if result.is_ok() || !reopened {
             self.live = Some(live);
         }
@@ -1926,65 +2948,125 @@ impl<P: PluginExport> Worker<P> {
         result
     }
 
-    fn open_output(&mut self, req: &AudioRequest) -> Result<Live, String> {
-        let host = open_host(req.api)?;
-        let out = resolve_output::<P>(&host, req)?;
-        let rate = out.config.sample_rate;
-        if let Some(fixed) = self.fixed.sample_rate
-            && fixed != rate
-        {
-            return Err(format!(
-                "sample rate {rate} Hz differs from the {fixed} Hz the playback / \
-                 capture files were opened at"
-            ));
+    fn open_output(
+        &mut self,
+        req: &AudioRequest,
+        generation: u64,
+        requested_origin: &AudioRequest,
+    ) -> Result<Live, String> {
+        let provider = self.registry.resolve(req.api.as_deref())?;
+        let backend = provider.descriptor();
+        if let AudioBackendAvailability::Unavailable { reason } = &backend.availability {
+            return Err(reason.clone());
         }
-        if let Some(fixed) = self.fixed.channels
-            && fixed != out.config.channels
-        {
-            return Err(format!(
-                "{} output channels differ from the {fixed} the --output-file capture \
-                 was opened with",
-                out.config.channels
-            ));
-        }
-        let (frame_bound, provenance) = out.config.buffer_size_geometry(&out.supported);
-        self.prepare(rate, frame_bound, provenance, req.layout)?;
+        let stream_req = req.to_backend_stream_request::<P>(self.is_effect);
         let (num_in, num_out, num_main_in) = layout_at_index::<P>(req.layout);
-        let spec = StreamSpec {
-            channels: usize::from(out.config.channels),
-            num_in,
-            num_out,
-            num_main_in,
-            layout: req.layout,
-            sample_rate: f64::from(rate),
-            frame_bound,
-            is_effect: self.is_effect,
-        };
-        let output = build_output_stream::<P>(
-            &out.device,
-            &out.config,
-            out.supported.sample_format(),
-            spec,
-            &self.res,
+        let fixed = self.fixed;
+        let is_effect = self.is_effect;
+        let layout = req.layout;
+
+        let output = provider.open_output_stream(
+            &stream_req,
+            Box::new(|negotiated: &NegotiatedStreamConfig| {
+                let rate = negotiated.effective_sample_rate;
+                if let Some(fixed_sr) = fixed.sample_rate
+                    && fixed_sr != rate
+                {
+                    return Err(format!(
+                        "sample rate {rate} Hz differs from the {fixed_sr} Hz the playback / \
+                         capture files were opened at"
+                    ));
+                }
+                if let Some(fixed_ch) = fixed.channels
+                    && fixed_ch != negotiated.output_channels
+                {
+                    return Err(format!(
+                        "{} output channels differ from the {fixed_ch} the --output-file capture \
+                         was opened with",
+                        negotiated.output_channels
+                    ));
+                }
+                self.prepare(
+                    rate,
+                    negotiated.frame_bound,
+                    negotiated.frame_bound_provenance,
+                    layout,
+                )?;
+                let spec = StreamSpec {
+                    channels: usize::from(negotiated.output_channels),
+                    num_in,
+                    num_out,
+                    num_main_in,
+                    layout,
+                    sample_rate: f64::from(rate),
+                    frame_bound: negotiated.frame_bound,
+                    is_effect,
+                };
+                Ok(build_output_callback::<P>(spec, &self.res))
+            }),
         )?;
+
+        let negotiated = output.negotiated();
+        let ring_width = input_ring_width(usize::from(negotiated.output_channels), num_in);
+        let effective_period = negotiated
+            .effective_buffer_frames
+            .filter(|&f| f > 0 && negotiated.effective_sample_rate > 0)
+            .map(|f| period_ms(f, negotiated.effective_sample_rate));
+        let opened = AudioOpened {
+            api: provider.api_static_name(),
+            backend_id: backend.id.clone(),
+            output_device: negotiated.output_device.clone(),
+            input_device: None,
+            sample_rate: negotiated.effective_sample_rate,
+            buffer_size: negotiated.effective_buffer_frames.or(req.buffer_size),
+            requested_sample_rate: requested_origin.sample_rate,
+            requested_buffer_frames: requested_origin.buffer_size,
+            effective_sample_rate: negotiated.effective_sample_rate,
+            effective_buffer_frames: negotiated.effective_buffer_frames,
+            hardware_latency_frames: negotiated.hardware_latency_frames,
+            output_channels: negotiated.output_channels,
+            input_channels: None,
+            bus_layout: req.layout,
+            switch_generation: generation,
+            fallback_error: None,
+        };
+        let status = AudioDeviceStatus {
+            backend_id: backend.id.clone(),
+            backend_display_name: backend.display_name.clone(),
+            output_device: negotiated.output_device.clone(),
+            input_device: None,
+            coupled_duplex: backend.coupled_duplex,
+            fixed_clock: backend.fixed_clock,
+            effective_sample_rate: negotiated.effective_sample_rate,
+            effective_buffer_frames: negotiated.effective_buffer_frames,
+            measured_period_frames: None,
+            measured_period_ms: effective_period,
+            hardware_latency_frames: negotiated.hardware_latency_frames,
+            output_channels: negotiated.output_channels,
+            input_channels: None,
+            bus_layout: req.layout,
+            output_enabled: self.res.output_enabled.load(Ordering::Relaxed),
+            input_enabled: false,
+        };
         Ok(Live {
-            opened: AudioOpened {
-                api: api_name(host.id()),
-                output_device: device_name(&out.device),
-                sample_rate: rate,
-                buffer_size: req.buffer_size,
-                output_channels: out.config.channels,
-                input_channels: None,
-                bus_layout: req.layout,
-            },
-            host,
+            provider,
+            backend,
             output,
             input: None,
-            ring_width: input_ring_width(spec.channels, num_in),
+            negotiated,
+            ring_width,
+            opened,
+            status,
         })
     }
 
     /// Renew the plugin's preparation when the device geometry needs it.
+    ///
+    /// Never invokes `Plugin::prepare` while an existing output stream callback
+    /// is live (`self.live.is_some()`): stops and drops `self.live` first
+    /// (outside the plugin mutex) so a running callback can never race with DSP
+    /// re-preparation and any subsequent stale abort or failure always restores
+    /// both the last-good stream and its matching plugin preparation.
     fn prepare(
         &mut self,
         sample_rate: u32,
@@ -1997,16 +3079,20 @@ impl<P: PluginExport> Worker<P> {
         // A layout or rate change re-prepares per-channel DSP state; every
         // format wrapper couples an arrangement change to a reset.
         let force = layout != prev.layout || sample_rate != prev.sample_rate;
-        let mut p = lock(&self.res.plugin);
+        let requires_fallible = lock(&self.res.plugin).requires_fallible_preparation();
         // Workers renew on EACH actual device open when the plugin requires
         // fallible preparation, including equal-B changes in provenance.
         // Legacy plugins keep the old reset timing, so the launch
         // state/preset load is not erased by a gratuitous second reset.
         if renew_device_preparation(
-            p.requires_fallible_preparation() || self.res.panic_latch.is_failed(),
+            requires_fallible || self.res.panic_latch.is_failed(),
             bound_grew,
             force,
         ) {
+            if self.live.is_some() {
+                self.close_live_for_reopen();
+            }
+            let mut p = lock(&self.res.plugin);
             p.prepare(
                 &moose_core::plugin::PreparationConfig::new(
                     AudioConfig::new(f64::from(sample_rate), frame_bound),
@@ -2031,34 +3117,41 @@ impl<P: PluginExport> Worker<P> {
         req: &AudioRequest,
         extras: Extras,
         reopened: bool,
-    ) -> Result<AudioOpened, String> {
+        generation: u64,
+        requested_origin: &AudioRequest,
+    ) -> Result<(AudioOpened, AudioDeviceStatus), String> {
         // Capture opens and starts BEFORE mutating shared output state: while
         // `input_enabled` is false the output callback ignores `input_ring`, so
-        // a capture open/play failure leaves the running output untouched and
+        // a capture open/start failure leaves the running output untouched and
         // avoids dirtying `layout`/`api`/`transport`/`extras`.
-        let input = if self.is_effect && req.input_enabled {
-            let device = resolve_device(&live.host, req.input_device.as_deref(), false)
-                .map_err(|e| format!("input: {e}"))?;
-            let (stream, width) = build_input_stream(
-                &device,
-                live.ring_width,
-                live.opened.sample_rate,
-                Arc::clone(&self.res.input_ring),
-            )
-            .map_err(|e| format!("input: {e}"))?;
-            stream
-                .play()
-                .map_err(|e| format!("input: could not start the capture stream: {e}"))?;
-            Some((stream, width, device_name(&device)))
-        } else {
-            None
-        };
+        let independent_input =
+            if self.is_effect && req.input_enabled && !live.backend.coupled_duplex {
+                let ring_width = live.ring_width;
+                let ring = Arc::clone(&self.res.input_ring);
+                let input_cb = build_input_callback(ring_width, ring);
+                let mut opened_in = live
+                    .provider
+                    .open_input_stream(
+                        req.input_device.as_deref(),
+                        ring_width,
+                        live.opened.effective_sample_rate,
+                        input_cb,
+                    )
+                    .map_err(|e| format!("input: {e}"))?;
+                opened_in
+                    .stream
+                    .start()
+                    .map_err(|e| format!("input: could not start the capture stream: {e}"))?;
+                Some(opened_in)
+            } else {
+                None
+            };
 
-        // Snapshot shared state so a failed `live.output.play()` rolls back
+        // Snapshot shared state so a failed `live.output.start()` rolls back
         // completely without leaving stale uncommitted values behind.
         let prev_extras = Extras::snapshot(&self.res);
         let prev_layout = self.res.layout.load(Ordering::Relaxed);
-        let prev_api = *lock(&self.res.api);
+        let prev_api = lock(&self.res.api).clone();
         let prev_output_name = lock(&self.res.output_name).clone();
 
         // Commit output metadata before starting a newly opened output stream
@@ -2067,11 +3160,24 @@ impl<P: PluginExport> Worker<P> {
         self.res.layout.store(req.layout, Ordering::Relaxed);
         self.res
             .transport
-            .set_sample_rate(f64::from(live.opened.sample_rate));
-        *lock(&self.res.api) = req.api;
-        // Only call `play()` on a freshly constructed output stream; a kept
-        // stream (`!reopened`) is already playing.
-        if reopened && let Err(e) = live.output.play() {
+            .set_sample_rate(f64::from(live.opened.effective_sample_rate));
+        *lock(&self.res.api) = Some(live.backend.id.clone());
+
+        // For coupled duplex streams, arm `input_enabled` BEFORE `start()` only
+        // when capture was explicitly requested and negotiated; keep strictly
+        // false otherwise.
+        let duplex_input_active = self.is_effect
+            && req.input_enabled
+            && live.backend.coupled_duplex
+            && live.negotiated.input_channels.is_some();
+        if duplex_input_active {
+            self.res.input_enabled.store(true, Ordering::Release);
+        }
+
+        // Only call `start()` on a freshly constructed output stream; a kept
+        // stream (`!reopened`) is already running.
+        if reopened && let Err(e) = live.output.start() {
+            self.res.input_enabled.store(false, Ordering::Release);
             prev_extras.store(&self.res);
             self.res.layout.store(prev_layout, Ordering::Relaxed);
             self.res
@@ -2082,33 +3188,120 @@ impl<P: PluginExport> Worker<P> {
             return Err(format!("could not start the output stream: {e}"));
         }
         lock(&self.res.output_name).clone_from(&live.opened.output_device);
+
         let mut opened = live.opened.clone();
-        match input {
-            Some((stream, width, name)) => {
-                live.input = Some(stream);
-                self.res.input_enabled.store(true, Ordering::Release);
-                opened.input_channels = Some(width);
-                *lock(&self.res.input_name) = name;
-            }
-            None => {
-                if req.input_device.is_some() {
-                    lock(&self.res.input_name).clone_from(&req.input_device);
-                }
+        opened.switch_generation = generation;
+        opened.requested_sample_rate = requested_origin.sample_rate;
+        opened.requested_buffer_frames = requested_origin.buffer_size;
+
+        let mut status = live.status.clone();
+        status.output_enabled = self.res.output_enabled.load(Ordering::Relaxed);
+
+        if let Some(OpenedInputStream {
+            stream,
+            channels: width,
+            device_name: name,
+        }) = independent_input
+        {
+            live.input = Some(stream);
+            self.res.input_enabled.store(true, Ordering::Release);
+            opened.input_channels = Some(width);
+            opened.input_device.clone_from(&name);
+            status.input_channels = Some(width);
+            status.input_device.clone_from(&name);
+            status.input_enabled = true;
+            *lock(&self.res.input_name) = name;
+        } else if duplex_input_active {
+            let duplex_name = live
+                .negotiated
+                .input_device
+                .clone()
+                .or_else(|| live.negotiated.output_device.clone());
+            opened.input_channels = live.negotiated.input_channels;
+            opened.input_device.clone_from(&duplex_name);
+            status.input_channels = live.negotiated.input_channels;
+            status.input_device.clone_from(&duplex_name);
+            status.input_enabled = true;
+            *lock(&self.res.input_name) = duplex_name;
+        } else {
+            self.res.input_enabled.store(false, Ordering::Release);
+            opened.input_channels = None;
+            opened.input_device = None;
+            status.input_channels = None;
+            status.input_device = None;
+            status.input_enabled = false;
+            if req.input_device.is_some() {
+                lock(&self.res.input_name).clone_from(&req.input_device);
             }
         }
-        live.opened.input_channels = opened.input_channels;
+
+        live.opened = opened.clone();
+        live.status = status.clone();
         vlog!(
             "Output: {} ({}) @ {} Hz, {} ch; input: {}",
             opened.output_device.as_deref().unwrap_or("(unnamed)"),
             opened.api,
-            opened.sample_rate,
+            opened.effective_sample_rate,
             opened.output_channels,
             opened
                 .input_channels
                 .map_or_else(|| "off".to_string(), |ch| format!("{ch} ch")),
         );
-        Ok(opened)
+        Ok((opened, status))
     }
+}
+
+/// Build the candidate `(AudioOpened, AudioDeviceStatus, input_name_update)`
+/// from staged streams without mutating live worker state.
+fn build_staged_report(
+    staged_live: &Live,
+    staged_input: Option<&OpenedInputStream>,
+    duplex_input_active: bool,
+    req: &AudioRequest,
+    generation: u64,
+    output_enabled: bool,
+) -> (AudioOpened, AudioDeviceStatus, InputNameUpdate) {
+    let mut opened = staged_live.opened.clone();
+    opened.switch_generation = generation;
+    opened.requested_sample_rate = req.sample_rate;
+    opened.requested_buffer_frames = req.buffer_size;
+
+    let mut status = staged_live.status.clone();
+    status.output_enabled = output_enabled;
+
+    let next_input_name = if let Some(opened_in) = staged_input {
+        opened.input_channels = Some(opened_in.channels);
+        opened.input_device.clone_from(&opened_in.device_name);
+        status.input_channels = Some(opened_in.channels);
+        status.input_device.clone_from(&opened_in.device_name);
+        status.input_enabled = true;
+        InputNameUpdate::Set(opened_in.device_name.clone())
+    } else if duplex_input_active {
+        let duplex_name = staged_live
+            .negotiated
+            .input_device
+            .clone()
+            .or_else(|| staged_live.negotiated.output_device.clone());
+        opened.input_channels = staged_live.negotiated.input_channels;
+        opened.input_device.clone_from(&duplex_name);
+        status.input_channels = staged_live.negotiated.input_channels;
+        status.input_device.clone_from(&duplex_name);
+        status.input_enabled = true;
+        InputNameUpdate::Set(duplex_name)
+    } else {
+        opened.input_channels = None;
+        opened.input_device = None;
+        status.input_channels = None;
+        status.input_device = None;
+        status.input_enabled = false;
+        req.input_device
+            .as_ref()
+            .map_or(InputNameUpdate::Keep, |d| {
+                InputNameUpdate::Set(Some(d.clone()))
+            })
+    };
+
+    (opened, status, next_input_name)
 }
 
 /// Size `bufs` to `n` zeroed lanes of `num_frames`. Allocation-free once
@@ -2125,19 +3318,10 @@ fn preallocated_lanes(n: usize, frames: usize) -> Vec<Vec<f32>> {
     (0..n).map(|_| Vec::with_capacity(frames)).collect()
 }
 
-fn build_output_stream<P: PluginExport>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    sample_format: cpal::SampleFormat,
+fn build_output_callback<P: PluginExport>(
     spec: StreamSpec,
     res: &OutputResources<P>,
-) -> Result<cpal::Stream, String> {
-    if sample_format != cpal::SampleFormat::F32 {
-        return Err(format!(
-            "audio output format {sample_format:?} is not supported \
-             (moose standalone handles f32 only)"
-        ));
-    }
+) -> StandaloneAudioCallback {
     let plugin_a = Arc::clone(&res.plugin);
     let panic_latch_a = Arc::clone(&res.panic_latch);
     let pending_a = Arc::clone(&res.pending);
@@ -2148,6 +3332,7 @@ fn build_output_stream<P: PluginExport>(
     let in_route_a = Arc::clone(&res.input_channel_route);
     let out_route_a = Arc::clone(&res.output_channel_route);
     let transport_a = res.transport.clone();
+    let measured_frames_a = Arc::clone(&res.measured_frames);
     let diag_a = res.diag.clone();
     let audio_started_a = Arc::clone(&res.audio_started);
     #[cfg(feature = "playback")]
@@ -2160,7 +3345,7 @@ fn build_output_stream<P: PluginExport>(
     // Per-stream audio-callback scratch, preallocated here (not on the
     // audio thread) for the negotiated frame bound and both bus widths,
     // so the first callback doesn't allocate. Owned by the move-closure;
-    // cpal calls it on a single dedicated audio thread per stream.
+    // the backend calls it on a single dedicated audio thread per stream.
     let input_width = if spec.is_effect { spec.num_in } else { 0 };
     let mut channel_bufs = preallocated_lanes(spec.num_out, spec.frame_bound);
     let mut input_bufs = preallocated_lanes(input_width, spec.frame_bound);
@@ -2186,201 +3371,76 @@ fn build_output_stream<P: PluginExport>(
     scratch.ensure_capacity(spec.num_in, spec.num_out, spec.frame_bound);
     let bus_routing = bus_routing_at_index::<P>(spec.layout);
 
-    device
-        .build_output_stream(
-            config,
-            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                if let Some(diag) = diag_a.as_ref()
-                    && !audio_started_a.load(Ordering::Relaxed)
-                    && !audio_started_a.swap(true, Ordering::AcqRel)
-                {
-                    diag.request_arm_audio_process();
-                }
-                audio_callback::<P>(
-                    data,
-                    spec.channels,
-                    spec.num_in,
-                    spec.num_main_in,
-                    spec.num_out,
-                    spec.sample_rate,
-                    spec.frame_bound,
-                    spec.is_effect,
-                    bus_routing,
-                    &plugin_a,
-                    &panic_latch_a,
-                    &pending_a,
-                    &qwerty_pending_a,
-                    &ring_a,
-                    &enabled_a,
-                    &out_enabled_a,
-                    &in_route_a,
-                    &out_route_a,
-                    &transport_a,
-                    &mut channel_bufs,
-                    &mut input_bufs,
-                    &mut event_list,
-                    &mut output_events,
-                    &mut sub_event_scratch,
-                    &param_catalog,
-                    &params_arc,
-                    automation,
-                    &mut ptr_scratch,
-                    &mut scratch,
-                    #[cfg(feature = "playback")]
-                    playback_a.as_ref(),
-                    #[cfg(feature = "playback")]
-                    sidechain_playback_a.as_ref(),
-                    #[cfg(feature = "playback")]
-                    capture_a.as_ref(),
-                );
-            },
-            |err| eprintln!("Audio error: {err}"),
-            None,
-        )
-        .map_err(|e| format!("could not build the output stream: {e}"))
-}
-
-/// Resolve an input `StreamConfig` for `device`. Prefers exactly `channels`
-/// at the render rate; otherwise the narrowest advertised count above it at
-/// that rate (JACK advertises 1, 2, 4, 6, 8, 16, ... ports, so a 15-input
-/// layout opens 16 ports and the extra lane is dropped by
-/// [`normalize_input_frame`]). Many capture devices can't open either shape (a mono USB mic on a stereo
-/// render stream, a 44.1 kHz interface against a 48 kHz output). On any
-/// mismatch, fall back to the device's own default config so the mic
-/// still opens. A fallback whose rate differs from the render rate is
-/// not sample-rate-converted, so the ring drifts within its drop-oldest
-/// cap - opening at all beats a permanently-unusable mic.
-fn resolve_input_config(
-    device: &cpal::Device,
-    channels: usize,
-    sample_rate: u32,
-) -> cpal::StreamConfig {
-    let ideal = cpal::StreamConfig {
-        channels: u16::try_from(channels).unwrap_or(u16::MAX),
-        sample_rate,
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let counts: Vec<u16> = device
-        .supported_input_configs()
-        .map(|r| {
-            r.filter(|c| c.min_sample_rate() <= sample_rate && c.max_sample_rate() >= sample_rate)
-                .map(|c| c.channels())
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(channels) = capture_channels(&counts, ideal.channels) {
-        return cpal::StreamConfig { channels, ..ideal };
-    }
-    match device.default_input_config() {
-        Ok(def) => {
-            eprintln!(
-                "mic: device can't open {} ch @ {} Hz; using its default {} ch @ {} Hz",
-                ideal.channels,
-                ideal.sample_rate,
-                def.channels(),
-                def.sample_rate(),
+    StandaloneAudioCallback::new(
+        move |duplex_input: Option<&[f32]>, duplex_in_ch: usize, data: &mut [f32]| {
+            if let Some(diag) = diag_a.as_ref()
+                && !audio_started_a.load(Ordering::Relaxed)
+                && !audio_started_a.swap(true, Ordering::AcqRel)
+            {
+                diag.request_arm_audio_process();
+            }
+            audio_callback::<P>(
+                data,
+                duplex_input.map(|buf| (buf, duplex_in_ch)),
+                &measured_frames_a,
+                spec.channels,
+                spec.num_in,
+                spec.num_main_in,
+                spec.num_out,
+                spec.sample_rate,
+                spec.frame_bound,
+                spec.is_effect,
+                bus_routing,
+                &plugin_a,
+                &panic_latch_a,
+                &pending_a,
+                &qwerty_pending_a,
+                &ring_a,
+                &enabled_a,
+                &out_enabled_a,
+                &in_route_a,
+                &out_route_a,
+                &transport_a,
+                &mut channel_bufs,
+                &mut input_bufs,
+                &mut event_list,
+                &mut output_events,
+                &mut sub_event_scratch,
+                &param_catalog,
+                &params_arc,
+                automation,
+                &mut ptr_scratch,
+                &mut scratch,
+                #[cfg(feature = "playback")]
+                playback_a.as_ref(),
+                #[cfg(feature = "playback")]
+                sidechain_playback_a.as_ref(),
+                #[cfg(feature = "playback")]
+                capture_a.as_ref(),
             );
-            def.config()
-        }
-        Err(_) => ideal,
-    }
+        },
+    )
 }
 
 /// The capture width to open for a `want`-lane ring: exactly `want` when
 /// advertised, else the narrowest advertised count above it.
-fn capture_channels(advertised: &[u16], want: u16) -> Option<u16> {
+pub(crate) fn capture_channels(advertised: &[u16], want: u16) -> Option<u16> {
     advertised.iter().copied().filter(|&c| c >= want).min()
 }
 
-/// Build (not start) a capture stream on `device` that hands frames to
-/// `ring`, normalized to `width` lanes (the mic-ring width of the output
-/// geometry it was opened for; a geometry change reopens it). Returns the
-/// stream and its device channel count.
-fn build_input_stream(
-    device: &cpal::Device,
-    width: usize,
-    sample_rate: u32,
-    ring: Arc<InputRing>,
-) -> Result<(cpal::Stream, u16), String> {
-    let input_config = resolve_input_config(device, width, sample_rate);
-    let in_ch = usize::from(input_config.channels);
-    let stream = device
-        .build_input_stream(
-            &input_config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                if in_ch == 0 {
-                    return;
-                }
-                // `force_push` drops the oldest frame when the ring is
-                // full - a slow / paused render sheds the stalest audio.
-                // No lock, no allocation.
-                for frame in data.chunks_exact(in_ch) {
-                    ring.force_push(normalize_input_frame(frame, width));
-                }
-            },
-            |err| eprintln!("Input error: {err}"),
-            None,
-        )
-        .map_err(|e| format!("could not build the input stream: {e}"))?;
-    Ok((stream, input_config.channels))
-}
-
-/// The named device (case-insensitive substring), or the default.
-fn resolve_device(
-    host: &cpal::Host,
-    name: Option<&str>,
-    output: bool,
-) -> Result<cpal::Device, String> {
-    let kind = if output { "output" } else { "input" };
-    match name {
-        Some(name) => find_device(host, name, output).ok_or_else(|| {
-            format!(
-                "no {kind} device matching '{name}' on {}. \
-                 Run with --list-devices to see available devices.",
-                host.id().name()
-            )
-        }),
-        None => if output {
-            host.default_output_device()
-        } else {
-            host.default_input_device()
+/// Build an allocation-free capture callback that normalizes incoming
+/// interleaved frames (`in_channels` stride) to `width` lanes and pushes them
+/// into `ring`.
+fn build_input_callback(width: usize, ring: Arc<InputRing>) -> StandaloneInputCallback {
+    StandaloneInputCallback::new(move |data: &[f32], in_channels: usize| {
+        if width == 0 || in_channels == 0 {
+            return;
         }
-        .ok_or_else(|| format!("no default {kind} device on {}", host.id().name())),
-    }
-}
-
-fn find_device(host: &cpal::Host, name: &str, output: bool) -> Option<cpal::Device> {
-    let devices = if output {
-        host.output_devices().ok()?
-    } else {
-        host.input_devices().ok()?
-    };
-    let name = name.to_lowercase();
-    devices
-        .into_iter()
-        .find(|d| device_name(d).is_some_and(|n| n.to_lowercase().contains(&name)))
-}
-
-fn resolve_output<P: PluginExport>(
-    host: &cpal::Host,
-    req: &AudioRequest,
-) -> Result<ResolvedOutput, String> {
-    let device = resolve_device(host, req.output_device.as_deref(), true)?;
-    let supported = device
-        .default_output_config()
-        .map_err(|e| format!("could not query the output device's default config: {e}"))?;
-    let (_, num_out, _) = layout_at_index::<P>(req.layout);
-    let config = resolve_config(
-        &device,
-        &supported,
-        req.sample_rate,
-        req.buffer_size,
-        u16::try_from(num_out).ok().filter(|&c| c > 0),
-    )?;
-    Ok(ResolvedOutput {
-        device,
-        supported,
-        config,
+        // `force_push` drops the oldest frame when the ring is full - a slow /
+        // paused render sheds the stalest audio. No lock, no allocation.
+        for frame in data.chunks_exact(in_channels) {
+            ring.force_push(normalize_input_frame(frame, width));
+        }
     })
 }
 
@@ -2460,70 +3520,11 @@ fn bus_routing_at_index<P: PluginExport>(idx: usize) -> BusRouting {
     routing
 }
 
-/// Whether the output device advertises a config with exactly `ch`
-/// channels. Used to reject a `--bus-layout` wider than the hardware.
-fn device_supports_output_channels(device: &cpal::Device, ch: u16) -> bool {
-    device
-        .supported_output_configs()
-        .is_ok_and(|mut r| r.any(|c| c.channels() == ch))
-}
-
-/// Build the output `StreamConfig` for a request. A layout width the
-/// device doesn't offer keeps the device default width (the plugin output
-/// is mapped onto it). An explicitly requested sample rate the device
-/// doesn't support is an error, so the request fails rather than silently
-/// running at another rate.
-fn resolve_config(
-    device: &cpal::Device,
-    default: &cpal::SupportedStreamConfig,
-    sample_rate: Option<u32>,
-    buffer_size: Option<u32>,
-    requested_channels: Option<u16>,
-) -> Result<cpal::StreamConfig, String> {
-    let mut channels = default.channels();
-    if let Some(req) = requested_channels
-        && req != channels
-    {
-        if device_supports_output_channels(device, req) {
-            channels = req;
-        } else {
-            eprintln!(
-                "bus-layout: device doesn't offer {req} output channels; \
-                 keeping the {channels}-channel device stream and mapping \
-                 the plugin's output onto it"
-            );
-        }
-    }
-    let sample_rate = match sample_rate {
-        None => default.sample_rate(),
-        Some(sr) => {
-            let supported = device.supported_output_configs().is_ok_and(|mut ranges| {
-                ranges.any(|r| r.min_sample_rate() <= sr && r.max_sample_rate() >= sr)
-            });
-            if !supported {
-                return Err(format!("the output device does not support {sr} Hz"));
-            }
-            sr
-        }
-    };
-    Ok(cpal::StreamConfig {
-        channels,
-        sample_rate,
-        buffer_size: buffer_size.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed),
-    })
-}
-
 fn renew_device_preparation(required: bool, bound_grew: bool, force_reset: bool) -> bool {
     required || bound_grew || force_reset
 }
 
-trait BufferSizeMax {
-    fn buffer_size_geometry(
-        &self,
-        supported: &cpal::SupportedStreamConfig,
-    ) -> (usize, moose_core::plugin::PreparationFrameBound);
-}
-fn preparation_buffer_geometry(
+pub(crate) fn preparation_buffer_geometry(
     requested: cpal::BufferSize,
     supported: &cpal::SupportedBufferSize,
 ) -> (usize, moose_core::plugin::PreparationFrameBound) {
@@ -2539,14 +3540,6 @@ fn preparation_buffer_geometry(
             // including unusable Range maxima (WASAPI 0/u32::MAX cases).
             _ => (8192, Bound::UnprovenDeviceFallback),
         },
-    }
-}
-impl BufferSizeMax for cpal::StreamConfig {
-    fn buffer_size_geometry(
-        &self,
-        supported: &cpal::SupportedStreamConfig,
-    ) -> (usize, moose_core::plugin::PreparationFrameBound) {
-        preparation_buffer_geometry(self.buffer_size, supported.buffer_size())
     }
 }
 
@@ -2629,7 +3622,13 @@ mod preparation_geometry172_tests {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn audio_callback<P: PluginExport>(
     data: &mut [f32],
-    // Device interleave stride (the cpal stream's channel count). Kept
+    // Optional synchronous interleaved capture slice `(samples, in_channels)`
+    // supplied directly by coupled-duplex backends when input is enabled.
+    duplex_input: Option<(&[f32], usize)>,
+    // Lock-free atomic recording the latest callback's frame count for
+    // `AudioDeviceStatus::measured_period_ms`.
+    measured_frames: &AtomicU32,
+    // Device interleave stride (the output stream's channel count). Kept
     // separate from the plugin's bus dimensions so a plugin bus that
     // doesn't match the device (a mono plugin on a stereo-only output, a
     // mono-in/stereo-out effect) maps onto the device channels via the
@@ -2690,6 +3689,10 @@ fn audio_callback<P: PluginExport>(
         data.fill(0.0);
         return;
     }
+    measured_frames.store(
+        u32::try_from(total_frames).unwrap_or(u32::MAX),
+        Ordering::Relaxed,
+    );
 
     let Ok(mut plugin) = plugin.try_lock() else {
         data.fill(0.0);
@@ -2698,6 +3701,7 @@ fn audio_callback<P: PluginExport>(
 
     let chunk_limit = frame_bound.max(1);
     let chunk_samples = chunk_limit.saturating_mul(channels).max(channels);
+    let mut frame_offset = 0usize;
     // Split oversized OS bursts into chunks `<= frame_bound` so preallocated
     // scratch lanes never grow on the audio thread and the plugin never sees
     // more frames than `prepare()` promised.
@@ -2705,6 +3709,7 @@ fn audio_callback<P: PluginExport>(
         let num_frames = chunk.len() / channels;
         if num_frames == 0 || panic_latch.is_failed() {
             chunk.fill(0.0);
+            frame_offset += num_frames;
             continue;
         }
 
@@ -2751,43 +3756,43 @@ fn audio_callback<P: PluginExport>(
                 // Input scratch: (num_in, num_frames), zeroed, allocation-free
                 // within the preallocated frame bound.
                 shape_lanes(input_bufs, num_in, num_frames);
-                // (1) Mic ring → input_bufs (per-block sum). Pop up to one
-                // block of frames off the lock-free ring (each already
-                // normalized to the ring width `w`).
+                // (1) Live capture → input_bufs (per-block sum). Coupled duplex
+                // streams hand interleaved capture samples directly in the
+                // callback; independent capture streams push into the lock-free
+                // `input_ring`. Strictly bypassed when `input_enabled` is false.
                 if input_enabled.load(Ordering::Acquire) {
                     let route = ChannelRoute::decode(input_channel_route.load(Ordering::Relaxed));
                     let n_in = input_bufs.len();
-                    let w = input_ring_width(channels, num_in);
-                    let frames = input_ring.len().min(num_frames);
-                    #[allow(clippy::needless_range_loop)]
-                    for i in 0..frames {
-                        let Some(popped) = input_ring.pop() else {
-                            break;
-                        };
-                        let frame = &popped.samples[..w];
-                        match route {
-                            ChannelRoute::Direct => {
-                                for ch in 0..w.min(n_in) {
-                                    input_bufs[ch][i] += frame[ch];
-                                }
+                    if let Some((in_data, in_ch)) = duplex_input {
+                        if in_ch > 0 {
+                            let start_sample = frame_offset.saturating_mul(in_ch);
+                            let avail_frames = in_data.len().saturating_sub(start_sample) / in_ch;
+                            let frames = avail_frames.min(num_frames);
+                            for i in 0..frames {
+                                let base_idx = start_sample + i * in_ch;
+                                apply_duplex_input_frame(
+                                    &in_data[base_idx..base_idx + in_ch],
+                                    route,
+                                    input_bufs,
+                                    n_in,
+                                    i,
+                                );
                             }
-                            ChannelRoute::Stereo { base } => {
-                                if base < w && n_in > 0 {
-                                    input_bufs[0][i] += frame[base];
-                                }
-                                if n_in > 1 && base + 1 < w {
-                                    input_bufs[1][i] += frame[base + 1];
-                                }
-                            }
-                            ChannelRoute::Mono { base } => {
-                                if base < w && n_in > 0 {
-                                    let s = frame[base];
-                                    input_bufs[0][i] += s;
-                                    if n_in > 1 {
-                                        input_bufs[1][i] += s;
-                                    }
-                                }
-                            }
+                        }
+                    } else {
+                        let w = input_ring_width(channels, num_in);
+                        let frames = input_ring.len().min(num_frames);
+                        for i in 0..frames {
+                            let Some(popped) = input_ring.pop() else {
+                                break;
+                            };
+                            apply_input_frame_to_bus(
+                                &popped.samples[..w],
+                                route,
+                                input_bufs,
+                                n_in,
+                                i,
+                            );
                         }
                     }
                 }
@@ -2897,6 +3902,80 @@ fn audio_callback<P: PluginExport>(
             finish_output_delivery(output_events, OutputEventStatus::Invalid);
             chunk.fill(0.0);
         }
+        frame_offset += num_frames;
+    }
+}
+
+/// Sum one full-width coupled duplex capture frame directly into
+/// `input_bufs[..][frame_idx]` without truncating to the output or ring width.
+/// Preserves all hardware capture channels (e.g. an 8-in / 2-out interface
+/// feeding a stereo plugin via `Stereo { base: 4 }`), while still broadcasting
+/// a mono capture stream across plugin inputs on `Direct` / `base: 0` routes.
+#[inline]
+fn apply_duplex_input_frame(
+    raw_frame: &[f32],
+    route: ChannelRoute,
+    input_bufs: &mut [Vec<f32>],
+    n_in: usize,
+    frame_idx: usize,
+) {
+    if raw_frame.len() == 1 {
+        let s = raw_frame[0];
+        match route {
+            ChannelRoute::Direct => {
+                for bus in input_bufs.iter_mut().take(n_in) {
+                    bus[frame_idx] += s;
+                }
+            }
+            ChannelRoute::Stereo { base: 0 } | ChannelRoute::Mono { base: 0 } => {
+                if n_in > 0 {
+                    input_bufs[0][frame_idx] += s;
+                }
+                if n_in > 1 {
+                    input_bufs[1][frame_idx] += s;
+                }
+            }
+            ChannelRoute::Stereo { .. } | ChannelRoute::Mono { .. } => {}
+        }
+    } else {
+        apply_input_frame_to_bus(raw_frame, route, input_bufs, n_in, frame_idx);
+    }
+}
+
+/// Sum one normalized capture frame into `input_bufs[..][frame_idx]` according
+/// to `route`. Allocation-free and lock-free.
+#[inline]
+fn apply_input_frame_to_bus(
+    frame: &[f32],
+    route: ChannelRoute,
+    input_bufs: &mut [Vec<f32>],
+    n_in: usize,
+    frame_idx: usize,
+) {
+    let w = frame.len();
+    match route {
+        ChannelRoute::Direct => {
+            for (bus, &sample) in input_bufs.iter_mut().take(n_in).zip(frame.iter()) {
+                bus[frame_idx] += sample;
+            }
+        }
+        ChannelRoute::Stereo { base } => {
+            if base < w && n_in > 0 {
+                input_bufs[0][frame_idx] += frame[base];
+            }
+            if n_in > 1 && base + 1 < w {
+                input_bufs[1][frame_idx] += frame[base + 1];
+            }
+        }
+        ChannelRoute::Mono { base } => {
+            if base < w && n_in > 0 {
+                let s = frame[base];
+                input_bufs[0][frame_idx] += s;
+                if n_in > 1 {
+                    input_bufs[1][frame_idx] += s;
+                }
+            }
+        }
     }
 }
 
@@ -2993,6 +4072,10 @@ fn write_output_to_device(
                     data[frame * channels + ch] =
                         direct_channel_sample(channel_bufs, frame, ch, channels);
                 }
+            }
+            let complete_samples = num_frames * channels;
+            if complete_samples < data.len() {
+                data[complete_samples..].fill(0.0);
             }
         }
         ChannelRoute::Stereo { base } => {
@@ -3348,6 +4431,7 @@ mod host_control_tests {
         let (tx, rx) = mpsc::channel();
         let engine = Engine {
             tx,
+            submit_lock: Arc::new(Mutex::new(())),
             check_layout: |i| {
                 if i == 0 {
                     Ok(())
@@ -3356,6 +4440,7 @@ mod host_control_tests {
                 }
             },
             api: Arc::new(Mutex::new(None)),
+            coordinator: Arc::new(SwitchCoordinator::new()),
         };
         first.register(engine.clone());
         assert_eq!(
@@ -3365,16 +4450,24 @@ mod host_control_tests {
         reopen_audio(["app", "--output-channels", "3-4"]).expect("submitted");
         assert!(matches!(
             rx.try_recv(),
-            Ok(EngineCmd::Reconfigure(AudioPatch {
-                output_route: Some(ChannelRoute::Stereo { base: 2 }),
-                ..
-            }))
+            Ok(EngineCmd::Reconfigure {
+                generation: 1,
+                patch: AudioPatch {
+                    output_route: Some(ChannelRoute::Stereo { base: 2 }),
+                    ..
+                },
+            })
         ));
         // A stopped worker reaches callers as an error.
         drop(rx);
         assert_eq!(reopen_audio(["app"]).unwrap_err(), WORKER_GONE.to_string());
         assert_eq!(
-            engine.send(EngineCmd::InputEnabled(true)).unwrap_err(),
+            engine
+                .send(EngineCmd::InputEnabled {
+                    generation: 2,
+                    enabled: true,
+                })
+                .unwrap_err(),
             WORKER_GONE
         );
         drop(first);
@@ -3390,12 +4483,21 @@ mod host_control_tests {
         });
         let opened = AudioOpened {
             api: "JACK",
+            backend_id: "jack".into(),
             output_device: None,
+            input_device: None,
             sample_rate: 48_000,
             buffer_size: Some(128),
+            requested_sample_rate: Some(48_000),
+            requested_buffer_frames: Some(128),
+            effective_sample_rate: 48_000,
+            effective_buffer_frames: Some(128),
+            hardware_latency_frames: None,
             output_channels: 2,
             input_channels: Some(16),
             bus_layout: 1,
+            switch_generation: 1,
+            fallback_error: None,
         };
         notify_audio_opened(Ok(opened.clone()));
         notify_audio_opened(Err("busy".into()));
@@ -3716,6 +4818,7 @@ mod host_control_tests {
         output_enabled: Arc<AtomicBool>,
         in_route: Arc<AtomicUsize>,
         out_route: Arc<AtomicUsize>,
+        measured_frames: Arc<AtomicU32>,
         transport: Transport,
         frame_bound: usize,
         channel_bufs: Vec<Vec<f32>>,
@@ -3745,6 +4848,7 @@ mod host_control_tests {
                 output_enabled: Arc::new(AtomicBool::new(true)),
                 in_route: Arc::new(AtomicUsize::new(0)),
                 out_route: Arc::new(AtomicUsize::new(0)),
+                measured_frames: Arc::new(AtomicU32::new(0)),
                 transport: Transport::new(120.0, 48_000.0),
                 frame_bound,
                 channel_bufs: preallocated_lanes(2, frame_bound),
@@ -3765,6 +4869,8 @@ mod host_control_tests {
         fn invoke(&mut self, data: &mut [f32], channels: usize) {
             audio_callback::<CallbackTestPlugin>(
                 data,
+                None,
+                &self.measured_frames,
                 channels,
                 2,
                 2,
@@ -3906,8 +5012,10 @@ mod host_control_tests {
         let (tx, rx) = mpsc::channel::<EngineCmd>();
         let engine = Engine {
             tx,
+            submit_lock: Arc::new(Mutex::new(())),
             check_layout: |_| Ok(()),
             api: Arc::new(Mutex::new(None)),
+            coordinator: Arc::new(SwitchCoordinator::new()),
         };
         let leaked_clone = engine.clone();
         let exited = Arc::new(AtomicBool::new(false));
@@ -3928,7 +5036,10 @@ mod host_control_tests {
         // the stopped worker instead of hanging.
         assert_eq!(
             leaked_clone
-                .send(EngineCmd::InputEnabled(true))
+                .send(EngineCmd::InputEnabled {
+                    generation: 1,
+                    enabled: true,
+                })
                 .unwrap_err(),
             WORKER_GONE
         );
@@ -4328,6 +5439,2443 @@ mod host_control_tests {
 
         drop(guard);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod catalog_and_switch_tests {
+    use super::*;
+    use crate::backend::collect_rate_period_support;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    /// Passthrough effect plugin for verifying live duplex audio delivery and
+    /// real-time allocation freedom across backend switches.
+    struct MockEnginePlugin {
+        params: Arc<moose_params::DynamicParams<0>>,
+        meters: Arc<moose_core::meters::MeterStore>,
+        snapshots: Arc<moose_core::snapshot::SnapshotSlot>,
+        last_input_sum: f32,
+        blocks: usize,
+        prepared_sample_rate: u32,
+        prepared_history: Vec<u32>,
+        live_counter: Option<Arc<AtomicUsize>>,
+        live_at_prepare: Vec<usize>,
+    }
+
+    impl moose_core::plugin::PluginRuntime for MockEnginePlugin {
+        type Sample = f32;
+
+        fn info() -> moose_core::info::PluginInfo {
+            moose_core::info::PluginInfo {
+                name: "standalone-catalog-test",
+                vendor: "test",
+                url: "test",
+                version: "0.0.0",
+                category: moose_core::info::PluginCategory::Effect,
+                description: None,
+                clap_manual_url: None,
+                clap_support_url: None,
+                clap_features: &[],
+                accepts_midi_in: false,
+                emits_midi: false,
+                midi_input_dialect: moose_core::info::MidiDialect::default(),
+                midi_output_dialect: moose_core::info::MidiDialect::default(),
+                midi_input_ports: 0,
+                midi_output_ports: 0,
+                bundle_id: "test.catalog",
+                vst3_id: "test.catalog",
+                clap_id: "test.catalog",
+                fourcc: *b"CatT",
+                au_type: *b"aufx",
+                au_manufacturer: *b"Test",
+                vst3_subcategory: None,
+                preset_user_dir: None,
+                preset_extension: "test",
+                vst3_name: None,
+                clap_name: None,
+                au_name: None,
+                au3_name: None,
+                mute_preview_output: false,
+                automation: moose_core::info::Automation::DEFAULT,
+                legacy_au_keys: &[],
+                legacy_aax_chunks: &[],
+            }
+        }
+
+        fn bus_layouts() -> Vec<moose_core::bus::BusLayout> {
+            vec![moose_core::bus::BusLayout::stereo()]
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "test sample rates are positive integers in 44100..=384000"
+        )]
+        fn reset(&mut self, cfg: &AudioConfig) {
+            let sr = cfg.sample_rate.round() as u32;
+            self.prepared_sample_rate = sr;
+            self.prepared_history.push(sr);
+            if let Some(counter) = &self.live_counter {
+                self.live_at_prepare.push(counter.load(Ordering::Acquire));
+            }
+        }
+
+        fn process(
+            &mut self,
+            buffer: &mut moose_core::buffer::AudioBuffer<f32>,
+            _events: &EventList,
+            _ctx: &mut moose_core::process::ProcessContext,
+        ) -> moose_core::process::ProcessStatus {
+            self.blocks += 1;
+            let mut sum = 0.0f32;
+            let chs = buffer
+                .num_input_channels()
+                .min(buffer.num_output_channels());
+            for ch in 0..chs {
+                let n = buffer.num_samples();
+                for i in 0..n {
+                    let s = buffer.input(ch)[i];
+                    sum += s;
+                    buffer.output(ch)[i] = s;
+                }
+            }
+            self.last_input_sum = sum;
+            moose_core::process::ProcessStatus::Normal
+        }
+    }
+
+    impl PluginExport for MockEnginePlugin {
+        type Params = moose_params::DynamicParams<0>;
+
+        fn create() -> Self {
+            Self {
+                params: Arc::new(moose_params::DynamicParams::default()),
+                meters: moose_core::meters::MeterStore::new(),
+                snapshots: moose_core::snapshot::SnapshotSlot::new(),
+                last_input_sum: 0.0,
+                blocks: 0,
+                prepared_sample_rate: 0,
+                prepared_history: Vec::new(),
+                live_counter: None,
+                live_at_prepare: Vec::new(),
+            }
+        }
+
+        fn params(&self) -> &Self::Params {
+            &self.params
+        }
+
+        fn params_arc(&self) -> Arc<Self::Params> {
+            Arc::clone(&self.params)
+        }
+
+        fn meter_store(&self) -> Arc<moose_core::meters::MeterStore> {
+            Arc::clone(&self.meters)
+        }
+
+        fn snapshot_slot(&self) -> Arc<moose_core::snapshot::SnapshotSlot> {
+            Arc::clone(&self.snapshots)
+        }
+    }
+
+    struct BlockingGate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl BlockingGate {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn enter_and_wait(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.0 = true;
+            self.cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !g.1 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        fn wait_entered(&self) -> bool {
+            let mut g = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !g.0 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if rem.is_zero() {
+                    return false;
+                }
+                let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+                if res.timed_out() {
+                    return g.0;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    type SharedCallback = Arc<Mutex<StandaloneAudioCallback>>;
+    type ActiveCallbackSlot = Arc<Mutex<Option<SharedCallback>>>;
+
+    #[derive(Clone, Default)]
+    struct FakeStreamBehavior {
+        clamp_rate_to: Option<u32>,
+        clamp_buffer_to: Option<u32>,
+        report_unconfirmed_buffer: bool,
+        hardware_latency_frames: Option<u32>,
+        fail_enumerate: Option<String>,
+        fail_outputs: Vec<(String, String)>,
+        fail_inputs: Vec<(String, String)>,
+        gate_output: Option<(String, Arc<BlockingGate>)>,
+        gate_input: Option<(String, Arc<BlockingGate>)>,
+        gate_start: Option<(String, Arc<BlockingGate>)>,
+    }
+
+    struct FakeAudioStream {
+        negotiated: NegotiatedStreamConfig,
+        callback: Option<SharedCallback>,
+        started_log: Arc<Mutex<Vec<String>>>,
+        active_callback_slot: Option<ActiveCallbackSlot>,
+        start_gate: Option<Arc<BlockingGate>>,
+        live_outputs: Option<Arc<AtomicUsize>>,
+        is_started: bool,
+    }
+
+    impl Drop for FakeAudioStream {
+        fn drop(&mut self) {
+            if self.is_started
+                && let Some(counter) = &self.live_outputs
+            {
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    impl StandaloneAudioStream for FakeAudioStream {
+        fn start(&mut self) -> Result<(), String> {
+            if let Some(gate) = &self.start_gate {
+                gate.enter_and_wait();
+            }
+            if !self.is_started {
+                if let Some(counter) = &self.live_outputs {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+                self.is_started = true;
+            }
+            let label = self
+                .negotiated
+                .output_device
+                .clone()
+                .or_else(|| self.negotiated.input_device.clone())
+                .unwrap_or_else(|| "(unnamed)".into());
+            self.started_log.lock().unwrap().push(label);
+            if let (Some(slot), Some(cb)) = (&self.active_callback_slot, &self.callback) {
+                *slot.lock().unwrap() = Some(Arc::clone(cb));
+            }
+            Ok(())
+        }
+
+        fn negotiated(&self) -> NegotiatedStreamConfig {
+            self.negotiated.clone()
+        }
+    }
+
+    struct FakeBackendProvider {
+        descriptor: AudioBackendEntry,
+        static_name: &'static str,
+        devices: Mutex<Vec<AudioDeviceEntry>>,
+        behavior: Mutex<FakeStreamBehavior>,
+        stream_opens: AtomicUsize,
+        dll_loads: AtomicUsize,
+        default_mic_opens: AtomicUsize,
+        control_panel_opens: AtomicUsize,
+        started_log: Arc<Mutex<Vec<String>>>,
+        active_callback: ActiveCallbackSlot,
+        live_outputs: Arc<AtomicUsize>,
+    }
+
+    impl FakeBackendProvider {
+        fn new(
+            id: &str,
+            display_name: &'static str,
+            availability: AudioBackendAvailability,
+            coupled_duplex: bool,
+            is_default: bool,
+            devices: Vec<AudioDeviceEntry>,
+        ) -> Self {
+            Self {
+                descriptor: AudioBackendEntry {
+                    api: AudioApi::from_id(id),
+                    id: id.to_owned(),
+                    display_name: display_name.to_owned(),
+                    availability,
+                    coupled_duplex,
+                    is_default,
+                    fixed_clock: false,
+                },
+                static_name: display_name,
+                devices: Mutex::new(devices),
+                behavior: Mutex::new(FakeStreamBehavior::default()),
+                stream_opens: AtomicUsize::new(0),
+                dll_loads: AtomicUsize::new(0),
+                default_mic_opens: AtomicUsize::new(0),
+                control_panel_opens: AtomicUsize::new(0),
+                started_log: Arc::new(Mutex::new(Vec::new())),
+                active_callback: Arc::new(Mutex::new(None)),
+                live_outputs: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn invoke_active_callback(
+            &self,
+            duplex_input: Option<&[f32]>,
+            input_channels: usize,
+            output: &mut [f32],
+        ) {
+            let cb = self
+                .active_callback
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("stream must be started");
+            cb.lock()
+                .unwrap()
+                .render(duplex_input, input_channels, output);
+        }
+
+        fn resolve_device_entry(
+            &self,
+            selector: Option<&str>,
+            output: bool,
+        ) -> Result<AudioDeviceEntry, String> {
+            let devices = self.devices.lock().unwrap();
+            let matching = devices.iter().filter(|d| {
+                if output {
+                    d.directions.has_output()
+                } else {
+                    d.directions.has_input()
+                }
+            });
+            match selector {
+                Some(sel) => matching
+                    .clone()
+                    .find(|d| d.id == sel || d.name.eq_ignore_ascii_case(sel))
+                    .cloned()
+                    .ok_or_else(|| {
+                        let kind = if output { "output" } else { "input" };
+                        format!("no {kind} device matching '{sel}'")
+                    }),
+                None => matching
+                    .clone()
+                    .find(|d| {
+                        if output {
+                            d.is_default_output
+                        } else {
+                            d.is_default_input
+                        }
+                    })
+                    .or_else(|| matching.clone().next())
+                    .cloned()
+                    .ok_or_else(|| "no default device".to_string()),
+            }
+        }
+
+        fn negotiate_for(
+            &self,
+            req: &BackendStreamRequest,
+        ) -> Result<NegotiatedStreamConfig, String> {
+            if let AudioBackendAvailability::Unavailable { reason } = &self.descriptor.availability
+            {
+                return Err(reason.clone());
+            }
+            let behavior = self.behavior.lock().unwrap().clone();
+            if let Some(sel) = req.output_device.as_deref()
+                && let Some((_, err)) = behavior
+                    .fail_outputs
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(sel))
+            {
+                return Err(err.clone());
+            }
+            let dev = self.resolve_device_entry(req.output_device.as_deref(), true)?;
+            let eff_rate = behavior
+                .clamp_rate_to
+                .or(req.sample_rate)
+                .or(dev.support.default_sample_rate)
+                .unwrap_or(48_000);
+            let eff_buf = if behavior.report_unconfirmed_buffer {
+                None
+            } else {
+                behavior
+                    .clamp_buffer_to
+                    .or(req.buffer_frames)
+                    .or(dev.support.default_buffer_frames)
+            };
+            let frame_bound = eff_buf.map_or(1024, |b| b as usize);
+            let (in_ch, in_dev) = if self.descriptor.coupled_duplex && req.input_enabled {
+                (Some(dev.input_channels), Some(dev.name.clone()))
+            } else {
+                (None, None)
+            };
+            Ok(NegotiatedStreamConfig {
+                output_device: Some(dev.name),
+                input_device: in_dev,
+                effective_sample_rate: eff_rate,
+                effective_buffer_frames: eff_buf,
+                frame_bound,
+                frame_bound_provenance:
+                    moose_core::plugin::PreparationFrameBound::RequestedFixedDevice,
+                output_channels: dev.output_channels.max(2),
+                input_channels: in_ch,
+                hardware_latency_frames: behavior.hardware_latency_frames,
+            })
+        }
+    }
+
+    impl StandaloneAudioBackendProvider for FakeBackendProvider {
+        fn descriptor(&self) -> AudioBackendEntry {
+            self.descriptor.clone()
+        }
+
+        fn api_static_name(&self) -> &'static str {
+            self.static_name
+        }
+
+        fn enumerate_devices(&self) -> Result<Vec<AudioDeviceEntry>, String> {
+            // Passive inspection: MUST NOT bump stream_opens or dll_loads.
+            if let AudioBackendAvailability::Unavailable { reason } = &self.descriptor.availability
+            {
+                return Err(reason.clone());
+            }
+            if let Some(err) = self.behavior.lock().unwrap().fail_enumerate.clone() {
+                return Err(err);
+            }
+            Ok(self.devices.lock().unwrap().clone())
+        }
+
+        fn probe_output_config(
+            &self,
+            req: &BackendStreamRequest,
+        ) -> Result<NegotiatedStreamConfig, String> {
+            self.negotiate_for(req)
+        }
+
+        fn open_output_stream(
+            &self,
+            req: &BackendStreamRequest,
+            build_callback: StandaloneCallbackFactory<'_>,
+        ) -> Result<Box<dyn StandaloneAudioStream>, String> {
+            let (gate, start_gate) = {
+                let b = self.behavior.lock().unwrap();
+                let open_gate = b.gate_output.as_ref().and_then(|(name, gate)| {
+                    req.output_device
+                        .as_deref()
+                        .is_some_and(|sel| sel.eq_ignore_ascii_case(name))
+                        .then(|| Arc::clone(gate))
+                });
+                let s_gate = b.gate_start.as_ref().and_then(|(name, gate)| {
+                    req.output_device
+                        .as_deref()
+                        .is_some_and(|sel| sel.eq_ignore_ascii_case(name))
+                        .then(|| Arc::clone(gate))
+                });
+                (open_gate, s_gate)
+            };
+            if let Some(gate) = gate {
+                gate.enter_and_wait();
+            }
+            self.dll_loads.fetch_add(1, Ordering::Relaxed);
+            self.stream_opens.fetch_add(1, Ordering::Relaxed);
+            let negotiated = self.negotiate_for(req)?;
+            let callback = build_callback(&negotiated)?;
+            Ok(Box::new(FakeAudioStream {
+                negotiated,
+                callback: Some(Arc::new(Mutex::new(callback))),
+                started_log: Arc::clone(&self.started_log),
+                active_callback_slot: Some(Arc::clone(&self.active_callback)),
+                start_gate,
+                live_outputs: Some(Arc::clone(&self.live_outputs)),
+                is_started: false,
+            }))
+        }
+
+        fn open_input_stream(
+            &self,
+            device: Option<&str>,
+            _channels: usize,
+            sample_rate: u32,
+            _callback: StandaloneInputCallback,
+        ) -> Result<OpenedInputStream, String> {
+            if self.descriptor.coupled_duplex {
+                return Err("duplex backend does not open separate input streams".into());
+            }
+            let behavior = self.behavior.lock().unwrap().clone();
+            if let Some((name, gate)) = &behavior.gate_input
+                && device.is_some_and(|sel| sel.eq_ignore_ascii_case(name))
+            {
+                gate.enter_and_wait();
+            }
+            if let Some(sel) = device
+                && let Some((_, err)) = behavior
+                    .fail_inputs
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(sel))
+            {
+                return Err(err.clone());
+            }
+            let dev = self.resolve_device_entry(device, false)?;
+            if dev.is_default_input {
+                self.default_mic_opens.fetch_add(1, Ordering::Relaxed);
+            }
+            self.stream_opens.fetch_add(1, Ordering::Relaxed);
+            let in_ch = dev.input_channels.max(1);
+            let negotiated = NegotiatedStreamConfig {
+                output_device: None,
+                input_device: Some(dev.name.clone()),
+                effective_sample_rate: sample_rate,
+                effective_buffer_frames: None,
+                frame_bound: 0,
+                frame_bound_provenance:
+                    moose_core::plugin::PreparationFrameBound::UnprovenDeviceFallback,
+                output_channels: 0,
+                input_channels: Some(in_ch),
+                hardware_latency_frames: None,
+            };
+            Ok(OpenedInputStream {
+                stream: Box::new(FakeAudioStream {
+                    negotiated,
+                    callback: None,
+                    started_log: Arc::clone(&self.started_log),
+                    active_callback_slot: None,
+                    start_gate: None,
+                    live_outputs: None,
+                    is_started: false,
+                }),
+                channels: in_ch,
+                device_name: Some(dev.name),
+            })
+        }
+
+        fn open_control_panel(&self, _device_id: &str) -> Result<(), String> {
+            if !self.descriptor.coupled_duplex {
+                return Err("no hardware control panel".into());
+            }
+            self.control_panel_opens.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn wait_for_state(
+        handles: &AudioHandles<MockEnginePlugin>,
+        pred: impl Fn(&AudioRuntimeState) -> bool,
+    ) -> AudioRuntimeState {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let st = handles.runtime_state();
+            if pred(&st) {
+                return st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for expected AudioRuntimeState; last={st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn make_output_device(id: &str, name: &str, ch: u16, is_default: bool) -> AudioDeviceEntry {
+        let range = BufferFrameRange {
+            min_frames: 64,
+            max_frames: 2048,
+            granularity: Some(64),
+        };
+        let support = AudioRatePeriodSupport {
+            supported_sample_rates: vec![44_100, 48_000, 96_000],
+            sample_rate_ranges: vec![SampleRateRange {
+                min_hz: 44_100,
+                max_hz: 96_000,
+            }],
+            default_sample_rate: Some(48_000),
+            buffer_frame_range: Some(range),
+            buffer_frame_ranges: vec![range],
+            supported_buffer_frames: vec![64, 128, 256, 512, 1024, 2048],
+            default_buffer_frames: Some(256),
+        };
+        AudioDeviceEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            directions: AudioDeviceDirections::Output,
+            input_channels: 0,
+            output_channels: ch,
+            input_support: None,
+            output_support: Some(support.clone()),
+            support,
+            is_default_input: false,
+            is_default_output: is_default,
+            has_control_panel: false,
+        }
+    }
+
+    fn make_input_device(id: &str, name: &str, ch: u16, is_default: bool) -> AudioDeviceEntry {
+        let support = AudioRatePeriodSupport {
+            supported_sample_rates: vec![48_000],
+            sample_rate_ranges: vec![SampleRateRange {
+                min_hz: 48_000,
+                max_hz: 48_000,
+            }],
+            default_sample_rate: Some(48_000),
+            buffer_frame_range: None,
+            buffer_frame_ranges: Vec::new(),
+            supported_buffer_frames: Vec::new(),
+            default_buffer_frames: None,
+        };
+        AudioDeviceEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            directions: AudioDeviceDirections::Input,
+            input_channels: ch,
+            output_channels: 0,
+            input_support: Some(support.clone()),
+            output_support: None,
+            support,
+            is_default_input: is_default,
+            is_default_output: false,
+            has_control_panel: false,
+        }
+    }
+
+    fn make_duplex_device(id: &str, name: &str, in_ch: u16, out_ch: u16) -> AudioDeviceEntry {
+        let range = BufferFrameRange {
+            min_frames: 32,
+            max_frames: 1024,
+            granularity: Some(32),
+        };
+        let support = AudioRatePeriodSupport {
+            supported_sample_rates: vec![44_100, 48_000, 88_200, 96_000],
+            sample_rate_ranges: vec![SampleRateRange {
+                min_hz: 44_100,
+                max_hz: 96_000,
+            }],
+            default_sample_rate: Some(48_000),
+            buffer_frame_range: Some(range),
+            buffer_frame_ranges: vec![range],
+            supported_buffer_frames: vec![32, 64, 128, 256, 512, 1024],
+            default_buffer_frames: Some(128),
+        };
+        AudioDeviceEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            directions: AudioDeviceDirections::Duplex,
+            input_channels: in_ch,
+            output_channels: out_ch,
+            input_support: Some(support.clone()),
+            output_support: Some(support.clone()),
+            support,
+            is_default_input: true,
+            is_default_output: true,
+            has_control_panel: true,
+        }
+    }
+
+    #[test]
+    fn catalog_enumerates_available_and_unavailable_backends_passively_without_placeholders() {
+        // Prove raw capability extractor never invents hardcoded 48k / 512 placeholders.
+        let (empty_ch, empty_support) = collect_rate_period_support(&[], None);
+        assert_eq!(empty_ch, 0);
+        assert_eq!(empty_support.supported_sample_rates, Vec::<u32>::new());
+        assert_eq!(
+            empty_support.sample_rate_ranges,
+            Vec::<SampleRateRange>::new()
+        );
+        assert_eq!(empty_support.default_sample_rate, None);
+        assert_eq!(empty_support.buffer_frame_range, None);
+        assert_eq!(empty_support.supported_buffer_frames, Vec::<u32>::new());
+
+        let unknown_device = AudioDeviceEntry {
+            id: "unknown-cap".into(),
+            name: "Unknown Capability Sink".into(),
+            directions: AudioDeviceDirections::Output,
+            input_channels: 0,
+            output_channels: 6,
+            input_support: None,
+            output_support: Some(AudioRatePeriodSupport::default()),
+            support: AudioRatePeriodSupport::default(),
+            is_default_input: false,
+            is_default_output: false,
+            has_control_panel: false,
+        };
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-1", "Main Monitors", 8, true),
+                make_input_device("in-1", "Built-in Mic", 1, true),
+                unknown_device,
+            ],
+        ));
+        let unavailable = Arc::new(FakeBackendProvider::new(
+            "offline-driver",
+            "Offline Driver",
+            AudioBackendAvailability::Unavailable {
+                reason: "driver daemon is not running".into(),
+            },
+            true,
+            false,
+            Vec::new(),
+        ));
+        let duplex = Arc::new(FakeBackendProvider::new(
+            "low-latency-duplex",
+            "Low-Latency Duplex",
+            AudioBackendAvailability::Available,
+            true,
+            false,
+            vec![make_duplex_device("dup-1", "Studio Interface", 4, 4)],
+        ));
+
+        let registry = BackendRegistry::from_providers(
+            vec![
+                Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>,
+                Arc::clone(&unavailable) as Arc<dyn StandaloneAudioBackendProvider>,
+                Arc::clone(&duplex) as Arc<dyn StandaloneAudioBackendProvider>,
+            ],
+            Some("shared".into()),
+        );
+
+        let catalog = registry.inspect_catalog(None);
+        assert_eq!(catalog.selected_backend.as_deref(), Some("shared"));
+        assert_eq!(catalog.backends().len(), 3);
+        assert!(
+            catalog
+                .backend("shared")
+                .unwrap()
+                .availability
+                .is_available()
+        );
+        assert!(!catalog.backend("shared").unwrap().coupled_duplex);
+        assert_eq!(
+            catalog
+                .backend("offline-driver")
+                .unwrap()
+                .availability
+                .unavailable_reason(),
+            Some("driver daemon is not running")
+        );
+        assert!(
+            catalog
+                .backend("low-latency-duplex")
+                .unwrap()
+                .coupled_duplex
+        );
+
+        // Verify actual channel counts, directions, defaults, and absence of placeholders.
+        assert_eq!(catalog.output_devices().count(), 2);
+        assert_eq!(catalog.input_devices().count(), 1);
+        assert_eq!(catalog.duplex_devices().count(), 0);
+        let monitors = catalog.find_device("out-1").unwrap();
+        assert_eq!(monitors.output_channels, 8);
+        assert_eq!(monitors.input_channels, 0);
+        assert!(monitors.is_default_output);
+        assert!(!monitors.has_control_panel);
+        assert!(monitors.support.supports_sample_rate(96_000));
+        assert!(monitors.support.supports_buffer_frames(128));
+        let unknown = catalog.find_device("unknown-cap").unwrap();
+        assert_eq!(unknown.support.supported_sample_rates, Vec::<u32>::new());
+        assert_eq!(unknown.support.supported_buffer_frames, Vec::<u32>::new());
+
+        // Inspect unavailable backend -> empty device list, zero opens/loads.
+        let unavail_cat = registry.inspect_catalog(Some("offline-driver"));
+        assert_eq!(
+            unavail_cat.selected_backend.as_deref(),
+            Some("offline-driver")
+        );
+        assert_eq!(unavail_cat.devices, Vec::<AudioDeviceEntry>::new());
+
+        // Inspect duplex backend -> reports duplex device + control panel flag.
+        let duplex_cat = registry.inspect_catalog(Some("low-latency-duplex"));
+        assert_eq!(duplex_cat.duplex_devices().count(), 1);
+        let dup = duplex_cat.find_device("dup-1").unwrap();
+        assert_eq!((dup.input_channels, dup.output_channels), (4, 4));
+        assert!(dup.has_control_panel);
+
+        // Passive inspection MUST NOT open streams or load driver DLLs.
+        assert_eq!(shared.stream_opens.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.dll_loads.load(Ordering::Relaxed), 0);
+        assert_eq!(unavailable.stream_opens.load(Ordering::Relaxed), 0);
+        assert_eq!(unavailable.dll_loads.load(Ordering::Relaxed), 0);
+        assert_eq!(duplex.stream_opens.load(Ordering::Relaxed), 0);
+        assert_eq!(duplex.dll_loads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn requested_vs_effective_state_reports_clamped_rate_buffer_and_measured_period() {
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![make_output_device("out-1", "Shared Mixer", 2, true)],
+        ));
+        {
+            let mut b = shared.behavior.lock().unwrap();
+            b.clamp_rate_to = Some(48_000);
+            b.clamp_buffer_to = Some(256);
+            b.hardware_latency_frames = Some(320);
+        }
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let opts = Options {
+            sample_rate: Some(96_000),
+            buffer_size: Some(128),
+            output_enabled: Some(true),
+            input_enabled: Some(false),
+            ..Options::default()
+        };
+        let (handles, opened) =
+            start_session_with_registry::<MockEnginePlugin>(&opts, None, registry, false)
+                .expect("start with clamped device");
+
+        assert_eq!(opened.requested_sample_rate, Some(96_000));
+        assert_eq!(opened.effective_sample_rate, 48_000);
+        assert_eq!(opened.requested_buffer_frames, Some(128));
+        assert_eq!(opened.effective_buffer_frames, Some(256));
+        assert_eq!(opened.hardware_latency_frames, Some(320));
+
+        let st = handles.runtime_state();
+        assert_eq!(st.requested_sample_rate, Some(96_000));
+        assert_eq!(st.requested_buffer_frames, Some(128));
+        assert_eq!(st.effective_sample_rate, Some(48_000));
+        assert_eq!(st.effective_buffer_frames, Some(256));
+        assert_eq!(st.hardware_latency_frames, Some(320));
+        assert_eq!(st.last_switch_error, None);
+        let expected_nominal_ms = (256.0 * 1000.0) / 48_000.0;
+        assert!(
+            (st.measured_period_ms.unwrap() - expected_nominal_ms).abs() < 1e-6,
+            "initial measured_period_ms should reflect negotiated 256 @ 48k"
+        );
+
+        // Drive an actual 512-frame callback under rt::audit -> 0 allocations,
+        // and measured_period_ms dynamically updates to 512 @ 48k (~10.667 ms).
+        let mut out = vec![0.0f32; 512 * 2];
+        let ((), allocs) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            shared.invoke_active_callback(None, 0, &mut out);
+        });
+        assert_eq!(allocs, 0, "callback must remain allocation-free");
+        let after_cb = handles.runtime_state();
+        let expected_measured_ms = (512.0 * 1000.0) / 48_000.0;
+        assert!(
+            (after_cb.measured_period_ms.unwrap() - expected_measured_ms).abs() < 1e-6,
+            "measured_period_ms must reflect live 512-frame callback period"
+        );
+    }
+
+    #[test]
+    fn monotonic_generation_id_rejects_stale_completions_unit_and_worker() {
+        // Part A: direct SwitchCoordinator monotonic rejection contract.
+        let coord = SwitchCoordinator::new();
+        let g1 = coord.begin_switch();
+        let g2 = coord.begin_switch();
+        let g3 = coord.begin_switch();
+        assert!(g1 < g2 && g2 < g3);
+        assert!(coord.is_stale(g1));
+        assert!(coord.is_stale(g2));
+        assert!(!coord.is_stale(g3));
+
+        let req_a = AudioRequestedState {
+            output_device: Some("Stale A".into()),
+            ..AudioRequestedState::default()
+        };
+        let (out1, snap1) =
+            coord.commit_completion(g1, req_a, None, Some("stale err".into()), false);
+        assert_eq!(
+            out1,
+            SwitchCompletionOutcome::RejectedStale {
+                generation: g1,
+                latest_generation: g3,
+            }
+        );
+        assert!(snap1.is_none());
+        assert_eq!(coord.snapshot().last_switch_error, None);
+
+        let status_c = AudioDeviceStatus {
+            backend_id: "shared".into(),
+            backend_display_name: "Shared".into(),
+            output_device: Some("Device C".into()),
+            input_device: None,
+            coupled_duplex: false,
+            fixed_clock: false,
+            effective_sample_rate: 48_000,
+            effective_buffer_frames: Some(256),
+            measured_period_frames: None,
+            measured_period_ms: Some(period_ms(256, 48_000)),
+            hardware_latency_frames: None,
+            output_channels: 2,
+            input_channels: None,
+            bus_layout: 0,
+            output_enabled: true,
+            input_enabled: false,
+        };
+        let (out3, snap3) = coord.commit_completion(
+            g3,
+            AudioRequestedState {
+                output_device: Some("Device C".into()),
+                ..AudioRequestedState::default()
+            },
+            Some(status_c),
+            None,
+            false,
+        );
+        assert_eq!(out3, SwitchCompletionOutcome::Applied { generation: g3 });
+        assert_eq!(snap3.unwrap().switch_generation, g3);
+
+        // Part B: live Worker stale-completion rejection using a blocking gate.
+        let gate = Arc::new(BlockingGate::new());
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("dev-a", "Device A", 2, true),
+                make_output_device("dev-b", "Slow Device B", 2, false),
+                make_output_device("dev-c", "Device C", 2, false),
+            ],
+        ));
+        shared.behavior.lock().unwrap().gate_output =
+            Some(("Slow Device B".into(), Arc::clone(&gate)));
+
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry,
+            false,
+        )
+        .expect("launch Device A");
+        assert_eq!(handles.runtime_state().switch_generation, 1);
+
+        // Submit switch gen 2 (Slow Device B) and wait until worker enters open_output_stream.
+        handles
+            .output
+            .set_device(Some("Slow Device B".into()))
+            .expect("submit gen 2");
+        assert!(
+            gate.wait_entered(),
+            "worker must enter open_output_stream for Slow Device B"
+        );
+
+        // Submit switch gen 3 (Device C) while gen 2 is still blocked.
+        handles
+            .output
+            .set_device(Some("Device C".into()))
+            .expect("submit gen 3");
+
+        // Release gen 2: its completion is stale (< 3) and MUST NOT start or commit.
+        gate.release();
+
+        let final_state = wait_for_state(&handles, |st| !st.switching && st.switch_generation == 3);
+        assert_eq!(
+            final_state
+                .effective
+                .as_ref()
+                .and_then(|e| e.output_device.as_deref()),
+            Some("Device C")
+        );
+        assert_eq!(final_state.last_switch_error, None);
+        let started = shared.started_log.lock().unwrap().clone();
+        assert!(
+            !started.iter().any(|name| name == "Slow Device B"),
+            "superseded Slow Device B must never start playing; started={started:?}"
+        );
+    }
+
+    #[test]
+    fn switch_failure_rolls_back_to_last_good_stream() {
+        // Live switch failure rollback to last-good stream (and output-only
+        // rollback with input OFF if previous input device vanished).
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-studio", "Studio Out", 2, true),
+                make_output_device("out-broken", "Broken Out", 2, false),
+                make_input_device("in-default", "Default Laptop Mic", 1, true),
+                make_input_device("in-studio", "Studio Mic", 2, false),
+            ],
+        ));
+        shared
+            .behavior
+            .lock()
+            .unwrap()
+            .fail_outputs
+            .push(("Broken Out".into(), "hardware endpoint disconnected".into()));
+
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let launch_opts = Options {
+            output_device: Some("Studio Out".into()),
+            input_device: Some("Studio Mic".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, _) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts, None, registry, false)
+                .expect("launch on Studio Out + Studio Mic");
+
+        let baseline = handles.runtime_state();
+        assert_eq!(baseline.last_switch_error, None);
+        assert!(baseline.effective.as_ref().unwrap().input_enabled);
+        assert_eq!(
+            baseline.effective.as_ref().unwrap().input_device.as_deref(),
+            Some("Studio Mic")
+        );
+
+        // Request switch to Broken Out -> fails and rolls back to Studio Out + Studio Mic.
+        handles
+            .output
+            .set_device(Some("Broken Out".into()))
+            .expect("submit failing switch");
+        let after_fail = wait_for_state(&handles, |st| !st.switching && st.switch_generation == 2);
+        assert_eq!(
+            after_fail.last_switch_error.as_deref(),
+            Some("hardware endpoint disconnected")
+        );
+        assert_eq!(
+            after_fail.requested.output_device.as_deref(),
+            Some("Broken Out"),
+            "requested state retains what failed separately from effective"
+        );
+        let eff = after_fail.effective.as_ref().expect("last-good restored");
+        assert_eq!(eff.output_device.as_deref(), Some("Studio Out"));
+        assert_eq!(eff.input_device.as_deref(), Some("Studio Mic"));
+        assert!(eff.input_enabled);
+        assert_eq!(eff.input_channels, Some(2));
+        assert_eq!(
+            shared.default_mic_opens.load(Ordering::Relaxed),
+            0,
+            "default mic must never be touched during rollback"
+        );
+
+        // Now unplug Studio Mic and trigger another failing switch -> rollback
+        // restores Studio Out with input strictly OFF (never arming Default Laptop Mic!).
+        shared
+            .behavior
+            .lock()
+            .unwrap()
+            .fail_inputs
+            .push(("Studio Mic".into(), "Studio Mic unplugged".into()));
+        handles
+            .output
+            .set_device(Some("Broken Out".into()))
+            .expect("submit second failing switch");
+        let after_partial =
+            wait_for_state(&handles, |st| !st.switching && st.switch_generation == 3);
+        let eff_partial = after_partial
+            .effective
+            .as_ref()
+            .expect("output-only rollback restored");
+        assert_eq!(eff_partial.output_device.as_deref(), Some("Studio Out"));
+        assert!(!eff_partial.input_enabled);
+        assert_eq!(eff_partial.input_device, None);
+        assert_eq!(eff_partial.input_channels, None);
+        assert_eq!(
+            shared.default_mic_opens.load(Ordering::Relaxed),
+            0,
+            "rollback must never silently substitute the default microphone"
+        );
+        drop(handles);
+    }
+
+    #[test]
+    fn cold_launch_failure_falls_back_to_output_only_with_input_strictly_off() {
+        // Part B1: Cold-launch failure (probe-time unavailable backend + input_enabled=true)
+        // -> falls back to default Shared output-only with input strictly OFF.
+        let cold_shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-def", "Default Speakers", 2, true),
+                make_input_device("in-def", "Default Laptop Mic", 1, true),
+            ],
+        ));
+        let unavailable_backend = Arc::new(FakeBackendProvider::new(
+            "offline-pro",
+            "Offline Pro",
+            AudioBackendAvailability::Unavailable {
+                reason: "offline-pro driver runtime not installed".into(),
+            },
+            true,
+            false,
+            Vec::new(),
+        ));
+        let cold_registry = BackendRegistry::from_providers(
+            vec![
+                Arc::clone(&cold_shared) as Arc<dyn StandaloneAudioBackendProvider>,
+                Arc::clone(&unavailable_backend) as Arc<dyn StandaloneAudioBackendProvider>,
+            ],
+            Some("shared".into()),
+        );
+        let cold_opts = Options {
+            audio_api: Some("offline-pro".into()),
+            input_device: Some("Missing Interface".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (cold_handles, cold_opened) =
+            start_session_with_registry::<MockEnginePlugin>(&cold_opts, None, cold_registry, false)
+                .expect("cold launch must fall back to default output-only");
+        assert_eq!(
+            cold_opened.fallback_error.as_deref(),
+            Some("offline-pro driver runtime not installed")
+        );
+        let cold_state = cold_handles.runtime_state();
+        assert!(cold_state.fallback_active);
+        assert_eq!(
+            cold_state.last_switch_error.as_deref(),
+            Some("offline-pro driver runtime not installed")
+        );
+        let cold_eff = cold_state
+            .effective
+            .as_ref()
+            .expect("fallback stream running");
+        assert_eq!(cold_eff.backend_id, "shared");
+        assert_eq!(cold_eff.output_device.as_deref(), Some("Default Speakers"));
+        assert!(!cold_eff.input_enabled);
+        assert_eq!(cold_eff.input_device, None);
+        assert_eq!(cold_eff.input_channels, None);
+        assert!(!cold_handles.input.is_enabled());
+        assert_eq!(
+            cold_shared.default_mic_opens.load(Ordering::Relaxed),
+            0,
+            "cold-launch fallback must NEVER silently arm the default microphone"
+        );
+        drop(cold_handles);
+
+        // Part B2: Cold-launch failure during input stream open (after output probe succeeded)
+        // -> falls back to default Shared output-only with input strictly OFF.
+        let cold_shared_2 = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-def", "Default Speakers", 2, true),
+                make_input_device("in-def", "Default Laptop Mic", 1, true),
+            ],
+        ));
+        let cold_registry_2 = BackendRegistry::from_providers(
+            vec![Arc::clone(&cold_shared_2) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let missing_mic_opts = Options {
+            output_device: Some("Default Speakers".into()),
+            input_device: Some("Unplugged USB Mic".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (cold_handles_2, _) = start_session_with_registry::<MockEnginePlugin>(
+            &missing_mic_opts,
+            None,
+            cold_registry_2,
+            false,
+        )
+        .expect("cold launch with missing input must fall back to output-only");
+        let st2 = cold_handles_2.runtime_state();
+        assert!(st2.fallback_active);
+        assert!(
+            st2.last_switch_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Unplugged USB Mic")),
+            "exact input failure reason must be surfaced: {:?}",
+            st2.last_switch_error
+        );
+        let eff2 = st2.effective.as_ref().expect("fallback output running");
+        assert_eq!(eff2.output_device.as_deref(), Some("Default Speakers"));
+        assert!(!eff2.input_enabled);
+        assert_eq!(eff2.input_channels, None);
+        assert!(!cold_handles_2.input.is_enabled());
+        assert_eq!(
+            cold_shared_2.default_mic_opens.load(Ordering::Relaxed),
+            0,
+            "input-open cold-launch failure must NEVER silently arm the default microphone"
+        );
+    }
+
+    #[test]
+    fn custom_backend_provider_registers_in_catalog_runs_duplex_and_rolls_back() {
+        struct UnregisterGuard(&'static str);
+        impl Drop for UnregisterGuard {
+            fn drop(&mut self) {
+                let _ = unregister_audio_backend(self.0);
+            }
+        }
+
+        const CUSTOM_ID: &str = "custom-duplex-test";
+        let custom = Arc::new(FakeBackendProvider::new(
+            CUSTOM_ID,
+            "Custom Duplex",
+            AudioBackendAvailability::Available,
+            true,
+            false,
+            vec![make_duplex_device("duplex-1", "Pro Duplex 4x4", 4, 4)],
+        ));
+        custom
+            .behavior
+            .lock()
+            .unwrap()
+            .fail_outputs
+            .push(("Missing Duplex".into(), "duplex device busy".into()));
+
+        register_audio_backend(Arc::clone(&custom) as Arc<dyn StandaloneAudioBackendProvider>);
+        let _guard = UnregisterGuard(CUSTOM_ID);
+
+        // 1. Registered custom backend appears seamlessly in public AudioCatalog
+        //    with zero stream opens / zero DLL loads during passive inspection.
+        let catalog = inspect_audio_catalog(Some(CUSTOM_ID));
+        assert_eq!(catalog.selected_backend.as_deref(), Some(CUSTOM_ID));
+        let entry = catalog.backend(CUSTOM_ID).expect("custom backend present");
+        assert!(entry.coupled_duplex);
+        assert!(entry.availability.is_available());
+        assert_eq!(catalog.duplex_devices().count(), 1);
+        let dev = catalog
+            .find_device("duplex-1")
+            .expect("duplex device present");
+        assert_eq!((dev.input_channels, dev.output_channels), (4, 4));
+        assert!(dev.has_control_panel);
+        assert_eq!(custom.stream_opens.load(Ordering::Relaxed), 0);
+        assert_eq!(custom.dll_loads.load(Ordering::Relaxed), 0);
+
+        // 2. Control panel hook dispatches cleanly to the registered provider.
+        open_device_control_panel(CUSTOM_ID, "duplex-1").expect("open control panel");
+        assert_eq!(custom.control_panel_opens.load(Ordering::Relaxed), 1);
+
+        // 3. End-to-end duplex selection, live duplex audio callback (0 allocs),
+        //    and rollback on switch failure.
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![make_output_device("shared-out", "Shared Out", 2, true)],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![
+                Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>,
+                Arc::clone(&custom) as Arc<dyn StandaloneAudioBackendProvider>,
+            ],
+            Some("shared".into()),
+        );
+        let launch_opts = Options {
+            audio_api: Some(CUSTOM_ID.into()),
+            output_device: Some("Pro Duplex 4x4".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            sample_rate: Some(48_000),
+            buffer_size: Some(128),
+            ..Options::default()
+        };
+        let (handles, opened) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts, None, registry, false)
+                .expect("launch on custom duplex backend");
+        assert_eq!(opened.api, "Custom Duplex");
+        assert_eq!(opened.backend_id, CUSTOM_ID);
+        assert_eq!(opened.output_channels, 4);
+        assert_eq!(opened.input_channels, Some(4));
+
+        let st = handles.runtime_state();
+        let eff = st.effective.as_ref().unwrap();
+        assert!(eff.coupled_duplex);
+        assert!(eff.input_enabled);
+        assert_eq!(eff.input_channels, Some(4));
+        assert_eq!(eff.output_channels, 4);
+
+        // Invoke coupled duplex callback with known input samples and verify
+        // zero allocations + passthrough reaches output channels 0..2.
+        let duplex_in = vec![0.25f32, -0.5, 0.0, 0.0, 0.75, -0.25, 0.0, 0.0];
+        let mut duplex_out = vec![0.0f32; 2 * 4];
+        let ((), allocs) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            custom.invoke_active_callback(Some(&duplex_in), 4, &mut duplex_out);
+        });
+        assert_eq!(allocs, 0, "duplex callback must allocate zero bytes");
+        assert_eq!(
+            duplex_out,
+            vec![0.25, -0.5, 0.0, 0.0, 0.75, -0.25, 0.0, 0.0]
+        );
+
+        // Toggle input OFF on the duplex backend -> input strictly off.
+        handles
+            .input
+            .set_enabled(false)
+            .expect("disable duplex input");
+        let off_state = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 2);
+        let eff_off = off_state.effective.as_ref().unwrap();
+        assert!(!eff_off.input_enabled);
+        assert_eq!(eff_off.input_channels, None);
+
+        // Switch to failing duplex device -> rolls back cleanly to Pro Duplex 4x4.
+        handles
+            .output
+            .set_device(Some("Missing Duplex".into()))
+            .expect("submit failing duplex switch");
+        let rolled = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 3);
+        assert_eq!(
+            rolled.last_switch_error.as_deref(),
+            Some("duplex device busy")
+        );
+        let eff_rolled = rolled.effective.as_ref().unwrap();
+        assert_eq!(eff_rolled.backend_id, CUSTOM_ID);
+        assert_eq!(eff_rolled.output_device.as_deref(), Some("Pro Duplex 4x4"));
+        assert!(!eff_rolled.input_enabled);
+    }
+
+    static GLOBAL_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ClearGlobalCallbacksGuard;
+    impl Drop for ClearGlobalCallbacksGuard {
+        fn drop(&mut self) {
+            *lock(&AUDIO_OPENED) = None;
+            *lock(&AUDIO_STATE_CHANGED) = None;
+        }
+    }
+
+    #[test]
+    fn stale_switch_mid_input_open_and_mid_start_never_mutates_live_or_request() {
+        // Part 1 (A3.1): superseding during `open_input_stream` never starts
+        // the stale input stream and commits the newer input cleanly.
+        let input_gate = Arc::new(BlockingGate::new());
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Device A", 2, true),
+                make_input_device("in-a", "Mic A", 2, true),
+                make_input_device("in-slow", "Slow Mic B", 2, false),
+                make_input_device("in-c", "Mic C", 2, false),
+            ],
+        ));
+        shared.behavior.lock().unwrap().gate_input =
+            Some(("Slow Mic B".into(), Arc::clone(&input_gate)));
+
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let launch_opts = Options {
+            output_device: Some("Device A".into()),
+            input_device: Some("Mic A".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, _) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts, None, registry, false)
+                .expect("launch Device A + Mic A");
+
+        handles
+            .input
+            .set_device(Some("Slow Mic B".into()))
+            .expect("submit gen 2");
+        assert!(
+            input_gate.wait_entered(),
+            "worker must enter Slow Mic B open"
+        );
+        handles
+            .input
+            .set_device(Some("Mic C".into()))
+            .expect("submit gen 3");
+        input_gate.release();
+
+        let st = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 3);
+        let eff = st.effective.as_ref().unwrap();
+        assert_eq!(eff.input_device.as_deref(), Some("Mic C"));
+        assert!(eff.input_enabled);
+        let started = shared.started_log.lock().unwrap().clone();
+        assert!(
+            !started.iter().any(|name| name == "Slow Mic B"),
+            "stale Slow Mic B must never start playing; started={started:?}"
+        );
+        drop(handles);
+
+        // Part 2 (A3.1): superseding DURING `output.start()` hits
+        // `SwitchCoordinator::commit_completion` RejectedStale, drops the stale
+        // stream without mutating `self.live` or `self.request`, so a following
+        // failing switch rolls back to true last-good `Device A` (NOT `Slow Start B`).
+        let start_gate = Arc::new(BlockingGate::new());
+        let shared2 = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Device A", 2, true),
+                make_output_device("out-b", "Slow Start B", 2, false),
+                make_output_device("out-c", "Broken C", 2, false),
+            ],
+        ));
+        {
+            let mut b = shared2.behavior.lock().unwrap();
+            b.gate_start = Some(("Slow Start B".into(), Arc::clone(&start_gate)));
+            b.fail_outputs
+                .push(("Broken C".into(), "Broken C unavailable".into()));
+        }
+
+        let registry2 = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared2) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles2, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry2,
+            false,
+        )
+        .expect("launch Device A");
+
+        handles2
+            .output
+            .set_device(Some("Slow Start B".into()))
+            .expect("submit gen 2");
+        assert!(
+            start_gate.wait_entered(),
+            "worker must enter Slow Start B start()"
+        );
+        handles2
+            .output
+            .set_device(Some("Broken C".into()))
+            .expect("submit gen 3");
+        start_gate.release();
+
+        let rolled = wait_for_state(&handles2, |s| !s.switching && s.switch_generation == 3);
+        assert_eq!(
+            rolled.last_switch_error.as_deref(),
+            Some("Broken C unavailable")
+        );
+        assert_eq!(
+            rolled
+                .effective
+                .as_ref()
+                .and_then(|e| e.output_device.as_deref()),
+            Some("Device A"),
+            "rollback must restore true last-good Device A, never stale Slow Start B"
+        );
+    }
+
+    #[test]
+    fn sequential_set_device_then_set_enabled_composes_and_notifies_superseded() {
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearGlobalCallbacksGuard;
+
+        let opened_events: Arc<Mutex<Vec<Result<AudioOpened, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&opened_events);
+        on_audio_opened(move |res| {
+            events_cb.lock().unwrap().push(res);
+        });
+
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-studio", "Studio Out", 2, true),
+                make_input_device("in-def", "Default Laptop Mic", 1, true),
+                make_input_device("in-iface", "Interface", 2, false),
+            ],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry,
+            false,
+        )
+        .expect("launch with input disabled");
+        assert!(!handles.input.is_enabled());
+
+        // Immediately issue `set_device("Interface")` followed by `set_enabled(true)`.
+        handles
+            .input
+            .set_device(Some("Interface".into()))
+            .expect("submit set_device");
+        handles.input.set_enabled(true).expect("submit set_enabled");
+
+        let final_state = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 3);
+        let eff = final_state.effective.as_ref().expect("stream active");
+        assert!(eff.input_enabled);
+        assert_eq!(eff.input_device.as_deref(), Some("Interface"));
+        assert_eq!(
+            shared.default_mic_opens.load(Ordering::Relaxed),
+            0,
+            "sequential set_device + set_enabled must NEVER open default mic"
+        );
+
+        // Wait briefly for both terminal `on_audio_opened` callbacks to arrive.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while opened_events.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let events = opened_events.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            2,
+            "every submitted request must produce a terminal on_audio_opened callback: {events:?}"
+        );
+        // Either gen 2 completed on Interface before gen 3 arrived, or gen 2 was
+        // superseded and coalesced with gen 3 — in both cases gen 3 MUST be Ok on Interface,
+        // and any Err MUST be an explicit superseded notification.
+        if let Err(err) = &events[0] {
+            assert!(
+                err.contains("superseded"),
+                "superseded callback must report superseded error, got: {err}"
+            );
+        }
+        let final_opened = events[1]
+            .as_ref()
+            .expect("final composed request must succeed");
+        assert_eq!(final_opened.input_device.as_deref(), Some("Interface"));
+        assert_eq!(final_opened.input_channels, Some(2));
+    }
+
+    #[test]
+    fn switch_coordinator_concurrent_begin_switch_keeps_pending_generation_monotonic() {
+        let coord = Arc::new(SwitchCoordinator::new());
+        let threads = 8usize;
+        let iters = 200usize;
+        let mut join_handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let c = Arc::clone(&coord);
+            join_handles.push(std::thread::spawn(move || {
+                let mut seen = Vec::with_capacity(iters);
+                let mut last_pending = 0u64;
+                for _ in 0..iters {
+                    let g = c.begin_switch();
+                    seen.push(g);
+                    let snap = c.snapshot();
+                    assert!(
+                        snap.pending_generation >= g,
+                        "pending_generation {} must never regress below reserved generation {}",
+                        snap.pending_generation,
+                        g
+                    );
+                    assert!(
+                        snap.pending_generation >= last_pending,
+                        "pending_generation regressed from {last_pending} to {}",
+                        snap.pending_generation
+                    );
+                    last_pending = snap.pending_generation;
+                }
+                seen
+            }));
+        }
+        let mut all_gens = Vec::with_capacity(threads * iters);
+        for h in join_handles {
+            all_gens.extend(h.join().unwrap());
+        }
+        all_gens.sort_unstable();
+        let expected: Vec<u64> = (1..=(threads * iters) as u64).collect();
+        assert_eq!(all_gens, expected);
+        let final_snap = coord.snapshot();
+        assert_eq!(final_snap.pending_generation, (threads * iters) as u64);
+        assert!(final_snap.switching);
+    }
+
+    #[test]
+    fn cold_launch_state_callback_observes_registered_global_session() {
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearGlobalCallbacksGuard;
+
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Launch Out", 2, true),
+                make_output_device("out-b", "Switched Out", 2, false),
+            ],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+
+        let observed_runtime_some = Arc::new(AtomicBool::new(false));
+        let reentrant_switch_ok = Arc::new(AtomicBool::new(false));
+        let observed_cb = Arc::clone(&observed_runtime_some);
+        let switch_cb = Arc::clone(&reentrant_switch_ok);
+        on_audio_state_changed(move |snap| {
+            if snap.switch_generation == 1 {
+                if audio_runtime_state().is_some() {
+                    observed_cb.store(true, Ordering::Release);
+                }
+                if request_audio_switch(AudioSwitchRequest {
+                    output_device: Some("Switched Out".into()),
+                    ..AudioSwitchRequest::default()
+                })
+                .is_ok()
+                {
+                    switch_cb.store(true, Ordering::Release);
+                }
+            }
+        });
+
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry,
+            true,
+        )
+        .expect("cold launch with global session registration");
+        assert!(
+            observed_runtime_some.load(Ordering::Acquire),
+            "on_audio_state_changed during cold launch must see audio_runtime_state().is_some()"
+        );
+        assert!(
+            reentrant_switch_ok.load(Ordering::Acquire),
+            "request_audio_switch() inside initial cold-launch callback must succeed"
+        );
+        let switched = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 2);
+        assert_eq!(
+            switched
+                .effective
+                .as_ref()
+                .and_then(|e| e.output_device.as_deref()),
+            Some("Switched Out")
+        );
+        assert!(audio_runtime_state().is_some());
+        drop(handles);
+        assert!(audio_runtime_state().is_none());
+    }
+
+    #[test]
+    fn registry_post_startup_registration_and_reentrant_descriptor_drop_safety() {
+        const REENTRANT_ID: &str = "reentrant-lock-test";
+        struct ReentrantProvider {
+            id: &'static str,
+            in_descriptor: AtomicBool,
+            descriptor_reentries: Arc<AtomicUsize>,
+            drop_reentries: Arc<AtomicUsize>,
+        }
+        impl Drop for ReentrantProvider {
+            fn drop(&mut self) {
+                let _ = list_audio_backends();
+                self.drop_reentries.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl StandaloneAudioBackendProvider for ReentrantProvider {
+            fn descriptor(&self) -> AudioBackendEntry {
+                if !self.in_descriptor.swap(true, Ordering::AcqRel) {
+                    let _ = list_audio_backends();
+                    self.descriptor_reentries.fetch_add(1, Ordering::Relaxed);
+                    self.in_descriptor.store(false, Ordering::Release);
+                }
+                AudioBackendEntry {
+                    api: AudioApi::from_id(self.id),
+                    id: self.id.to_owned(),
+                    display_name: "Reentrant Test".to_owned(),
+                    availability: AudioBackendAvailability::Available,
+                    coupled_duplex: false,
+                    is_default: false,
+                    fixed_clock: false,
+                }
+            }
+            fn api_static_name(&self) -> &'static str {
+                "Reentrant Test"
+            }
+            fn enumerate_devices(&self) -> Result<Vec<AudioDeviceEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn probe_output_config(
+                &self,
+                _req: &BackendStreamRequest,
+            ) -> Result<NegotiatedStreamConfig, String> {
+                Err("unused".into())
+            }
+            fn open_output_stream(
+                &self,
+                _req: &BackendStreamRequest,
+                _build_callback: StandaloneCallbackFactory<'_>,
+            ) -> Result<Box<dyn StandaloneAudioStream>, String> {
+                Err("unused".into())
+            }
+        }
+
+        // Part 1 (A4.1): register a provider AFTER worker startup and switch to it.
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![make_output_device("out-a", "Shared Out", 2, true)],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry.clone(),
+            false,
+        )
+        .expect("launch on shared");
+
+        let late_pro = Arc::new(FakeBackendProvider::new(
+            "late-pro",
+            "Late Pro",
+            AudioBackendAvailability::Available,
+            true,
+            false,
+            vec![make_duplex_device("late-1", "Late Duplex 2x2", 2, 2)],
+        ));
+        registry
+            .register_isolated(Arc::clone(&late_pro) as Arc<dyn StandaloneAudioBackendProvider>);
+
+        let patch = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                backend_id: Some("late-pro".into()),
+                output_device: Some("Late Duplex 2x2".into()),
+                input_enabled: Some(true),
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .expect("late-registered provider must validate cleanly");
+        handles
+            .output
+            .engine
+            .submit_reconfigure(patch)
+            .expect("submit switch to late-registered provider");
+
+        let switched = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 2);
+        assert_eq!(switched.last_switch_error, None);
+        let eff = switched.effective.as_ref().expect("late-pro running");
+        assert_eq!(eff.backend_id, "late-pro");
+        assert_eq!(eff.output_device.as_deref(), Some("Late Duplex 2x2"));
+        assert!(eff.input_enabled);
+        drop(handles);
+
+        // Part 2 (A4.1): reentrant `descriptor()` and `Drop` calling
+        // `list_audio_backends()` must never deadlock on `EXTERNAL_BACKENDS`.
+        let desc_count = Arc::new(AtomicUsize::new(0));
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        register_audio_backend(Arc::new(ReentrantProvider {
+            id: REENTRANT_ID,
+            in_descriptor: AtomicBool::new(false),
+            descriptor_reentries: Arc::clone(&desc_count),
+            drop_reentries: Arc::clone(&drop_count),
+        }));
+        // Replacing an existing entry drops the old Arc outside the lock.
+        register_audio_backend(Arc::new(ReentrantProvider {
+            id: REENTRANT_ID,
+            in_descriptor: AtomicBool::new(false),
+            descriptor_reentries: Arc::clone(&desc_count),
+            drop_reentries: Arc::clone(&drop_count),
+        }));
+        assert_eq!(drop_count.load(Ordering::Relaxed), 1);
+        assert!(unregister_audio_backend(REENTRANT_ID));
+        assert_eq!(drop_count.load(Ordering::Relaxed), 2);
+        assert!(desc_count.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn duplex_eight_in_two_out_preserves_all_capture_channels_zero_alloc() {
+        let custom = Arc::new(FakeBackendProvider::new(
+            "duplex-8x2",
+            "Duplex 8x2",
+            AudioBackendAvailability::Available,
+            true,
+            true,
+            vec![make_duplex_device("dup-8x2", "Interface 8x2", 8, 2)],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&custom) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("duplex-8x2".into()),
+        );
+        let opts = Options {
+            audio_api: Some("duplex-8x2".into()),
+            output_device: Some("Interface 8x2".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, opened) =
+            start_session_with_registry::<MockEnginePlugin>(&opts, None, registry, false)
+                .expect("launch 8-in / 2-out duplex");
+        assert_eq!(opened.input_channels, Some(8));
+        assert_eq!(opened.output_channels, 2);
+
+        // Route hardware inputs 5-6 (`Stereo { base: 4 }`) to the stereo plugin.
+        handles
+            .input
+            .set_channel_route(ChannelRoute::Stereo { base: 4 });
+        // 2 frames x 8 capture channels.
+        let duplex_in = vec![
+            0.0, 0.0, 0.0, 0.0, 0.35, -0.45, 0.0, 0.9, // frame 0
+            0.0, 0.0, 0.0, 0.0, 0.65, -0.75, 0.0, -0.8, // frame 1
+        ];
+        let mut duplex_out = vec![0.0f32; 2 * 2];
+        let ((), allocs) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            custom.invoke_active_callback(Some(&duplex_in), 8, &mut duplex_out);
+        });
+        assert_eq!(
+            allocs, 0,
+            "8-in/2-out duplex callback must allocate zero bytes"
+        );
+        assert_eq!(duplex_out, vec![0.35, -0.45, 0.65, -0.75]);
+
+        // Route hardware input 8 (`Mono { base: 7 }`) to both plugin inputs.
+        handles
+            .input
+            .set_channel_route(ChannelRoute::Mono { base: 7 });
+        let mut mono_out = vec![0.0f32; 2 * 2];
+        let ((), allocs_mono) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            custom.invoke_active_callback(Some(&duplex_in), 8, &mut mono_out);
+        });
+        assert_eq!(allocs_mono, 0);
+        assert_eq!(mono_out, vec![0.9, 0.9, -0.8, -0.8]);
+    }
+
+    #[test]
+    fn direct_route_zero_fills_trailing_incomplete_frame_samples() {
+        let bufs = vec![vec![0.25f32, 0.5], vec![-0.25, -0.5]];
+        // 2 stereo frames = 4 samples, plus 1 trailing incomplete sample poisoned with 99.0.
+        let mut data = vec![99.0f32; 5];
+        write_output_to_device(
+            &mut data,
+            2,
+            2,
+            &bufs,
+            true,
+            ChannelRoute::Direct,
+            #[cfg(feature = "playback")]
+            None,
+        );
+        assert_eq!(data, vec![0.25, -0.25, 0.5, -0.5, 0.0]);
+    }
+
+    #[test]
+    fn unconfirmed_buffer_size_stays_none_until_observed_in_callbacks() {
+        let cpal_like = Arc::new(FakeBackendProvider::new(
+            "cpal-like",
+            "CPAL-like",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![make_output_device("out-1", "ALSA-like Out", 2, true)],
+        ));
+        cpal_like.behavior.lock().unwrap().report_unconfirmed_buffer = true;
+
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&cpal_like) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("cpal-like".into()),
+        );
+        let opts = Options {
+            sample_rate: Some(48_000),
+            buffer_size: Some(256),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, opened) =
+            start_session_with_registry::<MockEnginePlugin>(&opts, None, registry, false)
+                .expect("launch with unconfirmed period");
+        assert_eq!(opened.requested_buffer_frames, Some(256));
+        assert_eq!(opened.effective_buffer_frames, None);
+
+        let before_cb = handles.runtime_state();
+        assert_eq!(before_cb.requested_buffer_frames, Some(256));
+        assert_eq!(before_cb.effective_buffer_frames, None);
+        assert_eq!(before_cb.measured_period_frames, None);
+        assert_eq!(before_cb.measured_period_ms, None);
+
+        // Drive an actual 192-frame callback (simulating ALSA set_period_size_near rounding).
+        let mut out = vec![0.0f32; 192 * 2];
+        cpal_like.invoke_active_callback(None, 0, &mut out);
+
+        let after_cb = handles.runtime_state();
+        assert_eq!(after_cb.measured_period_frames, Some(192));
+        assert_eq!(after_cb.effective_buffer_frames, Some(192));
+        let expected_ms = period_ms(192, 48_000);
+        assert!((after_cb.measured_period_ms.unwrap() - expected_ms).abs() < 1e-6);
+    }
+
+    #[test]
+    fn catalog_preserves_enumeration_errors_disjoint_buffer_ranges_and_cpal_control_panel_flag() {
+        // 1 (A1.1): Enumeration error turns backend Unavailable { reason } instead
+        // of silently reporting Available with an empty device list.
+        let failing_enum = Arc::new(FakeBackendProvider::new(
+            "broken-enum",
+            "Broken Enum",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            Vec::new(),
+        ));
+        failing_enum.behavior.lock().unwrap().fail_enumerate =
+            Some("audio daemon socket refused".into());
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&failing_enum) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("broken-enum".into()),
+        );
+        let catalog = registry.inspect_catalog(Some("broken-enum"));
+        assert_eq!(catalog.devices, Vec::<AudioDeviceEntry>::new());
+        assert_eq!(
+            catalog
+                .backend("broken-enum")
+                .unwrap()
+                .availability
+                .unavailable_reason(),
+            Some("audio daemon socket refused")
+        );
+
+        // 2 (A1.1): Disjoint CPAL buffer-frame ranges (64..=64 and 512..=512) are
+        // preserved as two ranges without fabricating support for 256 in between.
+        let r64 = cpal::SupportedStreamConfigRange::new(
+            2,
+            48_000,
+            48_000,
+            cpal::SupportedBufferSize::Range { min: 64, max: 64 },
+            cpal::SampleFormat::F32,
+        );
+        let r512 = cpal::SupportedStreamConfigRange::new(
+            2,
+            48_000,
+            48_000,
+            cpal::SupportedBufferSize::Range { min: 512, max: 512 },
+            cpal::SampleFormat::F32,
+        );
+        let (ch, support) = collect_rate_period_support(&[r512, r64], None);
+        assert_eq!(ch, 2);
+        assert_eq!(support.buffer_frame_range, None);
+        assert_eq!(
+            support.buffer_frame_ranges,
+            vec![
+                BufferFrameRange {
+                    min_frames: 64,
+                    max_frames: 64,
+                    granularity: None,
+                },
+                BufferFrameRange {
+                    min_frames: 512,
+                    max_frames: 512,
+                    granularity: None,
+                },
+            ]
+        );
+        assert!(support.supports_buffer_frames(64));
+        assert!(support.supports_buffer_frames(512));
+        assert!(!support.supports_buffer_frames(256));
+        assert_eq!(support.supported_buffer_frames, vec![64, 512]);
+    }
+
+    #[test]
+    fn stale_abort_preserves_and_restores_last_good_audio_and_capture() {
+        // Part 1 (A3.1): different non-duplex device preserves old live + capture
+        // across stale abort even if the superseding command fails validation.
+        let gate1 = Arc::new(BlockingGate::new());
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Device A", 2, true),
+                make_output_device("out-b", "Slow Device B", 2, false),
+                make_input_device("in-a", "Mic A", 2, true),
+            ],
+        ));
+        shared.behavior.lock().unwrap().gate_output =
+            Some(("Slow Device B".into(), Arc::clone(&gate1)));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let launch_opts = Options {
+            output_device: Some("Device A".into()),
+            input_device: Some("Mic A".into()),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, _) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts, None, registry, false)
+                .expect("launch Device A + Mic A");
+        assert!(handles.input.is_enabled());
+
+        handles
+            .output
+            .set_device(Some("Slow Device B".into()))
+            .expect("submit gen 2");
+        assert!(gate1.wait_entered(), "worker must enter Slow Device B open");
+
+        // Supersede with an invalid bus-layout command so `check_layout` fails.
+        handles
+            .output
+            .engine
+            .submit(|generation| EngineCmd::Layout {
+                generation,
+                index: 99,
+            })
+            .expect("submit invalid layout gen 3");
+        gate1.release();
+
+        let st = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 3);
+        assert!(st.last_switch_error.is_some());
+        assert!(
+            handles.input.is_enabled(),
+            "capture must remain active after stale abort + invalid layout"
+        );
+        let eff = st.effective.as_ref().expect("last-good stream preserved");
+        assert_eq!(eff.output_device.as_deref(), Some("Device A"));
+        assert_eq!(eff.input_device.as_deref(), Some("Mic A"));
+        assert!(eff.input_enabled);
+        drop(handles);
+
+        // Part 2 (A3.1): coupled duplex (where hardware must close before reopen)
+        // restores last-good duplex stream + capture cleanly on stale abort.
+        let gate2 = Arc::new(BlockingGate::new());
+        let duplex = Arc::new(FakeBackendProvider::new(
+            "duplex-pro",
+            "Duplex Pro",
+            AudioBackendAvailability::Available,
+            true,
+            true,
+            vec![make_duplex_device("dup-1", "Pro Duplex 4x4", 4, 4)],
+        ));
+        let registry2 = BackendRegistry::from_providers(
+            vec![Arc::clone(&duplex) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("duplex-pro".into()),
+        );
+        let launch_opts2 = Options {
+            audio_api: Some("duplex-pro".into()),
+            output_device: Some("Pro Duplex 4x4".into()),
+            sample_rate: Some(48_000),
+            input_enabled: Some(true),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles2, _) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts2, None, registry2, false)
+                .expect("launch duplex with capture");
+        assert!(handles2.input.is_enabled());
+
+        // Arm gate for the reopen at 96 kHz, then supersede with invalid layout.
+        duplex.behavior.lock().unwrap().gate_output =
+            Some(("Pro Duplex 4x4".into(), Arc::clone(&gate2)));
+        let patch96 = AudioPatch {
+            api: Some("duplex-pro".into()),
+            output_device: Some("Pro Duplex 4x4".into()),
+            sample_rate: Some(96_000),
+            input_enabled: Some(true),
+            ..AudioPatch::default()
+        };
+        handles2
+            .output
+            .engine
+            .submit_reconfigure(patch96)
+            .expect("submit 96k reopen gen 2");
+        assert!(gate2.wait_entered(), "worker must enter duplex 96k reopen");
+
+        // Disarm gate before releasing so the restore of 48k does not re-block.
+        duplex.behavior.lock().unwrap().gate_output = None;
+        handles2
+            .output
+            .engine
+            .submit(|generation| EngineCmd::Layout {
+                generation,
+                index: 99,
+            })
+            .expect("submit invalid layout gen 3");
+        gate2.release();
+
+        let st2 = wait_for_state(&handles2, |s| !s.switching && s.switch_generation == 3);
+        assert!(st2.last_switch_error.is_some());
+        assert!(
+            handles2.input.is_enabled(),
+            "duplex capture must be restored after stale abort when old stream had to close first"
+        );
+        let eff2 = st2.effective.as_ref().expect("duplex stream restored");
+        assert_eq!(eff2.output_device.as_deref(), Some("Pro Duplex 4x4"));
+        assert_eq!(eff2.effective_sample_rate, 48_000);
+        assert!(eff2.input_enabled);
+        assert_eq!(eff2.input_channels, Some(4));
+    }
+
+    #[test]
+    fn reversed_and_concurrent_generation_enqueue_completes_latest_generation() {
+        // Part 1 (A3.2): even if generations 4 and 3 arrive out of order on the
+        // channel while the worker is busy, sorting + max-generation tracking
+        // ensures generation 4 executes and completes without stranding.
+        let gate = Arc::new(BlockingGate::new());
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Device A", 2, true),
+                make_output_device("out-gate", "Gate Out", 2, false),
+                make_output_device("out-b", "Device B", 2, false),
+                make_output_device("out-c", "Device C", 2, false),
+            ],
+        ));
+        shared.behavior.lock().unwrap().gate_output = Some(("Gate Out".into(), Arc::clone(&gate)));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry,
+            false,
+        )
+        .expect("launch Device A");
+
+        // Block worker in gen 2 (`Gate Out`).
+        handles
+            .output
+            .set_device(Some("Gate Out".into()))
+            .expect("submit gen 2");
+        assert!(gate.wait_entered(), "worker must enter Gate Out");
+
+        // Reserve gen 3 and gen 4, then deliberately enqueue gen 4 BEFORE gen 3!
+        let g3 = handles.output.engine.coordinator.begin_switch();
+        let g4 = handles.output.engine.coordinator.begin_switch();
+        assert_eq!((g3, g4), (3, 4));
+        handles
+            .output
+            .engine
+            .send(EngineCmd::OutputDevice {
+                generation: g4,
+                name: Some("Device C".into()),
+            })
+            .expect("send gen 4 first");
+        handles
+            .output
+            .engine
+            .send(EngineCmd::OutputDevice {
+                generation: g3,
+                name: Some("Device B".into()),
+            })
+            .expect("send gen 3 second");
+        gate.release();
+
+        let st = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 4);
+        assert_eq!(st.pending_generation, 4);
+        assert_eq!(
+            st.effective
+                .as_ref()
+                .and_then(|e| e.output_device.as_deref()),
+            Some("Device C"),
+            "highest generation (4 -> Device C) must win and complete cleanly"
+        );
+
+        // Part 2 (A3.2): concurrent multi-threaded `Engine::submit` calls never
+        // stall `pending_generation` or leave the worker switching forever.
+        let mut threads = Vec::new();
+        for tid in 0..6usize {
+            let out = handles.output.clone();
+            threads.push(std::thread::spawn(move || {
+                for step in 0..10usize {
+                    let target = if (tid + step).is_multiple_of(2) {
+                        "Device A"
+                    } else {
+                        "Device C"
+                    };
+                    out.set_device(Some(target.into()))
+                        .expect("concurrent submit");
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let latest = handles.output.engine.coordinator.latest_generation();
+        let settled = wait_for_state(&handles, |s| !s.switching && s.switch_generation == latest);
+        assert_eq!(settled.pending_generation, latest);
+        assert_eq!(settled.last_switch_error, None);
+    }
+
+    #[test]
+    fn failed_open_racing_with_supersession_emits_superseded_and_preserves_pending_target() {
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearGlobalCallbacksGuard;
+
+        let opened_events: Arc<Mutex<Vec<Result<AudioOpened, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&opened_events);
+        on_audio_opened(move |res| {
+            events_cb.lock().unwrap().push(res);
+        });
+
+        let gate = Arc::new(BlockingGate::new());
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-studio", "Studio Out", 2, true),
+                make_output_device("out-good", "Good Out", 2, false),
+                make_output_device("out-fail", "Slow Failing Out", 2, false),
+                make_input_device("in-def", "Default Laptop Mic", 1, true),
+                make_input_device("in-iface", "Interface", 2, false),
+            ],
+        ));
+        {
+            let mut b = shared.behavior.lock().unwrap();
+            b.gate_output = Some(("Slow Failing Out".into(), Arc::clone(&gate)));
+            b.fail_outputs.push((
+                "Slow Failing Out".into(),
+                "Slow Failing Out hardware fault".into(),
+            ));
+        }
+
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry,
+            false,
+        )
+        .expect("launch Studio Out");
+
+        // Gen 2: requests Slow Failing Out + Interface mic (enabled).
+        let patch = AudioPatch {
+            output_device: Some("Slow Failing Out".into()),
+            input_device: Some("Interface".into()),
+            input_enabled: Some(true),
+            ..AudioPatch::default()
+        };
+        handles
+            .output
+            .engine
+            .submit_reconfigure(patch)
+            .expect("submit failing gen 2");
+        assert!(
+            gate.wait_entered(),
+            "worker must enter Slow Failing Out open"
+        );
+
+        // Gen 3 arrives BEFORE gen 2 fails open: partial update changing ONLY
+        // output device to Good Out (must inherit Interface + input_enabled=true!).
+        handles
+            .output
+            .set_device(Some("Good Out".into()))
+            .expect("submit superseding gen 3");
+        gate.release();
+
+        let final_state = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 3);
+        assert_eq!(final_state.last_switch_error, None);
+        let eff = final_state.effective.as_ref().expect("Good Out running");
+        assert_eq!(eff.output_device.as_deref(), Some("Good Out"));
+        assert_eq!(eff.input_device.as_deref(), Some("Interface"));
+        assert!(eff.input_enabled);
+        assert_eq!(
+            shared.default_mic_opens.load(Ordering::Relaxed),
+            0,
+            "default mic must never be armed"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while opened_events.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let events = opened_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "both gen 2 and gen 3 must emit callbacks");
+        let gen2_err = events[0]
+            .as_ref()
+            .expect_err("superseded failing gen 2 must emit superseded Err");
+        assert!(
+            gen2_err.contains("superseded"),
+            "gen 2 callback must report supersession, not rollback failure: {gen2_err}"
+        );
+        let gen3_ok = events[1]
+            .as_ref()
+            .expect("gen 3 must succeed on Good Out + Interface");
+        assert_eq!(gen3_ok.output_device.as_deref(), Some("Good Out"));
+        assert_eq!(gen3_ok.input_device.as_deref(), Some("Interface"));
+    }
+
+    #[test]
+    fn stale_abort_stops_live_stream_before_prepare_and_restores_prepared_rate() {
+        // Device A negotiates 48 kHz; Device B negotiates 44.1 kHz — both with
+        // `requested_sample_rate = None` (Auto). Proves:
+        // (a) `Plugin::prepare()` NEVER runs while Device A's output stream is live, and
+        // (b) after stale rollback, Device A is running AND the plugin's prepared
+        //     sample rate is restored to 48 kHz (never left stuck at 44.1 kHz).
+        let dev_a = make_output_device("out-48k", "Device A 48k", 2, true);
+        let mut dev_b = make_output_device("out-44k", "Device B 44k", 2, false);
+        dev_b.support.default_sample_rate = Some(44_100);
+        if let Some(s) = &mut dev_b.output_support {
+            s.default_sample_rate = Some(44_100);
+        }
+
+        let start_gate = Arc::new(BlockingGate::new());
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![dev_a, dev_b],
+        ));
+        shared.behavior.lock().unwrap().gate_start =
+            Some(("Device B 44k".into(), Arc::clone(&start_gate)));
+
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let launch_opts = Options {
+            output_device: Some("Device A 48k".into()),
+            sample_rate: None,
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, opened) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts, None, registry, false)
+                .expect("launch Device A @ 48k");
+        assert_eq!(opened.effective_sample_rate, 48_000);
+        assert_eq!(shared.live_outputs.load(Ordering::Acquire), 1);
+
+        {
+            let mut p = handles.plugin.lock().unwrap();
+            assert_eq!(p.prepared_sample_rate, 48_000);
+            p.live_counter = Some(Arc::clone(&shared.live_outputs));
+        }
+
+        // Gen 2: switch to Device B (still requested_sample_rate = None, but
+        // Device B negotiates effective 44.1 kHz). Gate blocks in `start()`
+        // AFTER `prepare(44_100)` has executed.
+        handles
+            .output
+            .set_device(Some("Device B 44k".into()))
+            .expect("submit gen 2");
+        assert!(
+            start_gate.wait_entered(),
+            "worker must enter Device B start() after prepare(44_100)"
+        );
+
+        // Device A MUST already have been stopped before `prepare(44_100)` ran.
+        {
+            let p = handles.plugin.lock().unwrap();
+            assert_eq!(p.prepared_sample_rate, 44_100);
+            assert_eq!(
+                p.live_at_prepare,
+                vec![0],
+                "Plugin::prepare() must NEVER run while a previous output stream is live"
+            );
+        }
+
+        // Gen 3: supersede with an invalid layout so gen 2 aborts as Stale and
+        // rollback must restore Device A AND re-prepare the plugin to 48 kHz.
+        handles
+            .output
+            .engine
+            .submit(|generation| EngineCmd::Layout {
+                generation,
+                index: 99,
+            })
+            .expect("submit invalid layout gen 3");
+        start_gate.release();
+
+        let st = wait_for_state(&handles, |s| !s.switching && s.switch_generation == 3);
+        assert!(st.last_switch_error.is_some());
+        let eff = st.effective.as_ref().expect("Device A restored");
+        assert_eq!(eff.output_device.as_deref(), Some("Device A 48k"));
+        assert_eq!(eff.effective_sample_rate, 48_000);
+        assert_eq!(
+            shared.live_outputs.load(Ordering::Acquire),
+            1,
+            "Device A must be running after stale rollback"
+        );
+
+        let p = handles.plugin.lock().unwrap();
+        assert_eq!(
+            p.prepared_sample_rate, 48_000,
+            "plugin DSP preparation must be restored to 48 kHz after stale rollback"
+        );
+        assert_eq!(p.prepared_history, vec![48_000, 44_100, 48_000]);
+        assert_eq!(
+            p.live_at_prepare,
+            vec![0, 0],
+            "every prepare() call must observe zero live output callbacks"
+        );
     }
 }
 
