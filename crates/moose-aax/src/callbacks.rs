@@ -24,7 +24,7 @@ use moose_core::delay::ReportedDelay;
 use moose_core::editor::{Editor, RawWindowHandle, ResizeConstraint::FitAspect, fit_logical_size};
 use moose_core::events::{
     Event, EventBody, ExactEvent, ExactEventBody, LosslessEventRef, OutputEventStatus,
-    PullCommitMode, RawMidi1, TransportInfo,
+    PullCommitMode, RawMidi1, TransportInfo, TransportValidity,
 };
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal};
@@ -52,8 +52,12 @@ use crate::ffi::{
     MOOSE_AAX_NATIVE_EVENT_MIDI1, MOOSE_AAX_NATIVE_EVENT_SYSEX, MOOSE_AAX_PARAM_FLAG_AUTOMATABLE,
     MOOSE_AAX_PARAM_FLAG_BYPASS, MOOSE_AAX_PARAM_FLAG_HIDDEN, MOOSE_AAX_PARAM_FLAG_READ_ONLY,
     MOOSE_AAX_RANGE_CUSTOM, MOOSE_AAX_RANGE_DISCRETE, MOOSE_AAX_RANGE_LINEAR, MOOSE_AAX_RANGE_LOG,
-    MOOSE_AAX_VIEW_HWND, MOOSE_AAX_VIEW_NSVIEW, MooseAaxHostSink, MooseAaxNativeEvent,
-    MooseAaxParamInfo, MooseAaxTransportSnapshot,
+    MOOSE_AAX_TRANSPORT_GRANULAR_MASK, MOOSE_AAX_TRANSPORT_VALID_BAR_START,
+    MOOSE_AAX_TRANSPORT_VALID_BEATS, MOOSE_AAX_TRANSPORT_VALID_LOOP,
+    MOOSE_AAX_TRANSPORT_VALID_METER, MOOSE_AAX_TRANSPORT_VALID_PLAYING,
+    MOOSE_AAX_TRANSPORT_VALID_SAMPLES, MOOSE_AAX_TRANSPORT_VALID_TEMPO, MOOSE_AAX_VIEW_HWND,
+    MOOSE_AAX_VIEW_NSVIEW, MooseAaxHostSink, MooseAaxNativeEvent, MooseAaxParamInfo,
+    MooseAaxTransportSnapshot,
 };
 use crate::host_sink::{AaxHostSink, editor_context, run_host_drain};
 use crate::instance::{AaxAudio, AaxGui, AaxInstance};
@@ -123,35 +127,105 @@ fn fill_param_info(
     out.flags = flags;
 }
 
-fn build_transport(snap: &MooseAaxTransportSnapshot) -> Option<TransportInfo> {
+fn build_transport(snap: &MooseAaxTransportSnapshot, sample_rate: f64) -> Option<TransportInfo> {
     if snap.valid == 0 {
         return None;
     }
-    let mut info = TransportInfo {
-        playing: snap.playing != 0,
-        ..TransportInfo::default()
-    };
-    if snap.tempo.is_finite() && snap.tempo > 0.0 {
-        info.tempo = snap.tempo;
-    }
-    if snap.time_sig_num > 0 && snap.time_sig_den > 0 {
-        info.time_sig_num = u8::try_from(snap.time_sig_num).unwrap_or(4);
-        info.time_sig_den = u8::try_from(snap.time_sig_den).unwrap_or(4);
-    }
-    if snap.position_samples.is_finite() {
-        info.position_samples = sample_pos_i64(snap.position_samples);
-    }
-    if snap.position_beats.is_finite() {
-        info.position_beats = snap.position_beats;
-    }
-    if snap.bar_start_beats.is_finite() {
-        info.bar_start_beats = snap.bar_start_beats;
-    }
-    if snap.loop_active != 0 && snap.loop_start_beats.is_finite() && snap.loop_end_beats.is_finite()
-    {
-        info.loop_active = true;
-        info.loop_start_beats = snap.loop_start_beats;
-        info.loop_end_beats = snap.loop_end_beats;
+    let flags = snap.valid;
+    let granular = flags & MOOSE_AAX_TRANSPORT_GRANULAR_MASK != 0;
+    let has_sr = sample_rate.is_finite() && sample_rate > 0.0;
+    let mut info = TransportInfo::default();
+
+    if granular {
+        if flags & MOOSE_AAX_TRANSPORT_VALID_PLAYING != 0 {
+            info.playing = snap.playing != 0;
+            info.validity |= TransportValidity::PLAYING_STATE;
+        }
+        if flags & MOOSE_AAX_TRANSPORT_VALID_TEMPO != 0
+            && snap.tempo.is_finite()
+            && snap.tempo > 0.0
+        {
+            info.tempo = snap.tempo;
+            info.validity |= TransportValidity::TEMPO;
+        }
+        if flags & MOOSE_AAX_TRANSPORT_VALID_METER != 0
+            && snap.time_sig_num > 0
+            && snap.time_sig_den > 0
+        {
+            info.time_sig_num = u8::try_from(snap.time_sig_num).unwrap_or(u8::MAX);
+            info.time_sig_den = u8::try_from(snap.time_sig_den).unwrap_or(u8::MAX);
+            info.validity |= TransportValidity::TIME_SIGNATURE;
+        }
+        if flags & MOOSE_AAX_TRANSPORT_VALID_SAMPLES != 0 && snap.position_samples.is_finite() {
+            info.position_samples = sample_pos_i64(snap.position_samples);
+            info.validity |= TransportValidity::POSITION_SAMPLES;
+            if has_sr {
+                info.position_seconds = snap.position_samples / sample_rate;
+                info.validity |= TransportValidity::POSITION_SECONDS;
+            }
+        }
+        if flags & MOOSE_AAX_TRANSPORT_VALID_BEATS != 0 && snap.position_beats.is_finite() {
+            info.position_beats = snap.position_beats;
+            info.validity |= TransportValidity::BEAT_POSITION;
+        }
+        if flags & MOOSE_AAX_TRANSPORT_VALID_BAR_START != 0 && snap.bar_start_beats.is_finite() {
+            info.bar_start_beats = snap.bar_start_beats;
+            info.validity |= TransportValidity::BAR_START;
+        }
+        if flags & MOOSE_AAX_TRANSPORT_VALID_LOOP != 0 {
+            info.loop_active = snap.loop_active != 0;
+            info.validity |= TransportValidity::LOOP_ACTIVE;
+            if snap.loop_start_beats.is_finite()
+                && snap.loop_end_beats.is_finite()
+                && (snap.loop_active != 0 || snap.loop_end_beats > snap.loop_start_beats)
+            {
+                info.loop_start_beats = snap.loop_start_beats;
+                info.loop_end_beats = snap.loop_end_beats;
+                info.validity |= TransportValidity::LOOP_RANGE;
+            }
+        }
+    } else {
+        // Legacy shim/caller passing `valid == 1` without per-callback flags:
+        // mark only populated/non-zero fields valid so zeroed missing fields
+        // are not falsely reported as host-supplied.
+        info.playing = snap.playing != 0;
+        if snap.playing != 0 {
+            info.validity |= TransportValidity::PLAYING_STATE;
+        }
+        if snap.tempo.is_finite() && snap.tempo > 0.0 {
+            info.tempo = snap.tempo;
+            info.validity |= TransportValidity::TEMPO;
+        }
+        if snap.time_sig_num > 0 && snap.time_sig_den > 0 {
+            info.time_sig_num = u8::try_from(snap.time_sig_num).unwrap_or(u8::MAX);
+            info.time_sig_den = u8::try_from(snap.time_sig_den).unwrap_or(u8::MAX);
+            info.validity |= TransportValidity::TIME_SIGNATURE;
+        }
+        if snap.position_samples.is_finite() && snap.position_samples != 0.0 {
+            info.position_samples = sample_pos_i64(snap.position_samples);
+            info.validity |= TransportValidity::POSITION_SAMPLES;
+            if has_sr {
+                info.position_seconds = snap.position_samples / sample_rate;
+                info.validity |= TransportValidity::POSITION_SECONDS;
+            }
+        }
+        if snap.position_beats.is_finite() && snap.position_beats != 0.0 {
+            info.position_beats = snap.position_beats;
+            info.validity |= TransportValidity::BEAT_POSITION;
+        }
+        if snap.bar_start_beats.is_finite() && snap.bar_start_beats != 0.0 {
+            info.bar_start_beats = snap.bar_start_beats;
+            info.validity |= TransportValidity::BAR_START;
+        }
+        if snap.loop_active != 0 {
+            info.loop_active = true;
+            info.validity |= TransportValidity::LOOP_ACTIVE;
+            if snap.loop_start_beats.is_finite() && snap.loop_end_beats.is_finite() {
+                info.loop_start_beats = snap.loop_start_beats;
+                info.loop_end_beats = snap.loop_end_beats;
+                info.validity |= TransportValidity::LOOP_RANGE;
+            }
+        }
     }
     Some(info)
 }
@@ -694,7 +768,7 @@ pub(crate) unsafe extern "C" fn cb_process_native<P: PluginExport>(
                 TransportInfo::default()
             } else {
                 // SAFETY: `transport` is non-null and points to the shim's snapshot for this call.
-                build_transport(unsafe { &*transport }).unwrap_or_default()
+                build_transport(unsafe { &*transport }, audio.sample_rate).unwrap_or_default()
             };
             inst.transport_slot.write(&transport_info);
 
@@ -1986,4 +2060,144 @@ pub fn rt_paranoid_smoke<P: PluginExport>() {
 
     // SAFETY: `ctx` was created above and is destroyed exactly once.
     unsafe { (cbs.destroy)(ctx) };
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::build_transport;
+    use crate::ffi::{
+        MOOSE_AAX_TRANSPORT_VALID_ANY, MOOSE_AAX_TRANSPORT_VALID_BAR_START,
+        MOOSE_AAX_TRANSPORT_VALID_BEATS, MOOSE_AAX_TRANSPORT_VALID_LOOP,
+        MOOSE_AAX_TRANSPORT_VALID_METER, MOOSE_AAX_TRANSPORT_VALID_PLAYING,
+        MOOSE_AAX_TRANSPORT_VALID_SAMPLES, MOOSE_AAX_TRANSPORT_VALID_TEMPO,
+        MooseAaxTransportSnapshot,
+    };
+    use moose_core::events::TransportValidity;
+
+    #[test]
+    fn aax_transport_preserves_independent_callback_validity() {
+        // 1. No callbacks responded -> None.
+        assert_eq!(
+            build_transport(&MooseAaxTransportSnapshot::default(), 48_000.0),
+            None
+        );
+
+        // 2. Only `GetCurrentTempo` succeeded: zeroed sample/beat/bar/playing
+        //    fields MUST stay invalid instead of being promoted because 0 is finite.
+        let tempo_only = MooseAaxTransportSnapshot {
+            valid: MOOSE_AAX_TRANSPORT_VALID_ANY | MOOSE_AAX_TRANSPORT_VALID_TEMPO,
+            tempo: 128.0,
+            ..MooseAaxTransportSnapshot::default()
+        };
+        let info = build_transport(&tempo_only, 48_000.0).expect("tempo-only snapshot");
+        assert_eq!(info.validity, TransportValidity::TEMPO);
+        assert_eq!(info.valid_playing(), None);
+        assert_eq!(info.valid_loop_active(), None);
+        assert_eq!(info.valid_tempo(), Some(128.0));
+        assert_eq!(info.valid_time_signature(), None);
+        assert_eq!(info.valid_position_samples(), None);
+        assert_eq!(info.valid_position_seconds(), None);
+        assert_eq!(info.valid_position_beats(), None);
+        assert_eq!(info.valid_bar_start_beats(), None);
+        assert_eq!(info.valid_loop_range(), None);
+        assert_eq!(info.valid_recording(), None);
+
+        // 2b. Asymmetric: `IsTransportPlaying` succeeded while `GetCurrentLoopPosition`
+        //     failed -> `PLAYING_STATE` is valid, `LOOP_ACTIVE` stays unset.
+        let playing_without_loop = MooseAaxTransportSnapshot {
+            valid: MOOSE_AAX_TRANSPORT_VALID_ANY | MOOSE_AAX_TRANSPORT_VALID_PLAYING,
+            playing: 1,
+            loop_active: 0,
+            ..MooseAaxTransportSnapshot::default()
+        };
+        let info_playing =
+            build_transport(&playing_without_loop, 48_000.0).expect("playing-only snapshot");
+        assert_eq!(info_playing.validity, TransportValidity::PLAYING_STATE);
+        assert_eq!(info_playing.valid_playing(), Some(true));
+        assert_eq!(info_playing.valid_loop_active(), None);
+        assert_eq!(info_playing.valid_loop_range(), None);
+
+        // 2c. Asymmetric: `GetCurrentLoopPosition` succeeded while `IsTransportPlaying`
+        //     failed -> `LOOP_ACTIVE` is valid, `PLAYING_STATE` stays unset.
+        let loop_without_playing = MooseAaxTransportSnapshot {
+            valid: MOOSE_AAX_TRANSPORT_VALID_ANY | MOOSE_AAX_TRANSPORT_VALID_LOOP,
+            playing: 0,
+            loop_active: 0,
+            loop_start_beats: 4.0,
+            loop_end_beats: 12.0,
+            ..MooseAaxTransportSnapshot::default()
+        };
+        let info_loop = build_transport(&loop_without_playing, 48_000.0).expect("loop-only");
+        assert_eq!(
+            info_loop.validity,
+            TransportValidity::LOOP_ACTIVE | TransportValidity::LOOP_RANGE
+        );
+        assert_eq!(info_loop.valid_playing(), None);
+        assert_eq!(info_loop.valid_loop_active(), Some(false));
+        assert_eq!(info_loop.valid_loop_range(), Some((4.0, 12.0)));
+
+        // 3. All AAX callbacks succeeded: every supported flag is valid, and
+        //    `RECORDING_STATE` stays unset (AAX_ITransport has no recording flag).
+        let full = MooseAaxTransportSnapshot {
+            valid: MOOSE_AAX_TRANSPORT_VALID_ANY
+                | MOOSE_AAX_TRANSPORT_VALID_PLAYING
+                | MOOSE_AAX_TRANSPORT_VALID_TEMPO
+                | MOOSE_AAX_TRANSPORT_VALID_METER
+                | MOOSE_AAX_TRANSPORT_VALID_SAMPLES
+                | MOOSE_AAX_TRANSPORT_VALID_BEATS
+                | MOOSE_AAX_TRANSPORT_VALID_BAR_START
+                | MOOSE_AAX_TRANSPORT_VALID_LOOP,
+            playing: 1,
+            tempo: 135.0,
+            time_sig_num: 6,
+            time_sig_den: 8,
+            position_samples: 48_000.0,
+            position_beats: 8.5,
+            bar_start_beats: 6.0,
+            loop_active: 1,
+            _pad: 0,
+            loop_start_beats: 6.0,
+            loop_end_beats: 12.0,
+        };
+        let info_full = build_transport(&full, 48_000.0).expect("full snapshot");
+        assert!(info_full.playing);
+        assert!(info_full.loop_active);
+        assert_eq!(info_full.valid_playing(), Some(true));
+        assert_eq!(info_full.valid_loop_active(), Some(true));
+        assert_eq!(info_full.valid_tempo(), Some(135.0));
+        assert_eq!(info_full.valid_time_signature(), Some((6, 8)));
+        assert_eq!(info_full.valid_position_samples(), Some(48_000));
+        assert_eq!(info_full.valid_position_seconds(), Some(1.0));
+        assert_eq!(info_full.valid_position_beats(), Some(8.5));
+        assert_eq!(info_full.valid_bar_start_beats(), Some(6.0));
+        assert_eq!(info_full.valid_loop_range(), Some((6.0, 12.0)));
+        assert!(
+            info_full
+                .validity
+                .contains(TransportValidity::PLAYING_STATE | TransportValidity::LOOP_ACTIVE)
+        );
+        assert!(
+            !info_full
+                .validity
+                .contains(TransportValidity::RECORDING_STATE)
+        );
+
+        // 4. Legacy `valid == 1` snapshot with only tempo+meter never marks
+        //    zeroed sample/beat/bar fields valid.
+        let legacy = MooseAaxTransportSnapshot {
+            valid: MOOSE_AAX_TRANSPORT_VALID_ANY,
+            playing: 1,
+            tempo: 120.0,
+            time_sig_num: 4,
+            time_sig_den: 4,
+            ..MooseAaxTransportSnapshot::default()
+        };
+        let info_legacy = build_transport(&legacy, 48_000.0).expect("legacy snapshot");
+        assert_eq!(
+            info_legacy.validity,
+            TransportValidity::PLAYING_STATE
+                | TransportValidity::TEMPO
+                | TransportValidity::TIME_SIGNATURE
+        );
+    }
 }

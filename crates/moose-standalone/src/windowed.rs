@@ -24,7 +24,6 @@ use moose_core::editor::{
     StandaloneWindowContext, StandaloneWindowEvent, StandaloneWindowHandler, StandaloneWindowHost,
     StandaloneWindowOptions, default_standalone_window_host,
 };
-use moose_core::events::EventBody;
 use moose_core::export::PluginExport;
 use moose_core::info::PluginCategory;
 use moose_core::snapshot::SnapshotSlot;
@@ -140,7 +139,7 @@ pub fn run_with_host<P: PluginExport>(
     let pending_resize = Arc::new(PendingSize::default());
 
     let plugin = Arc::clone(&audio_handles.plugin);
-    let pending = Arc::clone(&audio_handles.pending);
+    let qwerty_pending = Arc::clone(&audio_handles.qwerty_pending);
     let state_loader = audio_handles.state.clone();
     let transport = audio_handles.transport.clone();
 
@@ -184,13 +183,13 @@ pub fn run_with_host<P: PluginExport>(
         && editor.supports_floating_wayland()
     {
         let mut keys = Shortcuts {
-            pending: Arc::clone(&pending),
+            pending: Arc::clone(&qwerty_pending),
             transport: transport.clone(),
             input_ctrl: input_ctrl.clone(),
             output_ctrl: output_ctrl.clone(),
             is_effect,
             qwerty_enabled: Arc::clone(&qwerty_enabled),
-            octave_offset: 0,
+            qwerty: keyboard::QwertyMidiState::new(),
             presets: crate::presets::PresetController::with_state_loader::<P>(
                 Arc::clone(&plugin),
                 opts.presets_dir.clone(),
@@ -229,12 +228,19 @@ pub fn run_with_host<P: PluginExport>(
                 editor.as_mut(),
                 &pending_resize,
                 &wake_rx,
-                |kb| keys.key(kb),
+                |event| match event {
+                    WaylandLoopEvent::Key(kb) => keys.key(kb),
+                    WaylandLoopEvent::Tick => {
+                        keys.sync_and_drain();
+                        false
+                    }
+                },
                 std::time::Duration::from_millis(50),
             );
         } else {
             eprintln!("Error: could not open a Wayland window");
         }
+        keys.release_all_held();
         drop(wake_rx);
         moose_core::diagnostics::with_active_session(&diag_handle, || {
             editor.close();
@@ -377,13 +383,13 @@ pub fn run_with_host<P: PluginExport>(
                 last_limits: initial_limits,
                 _plugin: plugin,
                 keys: Shortcuts {
-                    pending,
+                    pending: qwerty_pending,
                     transport,
                     input_ctrl,
                     output_ctrl,
                     is_effect,
                     qwerty_enabled,
-                    octave_offset: 0,
+                    qwerty: keyboard::QwertyMidiState::new(),
                     presets: preset_ctrl,
                 },
                 _midi_thread: midi_thread,
@@ -437,6 +443,7 @@ where
     P::Params: 'static,
 {
     fn on_frame(&mut self, window: &mut dyn StandaloneWindowContext) {
+        self.keys.sync_and_drain();
         self.editor.idle();
 
         if let Some((w, h)) = self.pending_resize.take()
@@ -505,6 +512,7 @@ where
     ) -> bool {
         match event {
             StandaloneWindowEvent::CloseRequested => {
+                self.keys.release_all_held();
                 // On Linux X11 + NVIDIA, letting XCloseDisplay unwind after a wgpu child
                 // thread ran can segfault in the driver's Xlib extension teardown callback.
                 // Finalize diagnostics and any WAV capture, then terminate cleanly via `_exit(0)`.
@@ -592,6 +600,10 @@ where
                 false
             }
             StandaloneWindowEvent::Key(ev) => self.keys.key(&standalone_key_to_kb(ev)),
+            StandaloneWindowEvent::FocusChanged(false) => {
+                self.keys.release_all_held();
+                false
+            }
             _ => false,
         }
     }
@@ -675,31 +687,41 @@ fn apply_wayland_pending_resize(editor: &mut dyn Editor, pending_resize: &Pendin
 }
 
 #[cfg(target_os = "linux")]
+enum WaylandLoopEvent<'a> {
+    Key(&'a KeyboardEvent),
+    Tick,
+}
+
+#[cfg(target_os = "linux")]
 fn run_wayland_loop(
     editor: &mut dyn Editor,
     pending_resize: &PendingSize,
     wake_rx: &std::sync::mpsc::Receiver<WaylandWake>,
-    mut on_key: impl FnMut(&KeyboardEvent) -> bool,
+    mut on_event: impl FnMut(WaylandLoopEvent<'_>) -> bool,
     idle_interval: std::time::Duration,
 ) {
+    let _ = on_event(WaylandLoopEvent::Tick);
     apply_wayland_pending_resize(editor, pending_resize);
     editor.idle();
     apply_wayland_pending_resize(editor, pending_resize);
     loop {
         match wake_rx.recv_timeout(idle_interval) {
             Ok(WaylandWake::Key(kb, reply)) => {
-                let _ = reply.send(on_key(&kb));
+                let _ = reply.send(on_event(WaylandLoopEvent::Key(&kb)));
+                let _ = on_event(WaylandLoopEvent::Tick);
                 apply_wayland_pending_resize(editor, pending_resize);
                 editor.idle();
                 apply_wayland_pending_resize(editor, pending_resize);
             }
             Ok(WaylandWake::Resize) => {
+                let _ = on_event(WaylandLoopEvent::Tick);
                 apply_wayland_pending_resize(editor, pending_resize);
             }
             Ok(WaylandWake::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = on_event(WaylandLoopEvent::Tick);
                 apply_wayland_pending_resize(editor, pending_resize);
                 editor.idle();
                 apply_wayland_pending_resize(editor, pending_resize);
@@ -720,40 +742,71 @@ struct Shortcuts {
     output_ctrl: OutputController,
     is_effect: bool,
     qwerty_enabled: Arc<AtomicBool>,
-    octave_offset: i8,
+    qwerty: keyboard::QwertyMidiState,
     presets: crate::presets::PresetController,
 }
 
+impl Drop for Shortcuts {
+    fn drop(&mut self) {
+        self.release_all_held();
+    }
+}
+
 impl Shortcuts {
+    /// Release all currently held QWERTY notes (targeted Note-Offs only) and
+    /// drain any deferred releases into the audio queue.
+    fn release_all_held(&mut self) {
+        self.qwerty.release_all_held(&self.pending);
+    }
+
+    /// Flush any deferred Note-Offs and release held notes if QWERTY mode was
+    /// toggled off externally (e.g. via the native Settings menu).
+    fn sync_and_drain(&mut self) {
+        if !self.qwerty_enabled.load(Ordering::Relaxed) && self.qwerty.has_held_notes() {
+            self.qwerty.release_all_held(&self.pending);
+        } else {
+            self.qwerty.drain_pending_releases(&self.pending);
+        }
+    }
+
     fn key(&mut self, kb: &KeyboardEvent) -> bool {
-        if kb.state == KeyState::Down && kb.repeat {
+        self.qwerty.drain_pending_releases(&self.pending);
+
+        // Always release a latched QWERTY note on key-up before checking
+        // modifier shortcuts (e.g. holding KeyK, then pressing Ctrl, then
+        // releasing KeyK must still emit Note-Off for the latched note).
+        if kb.state == KeyState::Up && self.qwerty.release_held_key(kb.code, &self.pending) {
             return true;
         }
 
         if kb.state == KeyState::Down && kb.code == Code::KeyS && is_mod_pressed(kb.modifiers) {
-            if kb.modifiers.contains(Modifiers::SHIFT) {
-                self.presets.save_as();
-            } else {
-                self.presets.save();
+            if !kb.repeat {
+                if kb.modifiers.contains(Modifiers::SHIFT) {
+                    self.presets.save_as();
+                } else {
+                    self.presets.save();
+                }
             }
             return true;
         }
 
         if kb.state == KeyState::Down && kb.code == Code::Space {
-            self.transport.toggle_playing();
-            vlog!(
-                "transport: {}",
-                if self.transport.is_playing() {
-                    "playing"
-                } else {
-                    "stopped"
-                }
-            );
+            if !kb.repeat {
+                self.transport.toggle_playing();
+                vlog!(
+                    "transport: {}",
+                    if self.transport.is_playing() {
+                        "playing"
+                    } else {
+                        "stopped"
+                    }
+                );
+            }
             return true;
         }
 
         if kb.code == Code::KeyI && self.is_effect && is_mod_pressed(kb.modifiers) {
-            if kb.state == KeyState::Down {
+            if kb.state == KeyState::Down && !kb.repeat {
                 let want = !self.input_ctrl.is_enabled();
                 if let Err(e) = self.input_ctrl.set_enabled(want) {
                     eprintln!("audio: {e}");
@@ -764,7 +817,7 @@ impl Shortcuts {
         }
 
         if kb.code == Code::KeyO && is_mod_pressed(kb.modifiers) {
-            if kb.state == KeyState::Down {
+            if kb.state == KeyState::Down && !kb.repeat {
                 let want = !self.output_ctrl.is_enabled();
                 self.output_ctrl.set_enabled(want);
                 vlog!("output: {} (request)", if want { "ON" } else { "OFF" });
@@ -773,9 +826,12 @@ impl Shortcuts {
         }
 
         if kb.code == Code::KeyK && is_mod_pressed(kb.modifiers) {
-            if kb.state == KeyState::Down {
+            if kb.state == KeyState::Down && !kb.repeat {
                 let want = !self.qwerty_enabled.load(Ordering::Relaxed);
                 self.qwerty_enabled.store(want, Ordering::Relaxed);
+                if !want {
+                    self.release_all_held();
+                }
                 vlog!(
                     "computer keyboard: {} (request)",
                     if want { "ON" } else { "OFF" }
@@ -784,36 +840,8 @@ impl Shortcuts {
             return true;
         }
 
-        if !self.qwerty_enabled.load(Ordering::Relaxed) {
-            return false;
-        }
-
-        if kb.state == KeyState::Down
-            && let Some(shift) = keyboard::code_to_octave_shift(kb.code)
-        {
-            self.octave_offset = (self.octave_offset + shift).clamp(-3, 3);
-            return true;
-        }
-
-        if let Some(note) = keyboard::code_to_midi_note(kb.code, self.octave_offset) {
-            let body = match kb.state {
-                KeyState::Down => EventBody::NoteOn {
-                    group: 0,
-                    channel: 0,
-                    note,
-                    velocity: 102,
-                },
-                KeyState::Up => EventBody::NoteOff {
-                    group: 0,
-                    channel: 0,
-                    note,
-                    velocity: 0,
-                },
-            };
-            let _ = self.pending.force_push(MidiEvent { body, port: 0 });
-            return true;
-        }
-        false
+        let enabled = self.qwerty_enabled.load(Ordering::Relaxed);
+        self.qwerty.handle_key(kb, enabled, &self.pending)
     }
 }
 
@@ -1016,18 +1044,29 @@ mod wayland_idle_tests {
         });
 
         let mut key_count = 0usize;
+        let mut tick_count = 0usize;
         run_wayland_loop(
             &mut editor,
             &pending_resize,
             &rx,
-            |_| {
-                key_count += 1;
-                true
+            |event| match event {
+                WaylandLoopEvent::Key(_) => {
+                    key_count += 1;
+                    true
+                }
+                WaylandLoopEvent::Tick => {
+                    tick_count += 1;
+                    false
+                }
             },
             std::time::Duration::from_millis(10),
         );
         driver.join().expect("driver join");
         assert_eq!(key_count, 1);
+        assert!(
+            tick_count >= 3,
+            "Wayland loop must run periodic tick/drain callbacks on wakeups and timeouts, got {tick_count}"
+        );
         assert_eq!(editor.size(), (1280, 720));
         assert!(
             idle_calls.load(Ordering::Acquire) >= 3,

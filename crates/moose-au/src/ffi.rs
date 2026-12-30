@@ -651,6 +651,21 @@ unsafe impl Send for MooseAuHostSink {}
 // `unsafe` and confined to the main thread under the conditions given for `Send` above.
 unsafe impl Sync for MooseAuHostSink {}
 
+/// Bitmask flags stored in [`AuTransportSnapshot::valid`]. Mirrors
+/// `MOOSE_AU_TRANSPORT_*` in `au_shim_types.h`.
+pub const MOOSE_AU_TRANSPORT_VALID_ANY: i32 = 1 << 0;
+pub const MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO: i32 = 1 << 1;
+pub const MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME: i32 = 1 << 2;
+pub const MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE: i32 = 1 << 3;
+pub const MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME: i32 = 1 << 4;
+pub const MOOSE_AU_TRANSPORT_STATE_CHANGED: i32 = 1 << 5;
+pub const MOOSE_AU_TRANSPORT_HAS_RECORDING: i32 = 1 << 6;
+/// Mask of all granular per-callback validity bits (excludes the legacy bit 0).
+pub const MOOSE_AU_TRANSPORT_GRANULAR_MASK: i32 = MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO
+    | MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME
+    | MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE
+    | MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME;
+
 /// Transport snapshot filled by the shim from `HostCallbackInfo` (AU v2)
 /// or `AUAudioUnit.musicalContextBlock` / `transportStateBlock` (AU v3).
 ///

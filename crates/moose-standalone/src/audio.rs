@@ -122,6 +122,7 @@ fn normalize_input_frame(src: &[f32], width: usize) -> InputFrame {
 }
 
 /// A queued MIDI event the UI thread hands off to the audio callback.
+#[derive(Clone, Copy, Debug)]
 pub struct MidiEvent {
     pub body: EventBody,
     /// Plugin MIDI input port this event targets. Device input stamps
@@ -502,9 +503,20 @@ fn run_state_worker<P: PluginExport>(plugin: &Arc<Mutex<P>>, inner: &StateLoader
 /// when `AudioHandles` drops (or when all `OutputController` clones
 /// drop for the audio worker).
 pub struct AudioHandles<P: PluginExport> {
-    /// Event queue the caller pushes MIDI into; drained by the audio
-    /// callback each block.
+    /// Event queue hardware MIDI pushes into; drained by the audio callback
+    /// each block.
     pub pending: Arc<ArrayQueue<MidiEvent>>,
+    /// Dedicated SPSC queue for QWERTY-to-MIDI events, isolated from hardware
+    /// MIDI `force_push` bursts so typing-keyboard Note-Offs can never be
+    /// evicted by external MIDI traffic.
+    #[cfg_attr(
+        not(feature = "gui"),
+        allow(
+            dead_code,
+            reason = "written by windowed GUI shortcuts when the `gui` feature is enabled"
+        )
+    )]
+    pub(crate) qwerty_pending: Arc<ArrayQueue<MidiEvent>>,
     /// Non-RT custom-state loader and snapshot cache (`set_state` /
     /// `get_state`), backed by the `moose-standalone-state` worker thread.
     pub state: StateLoader,
@@ -1433,6 +1445,9 @@ fn start_session<P: PluginExport>(
     // input thread pushes, the audio thread drains, neither blocks.
     // On overflow the producer drops the oldest event (see midi.rs).
     let pending: Arc<ArrayQueue<MidiEvent>> = Arc::new(ArrayQueue::new(256));
+    // Dedicated QWERTY-to-MIDI queue isolated from hardware `force_push` so
+    // hardware MIDI floods can never evict typing-keyboard Note-Offs.
+    let qwerty_pending: Arc<ArrayQueue<MidiEvent>> = Arc::new(ArrayQueue::new(256));
     let (max_frames, frame_bound) = launch.config.buffer_size_geometry(&launch.supported);
     let (plugin, initial_state) = {
         let mut p = P::create_for(InstanceContext::new(standalone_host()));
@@ -1562,6 +1577,7 @@ fn start_session<P: PluginExport>(
         plugin: Arc::clone(&plugin),
         panic_latch: Arc::clone(&panic_latch),
         pending: Arc::clone(&pending),
+        qwerty_pending: Arc::clone(&qwerty_pending),
         input_ring: Arc::new(ArrayQueue::new(ring_frames)),
         input_enabled: Arc::new(AtomicBool::new(false)),
         output_enabled: Arc::new(AtomicBool::new(false)),
@@ -1678,6 +1694,7 @@ fn start_session<P: PluginExport>(
             state_worker: Some(state_worker),
             _live: live,
             pending,
+            qwerty_pending,
             state,
             plugin,
             sample_rate,
@@ -1711,6 +1728,7 @@ struct OutputResources<P: PluginExport> {
     /// silencing outputs until the next successful `Worker::prepare`.
     panic_latch: Arc<PanicLatch>,
     pending: Arc<ArrayQueue<MidiEvent>>,
+    qwerty_pending: Arc<ArrayQueue<MidiEvent>>,
     input_ring: Arc<InputRing>,
     /// True while a capture stream is live (set by the worker).
     input_enabled: Arc<AtomicBool>,
@@ -2123,6 +2141,7 @@ fn build_output_stream<P: PluginExport>(
     let plugin_a = Arc::clone(&res.plugin);
     let panic_latch_a = Arc::clone(&res.panic_latch);
     let pending_a = Arc::clone(&res.pending);
+    let qwerty_pending_a = Arc::clone(&res.qwerty_pending);
     let ring_a = Arc::clone(&res.input_ring);
     let enabled_a = Arc::clone(&res.input_enabled);
     let out_enabled_a = Arc::clone(&res.output_enabled);
@@ -2190,6 +2209,7 @@ fn build_output_stream<P: PluginExport>(
                     &plugin_a,
                     &panic_latch_a,
                     &pending_a,
+                    &qwerty_pending_a,
                     &ring_a,
                     &enabled_a,
                     &out_enabled_a,
@@ -2636,6 +2656,7 @@ fn audio_callback<P: PluginExport>(
     plugin: &Arc<Mutex<P>>,
     panic_latch: &PanicLatch,
     pending: &Arc<ArrayQueue<MidiEvent>>,
+    qwerty_pending: &Arc<ArrayQueue<MidiEvent>>,
     input_ring: &Arc<InputRing>,
     input_enabled: &Arc<AtomicBool>,
     output_enabled: &Arc<AtomicBool>,
@@ -2688,13 +2709,24 @@ fn audio_callback<P: PluginExport>(
         }
 
         let succeeded = run_audio_block_latched::<P, _>(panic_latch, "standalone", || {
-            // Drain queued MIDI only after the lock is held. Bound to
+            // Drain queued QWERTY MIDI first, then hardware MIDI. Isolating
+            // the two queues guarantees hardware MIDI `force_push` bursts can
+            // never evict a queued QWERTY Note-Off. Bound to
             // `event_list.capacity()` via `try_push` so a concurrent producer
             // burst can never reallocate or livelock the audio callback.
             event_list.clear();
             event_list.clear_overflow();
             output_events.clear();
             output_events.clear_overflow();
+            while event_list.len() < event_list.capacity()
+                && let Some(ev) = qwerty_pending.pop()
+            {
+                let _ = event_list.try_push(Event {
+                    sample_offset: 0,
+                    port: ev.port,
+                    body: ev.body,
+                });
+            }
             while event_list.len() < event_list.capacity()
                 && let Some(ev) = pending.pop()
             {
@@ -2868,6 +2900,30 @@ fn audio_callback<P: PluginExport>(
     }
 }
 
+/// Resolve one output sample for `ChannelRoute::Direct` (and offline capture).
+///
+/// Preserves intentional mono-to-stereo folding when a mono plugin drives a
+/// multi-channel device (`0` and `1` receive channel `0`, while outputs `2..`
+/// are zero-filled so extra aux/modular/CV jacks stay silent). For all other
+/// layouts (`plugin_outputs >= 2` or `device_channels == 1`), maps
+/// `0..min(plugin_outputs, device_channels)` 1:1 and zero-fills extra outputs.
+#[inline]
+fn direct_channel_sample(
+    channel_bufs: &[Vec<f32>],
+    frame: usize,
+    ch: usize,
+    device_channels: usize,
+) -> f32 {
+    let n_buf = channel_bufs.len();
+    if n_buf == 1 && device_channels >= 2 {
+        if ch < 2 { channel_bufs[0][frame] } else { 0.0 }
+    } else if ch < n_buf {
+        channel_bufs[ch][frame]
+    } else {
+        0.0
+    }
+}
+
 /// Map the plugin's rendered output onto the interleaved device buffer
 /// `data`. `channel_bufs` holds one `Vec<f32>` per plugin output channel
 /// (each `num_frames` long); `channels` is the device interleave stride.
@@ -2875,11 +2931,10 @@ fn audio_callback<P: PluginExport>(
 /// A layout with no output channels - a MIDI-only instrument *or* an
 /// input-only analyzer / sink - leaves `channel_bufs` empty. There is then
 /// nothing to route, and every path below indexes `channel_bufs[..]`
-/// (`Direct` via `n_buf - 1`, `Stereo` / `Mono` via `[0]` / `[1]`), so the
-/// empty case is silenced and returned first. Keeping that guard here, next
-/// to the indexing it protects, is deliberate: cpal drives this from an
-/// `extern "C"` callback on the OS audio thread, where a `0 - 1` underflow
-/// panic (or an empty-`Vec` index) would abort the host process.
+/// (`Direct`, `Stereo`, `Mono`), so the empty case is silenced and returned
+/// first. Keeping that guard here, next to the indexing it protects, is
+/// deliberate: cpal drives this from an `extern "C"` callback on the OS audio
+/// thread, where an empty-`Vec` index panic would abort the host process.
 ///
 /// `output_enabled == false` is device mute: the plugin already ran, so the
 /// `--output-file` capture copy is still taken (mute is speaker silence, not
@@ -2910,8 +2965,8 @@ fn write_output_to_device(
         let mut interleaved = vec![0.0_f32; num_frames * channels];
         for frame in 0..num_frames {
             for ch in 0..channels {
-                let ch_idx = ch.min(n_buf - 1);
-                interleaved[frame * channels + ch] = channel_bufs[ch_idx][frame];
+                interleaved[frame * channels + ch] =
+                    direct_channel_sample(channel_bufs, frame, ch, channels);
             }
         }
         pusher.submit(interleaved);
@@ -2926,16 +2981,17 @@ fn write_output_to_device(
     }
 
     // Map the plugin's output bus onto device output channels per the
-    // selected route. `Direct` is the 1:1 default; `Stereo` drives a chosen
-    // device pair (other channels silent); `Mono` folds the plugin's first
-    // two channels down into one device channel. The non-Direct modes clear
-    // the buffer first since they only write the selected channels.
+    // selected route. `Direct` maps 1:1 with mono-to-stereo folding on
+    // channels 0..2 and zero-fills any extra device outputs; `Stereo` drives
+    // a chosen device pair (other channels silent); `Mono` folds the plugin's
+    // first two channels down into one device channel. The non-Direct modes
+    // clear the buffer first since they only write the selected channels.
     match route {
         ChannelRoute::Direct => {
             for frame in 0..num_frames {
                 for ch in 0..channels {
-                    let ch_idx = ch.min(n_buf - 1);
-                    data[frame * channels + ch] = channel_bufs[ch_idx][frame];
+                    data[frame * channels + ch] =
+                        direct_channel_sample(channel_bufs, frame, ch, channels);
                 }
             }
         }
@@ -3046,6 +3102,70 @@ mod tests {
             ChannelRoute::Direct,
         );
         assert_eq!(data, vec![0.1, 0.3, 0.2, 0.4]);
+    }
+
+    #[test]
+    fn direct_route_stereo_on_8_out_zeroes_extra_channels() {
+        let channels = 8;
+        let num_frames = 2;
+        let stereo = vec![vec![0.25_f32, -0.5], vec![0.75, -0.125]];
+        // Poison buffer so we prove extra outputs are explicitly zero-filled.
+        let mut data = vec![9.0_f32; num_frames * channels];
+        route(
+            &mut data,
+            channels,
+            num_frames,
+            &stereo,
+            true,
+            ChannelRoute::Direct,
+        );
+        assert_eq!(
+            data,
+            vec![
+                0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // frame 0
+                -0.5, -0.125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // frame 1
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_route_mono_on_8_out_folds_stereo_and_zeroes_extra_channels() {
+        let channels = 8;
+        let num_frames = 2;
+        let mono = vec![vec![0.4_f32, -0.6]];
+        let mut data = vec![9.0_f32; num_frames * channels];
+        route(
+            &mut data,
+            channels,
+            num_frames,
+            &mono,
+            true,
+            ChannelRoute::Direct,
+        );
+        assert_eq!(
+            data,
+            vec![
+                0.4, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // frame 0
+                -0.6, -0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // frame 1
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_route_stereo_on_mono_device_copies_first_channel_safely() {
+        let channels = 1;
+        let num_frames = 3;
+        let stereo = vec![vec![0.1_f32, 0.2, 0.3], vec![0.9, 0.8, 0.7]];
+        let mut data = vec![9.0_f32; num_frames * channels];
+        route(
+            &mut data,
+            channels,
+            num_frames,
+            &stereo,
+            true,
+            ChannelRoute::Direct,
+        );
+        assert_eq!(data, vec![0.1, 0.2, 0.3]);
     }
 
     #[test]
@@ -3590,6 +3710,7 @@ mod host_control_tests {
         plugin: Arc<Mutex<CallbackTestPlugin>>,
         panic_latch: Arc<PanicLatch>,
         pending: Arc<ArrayQueue<MidiEvent>>,
+        qwerty_pending: Arc<ArrayQueue<MidiEvent>>,
         input_ring: Arc<InputRing>,
         input_enabled: Arc<AtomicBool>,
         output_enabled: Arc<AtomicBool>,
@@ -3618,6 +3739,7 @@ mod host_control_tests {
                 plugin,
                 panic_latch: Arc::new(PanicLatch::new()),
                 pending: Arc::new(ArrayQueue::new(16)),
+                qwerty_pending: Arc::new(ArrayQueue::new(16)),
                 input_ring: Arc::new(ArrayQueue::new(64)),
                 input_enabled: Arc::new(AtomicBool::new(false)),
                 output_enabled: Arc::new(AtomicBool::new(true)),
@@ -3654,6 +3776,7 @@ mod host_control_tests {
                 &self.plugin,
                 &self.panic_latch,
                 &self.pending,
+                &self.qwerty_pending,
                 &self.input_ring,
                 &self.input_enabled,
                 &self.output_enabled,
@@ -3716,6 +3839,47 @@ mod host_control_tests {
             "plugin must never see blocks larger than frame_bound ({} > {})",
             p.max_seen_frames,
             h.frame_bound
+        );
+    }
+
+    #[test]
+    fn hardware_midi_force_push_burst_cannot_evict_qwerty_note_off() {
+        let mut h = CallbackHarness::new(32);
+
+        // Queue a QWERTY Note-Off on the dedicated typing-keyboard queue.
+        let qwerty_off = MidiEvent {
+            body: EventBody::NoteOff {
+                group: 0,
+                channel: 0,
+                note: 60,
+                velocity: 0,
+            },
+            port: 0,
+        };
+        assert!(h.qwerty_pending.push(qwerty_off).is_ok());
+
+        // Simulate a full hardware MIDI burst overflowing `pending` via `force_push`
+        // (far past `pending.capacity() == 16` and `event_list.capacity() == 4`).
+        for i in 0..64u8 {
+            let _ = h.pending.force_push(MidiEvent {
+                body: EventBody::ControlChange {
+                    group: 0,
+                    channel: 0,
+                    cc: 1,
+                    value: i & 0x7F,
+                },
+                port: 0,
+            });
+        }
+
+        let mut buf = vec![0.0f32; 32 * 2];
+        h.invoke(&mut buf, 2);
+
+        assert!(
+            h.event_list
+                .iter()
+                .any(|ev| ev.body == qwerty_off.body && ev.port == 0),
+            "QWERTY Note-Off must survive a full hardware MIDI force_push burst and reach event_list"
         );
     }
 

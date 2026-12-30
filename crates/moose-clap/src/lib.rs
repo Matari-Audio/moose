@@ -2285,7 +2285,88 @@ mod transport_tests {
     fn position_samples_zero_without_seconds_timeline() {
         // SAFETY: see above - zeroed POD, no seconds-timeline flag.
         let t: clap_event_transport = unsafe { std::mem::zeroed() };
-        assert_eq!(build_transport_info(&t, 48_000.0).position_samples, 0);
+        let info = build_transport_info(&t, 48_000.0);
+        assert_eq!(info.position_samples, 0);
+        assert_eq!(
+            info.validity,
+            moose_core::TransportValidity::PLAYING_STATE
+                | moose_core::TransportValidity::RECORDING_STATE
+                | moose_core::TransportValidity::LOOP_ACTIVE,
+            "omitted CLAP fields must not set validity bits"
+        );
+        assert_eq!(info.valid_playing(), Some(false));
+        assert_eq!(info.valid_loop_active(), Some(false));
+        assert_eq!(info.valid_tempo(), None);
+        assert_eq!(info.valid_time_signature(), None);
+        assert_eq!(info.valid_position_beats(), None);
+        assert_eq!(info.valid_bar_start_beats(), None);
+        assert_eq!(info.valid_bar_number(), None);
+        assert_eq!(info.valid_loop_range(), None);
+        assert_eq!(info.valid_position_samples(), None);
+        assert_eq!(info.valid_position_seconds(), None);
+        assert_eq!(info.valid_tempo_inc_per_sample(), None);
+        // Backwards-compatible fallback values remain intact.
+        assert!((info.tempo - 120.0).abs() < 1e-12);
+        assert_eq!((info.time_sig_num, info.time_sig_den), (4, 4));
+    }
+
+    #[test]
+    fn populated_clap_transport_preserves_validity_bar_number_and_tempo_inc() {
+        use clap_sys::events::{
+            CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+            CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE,
+            CLAP_TRANSPORT_IS_PLAYING,
+        };
+        use clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR;
+        use moose_core::TransportValidity;
+
+        // SAFETY: `clap_event_transport` is a repr(C) POD; all-zero is valid.
+        let mut t: clap_event_transport = unsafe { std::mem::zeroed() };
+        t.flags = CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+            | CLAP_TRANSPORT_IS_PLAYING
+            | CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+        t.tempo = 140.0;
+        t.tempo_inc = 0.001;
+        t.tsig_num = 6;
+        t.tsig_denom = 8;
+        t.song_pos_beats = 13 * CLAP_BEATTIME_FACTOR;
+        t.bar_start = 12 * CLAP_BEATTIME_FACTOR;
+        t.bar_number = 4;
+        t.loop_start_beats = 8 * CLAP_BEATTIME_FACTOR;
+        t.loop_end_beats = 16 * CLAP_BEATTIME_FACTOR;
+        t.song_pos_seconds = 2 * CLAP_SECTIME_FACTOR;
+
+        let info = build_transport_info(&t, 48_000.0);
+        assert!(info.playing);
+        assert!(info.loop_active);
+        assert_eq!(info.valid_tempo(), Some(140.0));
+        assert_eq!(info.valid_tempo_inc_per_sample(), Some(0.001));
+        assert_eq!(info.valid_time_signature(), Some((6, 8)));
+        assert_eq!(info.valid_position_beats(), Some(13.0));
+        assert_eq!(info.valid_bar_start_beats(), Some(12.0));
+        assert_eq!(info.valid_bar_number(), Some(4));
+        assert_eq!(info.valid_loop_range(), Some((8.0, 16.0)));
+        assert_eq!(info.valid_position_seconds(), Some(2.0));
+        assert_eq!(info.valid_position_samples(), Some(96_000));
+        assert!(info.validity.contains(
+            TransportValidity::TEMPO
+                | TransportValidity::TEMPO_INCREMENT
+                | TransportValidity::TIME_SIGNATURE
+                | TransportValidity::BEAT_POSITION
+                | TransportValidity::BAR_START
+                | TransportValidity::BAR_NUMBER
+                | TransportValidity::LOOP_RANGE
+                | TransportValidity::POSITION_SAMPLES
+                | TransportValidity::POSITION_SECONDS
+                | TransportValidity::PLAYING_STATE
+                | TransportValidity::RECORDING_STATE
+                | TransportValidity::LOOP_ACTIVE
+        ));
+        assert_eq!(info.valid_playing(), Some(true));
+        assert_eq!(info.valid_loop_active(), Some(true));
     }
 }
 

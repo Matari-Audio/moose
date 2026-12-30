@@ -333,12 +333,60 @@ pub enum EventBody {
     },
 }
 
+bitflags::bitflags! {
+    /// Per-field validity bitmask for [`TransportInfo`].
+    ///
+    /// Format wrappers set a flag only when the host actually supplied that
+    /// field for the current block, so plugins can distinguish genuine host
+    /// values (including `0.0` beats or `120.0` BPM) from synthetic fallback
+    /// defaults.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct TransportValidity: u32 {
+        /// `tempo` was supplied by the host.
+        const TEMPO            = 1 << 0;
+        /// `time_sig_num` and `time_sig_den` were supplied by the host.
+        const TIME_SIGNATURE   = 1 << 1;
+        /// `position_beats` was supplied by the host.
+        const BEAT_POSITION    = 1 << 2;
+        /// `bar_start_beats` was supplied by the host.
+        const BAR_START        = 1 << 3;
+        /// `bar_number` was supplied by the host.
+        const BAR_NUMBER       = 1 << 4;
+        /// `loop_start_beats` and `loop_end_beats` were supplied by the host.
+        const LOOP_RANGE       = 1 << 5;
+        /// `position_samples` was supplied by the host (or derived from a
+        /// host-supplied seconds timeline).
+        const POSITION_SAMPLES = 1 << 6;
+        /// `position_seconds` was supplied by the host (or derived from a
+        /// host-supplied sample position).
+        const POSITION_SECONDS = 1 << 7;
+        /// `playing` was supplied by the host.
+        const PLAYING_STATE    = 1 << 8;
+        /// `tempo_inc_per_sample` was supplied by the host.
+        const TEMPO_INCREMENT  = 1 << 9;
+        /// `recording` was supplied by the host. Kept distinct from
+        /// `PLAYING_STATE` because some host APIs (e.g. `AUv2` v1
+        /// `CallHostTransportState` and AAX `AAX_ITransport`) report playback
+        /// state without reporting recording state.
+        const RECORDING_STATE  = 1 << 10;
+        /// `loop_active` was supplied by the host. Kept distinct from
+        /// `PLAYING_STATE` because some host APIs (e.g. AAX `AAX_ITransport`)
+        /// query playback and loop state through separate callbacks that can
+        /// succeed or fail independently.
+        const LOOP_ACTIVE      = 1 << 11;
+    }
+}
+
 /// Host-populated transport snapshot. Constructed by every format
 /// wrapper from the host's own transport struct via struct-literal
 /// expressions, so this stays "exhaustive" (no `#[non_exhaustive]`,
 /// which would block cross-crate construction). Adding a new field
 /// is a coordinated workspace-wide change.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "host transport state mirrors CLAP/VST3/AU booleans while keeping existing public fields backwards compatible"
+)]
 pub struct TransportInfo {
     pub playing: bool,
     pub recording: bool,
@@ -349,9 +397,21 @@ pub struct TransportInfo {
     pub position_seconds: f64,
     pub position_beats: f64,
     pub bar_start_beats: f64,
+    /// Host-reported 0-based bar number when the format provides one (e.g.
+    /// CLAP `clap_event_transport::bar_number`). `None` when omitted or
+    /// unsupported by the host format.
+    pub bar_number: Option<i32>,
+    /// Tempo increment per sample (BPM / sample) during a tempo ramp when
+    /// reported by the host (e.g. CLAP `clap_event_transport::tempo_inc`).
+    pub tempo_inc_per_sample: f64,
     pub loop_active: bool,
     pub loop_start_beats: f64,
     pub loop_end_beats: f64,
+    /// True when the host signaled a transport discontinuity / state change
+    /// on this block (e.g. AU `outTransportStateChanged` / `.changed`).
+    pub transport_changed: bool,
+    /// Bitmask of which fields above were genuinely supplied by the host.
+    pub validity: TransportValidity,
 }
 
 impl TransportInfo {
@@ -369,10 +429,143 @@ impl TransportInfo {
             time_sig_num: 4,
             time_sig_den: 4,
             position_beats: 4.0,
+            bar_start_beats: 4.0,
+            bar_number: Some(1),
             // 4 beats at 120 BPM is 2.0 s = 96000 samples at 48 kHz;
             // keeps the sample + beat positions consistent in readouts.
             position_samples: 96_000,
+            position_seconds: 2.0,
+            validity: TransportValidity::TEMPO
+                | TransportValidity::TIME_SIGNATURE
+                | TransportValidity::BEAT_POSITION
+                | TransportValidity::BAR_START
+                | TransportValidity::BAR_NUMBER
+                | TransportValidity::POSITION_SAMPLES
+                | TransportValidity::POSITION_SECONDS
+                | TransportValidity::PLAYING_STATE
+                | TransportValidity::RECORDING_STATE
+                | TransportValidity::LOOP_ACTIVE,
             ..Self::default()
+        }
+    }
+
+    /// Return the host playback state if [`TransportValidity::PLAYING_STATE`] is set.
+    #[must_use]
+    pub const fn valid_playing(&self) -> Option<bool> {
+        if self.validity.contains(TransportValidity::PLAYING_STATE) {
+            Some(self.playing)
+        } else {
+            None
+        }
+    }
+
+    /// Return the host recording state if [`TransportValidity::RECORDING_STATE`] is set.
+    #[must_use]
+    pub const fn valid_recording(&self) -> Option<bool> {
+        if self.validity.contains(TransportValidity::RECORDING_STATE) {
+            Some(self.recording)
+        } else {
+            None
+        }
+    }
+
+    /// Return the host loop-active state if [`TransportValidity::LOOP_ACTIVE`] is set.
+    #[must_use]
+    pub const fn valid_loop_active(&self) -> Option<bool> {
+        if self.validity.contains(TransportValidity::LOOP_ACTIVE) {
+            Some(self.loop_active)
+        } else {
+            None
+        }
+    }
+
+    /// Return the host tempo if [`TransportValidity::TEMPO`] is set.
+    #[must_use]
+    pub const fn valid_tempo(&self) -> Option<f64> {
+        if self.validity.contains(TransportValidity::TEMPO) {
+            Some(self.tempo)
+        } else {
+            None
+        }
+    }
+
+    /// Return `(numerator, denominator)` if [`TransportValidity::TIME_SIGNATURE`] is set.
+    #[must_use]
+    pub const fn valid_time_signature(&self) -> Option<(u8, u8)> {
+        if self.validity.contains(TransportValidity::TIME_SIGNATURE) {
+            Some((self.time_sig_num, self.time_sig_den))
+        } else {
+            None
+        }
+    }
+
+    /// Return the beat position if [`TransportValidity::BEAT_POSITION`] is set.
+    #[must_use]
+    pub const fn valid_position_beats(&self) -> Option<f64> {
+        if self.validity.contains(TransportValidity::BEAT_POSITION) {
+            Some(self.position_beats)
+        } else {
+            None
+        }
+    }
+
+    /// Return the last bar's start in beats if [`TransportValidity::BAR_START`] is set.
+    #[must_use]
+    pub const fn valid_bar_start_beats(&self) -> Option<f64> {
+        if self.validity.contains(TransportValidity::BAR_START) {
+            Some(self.bar_start_beats)
+        } else {
+            None
+        }
+    }
+
+    /// Return the host bar number if [`TransportValidity::BAR_NUMBER`] is set.
+    #[must_use]
+    pub const fn valid_bar_number(&self) -> Option<i32> {
+        if self.validity.contains(TransportValidity::BAR_NUMBER) {
+            self.bar_number
+        } else {
+            None
+        }
+    }
+
+    /// Return `(loop_start_beats, loop_end_beats)` if [`TransportValidity::LOOP_RANGE`] is set.
+    #[must_use]
+    pub const fn valid_loop_range(&self) -> Option<(f64, f64)> {
+        if self.validity.contains(TransportValidity::LOOP_RANGE) {
+            Some((self.loop_start_beats, self.loop_end_beats))
+        } else {
+            None
+        }
+    }
+
+    /// Return the sample position if [`TransportValidity::POSITION_SAMPLES`] is set.
+    #[must_use]
+    pub const fn valid_position_samples(&self) -> Option<i64> {
+        if self.validity.contains(TransportValidity::POSITION_SAMPLES) {
+            Some(self.position_samples)
+        } else {
+            None
+        }
+    }
+
+    /// Return the time in seconds if [`TransportValidity::POSITION_SECONDS`] is set.
+    #[must_use]
+    pub const fn valid_position_seconds(&self) -> Option<f64> {
+        if self.validity.contains(TransportValidity::POSITION_SECONDS) {
+            Some(self.position_seconds)
+        } else {
+            None
+        }
+    }
+
+    /// Return the per-sample tempo increment if [`TransportValidity::TEMPO_INCREMENT`] is set.
+    #[must_use]
+    pub const fn valid_tempo_inc_per_sample(&self) -> Option<f64> {
+        if self.validity.contains(TransportValidity::TEMPO_INCREMENT) {
+            Some(self.tempo_inc_per_sample)
+        } else {
+            None
         }
     }
 }

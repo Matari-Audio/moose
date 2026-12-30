@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use moose_core::cast::sample_pos_i64;
-use moose_core::events::TransportInfo;
+use moose_core::events::{TransportInfo, TransportValidity};
 
 /// Shared transport state. Cheap to `Arc::clone` between UI and
 /// audio threads.
@@ -145,8 +145,28 @@ impl Transport {
     // Kept as a method to read alongside `tick_audio` / `snapshot`
     // even though no `self` field is touched - the args are pre-loaded
     // by the callers from `self.inner` atomics.
-    #[allow(clippy::unused_self)]
+    #[allow(clippy::unused_self, clippy::cast_possible_truncation)]
     fn info(&self, position_beats: f64, bpm: f64, sr: f64, playing: bool) -> TransportInfo {
+        let mut validity = TransportValidity::PLAYING_STATE
+            | TransportValidity::RECORDING_STATE
+            | TransportValidity::LOOP_ACTIVE
+            | TransportValidity::TIME_SIGNATURE
+            | TransportValidity::BEAT_POSITION
+            | TransportValidity::BAR_START
+            | TransportValidity::BAR_NUMBER;
+        if bpm > 0.0 {
+            validity |= TransportValidity::TEMPO | TransportValidity::POSITION_SECONDS;
+            if sr > 0.0 {
+                validity |= TransportValidity::POSITION_SAMPLES;
+            }
+        }
+        let bar_idx = (position_beats / 4.0).floor();
+        let bar_start_beats = bar_idx * 4.0;
+        let bar_number = if bar_idx.is_finite() {
+            Some(bar_idx.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        } else {
+            None
+        };
         TransportInfo {
             playing,
             recording: false,
@@ -164,10 +184,14 @@ impl Transport {
                 0.0
             },
             position_beats,
-            bar_start_beats: 0.0,
+            bar_start_beats,
+            bar_number,
+            tempo_inc_per_sample: 0.0,
             loop_active: false,
             loop_start_beats: 0.0,
             loop_end_beats: 0.0,
+            transport_changed: false,
+            validity,
         }
     }
 }

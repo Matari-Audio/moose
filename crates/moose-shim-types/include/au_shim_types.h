@@ -297,12 +297,25 @@ typedef struct {
     void (*audio_ports_changed)(void *user_data);
 } MooseAuHostSink;
 
+/* Bitmask flags stored in `AuTransportSnapshot::valid`.
+ * Bit 0 (`MOOSE_AU_TRANSPORT_VALID_ANY`) stays set whenever any host
+ * source responded so legacy `valid != 0` checks remain compatible,
+ * while bits 1..6 preserve which independent AU host callbacks actually
+ * succeeded instead of collapsing them into a single boolean. */
+#define MOOSE_AU_TRANSPORT_VALID_ANY             (1 << 0)
+#define MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO  (1 << 1)
+#define MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME    (1 << 2)
+#define MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE (1 << 3)
+#define MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME     (1 << 4)
+#define MOOSE_AU_TRANSPORT_STATE_CHANGED         (1 << 5)
+#define MOOSE_AU_TRANSPORT_HAS_RECORDING         (1 << 6)
+
 /* Transport snapshot filled by the AU v2 / v3 shim from
  * HostCallbackInfo (v2) or AUAudioUnit.musicalContextBlock +
  * transportStateBlock (v3). Fields default to 0 / false when the host
  * does not report them. */
 typedef struct {
-    int32_t valid;          /* 1 if any host callback responded */
+    int32_t valid;          /* 0 if none, else MOOSE_AU_TRANSPORT_* bitmask */
     int32_t playing;
     int32_t recording;
     int32_t loop_active;

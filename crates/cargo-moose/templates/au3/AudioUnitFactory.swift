@@ -1401,7 +1401,10 @@ class MooseAUAudioUnit: AUAudioUnit {
                 transportBuf.pointee.time_sig_den = Int32(tsigDen)
                 transportBuf.pointee.position_beats = beat
                 transportBuf.pointee.bar_start_beats = downbeat
-                transportBuf.pointee.valid = 1
+                transportBuf.pointee.valid |=
+                    Int32(MOOSE_AU_TRANSPORT_VALID_ANY)
+                    | Int32(MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO)
+                    | Int32(MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME)
             }
         }
         if let state = transportState {
@@ -1419,15 +1422,24 @@ class MooseAUAudioUnit: AUAudioUnit {
                 transportBuf.pointee.position_samples = samplePos
                 transportBuf.pointee.loop_start_beats = cycleStart
                 transportBuf.pointee.loop_end_beats = cycleEnd
-                transportBuf.pointee.valid = 1
+                var stateValid =
+                    Int32(MOOSE_AU_TRANSPORT_VALID_ANY)
+                    | Int32(MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE)
+                    | Int32(MOOSE_AU_TRANSPORT_HAS_RECORDING)
+                if flags.contains(.changed) {
+                    stateValid |= Int32(MOOSE_AU_TRANSPORT_STATE_CHANGED)
+                }
+                transportBuf.pointee.valid |= stateValid
             }
         }
-        if transportBuf.pointee.valid == 0 {
+        if (transportBuf.pointee.valid & Int32(MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE)) == 0 {
             let ts = timestamp.pointee
             if (ts.mFlags.rawValue &
                 AudioTimeStampFlags.sampleTimeValid.rawValue) != 0 {
                 transportBuf.pointee.position_samples = ts.mSampleTime
-                transportBuf.pointee.valid = 1
+                transportBuf.pointee.valid |=
+                    Int32(MOOSE_AU_TRANSPORT_VALID_ANY)
+                    | Int32(MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME)
             }
         }
 

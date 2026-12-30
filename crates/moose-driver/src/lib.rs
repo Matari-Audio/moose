@@ -55,7 +55,7 @@ use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routi
 use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{
     EVENT_LIST_PREALLOC, Event, EventBody, EventList, OutputEventStatus, TransportInfo,
-    finish_output_delivery,
+    TransportValidity, finish_output_delivery,
 };
 use moose_core::export::PluginExport;
 use moose_core::plugin::PluginRuntime;
@@ -1294,6 +1294,14 @@ impl<P: PluginExport> PluginDriver<P> {
                 position_seconds: cursor as f64 / self.sample_rate,
                 position_beats: transport_pos_beats,
                 bar_start_beats: 0.0,
+                validity: TransportValidity::PLAYING_STATE
+                    | TransportValidity::RECORDING_STATE
+                    | TransportValidity::LOOP_ACTIVE
+                    | TransportValidity::TEMPO
+                    | TransportValidity::TIME_SIGNATURE
+                    | TransportValidity::POSITION_SECONDS
+                    | TransportValidity::BEAT_POSITION
+                    | TransportValidity::BAR_START,
                 ..Default::default()
             };
             output_events_block.clear();

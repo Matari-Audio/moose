@@ -5,6 +5,7 @@
 //! with object-safe Rust traits and owned descriptors. Every audio-thread method
 //! on [`Vst3Backend`] operates on borrowed stack data with zero heap allocations.
 
+use moose_core::events::TransportValidity;
 use moose_core::info::HostIdentity;
 use std::ffi::{CStr, c_void};
 
@@ -140,6 +141,7 @@ pub(crate) struct Vst3Transport {
     pub cycle_start_beats: f64,
     pub cycle_end_beats: f64,
     pub cycle_active: bool,
+    pub validity: TransportValidity,
 }
 
 /// Stack-borrowed audio process arguments passed to [`Vst3Backend::process_f32`]

@@ -1,13 +1,13 @@
 //! Audio block processing, latency and tail on [`Vst3Instance`].
 
-use crate::backend::{ProcessArgs, Vst3Block, Vst3NativeEvent};
+use crate::backend::{ProcessArgs, Vst3Block, Vst3NativeEvent, Vst3Transport};
 use crate::instance::{Vst3Instance, Vst3Scratch};
 use crate::lifecycle::vst3_process_mode;
 
 use moose_core::bus_routing::{BusActivation, BusRouting, MAX_AUDIO_BUSES};
 use moose_core::cast::{len_u32, sample_pos_i64};
 use moose_core::chunked_process::{ChunkedProcess, process_chunked_with_bus_routing_and_catalog};
-use moose_core::events::TransportInfo;
+use moose_core::events::{TransportInfo, TransportValidity};
 use moose_core::export::PluginExport;
 use moose_core::host_queue::HostSignal;
 use moose_core::process::ProcessStatus;
@@ -135,29 +135,7 @@ impl<P: PluginExport> Vst3Instance<P> {
 
                 scr.event_list.ensure_sorted_by_offset();
 
-                let transport = match args.transport {
-                    None => TransportInfo::default(),
-                    Some(t) => TransportInfo {
-                        playing: t.playing,
-                        recording: t.recording,
-                        tempo: t.tempo,
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        time_sig_num: t.time_sig_num as u8,
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        time_sig_den: t.time_sig_den as u8,
-                        position_samples: sample_pos_i64(t.position_samples),
-                        position_seconds: if scr.sample_rate > 0.0 {
-                            t.position_samples / scr.sample_rate
-                        } else {
-                            0.0
-                        },
-                        position_beats: t.position_beats,
-                        bar_start_beats: t.bar_start_beats,
-                        loop_active: t.cycle_active,
-                        loop_start_beats: t.cycle_start_beats,
-                        loop_end_beats: t.cycle_end_beats,
-                    },
-                };
+                let transport = build_transport_info(args.transport, scr.sample_rate);
 
                 self.transport_slot.write(&transport);
 
@@ -373,6 +351,49 @@ pub fn rt_paranoid_smoke<P: PluginExport>() -> u32 {
     count
 }
 
+pub(crate) fn build_transport_info(
+    transport: Option<&Vst3Transport>,
+    sample_rate: f64,
+) -> TransportInfo {
+    match transport {
+        None => TransportInfo::default(),
+        Some(t) => {
+            let mut validity = t.validity;
+            let position_seconds = if sample_rate.is_finite()
+                && sample_rate > 0.0
+                && validity.contains(TransportValidity::POSITION_SAMPLES)
+            {
+                validity |= TransportValidity::POSITION_SECONDS;
+                t.position_samples / sample_rate
+            } else {
+                0.0
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let time_sig_num = t.time_sig_num.clamp(0, i32::from(u8::MAX)) as u8;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let time_sig_den = t.time_sig_den.clamp(0, i32::from(u8::MAX)) as u8;
+            TransportInfo {
+                playing: t.playing,
+                recording: t.recording,
+                tempo: t.tempo,
+                time_sig_num,
+                time_sig_den,
+                position_samples: sample_pos_i64(t.position_samples),
+                position_seconds,
+                position_beats: t.position_beats,
+                bar_start_beats: t.bar_start_beats,
+                bar_number: None,
+                tempo_inc_per_sample: 0.0,
+                loop_active: t.cycle_active,
+                loop_start_beats: t.cycle_start_beats,
+                loop_end_beats: t.cycle_end_beats,
+                transport_changed: false,
+                validity,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tail_tests {
     use std::sync::Arc;
@@ -535,5 +556,82 @@ mod tail_tests {
             0,
             "returning ProcessStatus::Normal restores plugin.tail()"
         );
+    }
+
+    #[test]
+    fn vst3_transport_preserves_validity_for_omitted_and_populated_fields() {
+        use crate::com::decode_process_context;
+        use moose_core::events::TransportValidity;
+        use vst3::Steinberg::Vst::ProcessContext;
+        use vst3::Steinberg::Vst::ProcessContext_::StatesAndFlags_::*;
+
+        // Null context -> empty validity.
+        let empty = super::build_transport_info(None, 48_000.0);
+        assert_eq!(empty.validity, TransportValidity::empty());
+        assert_eq!(empty.valid_tempo(), None);
+        assert_eq!(empty.valid_position_samples(), None);
+
+        // Non-null context with no optional validity flags set.
+        // SAFETY: `ProcessContext` is a C POD struct; zeroed memory is valid.
+        let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
+        ctx.projectTimeSamples = 48_000;
+        let vt_min = decode_process_context(&ctx);
+        let info_min = super::build_transport_info(Some(&vt_min), 48_000.0);
+        assert_eq!(
+            info_min.validity,
+            TransportValidity::PLAYING_STATE
+                | TransportValidity::RECORDING_STATE
+                | TransportValidity::LOOP_ACTIVE
+                | TransportValidity::POSITION_SAMPLES
+                | TransportValidity::POSITION_SECONDS
+        );
+        assert_eq!(info_min.valid_playing(), Some(false));
+        assert_eq!(info_min.valid_loop_active(), Some(false));
+        assert_eq!(info_min.valid_position_samples(), Some(48_000));
+        assert_eq!(info_min.valid_position_seconds(), Some(1.0));
+        assert_eq!(info_min.valid_tempo(), None);
+        assert_eq!(info_min.valid_time_signature(), None);
+        assert_eq!(info_min.valid_position_beats(), None);
+        assert_eq!(info_min.valid_bar_start_beats(), None);
+        assert_eq!(info_min.valid_bar_number(), None);
+        assert_eq!(info_min.valid_loop_range(), None);
+        // Backwards-compatible fallback values remain intact.
+        assert!((info_min.tempo - 120.0).abs() < 1e-12);
+        assert_eq!((info_min.time_sig_num, info_min.time_sig_den), (4, 4));
+
+        // Fully populated context sets every supported VST3 validity bit.
+        #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+        let state = (kPlaying
+            | kRecording
+            | kCycleActive
+            | kTempoValid
+            | kTimeSigValid
+            | kProjectTimeMusicValid
+            | kBarPositionValid
+            | kCycleValid) as u32;
+        ctx.state = state;
+        ctx.tempo = 128.0;
+        ctx.timeSigNumerator = 3;
+        ctx.timeSigDenominator = 4;
+        ctx.projectTimeMusic = 6.5;
+        ctx.barPositionMusic = 6.0;
+        ctx.cycleStartMusic = 3.0;
+        ctx.cycleEndMusic = 9.0;
+
+        let vt_full = decode_process_context(&ctx);
+        let info_full = super::build_transport_info(Some(&vt_full), 48_000.0);
+        assert!(info_full.playing);
+        assert!(info_full.recording);
+        assert!(info_full.loop_active);
+        assert_eq!(info_full.valid_playing(), Some(true));
+        assert_eq!(info_full.valid_recording(), Some(true));
+        assert_eq!(info_full.valid_loop_active(), Some(true));
+        assert_eq!(info_full.valid_tempo(), Some(128.0));
+        assert_eq!(info_full.valid_time_signature(), Some((3, 4)));
+        assert_eq!(info_full.valid_position_beats(), Some(6.5));
+        assert_eq!(info_full.valid_bar_start_beats(), Some(6.0));
+        assert_eq!(info_full.valid_bar_number(), None);
+        assert_eq!(info_full.valid_loop_range(), Some((3.0, 9.0)));
+        assert_eq!(info_full.valid_tempo_inc_per_sample(), None);
     }
 }
