@@ -156,7 +156,7 @@ mod prelude_impl {
         AudioConfig, BusActivation, BusConfig, BusKind, BusLayout, BusRoute, BusRouting,
         ChannelConfig, Editor, Event, EventBody, EventList, IntoEditor, NoEditor, ParamModulation,
         PluginCategory, PluginContext, PluginExport, PluginInfo, ProcessContext, ProcessMode,
-        ProcessStatus, TransportInfo,
+        ProcessStatus, TransportInfo, TransportValidity,
     };
     pub use moose_derive::{
         HeapInit, ParamEnum, ParamIndex, Params, State, plugin_info, plugin_vst3_class_id,

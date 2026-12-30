@@ -29,7 +29,7 @@ use crate::bus_routing::BusRouting;
 use crate::config::ProcessMode;
 use crate::events::{
     Event, EventBody, EventList, ExactEvent, ExactEventBody, LosslessEventCursor, LosslessEventRef,
-    TransportInfo,
+    TransportInfo, TransportValidity,
 };
 use crate::info::Automation;
 use crate::plugin::PluginRuntime;
@@ -446,13 +446,57 @@ fn is_chunked(id: u32, param_infos: &[ParamInfo]) -> bool {
 #[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
 fn advance_transport(t: &TransportInfo, delta_samples: usize, sample_rate: f64) -> TransportInfo {
     let mut t = *t;
-    if delta_samples == 0 || !t.playing || sample_rate <= 0.0 {
+    if delta_samples == 0 {
         return t;
     }
-    let delta_secs = delta_samples as f64 / sample_rate;
-    t.position_samples += delta_samples as i64;
-    t.position_seconds += delta_secs;
-    t.position_beats += delta_secs * t.tempo / 60.0;
+    // `transport_changed` is a block-boundary edge flag; any non-zero
+    // sub-block offset clears it even when playback is stopped.
+    t.transport_changed = false;
+    if !t.playing || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return t;
+    }
+    let n = delta_samples as f64;
+    let delta_secs = n / sample_rate;
+    // Empty validity represents a legacy synthetic snapshot (e.g. unit tests
+    // that omit `validity`); advance all playhead fields as before. When
+    // validity bits are populated, advance only fields the host actually gave.
+    let legacy = t.validity.is_empty();
+    if legacy || t.validity.contains(TransportValidity::POSITION_SAMPLES) {
+        t.position_samples += delta_samples as i64;
+    }
+    if legacy || t.validity.contains(TransportValidity::POSITION_SECONDS) {
+        t.position_seconds += delta_secs;
+    }
+    let has_tempo = legacy || t.validity.contains(TransportValidity::TEMPO);
+    let has_beats = legacy || t.validity.contains(TransportValidity::BEAT_POSITION);
+    if has_tempo && t.tempo.is_finite() {
+        let has_inc = t.validity.contains(TransportValidity::TEMPO_INCREMENT)
+            && t.tempo_inc_per_sample.is_finite()
+            && t.tempo_inc_per_sample != 0.0;
+        if has_inc && (t.tempo > 0.0 || t.tempo_inc_per_sample > 0.0) {
+            let b = t.tempo.max(0.0);
+            let inc = t.tempo_inc_per_sample;
+            // Exact discrete per-sample prefix sum:
+            //   tempo(k) = max(0, b + k * inc) for k = 0..n
+            //   sum_{k=0}^{m-1} (b + k * inc) = m * b + inc * m * (m - 1) / 2
+            let last_tempo = b + inc * (n - 1.0);
+            let active_samples = if last_tempo >= 0.0 {
+                n
+            } else if b > 0.0 {
+                (-b / inc).ceil().clamp(0.0, n)
+            } else {
+                0.0
+            };
+            if has_beats && active_samples > 0.0 {
+                let sum_bpm =
+                    active_samples * b + inc * active_samples * (active_samples - 1.0) * 0.5;
+                t.position_beats += sum_bpm / (60.0 * sample_rate);
+            }
+            t.tempo = (b + inc * n).max(0.0);
+        } else if has_beats && t.tempo > 0.0 {
+            t.position_beats += delta_secs * t.tempo / 60.0;
+        }
+    }
     t
 }
 
@@ -883,6 +927,150 @@ mod tests {
         // Block-rate fields are untouched.
         assert_eq!(adv.tempo, base.tempo);
         assert_eq!(adv.bar_start_beats, base.bar_start_beats);
+    }
+
+    #[test]
+    fn advance_transport_integrates_tempo_ramp_and_respects_validity() {
+        // Exact discrete per-sample prefix sum:
+        //   sum_{k=0}^{n-1} (b + k * inc) / (60 * sr)
+        let sr = 48_000.0;
+        let inc = 24.0 / 4_800.0; // 0.005 BPM/sample
+        let base = TransportInfo {
+            playing: true,
+            tempo: 120.0,
+            tempo_inc_per_sample: inc,
+            position_samples: 100,
+            position_seconds: 0.0,
+            position_beats: 1.0,
+            transport_changed: true,
+            validity: TransportValidity::PLAYING_STATE
+                | TransportValidity::TEMPO
+                | TransportValidity::TEMPO_INCREMENT
+                | TransportValidity::BEAT_POSITION
+                | TransportValidity::POSITION_SAMPLES
+                | TransportValidity::POSITION_SECONDS,
+            ..TransportInfo::default()
+        };
+
+        // n = 1: sample 0 runs at b = 120.0 (NOT b + 0.5 * inc); next tempo = b + inc.
+        let adv1 = advance_transport(&base, 1, sr);
+        assert_eq!(adv1.position_samples, 101);
+        assert!((adv1.tempo - (120.0 + inc)).abs() < 1e-12);
+        assert!(
+            (adv1.position_beats - (1.0 + 120.0 / (60.0 * sr))).abs() < 1e-15,
+            "n=1 must use exact sample-0 tempo without +0.5*inc bias"
+        );
+        assert!(!adv1.transport_changed);
+
+        // n = 2: samples 0 and 1 run at b and (b + inc); next tempo = b + 2*inc.
+        let adv2 = advance_transport(&base, 2, sr);
+        assert_eq!(adv2.position_samples, 102);
+        assert!((adv2.tempo - (120.0 + 2.0 * inc)).abs() < 1e-12);
+        let expected_2 = 1.0 + (120.0 + (120.0 + inc)) / (60.0 * sr);
+        assert!((adv2.position_beats - expected_2).abs() < 1e-15);
+
+        // Multi-sample block (n = 4800): exact discrete sum = n*b + inc*n*(n-1)/2.
+        let adv = advance_transport(&base, 4_800, sr);
+        assert_eq!(adv.position_samples, 4_900);
+        assert!((adv.position_seconds - 0.1).abs() < 1e-12);
+        assert!((adv.tempo - 144.0).abs() < 1e-12);
+        let expected_4800 = 1.0 + (4_800.0 * 120.0 + inc * 4_800.0 * 4_799.0 * 0.5) / (60.0 * sr);
+        assert!((adv.position_beats - expected_4800).abs() < 1e-12);
+        assert!(
+            !adv.transport_changed,
+            "sub-block advance must clear the block-start transport_changed edge"
+        );
+        // Zero-delta advance preserves transport_changed on the first sub-block.
+        assert!(advance_transport(&base, 0, sr).transport_changed);
+
+        // Deceleration hitting 0 BPM mid-sub-block:
+        // b = 150, inc = -60 -> k=0:150, k=1:90, k=2:30, k>=3:0 -> exact sum = 270.
+        let decel = TransportInfo {
+            tempo: 150.0,
+            tempo_inc_per_sample: -60.0,
+            position_beats: 2.0,
+            ..base
+        };
+        let adv_decel = advance_transport(&decel, 10, sr);
+        assert!((adv_decel.tempo - 0.0).abs() < 1e-12);
+        let expected_decel = 2.0 + (150.0 + 90.0 + 30.0) / (60.0 * sr);
+        assert!((adv_decel.position_beats - expected_decel).abs() < 1e-15);
+
+        // When BEAT_POSITION is omitted from validity, advancing never
+        // fabricates beat progress even if tempo is valid.
+        let no_beats = TransportInfo {
+            playing: true,
+            tempo: 120.0,
+            position_samples: 500,
+            position_seconds: 0.5,
+            position_beats: 0.0,
+            validity: TransportValidity::PLAYING_STATE
+                | TransportValidity::TEMPO
+                | TransportValidity::POSITION_SAMPLES,
+            ..TransportInfo::default()
+        };
+        let adv_no_beats = advance_transport(&no_beats, 480, sr);
+        assert_eq!(adv_no_beats.position_samples, 980);
+        assert!((adv_no_beats.position_seconds - 0.5).abs() < 1e-12);
+        assert!((adv_no_beats.position_beats - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn advance_transport_clears_edge_when_stopped_and_guards_non_finite_inputs() {
+        // Stopped transport with positive offset must still clear `transport_changed`
+        // so the edge flag never repeats on subsequent chunks.
+        let stopped_edge = TransportInfo {
+            playing: false,
+            tempo: 120.0,
+            position_samples: 1_000,
+            position_beats: 4.0,
+            transport_changed: true,
+            validity: TransportValidity::PLAYING_STATE
+                | TransportValidity::TEMPO
+                | TransportValidity::BEAT_POSITION
+                | TransportValidity::POSITION_SAMPLES,
+            ..TransportInfo::default()
+        };
+        assert!(advance_transport(&stopped_edge, 0, 48_000.0).transport_changed);
+        let stopped_next = advance_transport(&stopped_edge, 64, 48_000.0);
+        assert!(!stopped_next.transport_changed);
+        assert_eq!(stopped_next.position_samples, 1_000);
+        assert!((stopped_next.position_beats - 4.0).abs() < 1e-12);
+
+        // Non-finite or non-positive sample rate must not advance or produce NaN.
+        let playing = TransportInfo {
+            playing: true,
+            tempo: 120.0,
+            position_samples: 100,
+            position_seconds: 1.0,
+            position_beats: 2.0,
+            transport_changed: true,
+            validity: TransportValidity::PLAYING_STATE
+                | TransportValidity::TEMPO
+                | TransportValidity::BEAT_POSITION
+                | TransportValidity::POSITION_SAMPLES
+                | TransportValidity::POSITION_SECONDS,
+            ..TransportInfo::default()
+        };
+        for bad_sr in [0.0, -48_000.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let out = advance_transport(&playing, 64, bad_sr);
+            assert!(!out.transport_changed);
+            assert_eq!(out.position_samples, 100);
+            assert!((out.position_seconds - 1.0).abs() < 1e-12);
+            assert!((out.position_beats - 2.0).abs() < 1e-12);
+        }
+
+        // Non-finite or non-positive constant tempo must not advance beats or poison with NaN.
+        for bad_tempo in [0.0, -120.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad = TransportInfo {
+                tempo: bad_tempo,
+                ..playing
+            };
+            let out = advance_transport(&bad, 64, 48_000.0);
+            assert_eq!(out.position_samples, 164);
+            assert!(out.position_beats.is_finite());
+            assert!((out.position_beats - 2.0).abs() < 1e-12);
+        }
     }
 
     /// A stopped playhead doesn't move, and a zero-offset sub-block (the

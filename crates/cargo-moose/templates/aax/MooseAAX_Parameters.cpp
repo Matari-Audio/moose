@@ -556,39 +556,41 @@ void MooseAAX_Parameters::RenderAudio(
     MooseAaxTransportSnapshot transport = {};
     AAX_ITransport* trans = Transport();
     if (trans) {
+        int32_t flags = 0;
         bool playing = false;
         if (trans->IsTransportPlaying(&playing) == AAX_SUCCESS) {
             transport.playing = playing ? 1 : 0;
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_PLAYING;
         }
         double tempo = 0.0;
         if (trans->GetCurrentTempo(&tempo) == AAX_SUCCESS && tempo > 0.0) {
             transport.tempo = tempo;
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_TEMPO;
         }
         int32_t num = 0, den = 0;
-        if (trans->GetCurrentMeter(&num, &den) == AAX_SUCCESS) {
+        if (trans->GetCurrentMeter(&num, &den) == AAX_SUCCESS && num > 0 && den > 0) {
             transport.time_sig_num = num;
             transport.time_sig_den = den;
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_METER;
         }
         int64_t sampleLoc = 0;
         if (trans->GetCurrentNativeSampleLocation(&sampleLoc) == AAX_SUCCESS) {
             transport.position_samples = static_cast<double>(sampleLoc);
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_SAMPLES;
         }
         int64_t tickPos = 0;
         if (trans->GetCurrentTickPosition(&tickPos) == AAX_SUCCESS) {
             transport.position_beats = static_cast<double>(tickPos) / 960000.0;
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_BEATS;
         }
         int32_t bars = 0, beats = 0;
         int64_t barDisplayTicks = 0;
-        if (trans->GetBarBeatPosition(&bars, &beats, &barDisplayTicks,
-                                      static_cast<int64_t>(transport.position_samples)) == AAX_SUCCESS &&
-            transport.time_sig_num > 0) {
+        if ((flags & MOOSE_AAX_TRANSPORT_VALID_SAMPLES) != 0 &&
+            (flags & MOOSE_AAX_TRANSPORT_VALID_METER) != 0 &&
+            trans->GetBarBeatPosition(&bars, &beats, &barDisplayTicks,
+                                      static_cast<int64_t>(transport.position_samples)) == AAX_SUCCESS) {
             transport.bar_start_beats = static_cast<double>(bars) * static_cast<double>(transport.time_sig_num);
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_BAR_START;
         }
         bool loop = false;
         int64_t loopStart = 0, loopEnd = 0;
@@ -596,7 +598,10 @@ void MooseAAX_Parameters::RenderAudio(
             transport.loop_active = loop ? 1 : 0;
             transport.loop_start_beats = static_cast<double>(loopStart) / 960000.0;
             transport.loop_end_beats = static_cast<double>(loopEnd) / 960000.0;
-            transport.valid = 1;
+            flags |= MOOSE_AAX_TRANSPORT_VALID_LOOP;
+        }
+        if (flags != 0) {
+            transport.valid = flags | MOOSE_AAX_TRANSPORT_VALID_ANY;
         }
     }
 

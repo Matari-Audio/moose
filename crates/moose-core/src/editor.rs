@@ -706,6 +706,8 @@ pub enum StandaloneWindowEvent {
     ScaleChanged(f64),
     /// A keyboard press or release reached the outer window.
     Key(StandaloneKeyEvent),
+    /// The outer window gained (`true`) or lost (`false`) keyboard focus.
+    FocusChanged(bool),
     /// The user or OS requested closing the window.
     CloseRequested,
 }

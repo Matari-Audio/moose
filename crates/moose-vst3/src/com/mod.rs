@@ -41,6 +41,8 @@ use vst3::{ComPtr, ComRef};
 
 use crate::backend::{ParamDescriptor, PluginDescriptor, Vst3FactoryBackend};
 
+#[cfg(test)]
+pub(crate) use component::decode_process_context;
 pub(crate) use component::{Host, HostWakes};
 
 /// Everything `register` hands over. Each instance derives its live

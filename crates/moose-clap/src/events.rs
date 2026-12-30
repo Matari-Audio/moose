@@ -23,7 +23,7 @@ use moose_core::cast::{len_u32, size_of_u32};
 use moose_core::events::{
     EVENT_LIST_PREALLOC, Event, EventBody, EventList, ExactEvent, ExactEventBody,
     ExactEventQualifiers, ExactEventRef, ExactNoteAddress, ExactNoteKind, LosslessEventRef,
-    OutputEventStatus, PushError, RawMidi1, RawUmp, TransportInfo,
+    OutputEventStatus, PushError, RawMidi1, RawUmp, TransportInfo, TransportValidity,
 };
 use moose_core::export::PluginExport;
 use moose_core::info::{MidiDialect, PluginInfo};
@@ -499,53 +499,88 @@ pub(crate) fn note_expression_body(
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub(crate) fn build_transport_info(t: &clap_event_transport, sample_rate: f64) -> TransportInfo {
     let flags = t.flags;
+    let has_tempo = flags & CLAP_TRANSPORT_HAS_TEMPO != 0;
     let beats_timeline = flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0;
+    let seconds_timeline = flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0;
     let has_time_sig = flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE != 0;
-    let position_seconds = if flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0 {
-        t.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64
+    let loop_active = flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE != 0;
+
+    let mut validity = TransportValidity::PLAYING_STATE | TransportValidity::RECORDING_STATE;
+
+    let tempo = if has_tempo && t.tempo.is_finite() && t.tempo > 0.0 {
+        validity |= TransportValidity::TEMPO;
+        t.tempo
+    } else {
+        120.0
+    };
+    let tempo_inc_per_sample = if has_tempo && t.tempo_inc.is_finite() {
+        validity |= TransportValidity::TEMPO_INCREMENT;
+        t.tempo_inc
     } else {
         0.0
     };
+
+    let (time_sig_num, time_sig_den) = if has_time_sig && t.tsig_num > 0 && t.tsig_denom > 0 {
+        validity |= TransportValidity::TIME_SIGNATURE;
+        (
+            u8::try_from(t.tsig_num).unwrap_or(u8::MAX),
+            u8::try_from(t.tsig_denom).unwrap_or(u8::MAX),
+        )
+    } else {
+        (4, 4)
+    };
+
+    let (position_seconds, position_samples) = if seconds_timeline {
+        let secs = t.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64;
+        validity |= TransportValidity::POSITION_SECONDS;
+        if sample_rate.is_finite() && sample_rate > 0.0 {
+            validity |= TransportValidity::POSITION_SAMPLES;
+            (secs, (secs * sample_rate).round() as i64)
+        } else {
+            (secs, 0)
+        }
+    } else {
+        (0.0, 0)
+    };
+
+    let (position_beats, bar_start_beats, bar_number, loop_start_beats, loop_end_beats) =
+        if beats_timeline {
+            validity |= TransportValidity::BEAT_POSITION
+                | TransportValidity::BAR_START
+                | TransportValidity::BAR_NUMBER;
+            let loop_start = t.loop_start_beats as f64 / CLAP_BEATTIME_FACTOR as f64;
+            let loop_end = t.loop_end_beats as f64 / CLAP_BEATTIME_FACTOR as f64;
+            if loop_active || t.loop_end_beats > t.loop_start_beats {
+                validity |= TransportValidity::LOOP_RANGE;
+            }
+            (
+                t.song_pos_beats as f64 / CLAP_BEATTIME_FACTOR as f64,
+                t.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64,
+                Some(t.bar_number),
+                loop_start,
+                loop_end,
+            )
+        } else {
+            (0.0, 0.0, None, 0.0, 0.0)
+        };
+
     TransportInfo {
         playing: flags & CLAP_TRANSPORT_IS_PLAYING != 0,
         recording: flags & CLAP_TRANSPORT_IS_RECORDING != 0,
-        tempo: if flags & CLAP_TRANSPORT_HAS_TEMPO != 0 {
-            t.tempo
-        } else {
-            120.0
-        },
-        // CLAP delivers `tsig_num` / `tsig_denom` as `i16`; the
-        // narrowing is bounded by the MIDI domain (≤ 255).
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        time_sig_num: if has_time_sig { t.tsig_num as u8 } else { 4 },
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        time_sig_den: if has_time_sig { t.tsig_denom as u8 } else { 4 },
-        // CLAP transport carries no sample position; derive it from the
-        // seconds timeline (rounded to the nearest sample), the same way
-        // the host computes it. 0 when no seconds timeline is provided.
-        position_samples: (position_seconds * sample_rate).round() as i64,
+        tempo,
+        time_sig_num,
+        time_sig_den,
+        position_samples,
         position_seconds,
-        position_beats: if beats_timeline {
-            t.song_pos_beats as f64 / CLAP_BEATTIME_FACTOR as f64
-        } else {
-            0.0
-        },
-        bar_start_beats: if beats_timeline {
-            t.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64
-        } else {
-            0.0
-        },
-        loop_active: flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE != 0,
-        loop_start_beats: if beats_timeline {
-            t.loop_start_beats as f64 / CLAP_BEATTIME_FACTOR as f64
-        } else {
-            0.0
-        },
-        loop_end_beats: if beats_timeline {
-            t.loop_end_beats as f64 / CLAP_BEATTIME_FACTOR as f64
-        } else {
-            0.0
-        },
+        position_beats,
+        bar_start_beats,
+        bar_number,
+        tempo_inc_per_sample,
+        loop_active,
+        loop_start_beats,
+        loop_end_beats,
+        transport_changed: false,
+        validity,
     }
 }
 

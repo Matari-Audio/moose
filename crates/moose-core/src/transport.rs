@@ -18,10 +18,10 @@
 use crate::sync::{AtomicU64, Ordering, fence};
 use std::sync::Arc;
 
-use crate::events::TransportInfo;
+use crate::events::{TransportInfo, TransportValidity};
 
 /// Words a [`TransportInfo`] is packed into; see [`encode`].
-const WORDS: usize = 8;
+const WORDS: usize = 10;
 
 /// Single-writer / multi-reader transport slot. Held by format
 /// wrappers; exposed to editors via `PluginContext::transport`.
@@ -75,7 +75,7 @@ impl TransportSlot {
     /// no host block has reported one yet.
     ///
     /// Bounded retry: each iteration is an Acquire-ordered counter
-    /// load and an eight-word copy. A writer scheduled out mid-update
+    /// load and a ten-word copy. A writer scheduled out mid-update
     /// could make the reader spin, so this gives up after 8 attempts
     /// and returns `None`; the editor reads again next frame.
     #[must_use]
@@ -119,15 +119,23 @@ fn encode(info: &TransportInfo) -> [u64; WORDS] {
         position_seconds,
         position_beats,
         bar_start_beats,
+        bar_number,
+        tempo_inc_per_sample,
         loop_active,
         loop_start_beats,
         loop_end_beats,
+        transport_changed,
+        validity,
     } = *info;
     let flags = u64::from(playing)
         | (u64::from(recording) << 1)
         | (u64::from(loop_active) << 2)
+        | (u64::from(transport_changed) << 3)
+        | (u64::from(bar_number.is_some()) << 4)
         | (u64::from(time_sig_num) << 8)
-        | (u64::from(time_sig_den) << 16);
+        | (u64::from(time_sig_den) << 16)
+        | (u64::from(validity.bits()) << 32);
+    let bar_num_word = u64::from(u32::from_ne_bytes(bar_number.unwrap_or(0).to_ne_bytes()));
     [
         flags,
         tempo.to_bits(),
@@ -137,6 +145,8 @@ fn encode(info: &TransportInfo) -> [u64; WORDS] {
         bar_start_beats.to_bits(),
         loop_start_beats.to_bits(),
         loop_end_beats.to_bits(),
+        tempo_inc_per_sample.to_bits(),
+        bar_num_word,
     ]
 }
 
@@ -151,33 +161,48 @@ fn decode(words: [u64; WORDS]) -> TransportInfo {
         bar,
         loop_start,
         loop_end,
+        tempo_inc,
+        bar_num_word,
     ] = words;
-    let byte = |shift: u32| (flags >> shift).to_le_bytes()[0];
+    let flag_bytes = flags.to_le_bytes();
+    let validity_bits =
+        u32::from_le_bytes([flag_bytes[4], flag_bytes[5], flag_bytes[6], flag_bytes[7]]);
+    let bar_word_bytes = bar_num_word.to_le_bytes();
+    let bar_raw = i32::from_le_bytes([
+        bar_word_bytes[0],
+        bar_word_bytes[1],
+        bar_word_bytes[2],
+        bar_word_bytes[3],
+    ]);
     TransportInfo {
         playing: flags & 1 != 0,
         recording: flags & 2 != 0,
         loop_active: flags & 4 != 0,
-        time_sig_num: byte(8),
-        time_sig_den: byte(16),
+        transport_changed: flags & 8 != 0,
+        time_sig_num: flag_bytes[1],
+        time_sig_den: flag_bytes[2],
         tempo: f64::from_bits(tempo),
         position_samples: i64::from_ne_bytes(samples.to_ne_bytes()),
         position_seconds: f64::from_bits(seconds),
         position_beats: f64::from_bits(beats),
         bar_start_beats: f64::from_bits(bar),
+        bar_number: (flags & 16 != 0).then_some(bar_raw),
+        tempo_inc_per_sample: f64::from_bits(tempo_inc),
         loop_start_beats: f64::from_bits(loop_start),
         loop_end_beats: f64::from_bits(loop_end),
+        validity: TransportValidity::from_bits_truncate(validity_bits),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::TransportSlot;
-    use crate::events::TransportInfo;
+    use crate::events::{TransportInfo, TransportValidity};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Every field survives the word packing, including negative
-    /// positions and the time signature bytes.
+    /// positions, bar numbers, validity bits, and time signature bytes.
     #[test]
     fn encode_round_trips_every_field() {
         let info = TransportInfo {
@@ -190,15 +215,33 @@ mod tests {
             position_seconds: -0.5,
             position_beats: 12.75,
             bar_start_beats: 12.0,
+            bar_number: Some(-2),
+            tempo_inc_per_sample: 0.000_25,
             loop_active: true,
             loop_start_beats: 8.0,
             loop_end_beats: 16.0,
+            transport_changed: true,
+            validity: TransportValidity::TEMPO
+                | TransportValidity::TIME_SIGNATURE
+                | TransportValidity::BEAT_POSITION
+                | TransportValidity::BAR_START
+                | TransportValidity::BAR_NUMBER
+                | TransportValidity::LOOP_RANGE
+                | TransportValidity::POSITION_SAMPLES
+                | TransportValidity::POSITION_SECONDS
+                | TransportValidity::PLAYING_STATE
+                | TransportValidity::RECORDING_STATE
+                | TransportValidity::TEMPO_INCREMENT,
         };
         assert_eq!(super::decode(super::encode(&info)), info);
         let slot = TransportSlot::new();
         assert_eq!(slot.read(), None, "nothing written yet");
         slot.write(&info);
         assert_eq!(slot.read(), Some(info));
+
+        let empty = TransportInfo::default();
+        slot.write(&empty);
+        assert_eq!(slot.read(), Some(empty));
     }
 
     /// Encode one counter into every numeric/bool field, so a whole
@@ -211,7 +254,11 @@ mod tests {
     /// Skipped under Miri: its ~2M iterations across four threads are
     /// hour-scale in the interpreter, and Miri's deterministic scheduler
     /// won't reproduce the hardware weak-memory torn read this soaks for.
-    #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::float_cmp,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation
+    )]
     #[cfg_attr(
         miri,
         ignore = "concurrency soak - too slow under Miri, no weak-memory repro"
@@ -237,9 +284,17 @@ mod tests {
                         position_seconds: f,
                         position_beats: f,
                         bar_start_beats: f,
+                        bar_number: (n % 2 == 0).then_some(n as i32),
+                        tempo_inc_per_sample: f,
                         loop_active: n % 2 == 0,
                         loop_start_beats: f,
                         loop_end_beats: f,
+                        transport_changed: n % 2 == 1,
+                        validity: if n % 2 == 0 {
+                            TransportValidity::TEMPO | TransportValidity::BAR_NUMBER
+                        } else {
+                            TransportValidity::PLAYING_STATE
+                        },
                     });
                 }
                 stop.store(true, Ordering::Relaxed);
@@ -259,10 +314,21 @@ mod tests {
                             assert_eq!(info.position_seconds, f, "torn read: seconds");
                             assert_eq!(info.position_beats, f, "torn read: beats");
                             assert_eq!(info.bar_start_beats, f, "torn read: bar");
+                            assert_eq!(
+                                info.bar_number,
+                                (n % 2 == 0).then_some(n as i32),
+                                "torn read: bar_number"
+                            );
+                            assert_eq!(info.tempo_inc_per_sample, f, "torn read: tempo_inc");
                             assert_eq!(info.loop_start_beats, f, "torn read: loop start");
                             assert_eq!(info.loop_end_beats, f, "torn read: loop end");
                             assert_eq!(info.playing, n % 2 == 0, "torn read: playing");
                             assert_eq!(info.recording, n % 2 == 1, "torn read: recording");
+                            assert_eq!(
+                                info.transport_changed,
+                                n % 2 == 1,
+                                "torn read: transport_changed"
+                            );
                         }
                     }
                 })
@@ -279,10 +345,14 @@ mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::TransportSlot;
-    use crate::events::TransportInfo;
+    use crate::events::{TransportInfo, TransportValidity};
     use loom::thread;
 
-    #[allow(clippy::cast_precision_loss, reason = "small test counters")]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "small test counters"
+    )]
     fn info(n: i64) -> TransportInfo {
         let f = n as f64;
         TransportInfo {
@@ -295,9 +365,17 @@ mod loom_tests {
             position_seconds: f,
             position_beats: f,
             bar_start_beats: f,
+            bar_number: (n % 2 == 0).then_some(n as i32),
+            tempo_inc_per_sample: f,
             loop_active: false,
             loop_start_beats: f,
             loop_end_beats: f,
+            transport_changed: n % 2 == 1,
+            validity: if n % 2 == 0 {
+                TransportValidity::TEMPO | TransportValidity::BAR_NUMBER
+            } else {
+                TransportValidity::PLAYING_STATE
+            },
         }
     }
 

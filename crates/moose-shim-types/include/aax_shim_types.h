@@ -108,9 +108,23 @@ typedef struct MooseAaxNativeEvent {
     const uint8_t* sysex;
 } MooseAaxNativeEvent;
 
+/* Bitmask flags stored in `MooseAaxTransportSnapshot::valid`.
+ * Bit 0 (`MOOSE_AAX_TRANSPORT_VALID_ANY`) stays set whenever any
+ * `AAX_ITransport` query succeeded so legacy `valid != 0` checks remain
+ * compatible, while bits 1..7 record which independent queries succeeded
+ * instead of collapsing them into a single boolean. */
+#define MOOSE_AAX_TRANSPORT_VALID_ANY       (1 << 0)
+#define MOOSE_AAX_TRANSPORT_VALID_PLAYING   (1 << 1)
+#define MOOSE_AAX_TRANSPORT_VALID_TEMPO     (1 << 2)
+#define MOOSE_AAX_TRANSPORT_VALID_METER     (1 << 3)
+#define MOOSE_AAX_TRANSPORT_VALID_SAMPLES   (1 << 4)
+#define MOOSE_AAX_TRANSPORT_VALID_BEATS     (1 << 5)
+#define MOOSE_AAX_TRANSPORT_VALID_BAR_START (1 << 6)
+#define MOOSE_AAX_TRANSPORT_VALID_LOOP      (1 << 7)
+
 /* Transport snapshot read from AAX_ITransport once per RenderAudio block. */
 typedef struct MooseAaxTransportSnapshot {
-    int32_t valid;
+    int32_t valid; /* 0 if none, else MOOSE_AAX_TRANSPORT_* bitmask */
     int32_t playing;
     double tempo;
     int32_t time_sig_num;

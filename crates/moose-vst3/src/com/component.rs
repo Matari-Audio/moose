@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use moose_core::editor::EditGroup;
+use moose_core::events::TransportValidity;
 use moose_core::main_thread::{MenuItem, MenuTarget};
 use moose_params::CatalogChange;
 use vst3::Steinberg::Vst::ChannelContext::{
@@ -43,6 +44,64 @@ pub(super) const TRANSITION_EDITS: usize = 4096;
 const STRING128_UNITS: usize = 128;
 
 const OUTPUT_END: u32 = 0;
+
+pub(crate) fn decode_process_context(ctx: &ProcessContext) -> Vst3Transport {
+    use ProcessContext_::StatesAndFlags_::*;
+    let has = |flag: ProcessContext_::StatesAndFlags| ctx.state & flag as u32 != 0;
+    let sig = has(kTimeSigValid);
+    let cycle = has(kCycleValid);
+    let mut validity = TransportValidity::PLAYING_STATE
+        | TransportValidity::RECORDING_STATE
+        | TransportValidity::POSITION_SAMPLES;
+
+    let tempo = if has(kTempoValid) && ctx.tempo.is_finite() && ctx.tempo > 0.0 {
+        validity |= TransportValidity::TEMPO;
+        ctx.tempo
+    } else {
+        120.0
+    };
+    let (time_sig_num, time_sig_den) =
+        if sig && ctx.timeSigNumerator > 0 && ctx.timeSigDenominator > 0 {
+            validity |= TransportValidity::TIME_SIGNATURE;
+            (ctx.timeSigNumerator, ctx.timeSigDenominator)
+        } else {
+            (4, 4)
+        };
+    let position_beats = if has(kProjectTimeMusicValid) && ctx.projectTimeMusic.is_finite() {
+        validity |= TransportValidity::BEAT_POSITION;
+        ctx.projectTimeMusic
+    } else {
+        0.0
+    };
+    let bar_start_beats = if has(kBarPositionValid) && ctx.barPositionMusic.is_finite() {
+        validity |= TransportValidity::BAR_START;
+        ctx.barPositionMusic
+    } else {
+        0.0
+    };
+    let (cycle_start_beats, cycle_end_beats) =
+        if cycle && ctx.cycleStartMusic.is_finite() && ctx.cycleEndMusic.is_finite() {
+            validity |= TransportValidity::LOOP_RANGE;
+            (ctx.cycleStartMusic, ctx.cycleEndMusic)
+        } else {
+            (0.0, 0.0)
+        };
+
+    Vst3Transport {
+        playing: has(kPlaying),
+        recording: has(kRecording),
+        tempo,
+        time_sig_num,
+        time_sig_den,
+        position_samples: ctx.projectTimeSamples as f64,
+        position_beats,
+        bar_start_beats,
+        cycle_start_beats,
+        cycle_end_beats,
+        cycle_active: has(kCycleActive),
+        validity,
+    }
+}
 const OUTPUT_EMITTED: u32 = 1;
 const OUTPUT_UNSUPPORTED: u32 = 2;
 const OUTPUT_INVALID: u32 = 3;
@@ -2295,32 +2354,8 @@ impl Host {
         }
     }
 
-    fn transport(ctx: &ProcessContext) -> Vst3Transport {
-        use ProcessContext_::StatesAndFlags_::*;
-        let has = |flag: ProcessContext_::StatesAndFlags| ctx.state & flag as u32 != 0;
-        let sig = has(kTimeSigValid);
-        let cycle = has(kCycleValid);
-        Vst3Transport {
-            playing: has(kPlaying),
-            recording: has(kRecording),
-            tempo: if has(kTempoValid) { ctx.tempo } else { 120.0 },
-            time_sig_num: if sig { ctx.timeSigNumerator } else { 4 },
-            time_sig_den: if sig { ctx.timeSigDenominator } else { 4 },
-            position_samples: ctx.projectTimeSamples as f64,
-            position_beats: if has(kProjectTimeMusicValid) {
-                ctx.projectTimeMusic
-            } else {
-                0.0
-            },
-            bar_start_beats: if has(kBarPositionValid) {
-                ctx.barPositionMusic
-            } else {
-                0.0
-            },
-            cycle_start_beats: if cycle { ctx.cycleStartMusic } else { 0.0 },
-            cycle_end_beats: if cycle { ctx.cycleEndMusic } else { 0.0 },
-            cycle_active: has(kCycleActive),
-        }
+    pub(crate) fn transport(ctx: &ProcessContext) -> Vst3Transport {
+        decode_process_context(ctx)
     }
 
     /// Hand the plugin's output events to the host list in global order.

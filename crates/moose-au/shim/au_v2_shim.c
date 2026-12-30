@@ -2459,72 +2459,86 @@ static OSStatus au_v2_schedule_parameters(void *self_,
 // ---------------------------------------------------------------------------
 
 /* Fill `out` from HostCallbackInfo. Each proc is optional - missing
- * callbacks leave their corresponding fields at zero. `valid` is set
- * to 1 as long as at least one proc returned successfully. */
+ * callbacks leave their corresponding fields at zero. `valid` records a
+ * bitmask (`MOOSE_AU_TRANSPORT_*`) of which independent procs succeeded
+ * (with `MOOSE_AU_TRANSPORT_VALID_ANY` set whenever any source succeeded). */
 static void fill_transport_snapshot(MooseAUv2 *inst,
                                      const AudioTimeStamp *ts,
                                      AuTransportSnapshot *out) {
     memset(out, 0, sizeof(*out));
-    if (!inst->hasHostCallbacks) return;
-    void *ud = inst->hostCallbacks.hostUserData;
-    int ok = 0;
+    int32_t flags = 0;
 
-    if (inst->hostCallbacks.beatAndTempoProc) {
-        Float64 beat = 0.0, tempo = 0.0;
-        if (inst->hostCallbacks.beatAndTempoProc(ud, &beat, &tempo) == noErr) {
-            out->position_beats = beat;
-            out->tempo = tempo;
-            ok = 1;
+    if (inst->hasHostCallbacks) {
+        void *ud = inst->hostCallbacks.hostUserData;
+
+        if (inst->hostCallbacks.beatAndTempoProc) {
+            Float64 beat = 0.0, tempo = 0.0;
+            if (inst->hostCallbacks.beatAndTempoProc(ud, &beat, &tempo) == noErr) {
+                out->position_beats = beat;
+                out->tempo = tempo;
+                flags |= MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO;
+            }
+        }
+        if (inst->hostCallbacks.musicalTimeLocationProc) {
+            UInt32 delta = 0;
+            Float32 tsig_num = 0.0f;
+            UInt32 tsig_den = 0;
+            Float64 downbeat = 0.0;
+            if (inst->hostCallbacks.musicalTimeLocationProc(ud, &delta, &tsig_num,
+                                                             &tsig_den, &downbeat) == noErr) {
+                out->time_sig_num = (int32_t)tsig_num;
+                out->time_sig_den = (int32_t)tsig_den;
+                out->bar_start_beats = downbeat;
+                flags |= MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME;
+            }
+        }
+        if (inst->hostCallbacks.transportStateProc2) {
+            Boolean playing = false, recording = false, cycling = false, changed = false;
+            Float64 samplePos = 0.0, cycleStart = 0.0, cycleEnd = 0.0;
+            if (inst->hostCallbacks.transportStateProc2(ud, &playing, &recording,
+                                                         &changed, &samplePos,
+                                                         &cycling, &cycleStart, &cycleEnd) == noErr) {
+                out->playing = playing ? 1 : 0;
+                out->recording = recording ? 1 : 0;
+                out->loop_active = cycling ? 1 : 0;
+                out->position_samples = samplePos;
+                out->loop_start_beats = cycleStart;
+                out->loop_end_beats = cycleEnd;
+                flags |= MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE
+                       | MOOSE_AU_TRANSPORT_HAS_RECORDING;
+                if (changed) {
+                    flags |= MOOSE_AU_TRANSPORT_STATE_CHANGED;
+                }
+            }
+        } else if (inst->hostCallbacks.transportStateProc) {
+            Boolean playing = false, changed = false, cycling = false;
+            Float64 samplePos = 0.0, cycleStart = 0.0, cycleEnd = 0.0;
+            if (inst->hostCallbacks.transportStateProc(ud, &playing, &changed,
+                                                        &samplePos, &cycling,
+                                                        &cycleStart, &cycleEnd) == noErr) {
+                out->playing = playing ? 1 : 0;
+                out->loop_active = cycling ? 1 : 0;
+                out->position_samples = samplePos;
+                out->loop_start_beats = cycleStart;
+                out->loop_end_beats = cycleEnd;
+                flags |= MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE;
+                if (changed) {
+                    flags |= MOOSE_AU_TRANSPORT_STATE_CHANGED;
+                }
+            }
         }
     }
-    if (inst->hostCallbacks.musicalTimeLocationProc) {
-        UInt32 delta = 0;
-        Float32 tsig_num = 0.0f;
-        UInt32 tsig_den = 0;
-        Float64 downbeat = 0.0;
-        if (inst->hostCallbacks.musicalTimeLocationProc(ud, &delta, &tsig_num,
-                                                         &tsig_den, &downbeat) == noErr) {
-            out->time_sig_num = (int32_t)tsig_num;
-            out->time_sig_den = (int32_t)tsig_den;
-            out->bar_start_beats = downbeat;
-            ok = 1;
-        }
-    }
-    if (inst->hostCallbacks.transportStateProc2) {
-        Boolean playing = false, recording = false, cycling = false, changed = false;
-        Float64 samplePos = 0.0, cycleStart = 0.0, cycleEnd = 0.0;
-        if (inst->hostCallbacks.transportStateProc2(ud, &playing, &recording,
-                                                     &changed, &samplePos,
-                                                     &cycling, &cycleStart, &cycleEnd) == noErr) {
-            out->playing = playing ? 1 : 0;
-            out->recording = recording ? 1 : 0;
-            out->loop_active = cycling ? 1 : 0;
-            out->position_samples = samplePos;
-            out->loop_start_beats = cycleStart;
-            out->loop_end_beats = cycleEnd;
-            ok = 1;
-        }
-    } else if (inst->hostCallbacks.transportStateProc) {
-        Boolean playing = false, changed = false, cycling = false;
-        Float64 samplePos = 0.0, cycleStart = 0.0, cycleEnd = 0.0;
-        if (inst->hostCallbacks.transportStateProc(ud, &playing, &changed,
-                                                    &samplePos, &cycling,
-                                                    &cycleStart, &cycleEnd) == noErr) {
-            out->playing = playing ? 1 : 0;
-            out->loop_active = cycling ? 1 : 0;
-            out->position_samples = samplePos;
-            out->loop_start_beats = cycleStart;
-            out->loop_end_beats = cycleEnd;
-            ok = 1;
-        }
-    }
-    if (ok == 0 && ts && (ts->mFlags & kAudioTimeStampSampleTimeValid)) {
-        // Fall back to the render timestamp if the host has no transport
-        // procs - at least gives the plugin a sample position.
+    if (!(flags & MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE) &&
+        ts && (ts->mFlags & kAudioTimeStampSampleTimeValid)) {
+        // Fall back to the render timestamp when no transport-state proc
+        // supplied a sample position.
         out->position_samples = ts->mSampleTime;
-        ok = 1;
+        flags |= MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME;
     }
-    out->valid = ok;
+    if (flags != 0) {
+        flags |= MOOSE_AU_TRANSPORT_VALID_ANY;
+    }
+    out->valid = flags;
 }
 
 static void au_v2_fire_render_notifies(MooseAUv2 *inst,

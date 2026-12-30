@@ -176,6 +176,25 @@ impl Default for MooseAaxNativeEvent {
     }
 }
 
+/// Bitmask flags stored in [`MooseAaxTransportSnapshot::valid`]. Mirrors
+/// `MOOSE_AAX_TRANSPORT_*` in `aax_shim_types.h`.
+pub const MOOSE_AAX_TRANSPORT_VALID_ANY: i32 = 1 << 0;
+pub const MOOSE_AAX_TRANSPORT_VALID_PLAYING: i32 = 1 << 1;
+pub const MOOSE_AAX_TRANSPORT_VALID_TEMPO: i32 = 1 << 2;
+pub const MOOSE_AAX_TRANSPORT_VALID_METER: i32 = 1 << 3;
+pub const MOOSE_AAX_TRANSPORT_VALID_SAMPLES: i32 = 1 << 4;
+pub const MOOSE_AAX_TRANSPORT_VALID_BEATS: i32 = 1 << 5;
+pub const MOOSE_AAX_TRANSPORT_VALID_BAR_START: i32 = 1 << 6;
+pub const MOOSE_AAX_TRANSPORT_VALID_LOOP: i32 = 1 << 7;
+/// Mask of all granular per-callback validity bits (excludes legacy bit 0).
+pub const MOOSE_AAX_TRANSPORT_GRANULAR_MASK: i32 = MOOSE_AAX_TRANSPORT_VALID_PLAYING
+    | MOOSE_AAX_TRANSPORT_VALID_TEMPO
+    | MOOSE_AAX_TRANSPORT_VALID_METER
+    | MOOSE_AAX_TRANSPORT_VALID_SAMPLES
+    | MOOSE_AAX_TRANSPORT_VALID_BEATS
+    | MOOSE_AAX_TRANSPORT_VALID_BAR_START
+    | MOOSE_AAX_TRANSPORT_VALID_LOOP;
+
 /// Transport snapshot captured from `AAX_ITransport` once per render block.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

@@ -6,7 +6,10 @@ use crate::ffi::{
     AU_NATIVE_EVENT_MIDI1, AU_NATIVE_EVENT_SYSEX, AU_NATIVE_EVENT_UMP, AU_PARAM_EVENT_EXACT_OFFSET,
     AU_PARAM_EVENT_HAS_START_VALUE, AU_PROCESS_INVALID, AU_PROCESS_OK, AU_PROCESS_QUEUE_FULL,
     AuMidi2Event, AuMidiEvent, AuNativeEvent, AuParamEvent, AuParamEventV2, AuParamInfoOut,
-    AuTransportSnapshot, MooseAuHostSink,
+    AuTransportSnapshot, MOOSE_AU_TRANSPORT_GRANULAR_MASK, MOOSE_AU_TRANSPORT_HAS_RECORDING,
+    MOOSE_AU_TRANSPORT_STATE_CHANGED, MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO,
+    MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME, MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME,
+    MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE, MooseAuHostSink,
 };
 use crate::gui::{close_editor_in_session, free, malloc};
 use crate::host_drain::{self, HostSink, RenderSignals};
@@ -28,6 +31,7 @@ use moose_core::config::{AudioConfig, ProcessMode};
 use moose_core::events::{
     AuEventMetadata, EVENT_LIST_PREALLOC, Event, EventBody, EventList, ExactEvent, ExactEventBody,
     ExactEventMetadata, OutputEventDrain, PushError, RawMidi1, RawUmp, TransportInfo,
+    TransportValidity,
 };
 use moose_core::export::PluginExport;
 use moose_core::host_queue::{HostQueue, HostSignal};
@@ -1801,33 +1805,10 @@ unsafe fn cb_process_impl<P: PluginExport>(
             bus_active,
         );
 
-        let transport = if !transport_ptr.is_null() && (*transport_ptr).valid != 0 {
-            let t = &*transport_ptr;
-            TransportInfo {
-                playing: t.playing != 0,
-                recording: t.recording != 0,
-                tempo: t.tempo,
-                // The two `as u8` casts are post-clamped to `0..=255`.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                time_sig_num: t.time_sig_num.clamp(0, i32::from(u8::MAX)) as u8,
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                time_sig_den: t.time_sig_den.clamp(0, i32::from(u8::MAX)) as u8,
-                position_samples: sample_pos_i64(t.position_samples),
-                // Derived from samples for a consistent cross-format value
-                // (CLAP fills it directly). Guard the pre-reset zero SR.
-                position_seconds: if scr.sample_rate > 0.0 {
-                    t.position_samples / scr.sample_rate
-                } else {
-                    0.0
-                },
-                position_beats: t.position_beats,
-                bar_start_beats: t.bar_start_beats,
-                loop_active: t.loop_active != 0,
-                loop_start_beats: t.loop_start_beats,
-                loop_end_beats: t.loop_end_beats,
-            }
-        } else {
+        let transport = if transport_ptr.is_null() {
             TransportInfo::default()
+        } else {
+            build_transport_info(&*transport_ptr, scr.sample_rate)
         };
         inst.transport_slot.write(&transport);
 
@@ -2274,6 +2255,122 @@ pub(crate) fn load_custom_state<P: PluginExport>(
     }
 }
 
+pub(crate) fn build_transport_info(t: &AuTransportSnapshot, sample_rate: f64) -> TransportInfo {
+    if t.valid == 0 {
+        return TransportInfo::default();
+    }
+
+    let flags = t.valid;
+    let granular = flags & MOOSE_AU_TRANSPORT_GRANULAR_MASK != 0;
+    let has_beat_tempo = flags & MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO != 0;
+    let has_musical_time = flags & MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME != 0;
+    let has_transport_state = flags & MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE != 0;
+    let has_sample_time = flags & MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME != 0;
+    let has_sr = sample_rate.is_finite() && sample_rate > 0.0;
+
+    let mut validity = TransportValidity::empty();
+
+    if granular {
+        if has_beat_tempo {
+            if t.tempo.is_finite() && t.tempo > 0.0 {
+                validity |= TransportValidity::TEMPO;
+            }
+            if t.position_beats.is_finite() {
+                validity |= TransportValidity::BEAT_POSITION;
+            }
+        }
+        if has_musical_time {
+            if t.time_sig_num > 0 && t.time_sig_den > 0 {
+                validity |= TransportValidity::TIME_SIGNATURE;
+            }
+            if t.bar_start_beats.is_finite() {
+                validity |= TransportValidity::BAR_START;
+            }
+        }
+        if has_transport_state {
+            validity |= TransportValidity::PLAYING_STATE;
+            if flags & MOOSE_AU_TRANSPORT_HAS_RECORDING != 0 {
+                validity |= TransportValidity::RECORDING_STATE;
+            }
+            if t.position_samples.is_finite() {
+                validity |= TransportValidity::POSITION_SAMPLES;
+                if has_sr {
+                    validity |= TransportValidity::POSITION_SECONDS;
+                }
+            }
+            if t.loop_start_beats.is_finite()
+                && t.loop_end_beats.is_finite()
+                && (t.loop_active != 0 || t.loop_end_beats > t.loop_start_beats)
+            {
+                validity |= TransportValidity::LOOP_RANGE;
+            }
+        } else if has_sample_time && t.position_samples.is_finite() {
+            validity |= TransportValidity::POSITION_SAMPLES;
+            if has_sr {
+                validity |= TransportValidity::POSITION_SECONDS;
+            }
+        }
+    } else {
+        // Legacy shim/caller passing `valid == 1` without per-callback flags.
+        validity |= TransportValidity::PLAYING_STATE;
+        if t.recording != 0 {
+            validity |= TransportValidity::RECORDING_STATE;
+        }
+        if t.tempo.is_finite() && t.tempo > 0.0 {
+            validity |= TransportValidity::TEMPO;
+            if t.position_beats.is_finite() {
+                validity |= TransportValidity::BEAT_POSITION;
+            }
+        }
+        if t.time_sig_num > 0 && t.time_sig_den > 0 {
+            validity |= TransportValidity::TIME_SIGNATURE;
+            if t.bar_start_beats.is_finite() {
+                validity |= TransportValidity::BAR_START;
+            }
+        }
+        if t.position_samples.is_finite() {
+            validity |= TransportValidity::POSITION_SAMPLES;
+            if has_sr {
+                validity |= TransportValidity::POSITION_SECONDS;
+            }
+        }
+        if t.loop_start_beats.is_finite()
+            && t.loop_end_beats.is_finite()
+            && (t.loop_active != 0 || t.loop_end_beats > t.loop_start_beats)
+        {
+            validity |= TransportValidity::LOOP_RANGE;
+        }
+    }
+
+    let position_seconds = if has_sr && validity.contains(TransportValidity::POSITION_SAMPLES) {
+        t.position_samples / sample_rate
+    } else {
+        0.0
+    };
+
+    TransportInfo {
+        playing: t.playing != 0,
+        recording: t.recording != 0,
+        tempo: t.tempo,
+        // The two `as u8` casts are post-clamped to `0..=255`.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        time_sig_num: t.time_sig_num.clamp(0, i32::from(u8::MAX)) as u8,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        time_sig_den: t.time_sig_den.clamp(0, i32::from(u8::MAX)) as u8,
+        position_samples: sample_pos_i64(t.position_samples),
+        position_seconds,
+        position_beats: t.position_beats,
+        bar_start_beats: t.bar_start_beats,
+        bar_number: None,
+        tempo_inc_per_sample: 0.0,
+        loop_active: t.loop_active != 0,
+        loop_start_beats: t.loop_start_beats,
+        loop_end_beats: t.loop_end_beats,
+        transport_changed: flags & MOOSE_AU_TRANSPORT_STATE_CHANGED != 0,
+        validity,
+    }
+}
+
 pub(crate) unsafe extern "C" fn cb_state_free(data: *mut u8, _len: u32) {
     // SAFETY: `data` is null or a buffer `cb_state_save` allocated with `malloc` and handed to the
     // shim, which returns it here once.
@@ -2281,5 +2378,124 @@ pub(crate) unsafe extern "C" fn cb_state_free(data: *mut u8, _len: u32) {
         if !data.is_null() {
             free(data.cast::<c_void>());
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::build_transport_info;
+    use crate::ffi::{
+        AuTransportSnapshot, MOOSE_AU_TRANSPORT_HAS_RECORDING, MOOSE_AU_TRANSPORT_STATE_CHANGED,
+        MOOSE_AU_TRANSPORT_VALID_ANY, MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO,
+        MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME, MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME,
+        MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE,
+    };
+    use moose_core::events::TransportValidity;
+
+    #[test]
+    fn au_transport_preserves_independent_callback_validity_and_changed_flag() {
+        // 1. No callbacks responded (`valid == 0`).
+        let empty = build_transport_info(&AuTransportSnapshot::default(), 48_000.0);
+        assert_eq!(empty.validity, TransportValidity::empty());
+        assert!(!empty.transport_changed);
+
+        // 2. Only `beatAndTempoProc` + render `mSampleTime` responded (no meter or transport state).
+        let beat_only = AuTransportSnapshot {
+            valid: MOOSE_AU_TRANSPORT_VALID_ANY
+                | MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO
+                | MOOSE_AU_TRANSPORT_VALID_SAMPLE_TIME,
+            tempo: 132.0,
+            position_beats: 4.5,
+            position_samples: 24_000.0,
+            ..AuTransportSnapshot::default()
+        };
+        let info = build_transport_info(&beat_only, 48_000.0);
+        assert_eq!(info.valid_tempo(), Some(132.0));
+        assert_eq!(info.valid_position_beats(), Some(4.5));
+        assert_eq!(info.valid_position_samples(), Some(24_000));
+        assert_eq!(info.valid_position_seconds(), Some(0.5));
+        assert_eq!(info.valid_time_signature(), None);
+        assert_eq!(info.valid_bar_start_beats(), None);
+        assert_eq!(info.valid_bar_number(), None);
+        assert_eq!(info.valid_loop_range(), None);
+        assert!(!info.validity.contains(TransportValidity::PLAYING_STATE));
+
+        // 3. Full AUv2 v2 / AUv3 callbacks including `HAS_RECORDING` and `STATE_CHANGED`.
+        let full = AuTransportSnapshot {
+            valid: MOOSE_AU_TRANSPORT_VALID_ANY
+                | MOOSE_AU_TRANSPORT_VALID_BEAT_AND_TEMPO
+                | MOOSE_AU_TRANSPORT_VALID_MUSICAL_TIME
+                | MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE
+                | MOOSE_AU_TRANSPORT_HAS_RECORDING
+                | MOOSE_AU_TRANSPORT_STATE_CHANGED,
+            playing: 1,
+            recording: 1,
+            loop_active: 1,
+            time_sig_num: 5,
+            time_sig_den: 4,
+            tempo: 110.0,
+            position_samples: 96_000.0,
+            position_beats: 10.0,
+            bar_start_beats: 10.0,
+            loop_start_beats: 5.0,
+            loop_end_beats: 15.0,
+        };
+        let info_full = build_transport_info(&full, 48_000.0);
+        assert!(info_full.playing);
+        assert!(info_full.recording);
+        assert!(info_full.loop_active);
+        assert!(info_full.transport_changed);
+        assert_eq!(info_full.valid_recording(), Some(true));
+        assert_eq!(info_full.valid_tempo(), Some(110.0));
+        assert_eq!(info_full.valid_time_signature(), Some((5, 4)));
+        assert_eq!(info_full.valid_position_beats(), Some(10.0));
+        assert_eq!(info_full.valid_bar_start_beats(), Some(10.0));
+        assert_eq!(info_full.valid_loop_range(), Some((5.0, 15.0)));
+        assert_eq!(info_full.valid_position_samples(), Some(96_000));
+        assert_eq!(info_full.valid_position_seconds(), Some(2.0));
+        assert!(
+            info_full
+                .validity
+                .contains(TransportValidity::PLAYING_STATE | TransportValidity::RECORDING_STATE)
+        );
+
+        // 3b. AUv2 legacy v1 `transportStateProc` reports playback/loop/samples
+        // without `HAS_RECORDING` -> `PLAYING_STATE` valid, `RECORDING_STATE` unset.
+        let v1_state = AuTransportSnapshot {
+            valid: MOOSE_AU_TRANSPORT_VALID_ANY | MOOSE_AU_TRANSPORT_VALID_TRANSPORT_STATE,
+            playing: 1,
+            recording: 0,
+            loop_active: 0,
+            position_samples: 48_000.0,
+            ..AuTransportSnapshot::default()
+        };
+        let info_v1 = build_transport_info(&v1_state, 48_000.0);
+        assert!(info_v1.playing);
+        assert!(info_v1.validity.contains(TransportValidity::PLAYING_STATE));
+        assert!(
+            !info_v1
+                .validity
+                .contains(TransportValidity::RECORDING_STATE)
+        );
+        assert_eq!(info_v1.valid_recording(), None);
+
+        // 4. Legacy `valid == 1` caller stays compatible without granular bits.
+        let legacy = AuTransportSnapshot {
+            valid: MOOSE_AU_TRANSPORT_VALID_ANY,
+            playing: 1,
+            tempo: 120.0,
+            time_sig_num: 4,
+            time_sig_den: 4,
+            position_samples: 48_000.0,
+            position_beats: 2.0,
+            bar_start_beats: 0.0,
+            ..AuTransportSnapshot::default()
+        };
+        let info_legacy = build_transport_info(&legacy, 48_000.0);
+        assert_eq!(info_legacy.valid_tempo(), Some(120.0));
+        assert_eq!(info_legacy.valid_time_signature(), Some((4, 4)));
+        assert_eq!(info_legacy.valid_position_beats(), Some(2.0));
+        assert_eq!(info_legacy.valid_bar_start_beats(), Some(0.0));
+        assert_eq!(info_legacy.valid_loop_range(), None);
     }
 }

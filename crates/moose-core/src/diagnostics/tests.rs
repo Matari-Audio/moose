@@ -5240,6 +5240,7 @@ fn recovered_hang_then_later_unrelated_unclean_exit_classifies_independently_wit
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
 fn record_breadcrumb_redacts_detail_without_mutating_last_milestone() {
     let _global = read_global_state();
     let tmp = TempDir::new("diag-crumb");
