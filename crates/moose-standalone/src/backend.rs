@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -586,9 +586,11 @@ pub fn period_ms(frames: u32, sample_rate: u32) -> f64 {
 /// Strongly typed device/backend switch request submitted to the standalone
 /// audio worker via [`crate::audio::request_audio_switch`].
 ///
-/// Fields that are `None` keep the current setting for sample rate, buffer
-/// frames, bus layout, routes, and enable flags; `backend_id`, `output_device`,
-/// and `input_device` always apply (`None` selects the default).
+/// Fields that are `None` keep the current setting for sample rate (unless
+/// `reset_sample_rate` is `true`), buffer frames (unless `reset_buffer_frames`
+/// is `true`), bus layout, routes, and enable flags; `backend_id`,
+/// `output_device`, and `input_device` always apply (`None` selects the
+/// default).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioSwitchRequest {
     /// Target backend ID (`None` = platform default backend).
@@ -598,10 +600,22 @@ pub struct AudioSwitchRequest {
     /// Target input device ID or name (`None` = backend default input when
     /// `input_enabled` is `Some(true)`).
     pub input_device: Option<String>,
-    /// Target sample rate in Hz (`None` = keep running rate / device default).
+    /// Target sample rate in Hz (`None` = keep running rate unless
+    /// `reset_sample_rate` is `true`, which resets back to device default /
+    /// Auto).
     pub sample_rate: Option<u32>,
-    /// Target buffer size in frames (`None` = keep running buffer / device default).
+    /// When `true` and `sample_rate` is `None`, clears any previously pinned
+    /// sample rate back to `None` (device default / Auto) instead of retaining
+    /// the running value.
+    pub reset_sample_rate: bool,
+    /// Target buffer size in frames (`None` = keep running buffer unless
+    /// `reset_buffer_frames` is `true`, which resets back to device default /
+    /// Auto).
     pub buffer_frames: Option<u32>,
+    /// When `true` and `buffer_frames` is `None`, clears any previously pinned
+    /// buffer size back to `None` (device default / Auto) instead of retaining
+    /// the running value.
+    pub reset_buffer_frames: bool,
     /// Target plugin bus-layout index (`None` = keep running layout).
     pub bus_layout: Option<usize>,
     /// Target output channel route (`None` = keep running route).
@@ -612,6 +626,255 @@ pub struct AudioSwitchRequest {
     pub output_enabled: Option<bool>,
     /// Target capture enable state (`None` = keep running capture state).
     pub input_enabled: Option<bool>,
+}
+
+/// Lock-free generation-tagged measured audio callback period.
+///
+/// Published directly from the real-time audio callback thread without taking
+/// any mutexes, and read lock-free via [`crate::audio::audio_measured_period`]
+/// or [`SwitchCoordinator::measured_period`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeasuredCallbackPeriod {
+    /// Monotonic switch generation that produced this callback measurement.
+    pub switch_generation: u64,
+    /// Measured callback length in sample frames (`> 0`).
+    pub frames: u32,
+}
+
+/// Low 24 bits hold callback frames (`1..=16_777_215`; `0` = not yet measured).
+/// High 40 bits hold monotonic `switch_generation` (`0` = idle / no session).
+const MEASURED_FRAMES_BITS: u32 = 24;
+pub(crate) const MEASURED_MAX_PACKED_FRAMES: u32 = (1u32 << MEASURED_FRAMES_BITS) - 1;
+const MEASURED_FRAMES_MASK: u64 = MEASURED_MAX_PACKED_FRAMES as u64;
+pub(crate) const MEASURED_MAX_GENERATION: u64 = u64::MAX >> MEASURED_FRAMES_BITS;
+/// Fixed CAS retry bound keeping RT audio callback publication O(1) wait-free.
+const MEASURED_PUBLISH_MAX_CAS_ATTEMPTS: usize = 8;
+
+const _: () = assert!(
+    MAX_BUFFER_FRAMES < (1u32 << MEASURED_FRAMES_BITS),
+    "MAX_BUFFER_FRAMES must fit in the 24-bit packed measured-period field"
+);
+
+/// Pack `(generation, frames)` into a single `u64`, returning `None` when
+/// either field is zero or exceeds its bit-packed domain (rejecting
+/// unrepresentable values instead of silently clamping or aliasing).
+#[must_use]
+pub(crate) const fn pack_measured_period(generation: u64, frames: u32) -> Option<u64> {
+    if generation == 0
+        || generation > MEASURED_MAX_GENERATION
+        || frames == 0
+        || frames > MEASURED_MAX_PACKED_FRAMES
+    {
+        return None;
+    }
+    Some((generation << MEASURED_FRAMES_BITS) | (frames as u64))
+}
+
+/// Measured-period update applied atomically inside
+/// [`SwitchCoordinator::commit_completion_with_measured_transition`] before
+/// releasing the runtime-state lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MeasuredPeriodTransition {
+    /// Leave the measured-period slot untouched.
+    None,
+    /// Advance the floor to `generation` with `frames = 0` if strictly older,
+    /// clearing stale measurements from earlier streams.
+    ClearTo(u64),
+    /// Re-tag an intact kept stream from `expected_old_gen` to `new_gen`,
+    /// preserving its measured frames while clearing any unrelated stream.
+    Retag { expected_old_gen: u64, new_gen: u64 },
+}
+
+/// Single-atomic bounded wait-free storage for `(switch_generation, frames)`.
+///
+/// Packs a 40-bit monotonic generation and 24-bit frame count into one
+/// `AtomicU64` so RT writers and UI readers never tear, never block, and a
+/// late callback from an older generation can never overwrite a newer
+/// generation's measurement.
+pub(crate) struct AtomicMeasuredPeriod(AtomicU64);
+
+impl AtomicMeasuredPeriod {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[must_use]
+    pub(crate) fn load(&self) -> Option<MeasuredCallbackPeriod> {
+        let raw = self.0.load(Ordering::Acquire);
+        let switch_generation = raw >> MEASURED_FRAMES_BITS;
+        let frames =
+            u32::try_from(raw & MEASURED_FRAMES_MASK).unwrap_or(MEASURED_MAX_PACKED_FRAMES);
+        if switch_generation == 0 || frames == 0 {
+            None
+        } else {
+            Some(MeasuredCallbackPeriod {
+                switch_generation,
+                frames,
+            })
+        }
+    }
+
+    /// Publish a callback measurement for `generation` with a strictly bounded
+    /// CAS retry cap so the RT audio thread remains O(1) wait-free.
+    ///
+    /// Returns `false` if `(generation, frames)` is unrepresentable, if a
+    /// strictly newer generation already owns the slot, or if contention
+    /// persisted across the bounded retry budget (the next callback will
+    /// publish cleanly).
+    pub(crate) fn publish(&self, generation: u64, frames: u32) -> bool {
+        let Some(packed) = pack_measured_period(generation, frames) else {
+            return false;
+        };
+        let mut cur = self.0.load(Ordering::Acquire);
+        for _ in 0..MEASURED_PUBLISH_MAX_CAS_ATTEMPTS {
+            let cur_gen = cur >> MEASURED_FRAMES_BITS;
+            if cur_gen > generation {
+                return false;
+            }
+            if cur == packed {
+                return true;
+            }
+            match self
+                .0
+                .compare_exchange_weak(cur, packed, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+        false
+    }
+
+    /// Advance the floor to `generation` with `frames = 0` when the stored
+    /// generation is strictly older (`cur_gen < generation`), clearing stale
+    /// measurements while preserving any callback already recorded by
+    /// `generation` or newer. Ignores unrepresentable generations (`0` or
+    /// `> MEASURED_MAX_GENERATION`).
+    pub(crate) fn advance_generation_clear(&self, generation: u64) {
+        if generation == 0 || generation > MEASURED_MAX_GENERATION {
+            return;
+        }
+        let sentinel = generation << MEASURED_FRAMES_BITS;
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let cur_gen = cur >> MEASURED_FRAMES_BITS;
+            if cur_gen >= generation {
+                return;
+            }
+            match self
+                .0
+                .compare_exchange_weak(cur, sentinel, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Re-tag an intact kept stream's measurement from `expected_old_gen` to
+    /// `new_gen`, preserving its measured frames if they came from
+    /// `expected_old_gen` and clearing frames from any other older stream.
+    /// Returns the authoritative frame count preserved under `new_gen` (if any)
+    /// so any mirrored global slot can be updated with the exact same value.
+    /// Ignores unrepresentable `new_gen` (`0` or `> MEASURED_MAX_GENERATION`).
+    pub(crate) fn retag_generation(&self, expected_old_gen: u64, new_gen: u64) -> Option<u32> {
+        if new_gen == 0 || new_gen > MEASURED_MAX_GENERATION {
+            return None;
+        }
+        let old_valid = expected_old_gen > 0 && expected_old_gen <= MEASURED_MAX_GENERATION;
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let cur_gen = cur >> MEASURED_FRAMES_BITS;
+            if cur_gen >= new_gen {
+                return (cur_gen == new_gen)
+                    .then(|| u32::try_from(cur & MEASURED_FRAMES_MASK).unwrap_or(0))
+                    .filter(|&f| f > 0);
+            }
+            let kept_frames = if old_valid && cur_gen == expected_old_gen {
+                cur & MEASURED_FRAMES_MASK
+            } else {
+                0
+            };
+            let next = (new_gen << MEASURED_FRAMES_BITS) | kept_frames;
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return u32::try_from(kept_frames).ok().filter(|&f| f > 0),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Monotonically synchronize this slot to `(generation, frames)` (`0`
+    /// frames when `frames` is `None`), never regressing a strictly newer
+    /// generation (`cur_gen > generation`).
+    pub(crate) fn set_generation_frames(&self, generation: u64, frames: Option<u32>) {
+        if generation == 0 || generation > MEASURED_MAX_GENERATION {
+            return;
+        }
+        let packed_frames = match frames {
+            Some(f) if f > 0 && f <= MEASURED_MAX_PACKED_FRAMES => u64::from(f),
+            None => 0,
+            Some(_) => return,
+        };
+        let next = (generation << MEASURED_FRAMES_BITS) | packed_frames;
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let cur_gen = cur >> MEASURED_FRAMES_BITS;
+            if cur_gen > generation || cur == next {
+                return;
+            }
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Reset back to idle (`None`). Used only after all session audio
+    /// callbacks have stopped.
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Process-global lock-free measured callback period for the active standalone
+/// audio session.
+pub(crate) static GLOBAL_MEASURED_PERIOD: AtomicMeasuredPeriod = AtomicMeasuredPeriod::new();
+
+/// Cloneable lock-free handle handed to the RT audio callback to publish
+/// generation-tagged callback periods without taking any mutexes.
+#[derive(Clone)]
+pub(crate) struct MeasuredPeriodPublisher {
+    local: Arc<AtomicMeasuredPeriod>,
+    mirror_global: bool,
+}
+
+impl MeasuredPeriodPublisher {
+    #[cfg(test)]
+    pub(crate) fn isolated() -> Self {
+        Self {
+            local: Arc::new(AtomicMeasuredPeriod::new()),
+            mirror_global: false,
+        }
+    }
+
+    pub(crate) fn publish(&self, generation: u64, frames: u32) -> bool {
+        let local_ok = self.local.publish(generation, frames);
+        if self.mirror_global {
+            let _ = GLOBAL_MEASURED_PERIOD.publish(generation, frames);
+        }
+        local_ok
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_local_only(&self, generation: u64, frames: u32) -> bool {
+        self.local.publish(generation, frames)
+    }
 }
 
 /// Result of attempting to commit a switch completion against a
@@ -640,7 +903,8 @@ pub enum SwitchCompletionOutcome {
 /// is rejected without clobbering the latest state.
 pub struct SwitchCoordinator {
     latest_generation: AtomicU64,
-    measured_callback_frames: Arc<AtomicU32>,
+    measured_period: Arc<AtomicMeasuredPeriod>,
+    mirror_global: bool,
     state: Mutex<AudioRuntimeState>,
 }
 
@@ -654,9 +918,14 @@ impl SwitchCoordinator {
     /// Create a fresh coordinator starting at generation `0`.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_global_mirror(false)
+    }
+
+    pub(crate) fn new_with_global_mirror(mirror_global: bool) -> Self {
         Self {
             latest_generation: AtomicU64::new(0),
-            measured_callback_frames: Arc::new(AtomicU32::new(0)),
+            measured_period: Arc::new(AtomicMeasuredPeriod::new()),
+            mirror_global,
             state: Mutex::new(AudioRuntimeState::default()),
         }
     }
@@ -690,16 +959,45 @@ impl SwitchCoordinator {
         generation < self.latest_generation.load(Ordering::Acquire)
     }
 
-    /// Shared atomic where the real-time audio callback records each block's
-    /// frame count (lock-free, allocation-free).
+    /// Lock-free generation-tagged callback period most recently measured on
+    /// this coordinator's active output stream.
     #[must_use]
-    pub(crate) fn measured_frames_atomic(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.measured_callback_frames)
+    pub fn measured_period(&self) -> Option<MeasuredCallbackPeriod> {
+        self.measured_period.load()
     }
 
-    /// Reset the measured callback frame count (called when reopening a stream).
-    pub(crate) fn reset_measured_frames(&self) {
-        self.measured_callback_frames.store(0, Ordering::Release);
+    /// Shared lock-free publisher where the real-time audio callback records
+    /// each block's `(switch_generation, frames)` pair without locking or
+    /// allocating.
+    #[must_use]
+    pub(crate) fn measured_period_publisher(&self) -> MeasuredPeriodPublisher {
+        MeasuredPeriodPublisher {
+            local: Arc::clone(&self.measured_period),
+            mirror_global: self.mirror_global,
+        }
+    }
+
+    /// Advance the measured-period generation floor when reopening/closing a
+    /// stream, discarding older-generation measurements while preserving any
+    /// callback already recorded under `generation` or newer.
+    pub(crate) fn advance_measured_generation_clear(&self, generation: u64) {
+        self.measured_period.advance_generation_clear(generation);
+        if self.mirror_global {
+            GLOBAL_MEASURED_PERIOD.advance_generation_clear(generation);
+        }
+    }
+
+    /// Re-tag an intact kept stream's measurement from `expected_old_gen` to
+    /// `new_gen`, writing the coordinator's single authoritative preserved
+    /// frame count into `GLOBAL_MEASURED_PERIOD` so local and global never
+    /// diverge.
+    pub(crate) fn retag_measured_generation(&self, expected_old_gen: u64, new_gen: u64) {
+        let preserved = self
+            .measured_period
+            .retag_generation(expected_old_gen, new_gen);
+        if self.mirror_global {
+            GLOBAL_MEASURED_PERIOD.set_generation_frames(new_gen, preserved);
+        }
     }
 
     /// Commit a switch completion if and only if `generation >= latest_generation`.
@@ -713,6 +1011,37 @@ impl SwitchCoordinator {
         effective: Option<AudioDeviceStatus>,
         last_switch_error: Option<String>,
         fallback_active: bool,
+    ) -> (SwitchCompletionOutcome, Option<AudioRuntimeState>) {
+        self.commit_completion_with_measured_transition(
+            generation,
+            requested,
+            effective,
+            last_switch_error,
+            fallback_active,
+            MeasuredPeriodTransition::None,
+            None,
+        )
+    }
+
+    /// Commit a switch completion while applying `measured_transition` and
+    /// arming `arm_stream_generation` atomically BEFORE releasing `self.state`.
+    ///
+    /// Guarantees that any observer seeing `state.switch_generation == generation`
+    /// immediately observes a consistent `audio_measured_period()`, and that no
+    /// staged or stale stream ever publishes before commit succeeds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal atomic commit boundary coupling state, measured-period transition, and stream arming"
+    )]
+    pub(crate) fn commit_completion_with_measured_transition(
+        &self,
+        generation: u64,
+        requested: AudioRequestedState,
+        effective: Option<AudioDeviceStatus>,
+        last_switch_error: Option<String>,
+        fallback_active: bool,
+        measured_transition: MeasuredPeriodTransition,
+        arm_stream_generation: Option<&AtomicU64>,
     ) -> (SwitchCompletionOutcome, Option<AudioRuntimeState>) {
         let latest = self.latest_generation.load(Ordering::Acquire);
         if generation < latest {
@@ -743,9 +1072,28 @@ impl SwitchCoordinator {
         state.last_switch_error = last_switch_error;
         state.fallback_active = fallback_active;
         state.sync_shortcuts();
+        match measured_transition {
+            MeasuredPeriodTransition::None => {}
+            MeasuredPeriodTransition::ClearTo(target_gen) => {
+                self.advance_measured_generation_clear(target_gen);
+            }
+            MeasuredPeriodTransition::Retag {
+                expected_old_gen,
+                new_gen,
+            } => {
+                self.retag_measured_generation(expected_old_gen, new_gen);
+            }
+        }
+        if let Some(stream_gen) = arm_stream_generation {
+            stream_gen.store(generation, Ordering::Release);
+        }
         let mut snapshot = state.clone();
+        if let Some(period) = self.measured_period.load()
+            && period.switch_generation == snapshot.switch_generation
+        {
+            snapshot.apply_measured_frames(period.frames);
+        }
         drop(state);
-        snapshot.apply_measured_frames(self.measured_callback_frames.load(Ordering::Relaxed));
         (
             SwitchCompletionOutcome::Applied { generation },
             Some(snapshot),
@@ -762,11 +1110,16 @@ impl SwitchCoordinator {
     }
 
     /// Read a fresh snapshot of [`AudioRuntimeState`], incorporating the latest
-    /// lock-free measured callback frame count.
+    /// lock-free measured callback frame count when its generation matches the
+    /// committed `switch_generation`.
     #[must_use]
     pub fn snapshot(&self) -> AudioRuntimeState {
         let mut snapshot = lock_unpoisoned(&self.state).clone();
-        snapshot.apply_measured_frames(self.measured_callback_frames.load(Ordering::Relaxed));
+        if let Some(period) = self.measured_period.load()
+            && period.switch_generation == snapshot.switch_generation
+        {
+            snapshot.apply_measured_frames(period.frames);
+        }
         snapshot
     }
 }

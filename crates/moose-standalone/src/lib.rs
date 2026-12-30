@@ -70,12 +70,12 @@ pub use audio::{
     AudioApi, AudioBackendAvailability, AudioBackendEntry, AudioCatalog, AudioDeviceDirections,
     AudioDeviceEntry, AudioDeviceStatus, AudioOpened, AudioRatePeriodSupport, AudioRequestedState,
     AudioRuntimeState, AudioSwitchRequest, BackendStreamRequest, BufferFrameRange,
-    NegotiatedStreamConfig, OpenedInputStream, SampleRateRange, StandaloneAudioBackendProvider,
-    StandaloneAudioCallback, StandaloneAudioStream, StandaloneCallbackFactory,
-    StandaloneInputCallback, SwitchCompletionOutcome, SwitchCoordinator, audio_runtime_state,
-    inspect_audio_catalog, list_audio_backends, on_audio_opened, on_audio_state_changed,
-    open_device_control_panel, register_audio_backend, reopen_audio, request_audio_switch,
-    unregister_audio_backend,
+    MeasuredCallbackPeriod, NegotiatedStreamConfig, OpenedInputStream, SampleRateRange,
+    StandaloneAudioBackendProvider, StandaloneAudioCallback, StandaloneAudioStream,
+    StandaloneCallbackFactory, StandaloneInputCallback, SwitchCompletionOutcome, SwitchCoordinator,
+    audio_measured_period, audio_runtime_state, inspect_audio_catalog, list_audio_backends,
+    on_audio_opened, on_audio_state_changed, open_device_control_panel, register_audio_backend,
+    reopen_audio, request_audio_switch, unregister_audio_backend,
 };
 pub use moose_core::editor::{
     StandaloneKeyCode, StandaloneKeyEvent, StandaloneResizeLimits, StandaloneWindowContext,
