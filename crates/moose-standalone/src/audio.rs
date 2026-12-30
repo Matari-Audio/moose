@@ -17,7 +17,7 @@
 //!   audio callback keeps running unchanged.
 
 use crossbeam_queue::ArrayQueue;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
 
 use moose_core::buffer::RawBufferScratch;
@@ -36,18 +36,22 @@ use moose_core::wrapper::{
 };
 use moose_params::{ParamCatalog, Params};
 
-use crate::backend::BackendRegistry;
-#[cfg(test)]
-use crate::backend::cpal_api_name;
 pub use crate::backend::{
     AudioApi, AudioBackendAvailability, AudioBackendEntry, AudioCatalog, AudioDeviceDirections,
     AudioDeviceEntry, AudioDeviceStatus, AudioRatePeriodSupport, AudioRequestedState,
     AudioRuntimeState, AudioSwitchRequest, BackendStreamRequest, BufferFrameRange,
-    NegotiatedStreamConfig, OpenedInputStream, SampleRateRange, StandaloneAudioBackendProvider,
-    StandaloneAudioCallback, StandaloneAudioStream, StandaloneCallbackFactory,
-    StandaloneInputCallback, SwitchCompletionOutcome, SwitchCoordinator, inspect_audio_catalog,
-    list_audio_backends, open_device_control_panel, period_ms, register_audio_backend,
-    unregister_audio_backend,
+    MeasuredCallbackPeriod, NegotiatedStreamConfig, OpenedInputStream, SampleRateRange,
+    StandaloneAudioBackendProvider, StandaloneAudioCallback, StandaloneAudioStream,
+    StandaloneCallbackFactory, StandaloneInputCallback, SwitchCompletionOutcome, SwitchCoordinator,
+    inspect_audio_catalog, list_audio_backends, open_device_control_panel, period_ms,
+    register_audio_backend, unregister_audio_backend,
+};
+use crate::backend::{
+    BackendRegistry, GLOBAL_MEASURED_PERIOD, MeasuredPeriodPublisher, MeasuredPeriodTransition,
+};
+#[cfg(test)]
+use crate::backend::{
+    MEASURED_MAX_GENERATION, MEASURED_MAX_PACKED_FRAMES, cpal_api_name, pack_measured_period,
 };
 use crate::cli::Options;
 
@@ -760,7 +764,9 @@ struct AudioPatch {
     output_device: Option<String>,
     input_device: Option<String>,
     sample_rate: Option<u32>,
+    reset_sample_rate: bool,
     buffer_size: Option<u32>,
+    reset_buffer_size: bool,
     layout: Option<usize>,
     output_route: Option<ChannelRoute>,
     input_route: Option<ChannelRoute>,
@@ -794,7 +800,9 @@ impl AudioPatch {
             output_device: opts.output_device.clone(),
             input_device: opts.input_device.clone(),
             sample_rate: bounded(opts.sample_rate, "--sample-rate", MAX_SAMPLE_RATE)?,
+            reset_sample_rate: false,
             buffer_size: bounded(opts.buffer_size, "--buffer", MAX_BUFFER_FRAMES)?,
+            reset_buffer_size: false,
             layout: opts.bus_layout,
             output_route: route(opts.output_channels.as_deref(), "--output-channels")?,
             input_route: route(opts.input_channels.as_deref(), "--input-channels")?,
@@ -811,12 +819,16 @@ impl AudioPatch {
             Some(n) if n == 0 || n > max => Err(format!("{field}: {n} is outside 1..={max}")),
             value => Ok(value),
         };
+        let sample_rate = bounded(req.sample_rate, "sample_rate", MAX_SAMPLE_RATE)?;
+        let buffer_size = bounded(req.buffer_frames, "buffer_frames", MAX_BUFFER_FRAMES)?;
         Ok(Self {
             api: registry.validate_backend_id(req.backend_id.as_deref())?,
             output_device: req.output_device,
             input_device: req.input_device,
-            sample_rate: bounded(req.sample_rate, "sample_rate", MAX_SAMPLE_RATE)?,
-            buffer_size: bounded(req.buffer_frames, "buffer_frames", MAX_BUFFER_FRAMES)?,
+            sample_rate,
+            reset_sample_rate: req.reset_sample_rate && sample_rate.is_none(),
+            buffer_size,
+            reset_buffer_size: req.reset_buffer_frames && buffer_size.is_none(),
             layout: req.bus_layout,
             output_route: req.output_route,
             input_route: req.input_route,
@@ -840,12 +852,26 @@ struct AudioRequest {
 
 impl AudioRequest {
     fn patched(&self, p: &AudioPatch) -> Self {
+        let sample_rate = if p.sample_rate.is_some() {
+            p.sample_rate
+        } else if p.reset_sample_rate {
+            None
+        } else {
+            self.sample_rate
+        };
+        let buffer_size = if p.buffer_size.is_some() {
+            p.buffer_size
+        } else if p.reset_buffer_size {
+            None
+        } else {
+            self.buffer_size
+        };
         Self {
             api: p.api.clone(),
             output_device: p.output_device.clone(),
             input_device: p.input_device.clone(),
-            sample_rate: p.sample_rate.or(self.sample_rate),
-            buffer_size: p.buffer_size.or(self.buffer_size),
+            sample_rate,
+            buffer_size,
             layout: p.layout.unwrap_or(self.layout),
             input_enabled: p.input_enabled.unwrap_or(self.input_enabled),
         }
@@ -1061,13 +1087,14 @@ struct LiveAudio {
 
 impl LiveAudio {
     fn reserve() -> Result<Self, String> {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let mut slot = lock(&SESSION);
         if slot.is_some() {
             return Err("standalone audio is already running in this process".into());
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         *slot = Some(Session { id, engine: None });
+        GLOBAL_MEASURED_PERIOD.clear();
         Ok(Self { id })
     }
 
@@ -1083,12 +1110,25 @@ impl Drop for LiveAudio {
         let mut slot = lock(&SESSION);
         if slot.as_ref().is_some_and(|s| s.id == self.id) {
             *slot = None;
+            GLOBAL_MEASURED_PERIOD.clear();
         }
     }
 }
 
 fn session_engine() -> Option<Engine> {
     lock(&SESSION).as_ref().and_then(|s| s.engine.clone())
+}
+
+/// Read the latest lock-free, generation-tagged audio callback period for the
+/// active standalone audio session.
+///
+/// Returns `None` when no standalone audio session is active or no audio
+/// callback has run yet for the current stream generation. Never acquires a
+/// mutex or allocates, making it safe to call from UI paint threads and
+/// real-time telemetry paths.
+#[must_use]
+pub fn audio_measured_period() -> Option<MeasuredCallbackPeriod> {
+    GLOBAL_MEASURED_PERIOD.load()
 }
 
 /// Snapshot the running standalone audio engine's requested vs effective
@@ -1857,7 +1897,9 @@ fn start_session_with_registry<P: PluginExport>(
     // sheds the stalest audio instead of growing.
     let ring_frames = (sample_count_usize(sample_rate) / 10).max(1);
     let panic_latch = Arc::new(PanicLatch::new());
-    let coordinator = Arc::new(SwitchCoordinator::new());
+    let coordinator = Arc::new(SwitchCoordinator::new_with_global_mirror(
+        register_global_session,
+    ));
     let launch_generation = coordinator.begin_switch();
     let res = OutputResources {
         plugin: Arc::clone(&plugin),
@@ -1874,7 +1916,7 @@ fn start_session_with_registry<P: PluginExport>(
         output_channel_route: Arc::new(AtomicUsize::new(0)),
         layout: Arc::new(AtomicUsize::new(initial_request.layout)),
         api: Arc::new(Mutex::new(initial_request.api.clone())),
-        measured_frames: coordinator.measured_frames_atomic(),
+        measured_period: coordinator.measured_period_publisher(),
         diag: diag.cloned(),
         audio_started: Arc::new(AtomicBool::new(false)),
         #[cfg(feature = "playback")]
@@ -2061,8 +2103,9 @@ struct OutputResources<P: PluginExport> {
     layout: Arc<AtomicUsize>,
     /// The committed audio backend ID.
     api: Arc<Mutex<Option<String>>>,
-    /// Last callback's frame count, recorded lock-free on the audio thread.
-    measured_frames: Arc<AtomicU32>,
+    /// Last callback's generation-tagged frame count, recorded lock-free on the
+    /// audio thread.
+    measured_period: MeasuredPeriodPublisher,
     /// Optional diagnostics session handle used to arm/disarm `AudioProcessEnter` strictly
     /// when the real audio callback runs/stops.
     diag: Option<moose_core::diagnostics::SessionHandle>,
@@ -2102,6 +2145,9 @@ struct Live {
     backend: AudioBackendEntry,
     output: Box<dyn StandaloneAudioStream>,
     input: Option<Box<dyn StandaloneAudioStream>>,
+    /// Monotonic switch generation tag read by this stream's RT callback when
+    /// publishing measured callback frames.
+    stream_generation: Arc<AtomicU64>,
     negotiated: NegotiatedStreamConfig,
     /// Mic-ring width of this output geometry; capture opens at it.
     ring_width: usize,
@@ -2195,13 +2241,16 @@ impl<P: PluginExport> Worker<P> {
             Ok((mut opened, status)) => {
                 let fallback_active = prior_probe_error.is_some();
                 opened.fallback_error.clone_from(&prior_probe_error);
-                let (_, state_snapshot) = self.coordinator.commit_completion(
-                    generation,
-                    requested_state,
-                    Some(status),
-                    prior_probe_error,
-                    fallback_active,
-                );
+                let (_, state_snapshot) =
+                    self.coordinator.commit_completion_with_measured_transition(
+                        generation,
+                        requested_state,
+                        Some(status),
+                        prior_probe_error,
+                        fallback_active,
+                        MeasuredPeriodTransition::ClearTo(generation),
+                        self.live.as_ref().map(|l| l.stream_generation.as_ref()),
+                    );
                 ColdLaunchOutcome {
                     result: Ok(opened),
                     state_snapshot,
@@ -2221,13 +2270,16 @@ impl<P: PluginExport> Worker<P> {
                 ) {
                     Ok((mut opened, status)) => {
                         opened.fallback_error = Some(effective_err.clone());
-                        let (_, state_snapshot) = self.coordinator.commit_completion(
-                            generation,
-                            requested_state,
-                            Some(status),
-                            Some(effective_err),
-                            true,
-                        );
+                        let (_, state_snapshot) =
+                            self.coordinator.commit_completion_with_measured_transition(
+                                generation,
+                                requested_state,
+                                Some(status),
+                                Some(effective_err),
+                                true,
+                                MeasuredPeriodTransition::ClearTo(generation),
+                                self.live.as_ref().map(|l| l.stream_generation.as_ref()),
+                            );
                         ColdLaunchOutcome {
                             result: Ok(opened),
                             state_snapshot,
@@ -2237,13 +2289,16 @@ impl<P: PluginExport> Worker<P> {
                         let combined = format!(
                             "{effective_err}; fallback to default output-only stream also failed: {fb_err}"
                         );
-                        let (_, state_snapshot) = self.coordinator.commit_completion(
-                            generation,
-                            requested_state,
-                            None,
-                            Some(combined.clone()),
-                            false,
-                        );
+                        let (_, state_snapshot) =
+                            self.coordinator.commit_completion_with_measured_transition(
+                                generation,
+                                requested_state,
+                                None,
+                                Some(combined.clone()),
+                                false,
+                                MeasuredPeriodTransition::ClearTo(generation),
+                                None,
+                            );
                         ColdLaunchOutcome {
                             result: Err(combined),
                             state_snapshot,
@@ -2253,13 +2308,16 @@ impl<P: PluginExport> Worker<P> {
             }
             Err(open_err) => {
                 let effective_err = prior_probe_error.unwrap_or(open_err);
-                let (_, state_snapshot) = self.coordinator.commit_completion(
-                    generation,
-                    requested_state,
-                    None,
-                    Some(effective_err.clone()),
-                    false,
-                );
+                let (_, state_snapshot) =
+                    self.coordinator.commit_completion_with_measured_transition(
+                        generation,
+                        requested_state,
+                        None,
+                        Some(effective_err.clone()),
+                        false,
+                        MeasuredPeriodTransition::ClearTo(generation),
+                        None,
+                    );
                 ColdLaunchOutcome {
                     result: Err(effective_err),
                     state_snapshot,
@@ -2455,13 +2513,28 @@ impl<P: PluginExport> Worker<P> {
         if let Err(e) = check_layout::<P>(next.layout) {
             self.restore_last_good_streams(&prev, generation);
             let current_status = self.live.as_ref().map(|l| l.status.clone());
-            let (outcome, maybe_snap) = self.coordinator.commit_completion(
-                generation,
-                requested_state,
-                current_status,
-                Some(e.clone()),
-                false,
-            );
+            let prev_gen = self
+                .live
+                .as_ref()
+                .map_or(0, |l| l.stream_generation.load(Ordering::Acquire));
+            let transition = if prev_gen > 0 {
+                MeasuredPeriodTransition::Retag {
+                    expected_old_gen: prev_gen,
+                    new_gen: generation,
+                }
+            } else {
+                MeasuredPeriodTransition::ClearTo(generation)
+            };
+            let (outcome, maybe_snap) =
+                self.coordinator.commit_completion_with_measured_transition(
+                    generation,
+                    requested_state,
+                    current_status,
+                    Some(e.clone()),
+                    false,
+                    transition,
+                    self.live.as_ref().map(|l| l.stream_generation.as_ref()),
+                );
             if let SwitchCompletionOutcome::RejectedStale { .. } = outcome {
                 return ApplyOutcome::Stale;
             }
@@ -2560,12 +2633,26 @@ impl<P: PluginExport> Worker<P> {
                 ),
             }
         };
-        let (outcome, maybe_snap) = self.coordinator.commit_completion(
+        let prev_gen = self
+            .live
+            .as_ref()
+            .map_or(0, |l| l.stream_generation.load(Ordering::Acquire));
+        let transition = if prev_gen > 0 {
+            MeasuredPeriodTransition::Retag {
+                expected_old_gen: prev_gen,
+                new_gen: generation,
+            }
+        } else {
+            MeasuredPeriodTransition::ClearTo(generation)
+        };
+        let (outcome, maybe_snap) = self.coordinator.commit_completion_with_measured_transition(
             generation,
             requested_state,
             restored_status,
             Some(e),
             false,
+            transition,
+            self.live.as_ref().map(|l| l.stream_generation.as_ref()),
         );
         if let SwitchCompletionOutcome::RejectedStale { .. } = outcome {
             return ApplyOutcome::Stale;
@@ -2603,13 +2690,14 @@ impl<P: PluginExport> Worker<P> {
         Ok(Some(opened_in))
     }
 
-    fn close_live_for_reopen(&mut self) {
+    fn close_live_for_reopen(&mut self, generation: u64) {
         self.res.input_enabled.store(false, Ordering::Release);
         if let Some(live) = &mut self.live {
             live.input = None;
         }
         self.live = None;
-        self.coordinator.reset_measured_frames();
+        self.coordinator
+            .advance_measured_generation_clear(generation);
         self.res.audio_started.store(false, Ordering::Release);
         if let Some(diag) = &self.res.diag {
             diag.disarm_audio_process();
@@ -2635,7 +2723,7 @@ impl<P: PluginExport> Worker<P> {
                 || req.layout != self.request.layout);
 
         if must_close_before_open {
-            self.close_live_for_reopen();
+            self.close_live_for_reopen(generation);
         } else if !reopen_output {
             // Output stays running. Close existing capture before open ONLY if
             // reopening the same capture device (exclusive conflict) or turning
@@ -2662,7 +2750,7 @@ impl<P: PluginExport> Worker<P> {
                 Err(first_err) if self.live.is_some() => {
                     // Backend may refuse a second concurrent output stream:
                     // close the previous stream and retry once.
-                    self.close_live_for_reopen();
+                    self.close_live_for_reopen(generation);
                     if self.coordinator.is_stale(generation) {
                         return Err(ReconfigureError::Stale);
                     }
@@ -2831,12 +2919,28 @@ impl<P: PluginExport> Worker<P> {
                 .unwrap_or_else(|| self.res.output_enabled.load(Ordering::Relaxed)),
         );
 
-        let (outcome, maybe_snap) = self.coordinator.commit_completion(
+        let transition = if reopened {
+            MeasuredPeriodTransition::ClearTo(generation)
+        } else {
+            let prev_gen = staged_live.stream_generation.load(Ordering::Acquire);
+            if prev_gen > 0 {
+                MeasuredPeriodTransition::Retag {
+                    expected_old_gen: prev_gen,
+                    new_gen: generation,
+                }
+            } else {
+                MeasuredPeriodTransition::ClearTo(generation)
+            }
+        };
+
+        let (outcome, maybe_snap) = self.coordinator.commit_completion_with_measured_transition(
             generation,
             requested_state,
             Some(status.clone()),
             None,
             false,
+            transition,
+            Some(staged_live.stream_generation.as_ref()),
         );
         if let SwitchCompletionOutcome::RejectedStale { .. } = outcome {
             self.res
@@ -2857,17 +2961,15 @@ impl<P: PluginExport> Worker<P> {
             return Err(ReconfigureError::Stale);
         }
 
-        // Committed: release any kept previous output stream and reset live
-        // callback measurements before promoting the newly committed stream.
-        let mut snap_out = maybe_snap;
+        // Committed: `measured_period` and `staged_live.stream_generation` were
+        // updated atomically before `state` unlocked. Release any kept previous
+        // output stream before promoting the newly committed stream.
         if reopened && self.live.is_some() {
             self.live = None;
-            self.coordinator.reset_measured_frames();
             self.res.audio_started.store(false, Ordering::Release);
             if let Some(diag) = &self.res.diag {
                 diag.disarm_audio_process();
             }
-            snap_out = Some(self.coordinator.snapshot());
         }
         if !reopened {
             extras.store(&self.res);
@@ -2903,7 +3005,7 @@ impl<P: PluginExport> Worker<P> {
                 .input_channels
                 .map_or_else(|| "off".to_string(), |ch| format!("{ch} ch")),
         );
-        Ok((opened, snap_out))
+        Ok((opened, maybe_snap))
     }
 
     /// Reconfigure without stale-generation short-circuiting (used for
@@ -2922,7 +3024,8 @@ impl<P: PluginExport> Worker<P> {
         }
         if reopen_output {
             self.live = None;
-            self.coordinator.reset_measured_frames();
+            self.coordinator
+                .advance_measured_generation_clear(generation);
             self.res.audio_started.store(false, Ordering::Release);
             if let Some(diag) = &self.res.diag {
                 diag.disarm_audio_process();
@@ -2967,6 +3070,11 @@ impl<P: PluginExport> Worker<P> {
         let is_effect = self.is_effect;
         let layout = req.layout;
 
+        // Start unarmed (`0`): a staged stream must never publish callback
+        // measurements until `commit_completion` atomically commits it.
+        let stream_generation = Arc::new(AtomicU64::new(0));
+        let cb_generation = Arc::clone(&stream_generation);
+
         let output = provider.open_output_stream(
             &stream_req,
             Box::new(|negotiated: &NegotiatedStreamConfig| {
@@ -2993,6 +3101,7 @@ impl<P: PluginExport> Worker<P> {
                     negotiated.frame_bound,
                     negotiated.frame_bound_provenance,
                     layout,
+                    generation,
                 )?;
                 let spec = StreamSpec {
                     channels: usize::from(negotiated.output_channels),
@@ -3004,7 +3113,11 @@ impl<P: PluginExport> Worker<P> {
                     frame_bound: negotiated.frame_bound,
                     is_effect,
                 };
-                Ok(build_output_callback::<P>(spec, &self.res))
+                Ok(build_output_callback::<P>(
+                    spec,
+                    &self.res,
+                    Arc::clone(&cb_generation),
+                ))
             }),
         )?;
 
@@ -3055,6 +3168,7 @@ impl<P: PluginExport> Worker<P> {
             backend,
             output,
             input: None,
+            stream_generation,
             negotiated,
             ring_width,
             opened,
@@ -3075,6 +3189,7 @@ impl<P: PluginExport> Worker<P> {
         frame_bound: usize,
         provenance: moose_core::plugin::PreparationFrameBound,
         layout: usize,
+        generation: u64,
     ) -> Result<(), String> {
         let prev = self.prepared;
         let bound_grew = frame_bound > prev.max_frames;
@@ -3092,7 +3207,7 @@ impl<P: PluginExport> Worker<P> {
             force,
         ) {
             if self.live.is_some() {
-                self.close_live_for_reopen();
+                self.close_live_for_reopen(generation);
             }
             let mut p = lock(&self.res.plugin);
             p.prepare(
@@ -3323,6 +3438,7 @@ fn preallocated_lanes(n: usize, frames: usize) -> Vec<Vec<f32>> {
 fn build_output_callback<P: PluginExport>(
     spec: StreamSpec,
     res: &OutputResources<P>,
+    stream_generation: Arc<AtomicU64>,
 ) -> StandaloneAudioCallback {
     let plugin_a = Arc::clone(&res.plugin);
     let panic_latch_a = Arc::clone(&res.panic_latch);
@@ -3334,7 +3450,8 @@ fn build_output_callback<P: PluginExport>(
     let in_route_a = Arc::clone(&res.input_channel_route);
     let out_route_a = Arc::clone(&res.output_channel_route);
     let transport_a = res.transport.clone();
-    let measured_frames_a = Arc::clone(&res.measured_frames);
+    let measured_period_a = res.measured_period.clone();
+    let stream_generation_a = stream_generation;
     let diag_a = res.diag.clone();
     let audio_started_a = Arc::clone(&res.audio_started);
     #[cfg(feature = "playback")]
@@ -3384,7 +3501,8 @@ fn build_output_callback<P: PluginExport>(
             audio_callback::<P>(
                 data,
                 duplex_input.map(|buf| (buf, duplex_in_ch)),
-                &measured_frames_a,
+                &measured_period_a,
+                stream_generation_a.load(Ordering::Acquire),
                 spec.channels,
                 spec.num_in,
                 spec.num_main_in,
@@ -3627,9 +3745,10 @@ fn audio_callback<P: PluginExport>(
     // Optional synchronous interleaved capture slice `(samples, in_channels)`
     // supplied directly by coupled-duplex backends when input is enabled.
     duplex_input: Option<(&[f32], usize)>,
-    // Lock-free atomic recording the latest callback's frame count for
-    // `AudioDeviceStatus::measured_period_ms`.
-    measured_frames: &AtomicU32,
+    // Lock-free generation-tagged publisher recording the latest callback's
+    // frame count for `audio_measured_period()` and `AudioDeviceStatus::measured_period_ms`.
+    measured_period: &MeasuredPeriodPublisher,
+    stream_generation: u64,
     // Device interleave stride (the output stream's channel count). Kept
     // separate from the plugin's bus dimensions so a plugin bus that
     // doesn't match the device (a mono plugin on a stereo-only output, a
@@ -3691,10 +3810,11 @@ fn audio_callback<P: PluginExport>(
         data.fill(0.0);
         return;
     }
-    measured_frames.store(
-        u32::try_from(total_frames).unwrap_or(u32::MAX),
-        Ordering::Relaxed,
-    );
+    if stream_generation != 0
+        && let Ok(frames_u32) = u32::try_from(total_frames)
+    {
+        let _ = measured_period.publish(stream_generation, frames_u32);
+    }
 
     let Ok(mut plugin) = plugin.try_lock() else {
         data.fill(0.0);
@@ -4820,7 +4940,7 @@ mod host_control_tests {
         output_enabled: Arc<AtomicBool>,
         in_route: Arc<AtomicUsize>,
         out_route: Arc<AtomicUsize>,
-        measured_frames: Arc<AtomicU32>,
+        measured_period: MeasuredPeriodPublisher,
         transport: Transport,
         frame_bound: usize,
         channel_bufs: Vec<Vec<f32>>,
@@ -4850,7 +4970,7 @@ mod host_control_tests {
                 output_enabled: Arc::new(AtomicBool::new(true)),
                 in_route: Arc::new(AtomicUsize::new(0)),
                 out_route: Arc::new(AtomicUsize::new(0)),
-                measured_frames: Arc::new(AtomicU32::new(0)),
+                measured_period: MeasuredPeriodPublisher::isolated(),
                 transport: Transport::new(120.0, 48_000.0),
                 frame_bound,
                 channel_bufs: preallocated_lanes(2, frame_bound),
@@ -4872,7 +4992,8 @@ mod host_control_tests {
             audio_callback::<CallbackTestPlugin>(
                 data,
                 None,
-                &self.measured_frames,
+                &self.measured_period,
+                1,
                 channels,
                 2,
                 2,
@@ -5655,6 +5776,7 @@ mod catalog_and_switch_tests {
         gate_output: Option<(String, Arc<BlockingGate>)>,
         gate_input: Option<(String, Arc<BlockingGate>)>,
         gate_start: Option<(String, Arc<BlockingGate>)>,
+        fail_start_after_callback: Option<(String, usize, String)>,
     }
 
     struct FakeAudioStream {
@@ -5663,6 +5785,7 @@ mod catalog_and_switch_tests {
         started_log: Arc<Mutex<Vec<String>>>,
         active_callback_slot: Option<ActiveCallbackSlot>,
         start_gate: Option<Arc<BlockingGate>>,
+        fail_start_after_callback: Option<(usize, String)>,
         live_outputs: Option<Arc<AtomicUsize>>,
         is_started: bool,
     }
@@ -5681,6 +5804,14 @@ mod catalog_and_switch_tests {
         fn start(&mut self) -> Result<(), String> {
             if let Some(gate) = &self.start_gate {
                 gate.enter_and_wait();
+            }
+            if let Some((frames, err)) = &self.fail_start_after_callback {
+                if let Some(cb) = &self.callback {
+                    let channels = usize::from(self.negotiated.output_channels.max(1));
+                    let mut buf = vec![0.0f32; *frames * channels];
+                    cb.lock().unwrap().render(None, 0, &mut buf);
+                }
+                return Err(err.clone());
             }
             if !self.is_started {
                 if let Some(counter) = &self.live_outputs {
@@ -5891,7 +6022,7 @@ mod catalog_and_switch_tests {
             req: &BackendStreamRequest,
             build_callback: StandaloneCallbackFactory<'_>,
         ) -> Result<Box<dyn StandaloneAudioStream>, String> {
-            let (gate, start_gate) = {
+            let (gate, start_gate, fail_start_after_callback) = {
                 let b = self.behavior.lock().unwrap();
                 let open_gate = b.gate_output.as_ref().and_then(|(name, gate)| {
                     req.output_device
@@ -5905,7 +6036,16 @@ mod catalog_and_switch_tests {
                         .is_some_and(|sel| sel.eq_ignore_ascii_case(name))
                         .then(|| Arc::clone(gate))
                 });
-                (open_gate, s_gate)
+                let fail_start =
+                    b.fail_start_after_callback
+                        .as_ref()
+                        .and_then(|(name, frames, err)| {
+                            req.output_device
+                                .as_deref()
+                                .is_some_and(|sel| sel.eq_ignore_ascii_case(name))
+                                .then(|| (*frames, err.clone()))
+                        });
+                (open_gate, s_gate, fail_start)
             };
             if let Some(gate) = gate {
                 gate.enter_and_wait();
@@ -5920,6 +6060,7 @@ mod catalog_and_switch_tests {
                 started_log: Arc::clone(&self.started_log),
                 active_callback_slot: Some(Arc::clone(&self.active_callback)),
                 start_gate,
+                fail_start_after_callback,
                 live_outputs: Some(Arc::clone(&self.live_outputs)),
                 is_started: false,
             }))
@@ -5974,6 +6115,7 @@ mod catalog_and_switch_tests {
                     started_log: Arc::clone(&self.started_log),
                     active_callback_slot: None,
                     start_gate: None,
+                    fail_start_after_callback: None,
                     live_outputs: None,
                     is_started: false,
                 }),
@@ -7878,6 +8020,699 @@ mod catalog_and_switch_tests {
             vec![0, 0],
             "every prepare() call must observe zero live output callbacks"
         );
+    }
+
+    #[test]
+    fn switch_request_auto_reset_clears_pinned_rate_and_buffer_and_coalesces() {
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Out A", 2, true),
+                make_output_device("out-b", "Out B", 2, false),
+            ],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+
+        let pinned = AudioRequest {
+            api: Some("shared".into()),
+            output_device: Some("Out A".into()),
+            sample_rate: Some(48_000),
+            buffer_size: Some(256),
+            ..AudioRequest::default()
+        };
+
+        // Reset buffer frames back to Auto while keeping sample rate pinned.
+        let reset_buf = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                reset_buffer_frames: true,
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .expect("reset_buffer_frames patch");
+        let after_reset_buf = pinned.patched(&reset_buf);
+        assert_eq!(after_reset_buf.sample_rate, Some(48_000));
+        assert_eq!(after_reset_buf.buffer_size, None);
+
+        // Reset sample rate back to Auto while keeping buffer frames pinned.
+        let reset_rate = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                reset_sample_rate: true,
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .expect("reset_sample_rate patch");
+        let after_reset_rate = pinned.patched(&reset_rate);
+        assert_eq!(after_reset_rate.sample_rate, None);
+        assert_eq!(after_reset_rate.buffer_size, Some(256));
+
+        // Explicit value wins over `reset_* = true` on the same request.
+        let explicit_wins = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                sample_rate: Some(96_000),
+                reset_sample_rate: true,
+                buffer_frames: Some(128),
+                reset_buffer_frames: true,
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .expect("explicit value wins over reset");
+        assert!(!explicit_wins.reset_sample_rate);
+        assert!(!explicit_wins.reset_buffer_size);
+        let after_explicit = pinned.patched(&explicit_wins);
+        assert_eq!(after_explicit.sample_rate, Some(96_000));
+        assert_eq!(after_explicit.buffer_size, Some(128));
+
+        // Coalescing permutations:
+        // 1. Explicit -> Auto
+        let p_explicit = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                sample_rate: Some(96_000),
+                buffer_frames: Some(512),
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .unwrap();
+        let p_auto = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                reset_sample_rate: true,
+                reset_buffer_frames: true,
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .unwrap();
+        let p_keep = AudioPatch::from_switch_request(
+            AudioSwitchRequest {
+                output_device: Some("Out B".into()),
+                ..AudioSwitchRequest::default()
+            },
+            &registry,
+        )
+        .unwrap();
+
+        let exp_to_auto = pinned.patched(&p_explicit).patched(&p_auto);
+        assert_eq!(
+            (exp_to_auto.sample_rate, exp_to_auto.buffer_size),
+            (None, None)
+        );
+
+        // 2. Auto -> Explicit
+        let auto_to_exp = pinned.patched(&p_auto).patched(&p_explicit);
+        assert_eq!(
+            (auto_to_exp.sample_rate, auto_to_exp.buffer_size),
+            (Some(96_000), Some(512))
+        );
+
+        // 3. Auto -> Keep (must preserve Auto = None!)
+        let auto_to_keep = pinned.patched(&p_auto).patched(&p_keep);
+        assert_eq!(
+            (auto_to_keep.sample_rate, auto_to_keep.buffer_size),
+            (None, None)
+        );
+        assert_eq!(auto_to_keep.output_device.as_deref(), Some("Out B"));
+
+        // 4. Keep -> Auto (keeps pinned values on first patch, then clears on Auto)
+        let keep_to_auto = pinned.patched(&p_keep).patched(&p_auto);
+        assert_eq!(
+            (keep_to_auto.sample_rate, keep_to_auto.buffer_size),
+            (None, None)
+        );
+        let keep_to_buf_auto = pinned.patched(&p_keep).patched(&reset_buf);
+        assert_eq!(
+            (keep_to_buf_auto.sample_rate, keep_to_buf_auto.buffer_size),
+            (Some(48_000), None)
+        );
+        let keep_to_rate_auto = pinned.patched(&p_keep).patched(&reset_rate);
+        assert_eq!(
+            (keep_to_rate_auto.sample_rate, keep_to_rate_auto.buffer_size),
+            (None, Some(256))
+        );
+    }
+
+    #[test]
+    fn switch_request_auto_reset_worker_end_to_end_and_queued_coalescing() {
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Out A", 2, true),
+                make_output_device("out-b", "Out B", 2, false),
+            ],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+
+        // End-to-end worker test: pinned 48k / 256 -> reset_buffer_frames ->
+        // reset_sample_rate -> queued coalescing (Explicit -> Auto -> Keep).
+        let launch_opts = Options {
+            output_device: Some("Out A".into()),
+            sample_rate: Some(48_000),
+            buffer_size: Some(256),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, opened) = start_session_with_registry::<MockEnginePlugin>(
+            &launch_opts,
+            None,
+            registry.clone(),
+            false,
+        )
+        .expect("launch pinned 48k/256");
+        assert_eq!(opened.requested_sample_rate, Some(48_000));
+        assert_eq!(opened.requested_buffer_frames, Some(256));
+
+        let g2 = handles
+            .output
+            .engine
+            .submit_reconfigure(
+                AudioPatch::from_switch_request(
+                    AudioSwitchRequest {
+                        output_device: Some("Out A".into()),
+                        reset_buffer_frames: true,
+                        ..AudioSwitchRequest::default()
+                    },
+                    &registry,
+                )
+                .unwrap(),
+            )
+            .expect("submit reset_buffer_frames");
+        let st2 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g2);
+        assert_eq!(st2.last_switch_error, None);
+        assert_eq!(st2.requested_sample_rate, Some(48_000));
+        assert_eq!(st2.requested_buffer_frames, None);
+
+        let g3 = handles
+            .output
+            .engine
+            .submit_reconfigure(
+                AudioPatch::from_switch_request(
+                    AudioSwitchRequest {
+                        output_device: Some("Out A".into()),
+                        reset_sample_rate: true,
+                        ..AudioSwitchRequest::default()
+                    },
+                    &registry,
+                )
+                .unwrap(),
+            )
+            .expect("submit reset_sample_rate");
+        let st3 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g3);
+        assert_eq!(st3.last_switch_error, None);
+        assert_eq!(st3.requested_sample_rate, None);
+        assert_eq!(st3.requested_buffer_frames, None);
+
+        // Coalesce queued switches behind a gate: Explicit(96k/512) -> Auto(buf) -> Keep(Out B).
+        let gate = Arc::new(BlockingGate::new());
+        shared.behavior.lock().unwrap().gate_output = Some(("Out A".into(), Arc::clone(&gate)));
+        let _g4 = handles
+            .output
+            .engine
+            .submit_reconfigure(
+                AudioPatch::from_switch_request(
+                    AudioSwitchRequest {
+                        output_device: Some("Out A".into()),
+                        sample_rate: Some(96_000),
+                        buffer_frames: Some(512),
+                        ..AudioSwitchRequest::default()
+                    },
+                    &registry,
+                )
+                .unwrap(),
+            )
+            .expect("submit gated explicit");
+        assert!(gate.wait_entered());
+        shared.behavior.lock().unwrap().gate_output = None;
+
+        let _g5 = handles
+            .output
+            .engine
+            .submit_reconfigure(
+                AudioPatch::from_switch_request(
+                    AudioSwitchRequest {
+                        output_device: Some("Out A".into()),
+                        reset_buffer_frames: true,
+                        ..AudioSwitchRequest::default()
+                    },
+                    &registry,
+                )
+                .unwrap(),
+            )
+            .expect("submit coalesced reset buffer");
+        let g6 = handles
+            .output
+            .engine
+            .submit_reconfigure(
+                AudioPatch::from_switch_request(
+                    AudioSwitchRequest {
+                        output_device: Some("Out B".into()),
+                        ..AudioSwitchRequest::default()
+                    },
+                    &registry,
+                )
+                .unwrap(),
+            )
+            .expect("submit coalesced keep");
+        gate.release();
+
+        let st6 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g6);
+        assert_eq!(st6.last_switch_error, None);
+        assert_eq!(st6.requested_sample_rate, Some(96_000));
+        assert_eq!(st6.requested_buffer_frames, None);
+        assert_eq!(
+            st6.effective
+                .as_ref()
+                .and_then(|e| e.output_device.as_deref()),
+            Some("Out B")
+        );
+    }
+
+    #[test]
+    fn measured_callback_period_is_lock_free_monotonic_and_generation_tagged() {
+        // Part 1: Direct SwitchCoordinator + AtomicMeasuredPeriod monotonicity &
+        // generation-tag guarantees.
+        let coord = SwitchCoordinator::new();
+        assert_eq!(coord.measured_period(), None);
+
+        let publisher = coord.measured_period_publisher();
+        let g1 = coord.begin_switch();
+        let g2 = coord.begin_switch();
+        assert_eq!((g1, g2), (1, 2));
+
+        // Publish gen 1, then update frames within the same generation.
+        publisher.publish(g1, 256);
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 1,
+                frames: 256,
+            })
+        );
+        publisher.publish(g1, 128);
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 1,
+                frames: 128,
+            })
+        );
+
+        // Advance to gen 2: clears gen 1 frames and rejects late gen 1 writes.
+        coord.advance_measured_generation_clear(g2);
+        assert_eq!(coord.measured_period(), None);
+        publisher.publish(g1, 512);
+        assert_eq!(
+            coord.measured_period(),
+            None,
+            "stale gen 1 callback must never overwrite gen 2 floor"
+        );
+
+        // Publish gen 2 frames; late gen 1 cannot overwrite it, and
+        // `advance_measured_generation_clear(g2)` preserves already-published gen 2 frames.
+        publisher.publish(g2, 192);
+        publisher.publish(g1, 64);
+        coord.advance_measured_generation_clear(g2);
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 2,
+                frames: 192,
+            })
+        );
+
+        // Retagging kept stream gen 2 -> gen 3 preserves 192; retagging from a
+        // mismatched expected_old_gen clears frames while advancing the floor.
+        let g3 = coord.begin_switch();
+        coord.retag_measured_generation(g2, g3);
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 3,
+                frames: 192,
+            })
+        );
+        let g4 = coord.begin_switch();
+        coord.retag_measured_generation(g1, g4);
+        assert_eq!(coord.measured_period(), None);
+        assert!(!publisher.publish(g3, 192));
+        assert_eq!(coord.measured_period(), None);
+    }
+
+    #[test]
+    fn measured_callback_period_rejects_unrepresentable_boundaries() {
+        // Zero and out-of-range inputs must be rejected explicitly (no silent
+        // clamping or generation aliasing).
+        assert_eq!(pack_measured_period(0, 256), None);
+        assert_eq!(pack_measured_period(1, 0), None);
+        assert_eq!(pack_measured_period(MEASURED_MAX_GENERATION + 1, 256), None);
+        assert_eq!(pack_measured_period(u64::MAX, 256), None);
+        assert_eq!(
+            pack_measured_period(1, MEASURED_MAX_PACKED_FRAMES + 1),
+            None
+        );
+        assert_eq!(pack_measured_period(1, u32::MAX), None);
+        assert!(pack_measured_period(1, MEASURED_MAX_PACKED_FRAMES).is_some());
+        assert!(pack_measured_period(MEASURED_MAX_GENERATION, 1).is_some());
+
+        let coord = SwitchCoordinator::new();
+        let publisher = coord.measured_period_publisher();
+        assert!(!publisher.publish(0, 256));
+        assert!(!publisher.publish(1, 0));
+        assert!(!publisher.publish(MEASURED_MAX_GENERATION + 1, 256));
+        assert!(!publisher.publish(1, MEASURED_MAX_PACKED_FRAMES + 1));
+        assert_eq!(coord.measured_period(), None);
+
+        // Maximum representable values round-trip cleanly.
+        assert!(publisher.publish(1, MEASURED_MAX_PACKED_FRAMES));
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 1,
+                frames: MEASURED_MAX_PACKED_FRAMES,
+            })
+        );
+        // Unrepresentable frames or generations never overwrite valid state.
+        assert!(!publisher.publish(1, MEASURED_MAX_PACKED_FRAMES + 1));
+        assert!(!publisher.publish(MEASURED_MAX_GENERATION + 1, 128));
+        coord.advance_measured_generation_clear(0);
+        coord.advance_measured_generation_clear(MEASURED_MAX_GENERATION + 1);
+        coord.retag_measured_generation(1, 0);
+        coord.retag_measured_generation(1, MEASURED_MAX_GENERATION + 1);
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 1,
+                frames: MEASURED_MAX_PACKED_FRAMES,
+            })
+        );
+
+        assert!(publisher.publish(MEASURED_MAX_GENERATION, 512));
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: MEASURED_MAX_GENERATION,
+                frames: 512,
+            })
+        );
+        assert!(!publisher.publish(MEASURED_MAX_GENERATION + 1, 64));
+        assert_eq!(
+            coord.measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: MEASURED_MAX_GENERATION,
+                frames: 512,
+            })
+        );
+    }
+
+    #[test]
+    fn worker_intact_retag_and_failed_staged_start_never_pollute_measured_period() {
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(audio_measured_period(), None);
+
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Out A", 2, true),
+                make_output_device("out-b", "Out B", 2, false),
+                make_output_device("bad-out", "Bad Out", 2, false),
+                make_input_device("mic-1", "Mic 1", 2, true),
+            ],
+        ));
+        {
+            let mut b = shared.behavior.lock().unwrap();
+            b.fail_outputs
+                .push(("Bad Out".into(), "device disconnected".into()));
+            b.fail_start_after_callback = Some((
+                "Out B".into(),
+                64,
+                "staged start failed after transient callback".into(),
+            ));
+        }
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let launch_opts = Options {
+            output_device: Some("Out A".into()),
+            input_enabled: Some(false),
+            output_enabled: Some(true),
+            ..Options::default()
+        };
+        let (handles, _) =
+            start_session_with_registry::<MockEnginePlugin>(&launch_opts, None, registry, true)
+                .expect("launch Out A");
+
+        // Gen 1 callback measures 256 frames.
+        let mut out_256 = vec![0.0f32; 256 * 2];
+        shared.invoke_active_callback(None, 0, &mut out_256);
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 1,
+                frames: 256,
+            })
+        );
+
+        // Gen 2: input-only toggle keeps Out A intact and atomically retags
+        // measured period to gen 2 BEFORE `wait_for_state` observes gen 2.
+        let g2 = handles
+            .output
+            .engine
+            .submit(|generation| EngineCmd::InputEnabled {
+                generation,
+                enabled: true,
+            })
+            .expect("enable input");
+        let st2 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g2);
+        assert_eq!(st2.last_switch_error, None);
+        assert_eq!(st2.measured_period_frames, Some(256));
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g2,
+                frames: 256,
+            }),
+            "input-only switch must retag intact output stream to gen 2 before state visibility"
+        );
+        // Kept stream's subsequent callback updates frames under gen 2.
+        let mut out_192 = vec![0.0f32; 192 * 2];
+        shared.invoke_active_callback(None, 0, &mut out_192);
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g2,
+                frames: 192,
+            })
+        );
+
+        // Gen 3: `Bad Out` fails `open_output` (forcing a close+retry before
+        // reopening `Out A` on rollback), so stale gen 2 measurements clear to
+        // `None` until the newly reopened `Out A` stream fires under gen 3.
+        let g3 = handles
+            .output
+            .engine
+            .submit(|generation| EngineCmd::OutputDevice {
+                generation,
+                name: Some("Bad Out".into()),
+            })
+            .expect("switch to Bad Out");
+        let st3 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g3);
+        assert!(st3.last_switch_error.is_some());
+        assert_eq!(st3.measured_period_frames, None);
+        assert_eq!(audio_measured_period(), None);
+        let mut out_320 = vec![0.0f32; 320 * 2];
+        shared.invoke_active_callback(None, 0, &mut out_320);
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g3,
+                frames: 320,
+            })
+        );
+
+        // Gen 4: staged `Out B` opens alongside intact `Out A`, fires a
+        // transient 64-frame callback inside `start()`, and then fails `start()`.
+        // Because staged streams are unarmed (`0`) until commit, `64` must
+        // NEVER leak into `audio_measured_period()` or the intact rollback
+        // snapshot (`320` retagged atomically to gen 4).
+        let g4 = handles
+            .output
+            .engine
+            .submit(|generation| EngineCmd::OutputDevice {
+                generation,
+                name: Some("Out B".into()),
+            })
+            .expect("switch to Out B failing start");
+        let st4 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g4);
+        assert!(
+            st4.last_switch_error
+                .as_deref()
+                .is_some_and(|e| e.contains("staged start failed after transient callback")),
+            "unexpected error: {:?}",
+            st4.last_switch_error
+        );
+        assert_eq!(
+            st4.measured_period_frames,
+            Some(320),
+            "failed staged callback (64 frames) must never leak into restored snapshot"
+        );
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g4,
+                frames: 320,
+            }),
+            "failed staged callback (64 frames) must never leak into global audio_measured_period()"
+        );
+        let mut out_160 = vec![0.0f32; 160 * 2];
+        shared.invoke_active_callback(None, 0, &mut out_160);
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g4,
+                frames: 160,
+            })
+        );
+
+        drop(handles);
+        assert_eq!(audio_measured_period(), None);
+    }
+
+    #[test]
+    fn audio_measured_period_global_lifecycle_and_rt_paranoid_zero_alloc() {
+        // Global `audio_measured_period()` lifecycle + `rt-paranoid`
+        // zero-allocation proof on both RT publish and lock-free UI read.
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            audio_measured_period(),
+            None,
+            "idle session must report None"
+        );
+
+        let shared = Arc::new(FakeBackendProvider::new(
+            "shared",
+            "Shared",
+            AudioBackendAvailability::Available,
+            false,
+            true,
+            vec![
+                make_output_device("out-a", "Out A", 2, true),
+                make_output_device("out-b", "Out B", 2, false),
+            ],
+        ));
+        let registry = BackendRegistry::from_providers(
+            vec![Arc::clone(&shared) as Arc<dyn StandaloneAudioBackendProvider>],
+            Some("shared".into()),
+        );
+        let (handles, _) = start_session_with_registry::<MockEnginePlugin>(
+            &Options::default(),
+            None,
+            registry,
+            true,
+        )
+        .expect("start global session");
+
+        assert_eq!(
+            audio_measured_period(),
+            None,
+            "before any callback fires, audio_measured_period() must be None"
+        );
+
+        let mut out_256 = vec![0.0f32; 256 * 2];
+        let (measured_g1, allocs_g1) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            shared.invoke_active_callback(None, 0, &mut out_256);
+            audio_measured_period()
+        });
+        assert_eq!(
+            allocs_g1, 0,
+            "RT callback publish + audio_measured_period() must allocate 0 bytes"
+        );
+        assert_eq!(
+            measured_g1,
+            Some(MeasuredCallbackPeriod {
+                switch_generation: 1,
+                frames: 256,
+            })
+        );
+
+        // Switch to Out B (gen 2): clears stale gen 1 period until gen 2 fires.
+        let g2_live = handles
+            .output
+            .engine
+            .submit(|generation| EngineCmd::OutputDevice {
+                generation,
+                name: Some("Out B".into()),
+            })
+            .expect("switch to Out B");
+        let st2 = wait_for_state(&handles, |s| !s.switching && s.switch_generation == g2_live);
+        assert_eq!(st2.last_switch_error, None);
+        assert_eq!(
+            audio_measured_period(),
+            None,
+            "after reopening to gen 2, stale gen 1 period must not leak"
+        );
+
+        let mut out_128 = vec![0.0f32; 128 * 2];
+        let (measured_g2, allocs_g2) = moose_core::rt::audit(|| {
+            let _rt = moose_core::rt::RtSection::enter();
+            shared.invoke_active_callback(None, 0, &mut out_128);
+            audio_measured_period()
+        });
+        assert_eq!(allocs_g2, 0);
+        assert_eq!(
+            measured_g2,
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g2_live,
+                frames: 128,
+            })
+        );
+
+        // A late callback from gen 1 cannot clobber gen 2's global measurement.
+        handles
+            .output
+            .engine
+            .coordinator
+            .measured_period_publisher()
+            .publish(1, 512);
+        assert_eq!(
+            audio_measured_period(),
+            Some(MeasuredCallbackPeriod {
+                switch_generation: g2_live,
+                frames: 128,
+            })
+        );
+
+        // Snapshot matches gen 2's measured period.
+        let snap = audio_runtime_state().expect("global runtime state");
+        assert_eq!(snap.measured_period_frames, Some(128));
+
+        // Dropping the session clears the global slot back to None.
+        drop(handles);
+        assert_eq!(audio_measured_period(), None);
     }
 }
 
