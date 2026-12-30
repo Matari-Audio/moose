@@ -1377,11 +1377,20 @@ pub(crate) struct UiHealthProcessLimiter {
     process_emitted_ms: VecDeque<u64>,
 }
 
+const MAX_ACTIVE_HANGS: usize = 8;
+
+struct ActiveHang {
+    stage: String,
+    milestone: String,
+    ts_ms: u64,
+}
+
 struct SessionState {
     report: DiagnosticsReport,
     audio_sentinel: AudioSentinel,
     editor_armed: bool,
     destroyed: bool,
+    active_hangs: Vec<ActiveHang>,
     incident_window_start_ms: u64,
     incident_window_count: u32,
     emitted_panics: HashSet<(String, String)>,
@@ -1573,6 +1582,26 @@ macro_rules! session_methods {
         pub fn record_software_render(&self, reason: &str, detail: &str) {
             self.$inner.record_software_render(reason, detail);
         }
+
+        /// Records a lightweight, redacted breadcrumb without arming or altering sentinel state.
+        /// Cold path only, never the audio thread.
+        pub fn record_breadcrumb(&self, stage: &str, detail: &str) {
+            self.$inner.record_breadcrumb(stage, detail);
+        }
+
+        /// Records a recoverable error as an `error-*.json` report, uploaded live
+        /// (rate-limited once per `(plugin, stage)` per process).
+        pub fn record_error(&self, stage: &str, detail: &str) {
+            self.$inner.record_incident(
+                ReportKind::Error,
+                "error",
+                stage,
+                detail,
+                stage,
+                None,
+                None,
+            );
+        }
     };
 }
 
@@ -1604,13 +1633,6 @@ impl SessionHandle {
     /// Updates the session's active GPU backend, adapter, and driver metadata.
     pub fn record_gpu_info(&self, backend: &str, adapter: &str, driver_version: &str) {
         self.0.record_gpu_info(backend, adapter, driver_version);
-    }
-
-    /// Records a recoverable error as an `error-*.json` report, uploaded live
-    /// (rate-limited once per `(plugin, stage)` per process).
-    pub fn record_error(&self, stage: &str, detail: &str) {
-        self.0
-            .record_incident(ReportKind::Error, "error", stage, detail, stage, None, None);
     }
 
     /// Records a privacy-minimized, allow-listed `ui_health_v1` diagnostic report owned by
@@ -2784,6 +2806,25 @@ impl SessionInner {
         st.push_breadcrumb(crumb);
     }
 
+    /// Appends a lightweight redacted breadcrumb to the bounded ring without modifying
+    /// `last_milestone` or sentinel arming state. Flushes the active sentinel only if armed.
+    fn record_breadcrumb(&self, stage: &str, detail: &str) {
+        let crumb = Breadcrumb {
+            ts_ms: platform::now_unix_ms(),
+            milestone: truncate_str(stage, 64),
+            detail: truncate_str(&transport::redact_text(detail), MAX_DETAIL_CHARS),
+        };
+        let capture = self.capture_allowed_fast();
+        let serialized = {
+            let mut st = lock_recover(&self.state);
+            st.push_breadcrumb(crumb);
+            (capture && st.sentinel_armed()).then(|| json::serialize_report(&st.report))
+        };
+        if let Some(body) = serialized {
+            self.enqueue_sentinel_write(body);
+        }
+    }
+
     /// Writes one immutable `<prefix>-*.json` report of `kind` and uploads it live, at most
     /// once per `(kind, plugin, dedup)` per process. The stage becomes the report's last
     /// milestone (`<kind>:<stage>`) so the server groups by it. When `sentinel_milestone` is
@@ -2829,6 +2870,17 @@ impl SessionInner {
             });
             let link_sentinel = sentinel_milestone.is_some();
             if link_sentinel {
+                if kind == ReportKind::Hang {
+                    st.active_hangs.retain(|h| h.stage != stage_clean);
+                    if st.active_hangs.len() >= MAX_ACTIVE_HANGS {
+                        st.active_hangs.remove(0);
+                    }
+                    st.active_hangs.push(ActiveHang {
+                        stage: stage_clean.clone(),
+                        milestone: crumb_label.clone(),
+                        ts_ms: now_ms,
+                    });
+                }
                 crumb_label.clone_into(&mut st.report.last_milestone);
                 st.report.last_milestone_at_ms = now_ms;
             }
@@ -2889,22 +2941,42 @@ impl SessionInner {
         }
         let now_ms = platform::now_unix_ms();
         let stage_clean = truncate_str(stage, 64);
-        let serialized = {
+        let recovered_label = format!("hang_recovered:{stage_clean}");
+        let (serialized, veh_meta) = {
             let mut st = lock_recover(&self.state);
+            st.report.process_uptime_ms = now_ms.saturating_sub(st.report.started_at_ms);
             st.push_breadcrumb(Breadcrumb {
                 ts_ms: now_ms,
-                milestone: format!("hang_recovered:{stage_clean}"),
+                milestone: recovered_label.clone(),
                 detail: format!("recovered_after_ms={recovered_after_ms}"),
             });
             st.report.recovered_after_ms = Some(recovered_after_ms);
-            if st.sentinel_armed() {
-                Some(json::serialize_report(&st.report))
-            } else {
-                None
+            st.active_hangs.retain(|h| h.stage != stage_clean);
+            let matched_current =
+                hang_milestone_matches_stage(&st.report.last_milestone, &stage_clean);
+            if matched_current {
+                let st = &mut *st;
+                if let Some(remaining) = st.active_hangs.last() {
+                    remaining
+                        .milestone
+                        .clone_into(&mut st.report.last_milestone);
+                    st.report.last_milestone_at_ms = remaining.ts_ms;
+                } else {
+                    st.report.last_milestone = recovered_label;
+                    st.report.last_milestone_at_ms = now_ms;
+                }
             }
+            let body = st
+                .sentinel_armed()
+                .then(|| json::serialize_report(&st.report));
+            let veh_meta = matched_current.then(|| st.report.clone());
+            (body, veh_meta)
         };
         if let Some(body) = serialized {
             self.enqueue_sentinel_write(body);
+        }
+        if let Some(meta) = veh_meta {
+            self.publish_veh(&meta);
         }
     }
 
@@ -2934,6 +3006,7 @@ impl SessionInner {
             self.audio_sentinel_fast
                 .store(st.audio_sentinel.as_u8(), Ordering::Release);
             st.editor_armed = false;
+            st.active_hangs.clear();
             st.destroyed = true;
             armed
         };
@@ -3177,6 +3250,7 @@ impl SessionGuard {
                 audio_sentinel: AudioSentinel::Idle,
                 editor_armed: false,
                 destroyed: false,
+                active_hangs: Vec::new(),
                 incident_window_start_ms: now_ms,
                 incident_window_count: 0,
                 emitted_panics: HashSet::new(),
@@ -3388,6 +3462,20 @@ pub fn record_software_render(reason: &str, detail: &str) {
     #[cfg(not(miri))]
     if let Some(session) = current_session() {
         session.record_software_render(reason, detail);
+    }
+}
+
+/// Records a lightweight, redacted diagnostic breadcrumb against the currently active
+/// session without arming sentinels or emitting a standalone report. Cold path only,
+/// never the audio thread.
+pub fn record_breadcrumb(stage: &str, detail: &str) {
+    #[cfg(miri)]
+    {
+        let _ = (stage, detail);
+    }
+    #[cfg(not(miri))]
+    if let Some(session) = current_session() {
+        session.record_breadcrumb(stage, detail);
     }
 }
 
@@ -3764,6 +3852,63 @@ fn count_reports_in_dir(dir: &Path) -> (usize, usize) {
     (pending, submitted)
 }
 
+/// Returns `true` when `last_milestone` is an active hang milestone for `stage`
+/// (`"hang:<stage>"` or `"hang:<stage>:<substage>"`).
+fn hang_milestone_matches_stage(last_milestone: &str, stage: &str) -> bool {
+    !stage.is_empty()
+        && last_milestone
+            .strip_prefix("hang:")
+            .and_then(|rest| rest.strip_prefix(stage))
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
+}
+
+/// Returns `true` when `report` represents an active, unrecovered hang:
+/// - `report.last_milestone` is `"hang:<stage>"` (or `"hang:<stage>:<substage>"`) without a
+///   subsequent matching `hang_recovered:<stage>` breadcrumb, or
+/// - `report.last_milestone` is `"hang:<...>"` or `"hang_recovered:<...>"` and any earlier
+///   `hang:<other>` breadcrumb lacks a subsequent matching `hang_recovered:<other>` breadcrumb.
+fn is_active_unrecovered_hang(report: &DiagnosticsReport) -> bool {
+    let last_is_hang = report.last_milestone.starts_with("hang:");
+    let last_is_recovered = report.last_milestone.starts_with("hang_recovered:");
+    if !last_is_hang && !last_is_recovered {
+        return false;
+    }
+    if last_is_hang {
+        let mut last_hang_idx: Option<usize> = None;
+        let mut last_recovered_idx: Option<usize> = None;
+        for (idx, crumb) in report.breadcrumbs.iter().enumerate() {
+            if crumb.milestone == report.last_milestone {
+                last_hang_idx = Some(idx);
+            } else if let Some(stage) = crumb.milestone.strip_prefix("hang_recovered:")
+                && hang_milestone_matches_stage(&report.last_milestone, stage)
+            {
+                last_recovered_idx = Some(idx);
+            }
+        }
+        let current_unrecovered = match last_recovered_idx {
+            Some(rec_idx) => last_hang_idx.is_some_and(|hang_idx| hang_idx > rec_idx),
+            None => true,
+        };
+        if current_unrecovered {
+            return true;
+        }
+    }
+    for (idx, crumb) in report.breadcrumbs.iter().enumerate() {
+        if crumb.milestone.starts_with("hang:") {
+            let recovered_later = report.breadcrumbs[idx + 1..].iter().any(|later| {
+                later
+                    .milestone
+                    .strip_prefix("hang_recovered:")
+                    .is_some_and(|stage| hang_milestone_matches_stage(&crumb.milestone, stage))
+            });
+            if !recovered_later {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn promote_stale_sentinels(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -3843,6 +3988,7 @@ fn promote_stale_sentinels(dir: &Path) {
         // Crashes in our own code have a native crash report, so this file says nothing.
         // `first_frame_submitted` intentionally keeps the editor-startup sentinel armed until
         // `first_frame_present_ok`, so it must be preserved and promoted just like `*_enter`.
+        let active_hang = is_active_unrecovered_hang(&report);
         let is_editor_startup = report.last_milestone == Milestone::EditorOpenEnter.as_str()
             || report.last_milestone == Milestone::WindowCreateEnter.as_str()
             || report.last_milestone == Milestone::GpuProbeEnter.as_str()
@@ -3850,7 +3996,7 @@ fn promote_stale_sentinels(dir: &Path) {
             || report.last_milestone == Milestone::FirstFrameSubmitted.as_str();
         if !(report.last_milestone.ends_with("_enter")
             || report.last_milestone == Milestone::FirstFrameSubmitted.as_str()
-            || report.last_milestone.starts_with("hang:"))
+            || active_hang)
         {
             let _ = fs::remove_file(&path);
             continue;
@@ -3891,7 +4037,7 @@ fn promote_stale_sentinels(dir: &Path) {
             native_id.clone_into(&mut report.native_report_id);
             report.kind = ReportKind::FreezeOrCrash;
             "freeze-or-crash"
-        } else if report.last_milestone.starts_with("hang:") || matched_panic || is_editor_startup {
+        } else if active_hang || matched_panic || is_editor_startup {
             // Editor startup freezes (`editor_open_enter` / `window_create_enter` /
             // `gpu_probe_enter` / `swapchain_attach_enter` / `first_frame_submitted`) stop
             // advancing `process_uptime_ms` at the milestone; never demote them to

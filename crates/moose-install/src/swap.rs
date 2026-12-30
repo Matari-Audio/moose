@@ -11,7 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub fn replace(live: &Path, new: &Path) -> std::io::Result<()> {
+use crate::error::{InstallError, InstallStage, RollbackStatus, path_shape};
+
+pub fn replace(live: &Path, new: &Path) -> Result<(), InstallError> {
     #[cfg(unix)]
     let _lock = lock_folder(live);
     // Hidden, and with an extension no host scans for.
@@ -56,37 +58,65 @@ fn lock_folder(live: &Path) -> Option<std::fs::File> {
 
 /// Switches two bundles in one step, or in two renames on a file system that can't.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exchange(live: &Path, staged: &Path) -> std::io::Result<()> {
+fn exchange(live: &Path, staged: &Path) -> Result<(), InstallError> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use rustix::io::Errno;
     match renameat_with(CWD, live, CWD, staged, RenameFlags::EXCHANGE) {
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => exchange_in_two(live, staged),
-        other => Ok(other?),
+        Ok(()) => Ok(()),
+        Err(errno) => {
+            let io_err = std::io::Error::from(errno);
+            Err(InstallError::io(
+                InstallStage::Swap,
+                "rename_exchange",
+                &io_err,
+                path_shape(live),
+            ))
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange(live: &Path, staged: &Path) -> std::io::Result<()> {
+fn exchange(live: &Path, staged: &Path) -> Result<(), InstallError> {
     exchange_in_two(live, staged)
 }
 
-pub fn exchange_in_two(live: &Path, staged: &Path) -> std::io::Result<()> {
+pub fn exchange_in_two(live: &Path, staged: &Path) -> Result<(), InstallError> {
     let mut old = staged.to_path_buf().into_os_string();
     old.push(".old");
     let old = PathBuf::from(old);
-    std::fs::rename(live, &old)?;
+    let live_shape = path_shape(live);
+    std::fs::rename(live, &old).map_err(|error| {
+        InstallError::io(
+            InstallStage::Backup,
+            "rename_live_to_old",
+            &error,
+            live_shape,
+        )
+    })?;
     if let Err(error) = std::fs::rename(staged, live) {
-        std::fs::rename(&old, live)?;
-        return Err(error);
+        let primary = InstallError::io(
+            InstallStage::Swap,
+            "rename_staged_to_live",
+            &error,
+            path_shape(live),
+        );
+        let rollback = match std::fs::rename(&old, live) {
+            Ok(()) => RollbackStatus::Ok,
+            Err(rb_err) => RollbackStatus::failed(&rb_err),
+        };
+        return Err(primary.with_rollback(Some(rollback)));
     }
     let _ = remove(&old);
     Ok(())
 }
 
 /// Replaces `live` with `staged` file by file, or leaves it as it was.
-pub fn replace_files(live: &Path, staged: &Path) -> std::io::Result<()> {
+pub fn replace_files(live: &Path, staged: &Path) -> Result<(), InstallError> {
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let result = files_in(staged).and_then(|files| {
+    let result: Result<(), InstallError> = (|| {
+        let files = files_in(staged)
+            .map_err(|error| InstallError::io(InstallStage::Swap, "list_staged", &error, None))?;
         for file in files {
             let relative = file.strip_prefix(staged).unwrap_or(Path::new(""));
             // Joining an empty path would add a separator.
@@ -96,35 +126,73 @@ pub fn replace_files(live: &Path, staged: &Path) -> std::io::Result<()> {
                 live.join(relative)
             };
             if let Some(folder) = target.parent() {
-                std::fs::create_dir_all(folder)?;
+                std::fs::create_dir_all(folder).map_err(|error| {
+                    InstallError::io(
+                        InstallStage::Swap,
+                        "create_parent_dir",
+                        &error,
+                        path_shape(folder),
+                    )
+                })?;
                 remove_prefixed(&target, &old_prefix(&target));
             }
+            let target_shape = path_shape(&target);
             let old = if target.exists() {
                 let old = free_old_name(&target);
-                std::fs::rename(&target, &old)?;
+                std::fs::rename(&target, &old).map_err(|error| {
+                    InstallError::io(
+                        InstallStage::Backup,
+                        "rename_live_to_old",
+                        &error,
+                        target_shape,
+                    )
+                })?;
                 Some(old)
             } else {
                 None
             };
             done.push((target.clone(), old));
-            std::fs::rename(&file, &target)?;
+            std::fs::rename(&file, &target).map_err(|error| {
+                InstallError::io(
+                    InstallStage::Swap,
+                    "rename_staged_to_live",
+                    &error,
+                    path_shape(&target),
+                )
+            })?;
         }
         Ok(())
-    });
-    if result.is_err() {
-        for (target, old) in done.iter().rev() {
-            let _ = std::fs::remove_file(target);
-            if let Some(old) = old {
-                let _ = std::fs::rename(old, target);
+    })();
+    match result {
+        Ok(()) => {
+            for old in done.iter().filter_map(|(_, old)| old.as_ref()) {
+                // Fails while a host has it loaded.
+                let _ = std::fs::remove_file(old);
             }
+            Ok(())
         }
-    } else {
-        for old in done.iter().filter_map(|(_, old)| old.as_ref()) {
-            // Fails while a host has it loaded.
-            let _ = std::fs::remove_file(old);
+        Err(error) => {
+            let rollback = if done.is_empty() {
+                None
+            } else {
+                let mut first_rollback_err: Option<std::io::Error> = None;
+                for (target, old) in done.iter().rev() {
+                    let _ = std::fs::remove_file(target);
+                    if let Some(old) = old
+                        && let Err(rb_err) = std::fs::rename(old, target)
+                        && first_rollback_err.is_none()
+                    {
+                        first_rollback_err = Some(rb_err);
+                    }
+                }
+                Some(match first_rollback_err {
+                    None => RollbackStatus::Ok,
+                    Some(rb_err) => RollbackStatus::failed(&rb_err),
+                })
+            };
+            Err(error.with_rollback(rollback))
         }
     }
-    result
 }
 
 fn old_prefix(target: &Path) -> String {
@@ -163,30 +231,43 @@ fn files_in(root: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// Copies a file or folder. macOS bundles go through `ditto`, which keeps everything their code
 /// signature covers; the copy also drops the quarantine mark a host may have put on our files.
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy(from: &Path, to: &Path) -> Result<(), InstallError> {
+    let io = |op: &'static str| {
+        move |error: std::io::Error| InstallError::io(InstallStage::Stage, op, &error, None)
+    };
     if cfg!(target_os = "macos") {
         let run = std::process::Command::new("/usr/bin/ditto")
             .arg("--noqtn")
             .args([from, to])
-            .output()?;
+            .output()
+            .map_err(io("spawn_ditto"))?;
         return if run.status.success() {
             Ok(())
         } else {
-            Err(std::io::Error::other("the new version could not be copied"))
+            Err(InstallError::process(
+                InstallStage::Stage,
+                "ditto",
+                run.status.code(),
+                &run.stderr,
+            ))
         };
     }
-    let found = std::fs::symlink_metadata(from)?;
+    let found = std::fs::symlink_metadata(from).map_err(io("stat_staged_source"))?;
     if found.is_dir() {
-        std::fs::create_dir(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
+        std::fs::create_dir(to).map_err(io("create_staged_dir"))?;
+        for entry in std::fs::read_dir(from).map_err(io("read_staged_dir"))? {
+            let entry = entry.map_err(io("read_staged_entry"))?;
             copy(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
     } else {
-        std::fs::copy(from, to)?;
+        std::fs::copy(from, to).map_err(io("copy_staged_file"))?;
         // On disk before it takes the old one's name.
-        std::fs::File::options().write(true).open(to)?.sync_all()
+        std::fs::File::options()
+            .write(true)
+            .open(to)
+            .and_then(|file| file.sync_all())
+            .map_err(io("sync_staged_file"))
     }
 }
 

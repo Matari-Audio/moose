@@ -8,11 +8,15 @@
 use std::path::Path;
 
 use crate::bundles::Bundle;
+use crate::error::{InstallError, InstallStage};
 use crate::record::{Asset, encode_hex};
 
 pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 
-pub fn install(archive: &Path, asset: &Asset, targets: &[Bundle]) -> Result<(), String> {
+const MACOS_USER_CANCELED_CODE: i32 = -128;
+const WINDOWS_ERROR_CANCELLED: i32 = 1223;
+
+pub fn install(archive: &Path, asset: &Asset, targets: &[Bundle]) -> Result<(), InstallError> {
     let hash = encode_hex(&asset.sha256);
     if cfg!(windows) {
         windows(archive, &hash, targets)
@@ -21,16 +25,58 @@ pub fn install(archive: &Path, asset: &Asset, targets: &[Bundle]) -> Result<(), 
     }
 }
 
+/// Classifies a nonzero `/usr/bin/osascript` exit, separating user-cancelled elevation
+/// (terminal `AppleScript` error code `(-128)`) from an actual installer or shell failure.
+pub fn classify_macos_failure(exit_code: Option<i32>, stderr: &[u8]) -> InstallError {
+    let text = String::from_utf8_lossy(stderr);
+    if crate::error::trailing_parenthesized_code(&text) == Some(MACOS_USER_CANCELED_CODE) {
+        InstallError::cancelled(
+            InstallStage::Elevate,
+            "osascript",
+            Some(MACOS_USER_CANCELED_CODE),
+        )
+    } else {
+        InstallError::process(InstallStage::Elevate, "osascript", exit_code, stderr)
+    }
+}
+
+/// Classifies a nonzero elevated PowerShell exit, separating user-cancelled UAC (`1223`) from
+/// an actual installer failure.
+pub fn classify_windows_failure(exit_code: Option<i32>, stderr: &[u8]) -> InstallError {
+    let text = String::from_utf8_lossy(stderr);
+    let lower = text.to_ascii_lowercase();
+    let is_uac_cancel = exit_code == Some(WINDOWS_ERROR_CANCELLED)
+        || (matches!(exit_code, None | Some(1))
+            && (lower.contains("canceled by the user")
+                || lower.contains("cancelled by the user")
+                || (text.contains("1223")
+                    && (lower.contains("cancel") || lower.contains("abgebrochen")))));
+    if is_uac_cancel {
+        InstallError::cancelled(
+            InstallStage::Elevate,
+            "powershell",
+            Some(WINDOWS_ERROR_CANCELLED),
+        )
+    } else {
+        InstallError::process(InstallStage::Elevate, "powershell", exit_code, stderr)
+    }
+}
+
 /// Runs the release's own notarized installer package.
-fn macos(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), String> {
+fn macos(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), InstallError> {
     // Where that package installs. A copy anywhere else would stay old.
     if !targets
         .first()
         .is_some_and(|own| own.path.starts_with("/Library/Audio/Plug-Ins"))
     {
-        return Err("the installer package doesn't cover this folder".into());
+        return Err(InstallError::message(
+            InstallStage::Elevate,
+            "installer_package_folder_unsupported",
+        ));
     }
-    let archive = archive.to_str().ok_or("the download path is not text")?;
+    let archive = archive
+        .to_str()
+        .ok_or_else(|| InstallError::message(InstallStage::Elevate, "non_utf8_archive_path"))?;
     let run = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", "on run argv"])
         .args([
@@ -40,11 +86,13 @@ fn macos(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), String> {
         .args(["-e", "end run"])
         .arg(macos_script(archive, hash))
         .output()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            InstallError::io(InstallStage::Elevate, "spawn_osascript", &error, None)
+        })?;
     if run.status.success() {
         Ok(())
     } else {
-        Err("the installer package was not installed".into())
+        Err(classify_macos_failure(run.status.code(), &run.stderr))
     }
 }
 
@@ -59,10 +107,11 @@ pub fn macos_script(archive: &str, hash: &str) -> String {
 }
 
 /// The same file-by-file replacement as [`crate::swap::replace_files`], as administrator.
-fn windows(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), String> {
+fn windows(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), InstallError> {
     let script = windows_script(archive, hash, targets)?;
     let file = archive.with_file_name("install.ps1");
-    std::fs::write(&file, &script).map_err(|error| error.to_string())?;
+    std::fs::write(&file, &script)
+        .map_err(|error| InstallError::io(InstallStage::Elevate, "write_script", &error, None))?;
     let digest = {
         use sha2::Digest as _;
         encode_hex(&sha2::Sha256::digest(script.as_bytes()))
@@ -83,7 +132,8 @@ fn windows(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), String>
          exit $p.ExitCode",
         start.replace('\'', "''")
     );
-    let root = std::env::var_os("SystemRoot").ok_or("Windows has no system folder")?;
+    let root = std::env::var_os("SystemRoot")
+        .ok_or_else(|| InstallError::message(InstallStage::Elevate, "missing_system_root"))?;
     let mut shell = std::process::Command::new(
         Path::new(&root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
     );
@@ -100,15 +150,21 @@ fn windows(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<(), String>
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         shell.creation_flags(CREATE_NO_WINDOW);
     }
-    let run = shell.output().map_err(|error| error.to_string())?;
+    let run = shell.output().map_err(|error| {
+        InstallError::io(InstallStage::Elevate, "spawn_powershell", &error, None)
+    })?;
     if run.status.success() {
         Ok(())
     } else {
-        Err("the update was not allowed, or could not be installed".into())
+        Err(classify_windows_failure(run.status.code(), &run.stderr))
     }
 }
 
-pub fn windows_script(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<String, String> {
+pub fn windows_script(
+    archive: &Path,
+    hash: &str,
+    targets: &[Bundle],
+) -> Result<String, InstallError> {
     let list = targets
         .iter()
         .map(|target| text(&target.path))
@@ -122,8 +178,10 @@ pub fn windows_script(archive: &Path, hash: &str, targets: &[Bundle]) -> Result<
 
 /// A PowerShell expression for `path`. Encoded, because PowerShell also ends a quoted string at
 /// typographic quotes, which a folder name may have.
-fn text(path: &Path) -> Result<String, String> {
-    let path = path.to_str().ok_or("a path is not text")?;
+fn text(path: &Path) -> Result<String, InstallError> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| InstallError::message(InstallStage::Elevate, "non_utf8_path"))?;
     Ok(format!(
         "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))",
         base64(path.as_bytes())

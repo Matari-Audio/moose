@@ -530,6 +530,85 @@ unsafe fn gui_unlatched<P: PluginExport, R>(
     })
 }
 
+fn diag_session_registry() -> &'static std::sync::Mutex<
+    std::collections::HashMap<usize, moose_core::diagnostics::SessionHandle>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, moose_core::diagnostics::SessionHandle>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn register_diag_session(
+    ctx: *mut c_void,
+    session: moose_core::diagnostics::SessionHandle,
+) {
+    if !ctx.is_null() {
+        let mut map = diag_session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(ctx as usize, session);
+    }
+}
+
+pub(crate) fn unregister_diag_session(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let mut map = diag_session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&(ctx as usize));
+    }
+}
+
+fn lookup_diag_session(ctx: *mut c_void) -> Option<moose_core::diagnostics::SessionHandle> {
+    if ctx.is_null() {
+        return moose_core::diagnostics::current_session();
+    }
+    let map = diag_session_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(&(ctx as usize)).cloned()
+}
+
+/// Records a privacy-safe AU view factory or container attach event from the Objective-C shim.
+///
+/// When `ctx` is non-null, routes strictly to that live AU instance's diagnostics session
+/// (never falling back to an unrelated instance if `ctx` is unknown or already destroyed).
+/// When `ctx` is null (pre-context factory failure), falls back to the active session.
+/// Cold main-thread path only; never called from audio threads.
+///
+/// # Safety
+/// `stage` and `detail` must each be null or a valid NUL-terminated C string for the duration
+/// of this call. `ctx` is treated strictly as an opaque lookup key and is never dereferenced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moose_au_diag_view_event(
+    ctx: *mut c_void,
+    is_error: i32,
+    stage: *const std::ffi::c_char,
+    detail: *const std::ffi::c_char,
+) {
+    if stage.is_null() {
+        return;
+    }
+    let Some(session) = lookup_diag_session(ctx) else {
+        return;
+    };
+    // SAFETY: Caller guarantees `stage` is non-null and NUL-terminated, and `detail` (when
+    // non-null) is NUL-terminated for the duration of this call.
+    let stage = unsafe { std::ffi::CStr::from_ptr(stage) }.to_string_lossy();
+    let detail = if detail.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        // SAFETY: Checked non-null above; caller guarantees NUL termination.
+        unsafe { std::ffi::CStr::from_ptr(detail) }.to_string_lossy()
+    };
+    if is_error != 0 {
+        session.record_error(&stage, &detail);
+    } else {
+        session.record_breadcrumb(&stage, &detail);
+    }
+}
+
 pub(crate) unsafe extern "C" fn cb_gui_has_editor<P: PluginExport>(ctx: *mut c_void) -> i32 {
     // SAFETY: `gui_unlatched` null-checks `ctx` and otherwise borrows the shim's live instance.
     unsafe {
@@ -537,6 +616,10 @@ pub(crate) unsafe extern "C" fn cb_gui_has_editor<P: PluginExport>(ctx: *mut c_v
             let mut gui = inst.gui.enter();
             if gui.editor.is_none() {
                 gui.editor = (inst.editor_builder)(inst.params_arc.clone());
+            }
+            if gui.editor.is_none() {
+                inst.diagnostics
+                    .record_breadcrumb("au.gui_has_editor.none", "editor_builder_returned_none");
             }
             let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
             inst.can_resize.store(can, Ordering::Release);
@@ -594,7 +677,12 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
     let size = unsafe {
         gui_unlatched::<P, Option<(u32, u32)>>(ctx, "gui_get_size", None, |inst| {
             let Some(mut gui) = inst.gui.try_enter() else {
-                return inst.pending_resize.peek();
+                let pending = inst.pending_resize.peek();
+                inst.diagnostics.record_breadcrumb(
+                    "au.gui_get_size.contended",
+                    &format!("pending_resize={}", pending.is_some()),
+                );
+                return pending;
             };
             if gui.editor.is_none() {
                 gui.editor = (inst.editor_builder)(inst.params_arc.clone());
@@ -602,12 +690,21 @@ pub(crate) unsafe extern "C" fn cb_gui_get_size<P: PluginExport>(
             // Peek (never swap/consume!) `pending_resize` so `drain_host_queue` /
             // `apply_pending_resize` still notifies `host_sink.request_resize` or
             // `gui.fit_view` instead of swallowing the host resize notification.
-            if let Some((rw, rh)) = inst.pending_resize.peek()
+            let resolved = if let Some((rw, rh)) = inst.pending_resize.peek()
                 && let Some(ref editor) = gui.editor
             {
-                return Some(FitAspect.target(editor.as_ref(), (rw, rh)));
+                Some(FitAspect.target(editor.as_ref(), (rw, rh)))
+            } else {
+                gui.editor.as_ref().map(|editor| editor.size())
+            };
+            if resolved.is_none_or(|(ew, eh)| ew == 0 || eh == 0) {
+                let (ew, eh) = resolved.unwrap_or((0, 0));
+                inst.diagnostics.record_breadcrumb(
+                    "au.gui_get_size.zero",
+                    &format!("size={ew}x{eh} editor_present={}", gui.editor.is_some()),
+                );
             }
-            gui.editor.as_ref().map(|editor| editor.size())
+            resolved
         })
     };
     if let Some((ew, eh)) = size {
@@ -623,18 +720,30 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
     ctx: *mut c_void,
     parent: *mut c_void,
 ) -> i32 {
+    if ctx.is_null() {
+        moose_core::diagnostics::record_error("au.gui_open.null_ctx", "ctx_is_null");
+        return 0;
+    }
     // SAFETY: `latched` null-checks `ctx`. The view container calls `gui_open` on the main thread
     // with its live instance and the `NSView`/`UIView` that will hold the editor;
     // `attach_view` retains that view until `finalize_destroy`.
     unsafe {
         latched::<P, i32>(ctx, "AU gui_open", 0, |inst| {
             if parent.is_null() {
+                inst.diagnostics
+                    .record_breadcrumb("au.gui_open.null_parent", "parent_view_is_null");
+                inst.diagnostics
+                    .record_error("au.gui_open.null_parent", "parent_view_is_null");
                 return 0;
             }
             let mut gui = inst.gui.enter();
             // Stop any prior timer before re-opening so a failed re-open leaves no stale pump.
             gui.editor_timer = None;
             if gui.editor.is_none() {
+                inst.diagnostics
+                    .record_breadcrumb("au.gui_open.no_editor", "editor_missing_before_open");
+                inst.diagnostics
+                    .record_error("au.gui_open.no_editor", "editor_missing_before_open");
                 return 0;
             }
             let diag = inst.diagnostics.handle();
@@ -653,6 +762,10 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 }
             }
             let Some(editor) = gui.editor.as_mut() else {
+                inst.diagnostics
+                    .record_breadcrumb("au.gui_open.no_editor", "editor_missing_after_replace");
+                inst.diagnostics
+                    .record_error("au.gui_open.no_editor", "editor_missing_after_replace");
                 return 0;
             };
             #[cfg(target_os = "macos")]
@@ -662,14 +775,23 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
             // No AU host exists elsewhere; unit tests drive this lifecycle with an opaque handle.
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let handle = RawWindowHandle::X11(parent as u64);
+            let (pre_w, pre_h) = editor.size();
+            let pre_resize = editor.can_resize();
+            inst.diagnostics.record_breadcrumb(
+                "au.gui_open.enter",
+                &format!(
+                    "size={pre_w}x{pre_h} can_resize={pre_resize} replacing_view={replacing_view}"
+                ),
+            );
             inst.diagnostics
                 .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "au");
             moose_core::diagnostics::with_active_session(&diag, || {
                 editor.open(handle, editor_context::<P>(ctx));
             });
-            inst.can_resize
-                .store(editor.can_resize(), Ordering::Release);
+            let can_resize = editor.can_resize();
+            inst.can_resize.store(can_resize, Ordering::Release);
             if editor.is_open() {
+                let (open_w, open_h) = editor.size();
                 // SAFETY: `parent` is the live container view (non-null, checked above), and
                 // `gui_open` runs on the main thread.
                 gui.attach_view(NonNull::new_unchecked(parent));
@@ -682,6 +804,11 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                     parent,
                     diag.clone(),
                 );
+                let timer_started = gui.editor_timer.is_some();
+                inst.diagnostics.record_breadcrumb(
+                    "au.gui_open.ok",
+                    &format!("size={open_w}x{open_h} can_resize={can_resize} timer_started={timer_started}"),
+                );
                 drop(gui);
                 moose_core::diagnostics::with_active_session(&diag, || {
                     apply_pending_resize(inst);
@@ -689,6 +816,12 @@ pub(crate) unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 1
             } else {
                 gui.set_view_open(false);
+                let detail =
+                    format!("editor_is_open_false size={pre_w}x{pre_h} can_resize={can_resize}");
+                inst.diagnostics
+                    .record_breadcrumb("au.gui_open.not_open", &detail);
+                inst.diagnostics
+                    .record_error("au.gui_open.not_open", &detail);
                 0
             }
         })
@@ -1613,12 +1746,31 @@ mod tests {
             );
         }
 
-        // Verify `au_v2_view.m` enforces dylib self-pin and hide-vs-close separation.
+        // Verify `au_v2_view.m` enforces dylib self-pin, hide-vs-close separation, and
+        // structured view factory / attach diagnostics for every nil-return gate.
         let view_m = include_str!("../shim/au_v2_view.m");
         assert!(view_m.contains("RTLD_NOLOAD | RTLD_NODELETE"));
         assert!(view_m.contains("viewWillMoveToWindow:"));
         assert!(view_m.contains("gui_set_visible"));
         assert!(view_m.contains("![self isHidden]"));
+        for required in [
+            "moose_au_diag_view_event",
+            "au.view_factory.enter",
+            "au.view_factory.context",
+            "au.view_factory.callbacks",
+            "au.view_factory.no_editor",
+            "au.view_factory.size",
+            "au.view_factory.container",
+            "au.view_factory.gui_open",
+            "au.view_factory.ok",
+            "au.view.window_attach",
+            "au.view.reopen_failed",
+        ] {
+            assert!(
+                view_m.contains(required),
+                "au_v2_view.m missing view diagnostic instrumentation: {required}"
+            );
+        }
     }
 
     #[test]
@@ -1815,6 +1967,273 @@ mod tests {
             cb_gui_close::<TestPlugin>(ctx_a);
             cb_destroy::<TestPlugin>(ctx_b);
             cb_destroy::<TestPlugin>(ctx_a);
+        }
+        let _ = take_view_log();
+    }
+
+    #[test]
+    fn cb_gui_open_records_structured_breadcrumbs_for_every_stopping_gate_and_success() {
+        struct RefusingEditor;
+        impl Editor for RefusingEditor {
+            fn size(&self) -> (u32, u32) {
+                (640, 420)
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {}
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn close(&mut self) {}
+        }
+
+        struct OpeningEditor {
+            open: bool,
+        }
+        impl Editor for OpeningEditor {
+            fn size(&self) -> (u32, u32) {
+                (920, 480)
+            }
+            fn can_resize(&self) -> bool {
+                true
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+        }
+
+        let _ = take_view_log();
+        // SAFETY: `ctx` is owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx.is_null());
+            let inst = &*ctx.cast::<AuInstance<TestPlugin>>();
+
+            // Gate 1: null parent view.
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, std::ptr::null_mut()), 0);
+            assert!(
+                inst.diagnostics
+                    .handle()
+                    .snapshot()
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.gui_open.null_parent"),
+                "null parent must record au.gui_open.null_parent breadcrumb"
+            );
+
+            // Gate 2: missing editor before open.
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, 0xA001 as *mut _), 0);
+            assert!(
+                inst.diagnostics
+                    .handle()
+                    .snapshot()
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.gui_open.no_editor"),
+                "missing editor must record au.gui_open.no_editor breadcrumb"
+            );
+
+            // Gate 3: editor.open() leaves is_open() == false.
+            inst.gui.enter().editor = Some(Box::new(RefusingEditor));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, 0xA002 as *mut _), 0);
+            let snap_refused = inst.diagnostics.handle().snapshot();
+            assert!(
+                snap_refused
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.gui_open.not_open"
+                        && b.detail.contains("size=640x420")),
+                "failed open must record au.gui_open.not_open with dimensions: {:?}",
+                snap_refused.breadcrumbs
+            );
+
+            // Gate 4: successful open records enter + ok with dimensions.
+            inst.gui.enter().editor = Some(Box::new(OpeningEditor { open: false }));
+            assert_eq!(cb_gui_open::<TestPlugin>(ctx, 0xA003 as *mut _), 1);
+            let snap_ok = inst.diagnostics.handle().snapshot();
+            assert!(
+                snap_ok
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.gui_open.enter"
+                        && b.detail.contains("size=920x480")
+                        && b.detail.contains("can_resize=true")),
+                "successful open must record au.gui_open.enter: {:?}",
+                snap_ok.breadcrumbs
+            );
+            assert!(
+                snap_ok
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.gui_open.ok"
+                        && b.detail.contains("size=920x480")
+                        && b.detail.contains("timer_started=")),
+                "successful open must record au.gui_open.ok: {:?}",
+                snap_ok.breadcrumbs
+            );
+
+            cb_gui_close::<TestPlugin>(ctx);
+            cb_destroy::<TestPlugin>(ctx);
+        }
+        let _ = take_view_log();
+    }
+
+    #[test]
+    fn moose_au_diag_view_event_routes_breadcrumbs_and_nil_errors_privacy_safely() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, flush_diagnostics,
+            take_pending_crash_reports_in, with_active_session,
+        };
+        use std::ffi::CString;
+
+        let tmp = std::env::temp_dir().join(format!("moose-au-view-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let plugin_id = "com.example.au.viewdiag";
+        let guard = SessionGuard::begin_in(
+            &tmp,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "ViewDiag".to_owned(),
+                plugin_version: "1.0.0".to_owned(),
+                git_sha: "test-sha".to_owned(),
+                format: moose_core::HostFormat::Au,
+                host_name: "Logic Pro".to_owned(),
+            },
+        );
+        let handle = guard.handle();
+
+        let enter_stage = CString::new("au.view_factory.enter").unwrap();
+        let enter_detail = CString::new("preferred=920.0x480.0 main=1").unwrap();
+        let fail_stage = CString::new("au.view_factory.size").unwrap();
+        let fail_detail =
+            CString::new("status=0 preferred=920.0x480.0 fitted=0x0 path=/Users/alice/test")
+                .unwrap();
+
+        with_active_session(&handle, || {
+            // SAFETY: null stage is ignored; CStrings live through the call.
+            unsafe {
+                moose_au_diag_view_event(
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                moose_au_diag_view_event(
+                    std::ptr::null_mut(),
+                    0,
+                    enter_stage.as_ptr(),
+                    enter_detail.as_ptr(),
+                );
+                moose_au_diag_view_event(
+                    std::ptr::null_mut(),
+                    1,
+                    fail_stage.as_ptr(),
+                    fail_detail.as_ptr(),
+                );
+            }
+        });
+        assert!(flush_diagnostics());
+
+        let snap = handle.snapshot();
+        assert!(
+            snap.breadcrumbs
+                .iter()
+                .any(|b| b.milestone == "au.view_factory.enter"
+                    && b.detail.contains("preferred=920.0x480.0")),
+            "factory enter breadcrumb missing: {:?}",
+            snap.breadcrumbs
+        );
+
+        let reports = take_pending_crash_reports_in(&tmp, plugin_id);
+        let err_report = reports
+            .iter()
+            .find(|p| p.report.kind == ReportKind::Error)
+            .expect("nil-return factory failure must emit an error report");
+        assert_eq!(
+            err_report.report.last_milestone,
+            "error:au.view_factory.size"
+        );
+        let err_crumb = err_report
+            .report
+            .breadcrumbs
+            .iter()
+            .find(|b| b.milestone == "error:au.view_factory.size")
+            .expect("error breadcrumb");
+        assert!(err_crumb.detail.contains("fitted=0x0"));
+        assert!(
+            !err_crumb.detail.contains("alice"),
+            "diagnostic detail must redact user paths: {}",
+            err_crumb.detail
+        );
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn moose_au_diag_view_event_routes_strictly_to_ctx_instance_without_tls() {
+        use std::ffi::CString;
+
+        let _ = take_view_log();
+        let stage_ok = CString::new("au.view_factory.ok").unwrap();
+        let detail_a = CString::new("fitted=920x480 window=1").unwrap();
+        let stage_stale = CString::new("au.view.window_attach").unwrap();
+
+        // SAFETY: `ctx_a` and `ctx_b` are owned exclusively by this test until `cb_destroy`.
+        unsafe {
+            let ctx_a = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            let ctx_b = cb_create_with_sink::<TestPlugin>(std::ptr::null());
+            assert!(!ctx_a.is_null() && !ctx_b.is_null());
+            let inst_a = &*ctx_a.cast::<AuInstance<TestPlugin>>();
+            let inst_b = &*ctx_b.cast::<AuInstance<TestPlugin>>();
+
+            // Instance B was created last so PROCESS_ACTIVE_SESSION points to B, and no TLS
+            // session is bound. Passing `ctx_a` must attribute strictly to instance A.
+            moose_au_diag_view_event(ctx_a, 0, stage_ok.as_ptr(), detail_a.as_ptr());
+
+            assert!(
+                inst_a
+                    .diagnostics
+                    .handle()
+                    .snapshot()
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.view_factory.ok"
+                        && b.detail.contains("fitted=920x480")),
+                "instance A must receive view event attributed to ctx_a"
+            );
+            assert!(
+                !inst_b
+                    .diagnostics
+                    .handle()
+                    .snapshot()
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.view_factory.ok"),
+                "instance B must NOT receive view event attributed to ctx_a"
+            );
+
+            // After destroying A, a stale `ctx_a` pointer must never fall back to live instance B.
+            cb_destroy::<TestPlugin>(ctx_a);
+            moose_au_diag_view_event(ctx_a, 0, stage_stale.as_ptr(), detail_a.as_ptr());
+            assert!(
+                !inst_b
+                    .diagnostics
+                    .handle()
+                    .snapshot()
+                    .breadcrumbs
+                    .iter()
+                    .any(|b| b.milestone == "au.view.window_attach"),
+                "stale ctx_a must not leak into unrelated live instance B"
+            );
+
+            cb_destroy::<TestPlugin>(ctx_b);
         }
         let _ = take_view_log();
     }

@@ -18,6 +18,8 @@ use std::path::Path;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
+use crate::error::{InstallError, InstallStage, path_shape};
+
 const HEADER: &str = "moose-update-1";
 const PLATFORM: &str = if cfg!(windows) {
     "windows"
@@ -43,17 +45,22 @@ pub struct Asset {
 }
 
 impl Record {
-    pub fn verify(text: &str, signature: &str, keys: &[[u8; 32]]) -> Result<Self, String> {
-        let signature = decode_hex::<64>(signature).ok_or("the signature is malformed")?;
+    pub fn verify(text: &str, signature: &str, keys: &[[u8; 32]]) -> Result<Self, InstallError> {
+        let signature = decode_hex::<64>(signature)
+            .ok_or_else(|| InstallError::message(InstallStage::Verify, "signature_malformed"))?;
         let signature = Signature::from_bytes(&signature);
         let trusted = keys.iter().any(|key| {
             VerifyingKey::from_bytes(key)
                 .is_ok_and(|key| key.verify_strict(text.as_bytes(), &signature).is_ok())
         });
         if !trusted {
-            return Err("the release is not signed by a trusted key".into());
+            return Err(InstallError::message(
+                InstallStage::Verify,
+                "untrusted_signature",
+            ));
         }
-        Self::parse(text).ok_or_else(|| "the signed record is malformed".into())
+        Self::parse(text)
+            .ok_or_else(|| InstallError::message(InstallStage::Verify, "record_malformed"))
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -84,10 +91,10 @@ impl Record {
         })
     }
 
-    pub fn asset(&self) -> Result<&Asset, String> {
+    pub fn asset(&self) -> Result<&Asset, InstallError> {
         self.asset
             .as_ref()
-            .ok_or_else(|| "the release has no archive for this system".into())
+            .ok_or_else(|| InstallError::message(InstallStage::Verify, "no_archive_for_platform"))
     }
 }
 
@@ -105,30 +112,42 @@ impl Asset {
     }
 
     /// `Ok` only for exactly the file the record describes.
-    pub fn check(&self, file: &Path) -> Result<(), String> {
-        let found = sha256(file).ok_or("the download can't be read")?;
+    pub fn check(&self, file: &Path) -> Result<(), InstallError> {
+        let found = try_sha256(file).map_err(|(op, error)| {
+            InstallError::io(InstallStage::Verify, op, &error, path_shape(file))
+        })?;
         if found == (self.bytes, self.sha256) {
             Ok(())
         } else {
-            Err("the download does not match the signed record".into())
+            Err(InstallError::message(
+                InstallStage::Verify,
+                "download_hash_mismatch",
+            ))
         }
+    }
+}
+
+/// The size and SHA-256 of a file, preserving the exact I/O operation and OS error on failure.
+pub fn try_sha256(file: &Path) -> Result<(u64, [u8; 32]), (&'static str, std::io::Error)> {
+    let mut file = std::fs::File::open(file).map_err(|error| ("open_download", error))?;
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0; 256 * 1024];
+    let mut total = 0;
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .map_err(|error| ("read_download", error))?;
+        if read == 0 {
+            return Ok((total, hasher.finalize().into()));
+        }
+        total += read as u64;
+        hasher.update(&chunk[..read]);
     }
 }
 
 /// The size and SHA-256 of a file.
 pub fn sha256(file: &Path) -> Option<(u64, [u8; 32])> {
-    let mut file = std::fs::File::open(file).ok()?;
-    let mut hasher = Sha256::new();
-    let mut chunk = vec![0; 256 * 1024];
-    let mut total = 0;
-    loop {
-        let read = file.read(&mut chunk).ok()?;
-        if read == 0 {
-            return Some((total, hasher.finalize().into()));
-        }
-        total += read as u64;
-        hasher.update(&chunk[..read]);
-    }
+    try_sha256(file).ok()
 }
 
 /// Lowercase only, so one digest has one spelling.
