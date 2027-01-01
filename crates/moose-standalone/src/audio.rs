@@ -4438,6 +4438,11 @@ mod tests {
     }
 }
 
+/// Held by every test that starts an audio worker or uses the callbacks: the session, the
+/// callbacks and the measured period belong to the process, and `cargo test` runs all tests in one.
+#[cfg(test)]
+static TEST_GLOBALS: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod host_control_tests {
     use super::*;
@@ -4535,6 +4540,7 @@ mod host_control_tests {
 
     #[test]
     fn sessions_are_exclusive_and_release_only_their_own() {
+        let _globals = lock(&TEST_GLOBALS);
         // One test: the session slot is process-global.
         assert_eq!(
             reopen_audio(["app"]).unwrap_err(),
@@ -4600,6 +4606,7 @@ mod host_control_tests {
 
     #[test]
     fn audio_opened_callback_receives_results_and_panics_are_contained() {
+        let _globals = lock(&TEST_GLOBALS);
         let seen = Arc::new(Mutex::new(Vec::new()));
         on_audio_opened({
             let seen = Arc::clone(&seen);
@@ -6381,6 +6388,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn requested_vs_effective_state_reports_clamped_rate_buffer_and_measured_period() {
+        let _globals = lock(&TEST_GLOBALS);
         let shared = Arc::new(FakeBackendProvider::new(
             "shared",
             "Shared",
@@ -6447,6 +6455,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn monotonic_generation_id_rejects_stale_completions_unit_and_worker() {
+        let _globals = lock(&TEST_GLOBALS);
         // Part A: direct SwitchCoordinator monotonic rejection contract.
         let coord = SwitchCoordinator::new();
         let g1 = coord.begin_switch();
@@ -6571,6 +6580,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn switch_failure_rolls_back_to_last_good_stream() {
+        let _globals = lock(&TEST_GLOBALS);
         // Live switch failure rollback to last-good stream (and output-only
         // rollback with input OFF if previous input device vanished).
         let shared = Arc::new(FakeBackendProvider::new(
@@ -6674,6 +6684,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn cold_launch_failure_falls_back_to_output_only_with_input_strictly_off() {
+        let _globals = lock(&TEST_GLOBALS);
         // Part B1: Cold-launch failure (probe-time unavailable backend + input_enabled=true)
         // -> falls back to default Shared output-only with input strictly OFF.
         let cold_shared = Arc::new(FakeBackendProvider::new(
@@ -6803,6 +6814,7 @@ mod catalog_and_switch_tests {
         }
 
         const CUSTOM_ID: &str = "custom-duplex-test";
+        let _globals = lock(&TEST_GLOBALS);
         let custom = Arc::new(FakeBackendProvider::new(
             CUSTOM_ID,
             "Custom Duplex",
@@ -6922,8 +6934,6 @@ mod catalog_and_switch_tests {
         assert!(!eff_rolled.input_enabled);
     }
 
-    static GLOBAL_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     struct ClearGlobalCallbacksGuard;
     impl Drop for ClearGlobalCallbacksGuard {
         fn drop(&mut self) {
@@ -6934,6 +6944,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn stale_switch_mid_input_open_and_mid_start_never_mutates_live_or_request() {
+        let _globals = lock(&TEST_GLOBALS);
         // Part 1 (A3.1): superseding during `open_input_stream` never starts
         // the stale input stream and commits the newer input cleanly.
         let input_gate = Arc::new(BlockingGate::new());
@@ -7060,9 +7071,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn sequential_set_device_then_set_enabled_composes_and_notifies_superseded() {
-        let _lock = GLOBAL_HOOK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _globals = lock(&TEST_GLOBALS);
         let _clear = ClearGlobalCallbacksGuard;
 
         let opened_events: Arc<Mutex<Vec<Result<AudioOpened, String>>>> =
@@ -7186,9 +7195,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn cold_launch_state_callback_observes_registered_global_session() {
-        let _lock = GLOBAL_HOOK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _globals = lock(&TEST_GLOBALS);
         let _clear = ClearGlobalCallbacksGuard;
 
         let shared = Arc::new(FakeBackendProvider::new(
@@ -7309,6 +7316,7 @@ mod catalog_and_switch_tests {
         }
 
         // Part 1 (A4.1): register a provider AFTER worker startup and switch to it.
+        let _globals = lock(&TEST_GLOBALS);
         let shared = Arc::new(FakeBackendProvider::new(
             "shared",
             "Shared",
@@ -7389,6 +7397,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn duplex_eight_in_two_out_preserves_all_capture_channels_zero_alloc() {
+        let _globals = lock(&TEST_GLOBALS);
         let custom = Arc::new(FakeBackendProvider::new(
             "duplex-8x2",
             "Duplex 8x2",
@@ -7467,6 +7476,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn unconfirmed_buffer_size_stays_none_until_observed_in_callbacks() {
+        let _globals = lock(&TEST_GLOBALS);
         let cpal_like = Arc::new(FakeBackendProvider::new(
             "cpal-like",
             "CPAL-like",
@@ -7581,6 +7591,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn stale_abort_preserves_and_restores_last_good_audio_and_capture() {
+        let _globals = lock(&TEST_GLOBALS);
         // Part 1 (A3.1): different non-duplex device preserves old live + capture
         // across stale abort even if the superseding command fails validation.
         let gate1 = Arc::new(BlockingGate::new());
@@ -7715,6 +7726,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn reversed_and_concurrent_generation_enqueue_completes_latest_generation() {
+        let _globals = lock(&TEST_GLOBALS);
         // Part 1 (A3.2): even if generations 4 and 3 arrive out of order on the
         // channel while the worker is busy, sorting + max-generation tracking
         // ensures generation 4 executes and completes without stranding.
@@ -7812,9 +7824,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn failed_open_racing_with_supersession_emits_superseded_and_preserves_pending_target() {
-        let _lock = GLOBAL_HOOK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _globals = lock(&TEST_GLOBALS);
         let _clear = ClearGlobalCallbacksGuard;
 
         let opened_events: Arc<Mutex<Vec<Result<AudioOpened, String>>>> =
@@ -7919,6 +7929,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn stale_abort_stops_live_stream_before_prepare_and_restores_prepared_rate() {
+        let _globals = lock(&TEST_GLOBALS);
         // Device A negotiates 48 kHz; Device B negotiates 44.1 kHz — both with
         // `requested_sample_rate = None` (Auto). Proves:
         // (a) `Plugin::prepare()` NEVER runs while Device A's output stream is live, and
@@ -8164,6 +8175,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn switch_request_auto_reset_worker_end_to_end_and_queued_coalescing() {
+        let _globals = lock(&TEST_GLOBALS);
         let shared = Arc::new(FakeBackendProvider::new(
             "shared",
             "Shared",
@@ -8443,9 +8455,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn worker_intact_retag_and_failed_staged_start_never_pollute_measured_period() {
-        let _lock = GLOBAL_HOOK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _globals = lock(&TEST_GLOBALS);
         assert_eq!(audio_measured_period(), None);
 
         let shared = Arc::new(FakeBackendProvider::new(
@@ -8605,9 +8615,7 @@ mod catalog_and_switch_tests {
     fn audio_measured_period_global_lifecycle_and_rt_paranoid_zero_alloc() {
         // Global `audio_measured_period()` lifecycle + `rt-paranoid`
         // zero-allocation proof on both RT publish and lock-free UI read.
-        let _lock = GLOBAL_HOOK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _globals = lock(&TEST_GLOBALS);
         assert_eq!(
             audio_measured_period(),
             None,
@@ -8719,9 +8727,7 @@ mod catalog_and_switch_tests {
 
     #[test]
     fn retag_synchronizes_authoritative_local_frames_to_global_without_divergence() {
-        let _lock = GLOBAL_HOOK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _globals = lock(&TEST_GLOBALS);
         GLOBAL_MEASURED_PERIOD.clear();
 
         let coord = SwitchCoordinator::new_with_global_mirror(true);
