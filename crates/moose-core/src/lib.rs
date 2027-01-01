@@ -105,3 +105,15 @@ pub use util::{db_to_linear, linear_to_db, meter_display, midi_note_to_freq};
 // runtime concurrency chain. Re-exported here under `moose_core::cast::*`
 // etc. for callers that already depend on moose-core.
 pub use moose_utils::{cast, compare, shell_sidecar, slugify, version};
+
+/// Writes one line to stderr and ignores failure.
+///
+/// `eprintln!` panics when stderr is closed or its pipe is gone, which is normal in a host without
+/// a console. Code that only reports a problem must not become the crash.
+#[macro_export]
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}

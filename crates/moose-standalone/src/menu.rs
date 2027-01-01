@@ -100,7 +100,7 @@ fn log_toggle(label: &str, on: bool) {
 pub(crate) fn toggle_input(input: &InputController) -> bool {
     let want = !input.is_enabled();
     if let Err(e) = input.set_enabled(want) {
-        eprintln!("audio: {e}");
+        moose_core::log_line!("audio: {e}");
     }
     log_toggle("mic", want);
     want
@@ -123,14 +123,14 @@ pub(crate) fn toggle_keyboard(keyboard: &AtomicBool) -> bool {
 pub(crate) fn select_input_device(input: &InputController, name: String) {
     vlog!("input device: {name}");
     if let Err(e) = input.set_device(Some(name)) {
-        eprintln!("audio: {e}");
+        moose_core::log_line!("audio: {e}");
     }
 }
 
 pub(crate) fn select_output_device(output: &OutputController, name: String) {
     vlog!("output device: {name}");
     if let Err(e) = output.set_device(Some(name)) {
-        eprintln!("audio: {e}");
+        moose_core::log_line!("audio: {e}");
     }
 }
 

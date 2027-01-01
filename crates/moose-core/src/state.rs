@@ -422,7 +422,7 @@ pub fn apply_state<P: crate::export::PluginExport>(plugin: &mut P, state: &Deser
         // Debug-only breadcrumb: `eprintln!` locks stderr and allocates.
         // Wrappers that can report the error use `try_apply_state`.
         #[cfg(debug_assertions)]
-        eprintln!("moose: load_state failed: {e}");
+        crate::log_line!("moose: load_state failed: {e}");
         #[cfg(not(debug_assertions))]
         let _ = e;
     }
@@ -625,7 +625,7 @@ pub(crate) fn finish_parse_or_migrate<P: PluginExport>(
 ) -> Option<DeserializedState> {
     let mut state = route_parsed_state(parsed, data, format, source_key, P::migrate_state)?;
     if let Err(err) = migrate_to_current::<P>(&mut state) {
-        eprintln!("moose: {err} - load failed");
+        crate::log_line!("moose: {err} - load failed");
         crate::diagnostics::record_error("state.migrate", &err.to_string());
         return None;
     }
@@ -661,7 +661,7 @@ fn route_parsed_state(
         StateParse::UnknownVersion(version) => {
             // Same logging rationale as `apply_state`: one-shot event,
             // no `log` dep in the audio-runtime crate.
-            eprintln!(
+            crate::log_line!(
                 "moose: state blob carries envelope version {version}; this build \
                  reads versions 1..=2 - load failed"
             );
@@ -672,7 +672,7 @@ fn route_parsed_state(
             None
         }
         StateParse::Corrupt => {
-            eprintln!("moose: state blob is a corrupt moose envelope - load failed");
+            crate::log_line!("moose: state blob is a corrupt moose envelope - load failed");
             crate::diagnostics::record_error("state.corrupt", "corrupt moose state envelope");
             None
         }
@@ -1288,7 +1288,7 @@ pub fn load_preset_file<P: PluginExport>(
     prepare_preset::<P>(params, deserialize_state(blob, plugin_id_hash)?)
         .and_then(|state| bind_preset::<P>(state, &meta.uuid))
         .inspect_err(|err| {
-            eprintln!("moose: preset {}: {err}", path.display());
+            crate::log_line!("moose: preset {}: {err}", path.display());
             crate::diagnostics::record_error("preset.load", &format!("{}: {err}", path.display()));
         })
         .ok()

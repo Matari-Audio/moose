@@ -30,7 +30,7 @@ pub(crate) fn apply_host_state_with_context<P: PluginExport>(
         !inst.processing.load(Ordering::Acquire),
         context,
     ) {
-        eprintln!("[moose VST3] state load rejected by load_state: {e}");
+        moose_core::log_line!("[moose VST3] state load rejected by load_state: {e}");
         moose_core::diagnostics::record_error("state.load_rejected", &e.to_string());
         return false;
     }

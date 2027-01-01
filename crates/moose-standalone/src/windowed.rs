@@ -90,19 +90,22 @@ pub fn run_with_host<P: PluginExport>(
             &moose_core::info::HostIdentity::from_process(moose_core::info::HostFormat::Standalone),
         ),
     );
+    // Before the audio device opens: that is where a broken setup fails on every start.
+    moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
     let diag_handle = diagnostics.handle();
 
     #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
     let mut audio_handles = match audio::start_audio_with_diagnostics::<P>(opts, &diag_handle) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("Error: {e}");
+            moose_core::log_line!("Error: {e}");
             diag_handle.record_editor_close_ok();
             drop(diagnostics);
+            // The reports of earlier failures are on their way; this may fail on every start.
+            moose_core::diagnostics::wait_for_report_delivery(std::time::Duration::from_secs(3));
             std::process::exit(1);
         }
     };
-    moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
 
     let (midi_thread, midi_ctrl) = MidiInputThread::start(
         opts,
@@ -121,7 +124,7 @@ pub fn run_with_host<P: PluginExport>(
         build(params)
     };
     let Some(mut editor) = editor.filter(|editor| editor.has_ui()) else {
-        eprintln!("Plugin returned no editor - falling back to headless mode.");
+        moose_core::log_line!("Plugin returned no editor - falling back to headless mode.");
         drop((midi_thread, midi_ctrl));
         drop(audio_handles);
         drop(diagnostics);
@@ -171,7 +174,7 @@ pub fn run_with_host<P: PluginExport>(
             // is byte-complete; nothing to unwind.
             unsafe { _exit(0) };
         }) {
-            eprintln!("warning: could not install Ctrl-C handler: {e}");
+            moose_core::log_line!("warning: could not install Ctrl-C handler: {e}");
         }
     }
 
@@ -238,7 +241,7 @@ pub fn run_with_host<P: PluginExport>(
                 std::time::Duration::from_millis(50),
             );
         } else {
-            eprintln!("Error: could not open a Wayland window");
+            moose_core::log_line!("Error: could not open a Wayland window");
         }
         keys.release_all_held();
         drop(wake_rx);
@@ -260,7 +263,7 @@ pub fn run_with_host<P: PluginExport>(
         .or_else(|| editor.standalone_window_host())
         .or_else(default_standalone_window_host)
     else {
-        eprintln!(
+        moose_core::log_line!(
             "Error: no standalone window host available for this editor - falling back to headless mode."
         );
         drop((editor, midi_thread, midi_ctrl, input_ctrl, output_ctrl));
@@ -403,7 +406,7 @@ pub fn run_with_host<P: PluginExport>(
 
     match result {
         Ok(()) => diagnostics.record_editor_close_ok(),
-        Err(e) => eprintln!("Error: standalone window failed: {e}"),
+        Err(e) => moose_core::log_line!("Error: standalone window failed: {e}"),
     }
 
     drop(audio_handles);
@@ -809,7 +812,7 @@ impl Shortcuts {
             if kb.state == KeyState::Down && !kb.repeat {
                 let want = !self.input_ctrl.is_enabled();
                 if let Err(e) = self.input_ctrl.set_enabled(want) {
-                    eprintln!("audio: {e}");
+                    moose_core::log_line!("audio: {e}");
                 }
                 vlog!("mic: {} (request)", if want { "ON" } else { "OFF" });
             }

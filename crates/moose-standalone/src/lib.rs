@@ -108,7 +108,7 @@ pub(crate) fn set_verbose(on: bool) {
 macro_rules! vlog {
     ($($arg:tt)*) => {
         if $crate::is_verbose() {
-            eprintln!($($arg)*);
+            moose_core::log_line!($($arg)*);
         }
     };
 }
@@ -241,8 +241,8 @@ pub fn run_with_args_and_window_host<P, I>(
     let mut opts = match cli::parse_from(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("Error: {e}");
-            eprintln!("Run with --help for usage.");
+            moose_core::log_line!("Error: {e}");
+            moose_core::log_line!("Run with --help for usage.");
             std::process::exit(2);
         }
     };
@@ -278,7 +278,7 @@ pub fn run_with_args_and_window_host<P, I>(
 
     if opts.list_devices {
         if let Err(e) = audio::list_devices(opts.audio_api.as_deref()) {
-            eprintln!("Error: {e}");
+            moose_core::log_line!("Error: {e}");
             std::process::exit(1);
         }
         return;
@@ -309,7 +309,7 @@ pub fn run_with_args_and_window_host<P, I>(
     // so we don't double-message the deliberate case.
     #[cfg(feature = "playback")]
     if opts.output_file.is_some() && !opts.headless {
-        eprintln!(
+        moose_core::log_line!(
             "--output-file implies --headless; \
              running without a window."
         );
@@ -322,7 +322,7 @@ pub fn run_with_args_and_window_host<P, I>(
     // fall through to real-time so the runner stays useful.
     #[cfg(feature = "playback")]
     if opts.no_playback && !(opts.input_file.is_some() && opts.output_file.is_some()) {
-        eprintln!(
+        moose_core::log_line!(
             "--no-playback ignored: \
              requires both --input-file and --output-file"
         );
@@ -334,7 +334,7 @@ pub fn run_with_args_and_window_host<P, I>(
         match offline::render::<P>(&opts) {
             Ok(()) => return,
             Err(e) => {
-                eprintln!("Error: {e}");
+                moose_core::log_line!("Error: {e}");
                 std::process::exit(1);
             }
         }

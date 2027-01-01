@@ -79,14 +79,14 @@ pub fn register_vst3<P: PluginExport>() {
         };
         let layouts = P::bus_layouts();
         if !vst3_bus_widths_supported(&layouts) {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose VST3] {} declares a bus wider than 64 channels - plugin will not register.",
                 std::any::type_name::<P>()
             );
             return;
         }
         if !bus_layouts_fit_routing(&layouts) {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose VST3] {} declares an audio-bus topology beyond BusRouting's limit of 32 \
                  buses per direction and 65,535 channels per bus - plugin will not register.",
                 std::any::type_name::<P>(),
@@ -94,7 +94,7 @@ pub fn register_vst3<P: PluginExport>() {
             return;
         }
         if !vst3_topology_consistent(&layouts) {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose VST3] {} declares bus layouts with incompatible main bus counts or \
                  conflicting per-bus main/sidechain kinds. VST3 allows channel widths and \
                  trailing optional aux/sidechain bus counts to vary across layouts, but main \

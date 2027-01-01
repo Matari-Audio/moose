@@ -85,6 +85,7 @@ impl JobLane {
 impl Drain for JobLane {
     fn drain(&self) -> DrainOutcome {
         if let Some(job) = self.queue.pop() {
+            let _call = crate::diagnostics::veh::PluginCall::enter();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         }
         self.scheduled.store(false, Ordering::SeqCst);
@@ -200,7 +201,9 @@ fn drain_batch<T>(claim: &Claim<T>, done: &Done<T>) {
         let Some((index, task)) = claim.lock().unwrap_or_else(PoisonError::into_inner).pop() else {
             return;
         };
+        let call = crate::diagnostics::veh::PluginCall::enter();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        drop(call);
         let _ = done.send((index, result));
     }
 }
@@ -484,7 +487,7 @@ mod tests {
         // nextest runs each test in its own process, so this only skips under `cargo test`.
         if before.0 != 0 || after.0 != 0 {
             // silent-skip-ok: another test in this process holds a polling lane
-            eprintln!("skipped: another test holds a polling lane");
+            crate::log_line!("skipped: another test holds a polling lane");
             return;
         }
         assert_eq!(after.1 - before.1, 0, "pool context switches while idle");

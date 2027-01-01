@@ -831,7 +831,7 @@ extern "C" fn select_bus_layout_action(this: *mut AnyObject, _: Sel, sender: *mu
             let idx = usize::try_from(tag).unwrap_or(0);
             vlog!("bus layout: index {idx}");
             if let Err(e) = s.output.set_layout(idx) {
-                eprintln!("audio: {e}");
+                moose_core::log_line!("audio: {e}");
             }
         });
     }

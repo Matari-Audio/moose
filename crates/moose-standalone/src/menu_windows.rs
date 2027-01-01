@@ -570,7 +570,7 @@ unsafe fn handle_command(state: &MenuState, cmd_id: u16) -> bool {
                 if let Some(&(num_in, num_out)) = state.bus_layouts.get(idx) {
                     vlog!("bus layout: {num_in} in / {num_out} out");
                     if let Err(e) = state.output.set_layout(idx) {
-                        eprintln!("audio: {e}");
+                        moose_core::log_line!("audio: {e}");
                     }
                 }
             }

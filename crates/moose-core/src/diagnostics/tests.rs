@@ -18,6 +18,8 @@ use super::{
     record_software_render, take_pending_crash_reports_in, with_active_session,
 };
 
+use super::transport::Delivery;
+
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Serializes tests that mutate process-global diagnostics state (`REPORT_HANDLER` or
@@ -403,27 +405,16 @@ fn breadcrumb_ring_and_pending_report_rotation_stay_bounded() {
         Some("step-49")
     );
 
-    // Emit more than MAX_PENDING_REPORTS panic records across sessions (respecting the
-    // per-session cap of 8 distinct `(action, location)` panics) and verify rotation caps disk files.
-    for i in 0..8 {
-        guard.record_panic(
-            "process",
-            &format!("src/lib.rs:42:{i}"),
-            &format!("panic #{i}"),
-            "bt",
-        );
-    }
     drop(guard);
-    let guard2 = SessionGuard::begin_in(&tmp.0, sample_info("com.example.bounded"));
-    for i in 8..(MAX_PENDING_REPORTS + 5) {
-        guard2.record_panic(
-            "process",
-            &format!("src/lib.rs:43:{i}"),
-            &format!("panic #{i}"),
-            "bt",
-        );
+    // More panics than are kept, over enough sessions to stay under the cap of each.
+    let panics: Vec<usize> = (0..MAX_PENDING_REPORTS + 5).collect();
+    for session in panics.chunks(8) {
+        let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.bounded"));
+        for i in session {
+            let location = format!("src/lib.rs:42:{i}");
+            guard.record_panic("process", &location, &format!("panic #{i}"), "bt");
+        }
     }
-    drop(guard2);
 
     let pending = take_pending_crash_reports_in(&tmp.0, "com.example.bounded");
     assert!(
@@ -499,18 +490,11 @@ fn begin_in_session_respects_own_base_dir_opt_out_independently() {
         );
     }
     drop(guard_on);
-    let guard_on2 = SessionGuard::begin_in(&tmp_active.0, sample_info("com.example.on"));
-    for i in 6..(MAX_PENDING_REPORTS + 5) {
-        guard_on2.record_panic(
-            "process",
-            &format!("src/lib.rs:5:{i}"),
-            &format!("after-{i}"),
-            "bt",
-        );
-    }
-    drop(guard_on2);
-    let pending = take_pending_crash_reports_in(&tmp_active.0, "com.example.on");
-    assert_eq!(pending.len(), MAX_PENDING_REPORTS);
+    assert_eq!(
+        take_pending_crash_reports_in(&tmp_active.0, "com.example.on").len(),
+        8,
+        "reports are saved again after opting back in"
+    );
 }
 
 #[test]
@@ -3164,7 +3148,7 @@ fn format_stalled_thread_frames_uses_cached_own_module_without_loader_lookup() {
     assert_eq!(
         external,
         vec![
-            "external@0x7ffa99990010",
+            "unmapped+0x7ffa99990010",
             "demo.vst3+0x2200",
             "demo.vst3+0x3300",
         ]
@@ -3929,7 +3913,7 @@ fn ui_health_v1_strict_consent_fail_closed_and_immediate_opt_out_purge() {
     let handle = guard.handle();
 
     // 1. Missing config.json defaults to allowed (opt-out model).
-    assert!(transport::load_auto_upload_strict_in(&tmp.0));
+    assert!(transport::load_auto_upload_enabled_in(&tmp.0));
     let rec = UiHealthRecord {
         detector: UiHealthDetector::DeadClick,
         reason: "no_action_ack".to_owned(),
@@ -3949,7 +3933,7 @@ fn ui_health_v1_strict_consent_fail_closed_and_immediate_opt_out_purge() {
     // and suppresses new emissions without consuming cooldown latches.
     transport::try_set_auto_upload_enabled_at_in(&tmp.0, false, 20_000_500)
         .expect("disable auto upload");
-    assert!(!transport::load_auto_upload_strict_in(&tmp.0));
+    assert!(!transport::load_auto_upload_enabled_in(&tmp.0));
     assert!(!transport::is_ui_health_consent_allowed_in(&tmp.0));
 
     let plugin_dir = tmp.0.join(plugin_id);
@@ -3996,8 +3980,7 @@ fn ui_health_v1_strict_consent_fail_closed_and_immediate_opt_out_purge() {
     assert!(super::flush_diagnostics());
     assert_eq!(take_pending_crash_reports_in(&tmp.0, plugin_id).len(), 1);
 
-    // 3. Corrupt / malformed config.json fails closed for UiHealth while keeping legacy
-    // load_auto_upload_enabled_in fail-open for crash reports.
+    // 3. A corrupt config.json may hold an opt-out we cannot read: nothing is sent.
     let cfg_path = tmp.0.join("config.json");
     let rec3 = UiHealthRecord {
         detector: UiHealthDetector::SilentBlankOrMonochromeFrame,
@@ -4021,13 +4004,8 @@ fn ui_health_v1_strict_consent_fail_closed_and_immediate_opt_out_purge() {
     ] {
         fs::write(&cfg_path, bad_payload).expect("write corrupt config.json");
         assert!(
-            transport::load_auto_upload_enabled_in(&tmp.0),
-            "legacy crash consent must remain fail-open for {:?}",
-            std::str::from_utf8(bad_payload)
-        );
-        assert!(
-            !transport::load_auto_upload_strict_in(&tmp.0),
-            "strict ui_health consent must fail closed for {:?}",
+            !transport::load_auto_upload_enabled_in(&tmp.0),
+            "consent must fail closed for {:?}",
             std::str::from_utf8(bad_payload)
         );
         assert_eq!(
@@ -4973,13 +4951,14 @@ fn ui_health_v1_post_envelope_opt_out_aborts_detached_upload() {
             transport::try_set_auto_upload_enabled_at_in(&base_dir, true, t0 + 200)
                 .expect("rapid re-opt-in before send");
         },
-        |_body| {
+        |_body, _id| {
             send_calls.fetch_add(1, Ordering::SeqCst);
-            true
+            Delivery::Confirmed
         },
     );
-    assert!(
-        !sent,
+    assert_eq!(
+        sent,
+        Delivery::Refused,
         "opt-out after envelope construction must abort detached upload"
     );
     assert_eq!(
@@ -5016,12 +4995,12 @@ fn ui_health_v1_post_envelope_opt_out_aborts_detached_upload() {
         true,
         epoch_after,
         || {},
-        |_body| {
+        |_body, _id| {
             send_calls.fetch_add(1, Ordering::SeqCst);
-            true
+            Delivery::Confirmed
         },
     );
-    assert!(sent_fresh);
+    assert_eq!(sent_fresh, Delivery::Confirmed);
     assert_eq!(send_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -5415,4 +5394,134 @@ fn persisted_hang_recovered_b_sentinel_still_promotes_unresolved_hang_a_and_igno
     assert_eq!(promoted[0].report.breadcrumbs.len(), 3);
     assert!(!unresolved_sentinel.exists());
     assert!(!recovered_sentinel.exists());
+}
+
+#[test]
+fn only_the_report_servers_own_answer_settles_a_report() {
+    use super::transport::read_receipt;
+    for (status, answer, expected) in [
+        (200, r#"{"ok":true,"report_id":"a"}"#, Delivery::Confirmed),
+        (200, r#"{"ok":true,"report_id":"b"}"#, Delivery::Unreachable),
+        (200, r#"{"ok":true}"#, Delivery::Unreachable),
+        (
+            200,
+            "<html>Sign in to this network</html>",
+            Delivery::Unreachable,
+        ),
+        (204, "", Delivery::Unreachable),
+        (422, r#"{"error":"invalid report"}"#, Delivery::Refused),
+        (400, "<html>proxy</html>", Delivery::Unreachable),
+        (429, r#"{"error":"slow down"}"#, Delivery::Unreachable),
+        (502, r#"{"error":"issue tracker"}"#, Delivery::Later),
+    ] {
+        assert_eq!(
+            read_receipt(status, answer.as_bytes(), "a"),
+            expected,
+            "{status} {answer}"
+        );
+    }
+}
+
+/// Any loaded plugin sends every plugin's reports, and none leaves the disk unconfirmed.
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn saved_reports_of_every_plugin_stay_until_confirmed() {
+    let _global = write_global_state();
+    let tmp = TempDir::new("drain");
+    let ids = ["com.example.one", "com.example.two"];
+    for id in ids {
+        let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+        guard.record_panic("create", "src/lib.rs:1:1", "boom", "bt");
+    }
+    let drain =
+        |send: &mut dyn FnMut(&[u8], &str) -> Delivery| super::delivery::drain(&tmp.0, true, send);
+    let waiting = || {
+        ids.iter()
+            .map(|id| take_pending_crash_reports_in(&tmp.0, id).len())
+            .sum::<usize>()
+    };
+
+    let mut tried = 0;
+    assert!(!drain(&mut |_, _| {
+        tried += 1;
+        Delivery::Unreachable
+    }));
+    assert_eq!((tried, waiting()), (1, 2), "offline: one try, nothing lost");
+
+    // The server fails on the first report only.
+    let mut answers = [Delivery::Later, Delivery::Confirmed].into_iter();
+    assert!(!drain(&mut |_, _| answers.next().expect("one try each")));
+    assert_eq!(waiting(), 1, "the other plugin's report still got through");
+
+    let candidate = tmp
+        .0
+        .join(ids[0])
+        .join("native-crash-1-999999995-1.json.candidate");
+    let mut crash = sample_report(ids[0]);
+    crash.kind = ReportKind::NativeCrash;
+    crash.report_id = "native-crash-1-999999995-1".to_owned();
+    fs::write(&candidate, crash.to_json()).expect("write candidate");
+    super::transport::set_auto_upload_enabled_in(&tmp.0, false);
+    drain(&mut |_, _| panic!("sent after the user opted out"));
+    assert!(candidate.exists(), "opted out: saved files are not touched");
+    super::transport::set_auto_upload_enabled_in(&tmp.0, true);
+    let mut settled = 0;
+    assert!(drain(&mut |_, _| {
+        settled += 1;
+        Delivery::Refused
+    }));
+    assert_eq!(
+        (settled, waiting()),
+        (2, 0),
+        "a refusal settles a report too"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn crash_candidates_count_only_once_their_process_is_gone() {
+    let tmp = TempDir::new("candidate");
+    let id = "com.example.candidate";
+    let dir = tmp.0.join(id);
+    fs::create_dir_all(&dir).expect("plugin dir");
+    let mut report = sample_report(id);
+    report.kind = ReportKind::NativeCrash;
+    for pid in [std::process::id(), 999_999_995] {
+        report.pid = pid;
+        report.report_id = format!("native-crash-1-{pid}-1");
+        fs::write(
+            dir.join(format!("{}.json.candidate", report.report_id)),
+            report.to_json(),
+        )
+        .expect("write candidate");
+    }
+    let pending = take_pending_crash_reports_in(&tmp.0, id);
+    let pids: Vec<u32> = pending.iter().map(|item| item.report.pid).collect();
+    assert_eq!(pids, [999_999_995]);
+}
+
+/// The fault was handled if the same thread finishes a later call, even when the plugin closes
+/// before the watchdog looks.
+#[test]
+#[cfg(not(miri))]
+fn closing_the_plugin_withdraws_a_handled_candidate() {
+    let _global = write_global_state();
+    let tmp = TempDir::new("withdraw");
+    let guard = SessionGuard::begin_in(&tmp.0, sample_info("com.example.withdraw"));
+    let own = guard
+        .inner
+        .veh_crash_path
+        .with_added_extension(super::veh::CANDIDATE_EXTENSION);
+    let other = own.with_file_name(format!(
+        "native-crash-1-{}-77777.json.candidate",
+        std::process::id()
+    ));
+    for path in [&own, &other] {
+        fs::write(path, "{}").expect("write candidate");
+    }
+    super::veh::mark_candidate_of_this_thread();
+    drop(super::enter_host_callback_probe());
+    drop(guard);
+    assert!(!own.exists(), "handled, so not a crash");
+    assert!(other.exists(), "another plugin's candidate in this process");
 }

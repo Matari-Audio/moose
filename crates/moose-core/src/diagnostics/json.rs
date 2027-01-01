@@ -365,7 +365,7 @@ fn write_detail_sections(w: &mut ObjWriter<'_>, report: &DiagnosticsReport, ui_h
         if !report.hang_frames.is_empty() {
             w.arr(
                 "hang_frames",
-                report.hang_frames.iter().take(MAX_CALLER_RVAS),
+                report.hang_frames.iter().take(super::veh::MAX_STACK_FRAMES),
                 |out, frame| push_quoted(out, frame),
             );
         }
@@ -552,7 +552,7 @@ pub(crate) fn parse_report(bytes: &[u8]) -> Option<DiagnosticsReport> {
             "hang_frames" => parse_bounded_array(
                 v,
                 &mut report.hang_frames,
-                MAX_CALLER_RVAS,
+                super::veh::MAX_STACK_FRAMES,
                 JsonValue::into_string,
             )?,
             _ => {}
@@ -765,7 +765,7 @@ impl JsonValue {
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,

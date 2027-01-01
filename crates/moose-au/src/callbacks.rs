@@ -50,6 +50,7 @@ use moose_core::ump::{
 use moose_core::wrapper::{
     PluginCell, apply_or_queue_state_with_context, apply_queued_state, copy_c_str, enter_plugin,
     finish_queued_state, run_audio_block_latched_for_mode, run_extern_callback_with,
+    run_extern_create,
 };
 use moose_core::{SYSEX_POOL_PREALLOC, TransportSlot};
 use moose_params::{CatalogSignal, Params};
@@ -155,12 +156,13 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
 ) -> *mut c_void {
     // `P::create` + author `init` + `main_thread().connect(...)` run here;
     // firewall them so a panic can't unwind across the C ABI (null = failed).
-    run_extern_callback_with::<P, *mut c_void>("au", "create", std::ptr::null_mut(), || {
+    // GAP-1: Au has no host-name query; name the host process.
+    let host = HostIdentity::from_process(HostFormat::Au);
+    run_extern_create::<P, *mut c_void>("au", "create", &host, std::ptr::null_mut(), |session| {
         // SAFETY: The adapter passes null or a `MooseAuHostSink` prefix whose `size` word is
         // readable, which is `HostSink::from_raw`'s contract.
         let host_sink = unsafe { HostSink::from_raw(sink) };
-        // GAP-1: Au has no host-name query; name the host process.
-        let host_identity = HostIdentity::from_process(HostFormat::Au);
+        let host_identity = host.clone();
         let mut plugin = P::create_for(InstanceContext::new(host_identity.clone()));
         plugin.init();
         let info = P::info();
@@ -236,10 +238,9 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
 
         let delay = moose_core::delay::ReportedDelay::new(plugin.latency(), plugin.tail());
         let (sysex_ready_q, sysex_free_q) = crate::instance::new_sysex_queues();
-        let diagnostics = moose_core::diagnostics::SessionGuard::begin(
-            moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
-        );
-        moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
+        let Some(diagnostics) = session.take() else {
+            return std::ptr::null_mut();
+        };
         let instance = Box::new(AuInstance::<P> {
             host_identity,
             persist_signal,
@@ -2185,7 +2186,7 @@ pub(crate) unsafe extern "C" fn cb_state_load_foreign<P: PluginExport>(
 }
 
 fn report_state_load_rejected(err: &state::StateLoadError) -> bool {
-    eprintln!("[moose AU] state load rejected by load_state: {err}");
+    moose_core::log_line!("[moose AU] state load rejected by load_state: {err}");
     moose_core::diagnostics::record_error("state.load_rejected", &err.to_string());
     false
 }
