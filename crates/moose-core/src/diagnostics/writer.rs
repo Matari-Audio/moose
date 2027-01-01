@@ -172,7 +172,7 @@ impl Shared {
                 if !allowed {
                     return;
                 }
-                if super::write_unsynced(&path, &body).is_ok() {
+                if crate::file::write(&path, &body).is_ok() {
                     if report.kind == ReportKind::UiHealth
                         && (consent_epoch != super::transport::ui_health_consent_epoch()
                             || !super::ui_health_allowed_for_host_in(

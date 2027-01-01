@@ -486,7 +486,7 @@ fn run_state_worker<P: PluginExport>(plugin: &Arc<Mutex<P>>, inner: &StateLoader
                             }
                         }
                         Err(e) => {
-                            eprintln!("moose-standalone: load_state failed: {e}");
+                            moose_core::log_line!("moose-standalone: load_state failed: {e}");
                             let current = read_custom_state_offthread(&*guard);
                             (!current.is_empty()).then_some((current, None))
                         }
@@ -741,7 +741,7 @@ fn notify_audio_opened(result: Result<AudioOpened, String>) {
     if let Some(f) = f {
         // A panicking observer must not unwind (and kill) the audio worker.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result))).is_err() {
-            eprintln!("moose-standalone: the on_audio_opened callback panicked");
+            moose_core::log_line!("moose-standalone: the on_audio_opened callback panicked");
         }
     }
 }
@@ -751,7 +751,7 @@ fn notify_audio_state_changed(state: AudioRuntimeState) {
     if let Some(f) = f
         && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(state))).is_err()
     {
-        eprintln!("moose-standalone: the on_audio_state_changed callback panicked");
+        moose_core::log_line!("moose-standalone: the on_audio_state_changed callback panicked");
     }
 }
 
@@ -1811,7 +1811,7 @@ fn start_session_with_registry<P: PluginExport>(
         .flatten();
     let has_input_device = initial_input_name.is_some();
     if is_effect && !has_input_device {
-        eprintln!("Note: no input device found - input-enable will fail.");
+        moose_core::log_line!("Note: no input device found - input-enable will fail.");
     }
 
     let transport = Transport::new(opts.bpm.unwrap_or(120.0), sample_rate);
@@ -1837,7 +1837,7 @@ fn start_session_with_registry<P: PluginExport>(
             Some(Arc::new(src))
         }
         Some(_) => {
-            eprintln!("--input-file ignored: plugin has no main input bus");
+            moose_core::log_line!("--input-file ignored: plugin has no main input bus");
             None
         }
         None => None,
@@ -1858,7 +1858,9 @@ fn start_session_with_registry<P: PluginExport>(
                 Some(Arc::new(src))
             }
             Some(_) => {
-                eprintln!("--sidechain-file ignored: plugin has no sidechain input bus");
+                moose_core::log_line!(
+                    "--sidechain-file ignored: plugin has no sidechain input bus"
+                );
                 None
             }
             None => None,

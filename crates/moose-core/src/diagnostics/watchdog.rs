@@ -201,6 +201,7 @@ pub struct HangScope<'a> {
 impl Drop for HangScope<'_> {
     #[inline]
     fn drop(&mut self) {
+        super::veh::leave_plugin_call();
         if let Some(started) = self.started_at {
             let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             self.inner.push_frame_duration_ms(ms);
@@ -220,6 +221,7 @@ pub(crate) struct HostCallbackScope(Arc<ProbeInner>);
 impl Drop for HostCallbackScope {
     #[inline]
     fn drop(&mut self) {
+        super::veh::leave_plugin_call();
         let prev = self.0.depth.fetch_sub(1, Ordering::Release);
         if prev == 1 && self.0.hang_active.load(Ordering::Acquire) {
             self.0.recovered_flag.store(true, Ordering::Release);
@@ -336,6 +338,7 @@ impl HangProbe {
         if prev_depth == 0 {
             self.0.capture_owner_thread_if_non_audio();
         }
+        super::veh::enter_plugin_call();
         HostCallbackScope(Arc::clone(&self.0))
     }
 
@@ -389,6 +392,7 @@ impl HangProbe {
         } else {
             None
         };
+        super::veh::enter_plugin_call();
         HangScope {
             inner: &self.0,
             started_at,
@@ -673,6 +677,10 @@ fn run() {
             std::thread::park_timeout(remaining);
         }
         super::drain_audio_lifecycle_transitions();
+        #[cfg(not(miri))]
+        super::withdraw_handled_crash_candidates();
+        super::delivery::tick();
+        super::refresh_crash_consent();
         let now = Instant::now();
         let gap_ms = u64::try_from(now.duration_since(last_scan).as_millis()).unwrap_or(u64::MAX);
         if gap_ms >= TICK_MS {
@@ -768,6 +776,8 @@ pub(crate) fn scan_entries_with_recovery(
             } else if !busy || paused || seq != t.last_seq {
                 if was_active_hang && (signalled_recovered || !busy || seq != t.last_seq) {
                     p.hang_active.store(false, Ordering::Release);
+                    // The next stall is a new incident.
+                    p.reported.store(false, Ordering::Release);
                     if !p.recovery_emitted.swap(true, Ordering::AcqRel) {
                         recovered.push(RecoveredHang {
                             session: p.bound_session(),
@@ -781,6 +791,7 @@ pub(crate) fn scan_entries_with_recovery(
                 t.stalled_ms = t.stalled_ms.saturating_add(elapsed_ms);
                 if t.stalled_ms >= p.threshold_ms && !p.reported.swap(true, Ordering::AcqRel) {
                     p.hang_active.store(true, Ordering::Release);
+                    p.recovery_emitted.store(false, Ordering::Release);
                     newly_stalled.push((Arc::clone(&p), t.stalled_ms));
                 }
             }
@@ -999,6 +1010,14 @@ mod tests {
         // Second scan must not re-emit recovery for the same hang incident.
         let (_, recovered_second) = scan_entries_with_recovery(TICK_MS, false);
         assert!(recovered_second.iter().all(|e| e.stage != "ui.frame"));
+
+        // A later stall of the same probe is a new incident.
+        let _scope = probe.enter();
+        let fired_again = (0..4)
+            .flat_map(|_| scan_entries(TICK_MS, false))
+            .filter(|e| e.stage == "ui.frame")
+            .count();
+        assert_eq!(fired_again, 1);
     }
 
     #[test]

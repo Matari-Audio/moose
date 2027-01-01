@@ -34,7 +34,7 @@ use moose_core::tasks::InstanceContext;
 use moose_core::thread::{MainThread, MainThreadCell};
 use moose_core::wrapper::{
     PluginCell, enter_plugin, finish_queued_state, run_extern_callback_latched,
-    run_extern_callback_with,
+    run_extern_callback_with, run_extern_create,
 };
 use moose_params::{MidiSource, ParamFunction, ParamRange, Params, PersistChangeSignal};
 use std::ffi::{CStr, c_void};
@@ -45,7 +45,8 @@ impl<P: PluginExport> Vst3Instance<P> {
     /// Construct a new plugin instance, firewalling any panic in `P::create` / `init`.
     /// `host` reaches the plugin's `init` and every `prepare`.
     pub(crate) fn create(host: HostIdentity) -> Option<Self> {
-        run_extern_callback_with::<P, Option<Self>>("vst3", "create", None, || {
+        let identity = host.clone();
+        run_extern_create::<P, _>("vst3", "create", &identity, None, |session| {
             let mut plugin = P::create_for(InstanceContext::new(host.clone()));
             plugin.init();
             let info = P::info();
@@ -108,10 +109,7 @@ impl<P: PluginExport> Vst3Instance<P> {
                 })
                 .collect();
 
-            let diagnostics = moose_core::diagnostics::SessionGuard::begin(
-                moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host),
-            );
-            moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
+            let diagnostics = session.take()?;
             Some(Self {
                 host: std::sync::Mutex::new(host),
                 persist_signal: std::sync::Mutex::new(None),

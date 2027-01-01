@@ -201,6 +201,7 @@ impl<T: Send + 'static> Sink<T> {
             return false;
         }
         let run = &self.run;
+        let _call = crate::diagnostics::veh::PluginCall::enter();
         let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(task)))
             .ok()
             .flatten();
@@ -443,7 +444,7 @@ fn start_pool(pin_module: bool) -> bool {
             // across the hot loader's Rust ABI export. Keep any workers that
             // did start; a zero-worker pool is reported as unavailable.
             Err(e) => {
-                eprintln!("[moose] task-pool worker spawn failed: {e}");
+                crate::log_line!("[moose] task-pool worker spawn failed: {e}");
                 crate::diagnostics::record_error("tasks.worker_spawn", &e.to_string());
                 break;
             }
@@ -495,13 +496,15 @@ fn start_pool(pin_module: bool) -> bool {
 /// workers, and separately retains the mapping for editor/vtable safety.
 /// Pin this module for a process-lifetime shared worker set (the global
 /// [`crate::rt_pool::RtWorkerPool`]).
-pub(crate) fn pin_module_for_shared_workers() {
-    pin_current_module();
+///
+/// Returns whether the module is now pinned.
+pub(crate) fn pin_module_for_shared_workers() -> bool {
+    pin_current_module()
 }
 
 #[cfg(all(unix, not(miri)))]
-fn pin_current_module() {
-    let _ = try_pin_current_module();
+fn pin_current_module() -> bool {
+    try_pin_current_module()
 }
 
 /// The file this copy of the framework was loaded from: the plugin binary, or the executable.
@@ -616,8 +619,7 @@ fn try_pin_current_module() -> bool {
     if !unsafe { dlopen(info.dli_fname, FLAGS) }.is_null() {
         return true;
     }
-    // dlopen refuses PIE executables, which cannot be unloaded anyway.
-    #[cfg(target_os = "linux")]
+    // dlopen refuses executables, which cannot be unloaded anyway.
     {
         use std::os::unix::ffi::OsStrExt as _;
         // SAFETY: dladdr returned a non-null, loader-owned C string.
@@ -629,8 +631,6 @@ fn try_pin_current_module() -> bool {
                     .is_ok_and(|path| path == exe)
             })
     }
-    #[cfg(not(target_os = "linux"))]
-    false
 }
 
 /// Keep the Linux plugin image mapped while an independent worker may outlive
@@ -649,7 +649,7 @@ pub fn pin_linux_image_for_detached_work() -> bool {
 }
 
 #[cfg(all(windows, not(miri)))]
-fn pin_current_module() {
+fn pin_current_module() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
     };
@@ -659,11 +659,11 @@ fn pin_current_module() {
     // `module` receives the pinned handle, which we intentionally leak.
     unsafe {
         let mut module = core::ptr::null_mut();
-        let _ = GetModuleHandleExW(
+        GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             pin_current_module as *const u16,
             &raw mut module,
-        );
+        ) != 0
     }
 }
 
@@ -671,7 +671,9 @@ fn pin_current_module() {
 // which has no dlopen/dlclose (so nothing can unload the module) and
 // doesn't support `dladdr` / `GetModuleHandleExW`.
 #[cfg(any(miri, not(any(unix, windows))))]
-fn pin_current_module() {}
+fn pin_current_module() -> bool {
+    true
+}
 
 /// Eagerly start a static plugin module's process-lifetime pool and pin that
 /// module. The static shell calls this off-thread before audio can schedule.

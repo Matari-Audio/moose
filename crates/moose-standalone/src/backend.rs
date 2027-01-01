@@ -1865,7 +1865,7 @@ impl StandaloneAudioBackendProvider for CpalBackendProvider {
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     callback.render(None, 0, data);
                 },
-                |err| eprintln!("Audio error: {err}"),
+                |err| moose_core::log_line!("Audio error: {err}"),
                 None,
             )
             .map_err(|e| format!("could not build the output stream: {e}"))?;
@@ -1892,7 +1892,7 @@ impl StandaloneAudioBackendProvider for CpalBackendProvider {
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     callback.capture(data, in_stride);
                 },
-                |err| eprintln!("Input error: {err}"),
+                |err| moose_core::log_line!("Input error: {err}"),
                 None,
             )
             .map_err(|e| format!("could not build the input stream: {e}"))?;
@@ -2271,7 +2271,7 @@ fn resolve_cpal_output(
         if device_supports_output_channels(&device, desired) {
             channels = desired;
         } else {
-            eprintln!(
+            moose_core::log_line!(
                 "bus-layout: device doesn't offer {desired} output channels; \
                  keeping the {channels}-channel device stream and mapping \
                  the plugin's output onto it"
@@ -2323,7 +2323,7 @@ fn resolve_cpal_input_config(
     }
     match device.default_input_config() {
         Ok(def) => {
-            eprintln!(
+            moose_core::log_line!(
                 "mic: device can't open {} ch @ {} Hz; using its default {} ch @ {} Hz",
                 ideal.channels,
                 ideal.sample_rate,

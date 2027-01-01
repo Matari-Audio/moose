@@ -16,23 +16,27 @@
 //! 2. **Rust panic capture at FFI boundaries**: `catch_unwind` boundaries record the panic
 //!    message, `file:line`, thread name, action, backtrace, and breadcrumbs into an immutable
 //!    `panic-*.json` pending report that survives clean host exit.
-//! 3. **Scoped Windows VEH capture**: installs a module-scoped Vectored Exception Handler
-//!    that verifies `GetModuleHandleExW(FROM_ADDRESS)` matches this plugin DLL before
-//!    recording the NTSTATUS code and exact RVA (`fault_address - module_base`) via
-//!    zero-allocation Win32 `CreateFileW`/`WriteFile`, and always returns
-//!    `EXCEPTION_CONTINUE_SEARCH`.
-//! 4. **Transport-agnostic pending report pickup & uploader hook**: plugins call
-//!    [`take_pending_crash_reports`] (or register a callback with [`install_report_handler`])
-//!    to upload pending reports to any support backend and atomically archive them via
-//!    [`PendingCrashReport::mark_submitted`].
+//! 3. **Native crash capture** ([`veh`]): a vectored exception handler on Windows and signal
+//!    handlers on Unix write the fault, its module and offset, and the stack (every frame by module
+//!    on Windows, the plugin's own frames on Unix) without allocating, then pass the fault on. A fault in our own module is a report at
+//!    once. A fault in foreign code during one of our calls is a candidate: it becomes a report
+//!    only if the process dies, because the foreign code may still handle it.
+//! 4. **Delivery**: a report is a file before anything is sent, and it stays in `pending/` until
+//!    the server's receipt names that exact report. Session start opens with sending, before any
+//!    plugin code runs, so a plugin that always crashes on load is still heard from. Any loaded
+//!    plugin sends the saved reports of every plugin. Opting out stops all of it.
+//!    Plugins can also take reports themselves with [`take_pending_crash_reports`] or
+//!    [`install_report_handler`].
 //!
 //! **Real-time contract:** No function in this module may be called on an audio thread.
 //! Audio-thread panics are captured lock-free by [`crate::wrapper::PanicLatch`] and forwarded
 //! here only when [`crate::wrapper::PanicLatch::report_with`] runs on a host thread.
 
+mod delivery;
 pub(crate) mod json;
 pub(crate) mod platform;
 pub mod ring;
+pub(crate) mod stack;
 pub mod sysinfo;
 #[cfg(test)]
 mod tests;
@@ -41,8 +45,6 @@ pub mod veh;
 mod watchdog;
 mod writer;
 
-#[cfg(not(miri))]
-use std::backtrace::Backtrace;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -51,6 +53,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::info::{HostFormat, HostIdentity, PluginInfo};
+use transport::Delivery;
 
 pub use platform::default_diagnostics_root;
 pub use ring::{
@@ -70,8 +73,9 @@ pub use watchdog::{
 pub const SCHEMA_VERSION: u32 = 1;
 /// Maximum number of structured breadcrumbs retained in a session ring buffer.
 pub const MAX_BREADCRUMBS: usize = 32;
-/// Maximum number of pending crash reports kept on disk per plugin.
-pub const MAX_PENDING_REPORTS: usize = 10;
+/// Maximum number of pending crash reports kept on disk per plugin. Reports wait here until the
+/// server confirms them, so this only bounds a machine that never goes online.
+pub const MAX_PENDING_REPORTS: usize = 100;
 /// Maximum number of archived submitted reports kept under `submitted/` per plugin.
 pub const MAX_SUBMITTED_REPORTS: usize = 10;
 
@@ -135,6 +139,8 @@ static BUILD_MONOREPO_SHA: OnceLock<String> = OnceLock::new();
 
 type ReportHandler = Arc<dyn Fn(PendingCrashReport) + Send + Sync + 'static>;
 static REPORT_HANDLER: Mutex<Option<ReportHandler>> = Mutex::new(None);
+/// Where the crash handlers of this copy of moose may write, one path per session.
+static OWN_CRASH_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static PROCESS_ACTIVE_SESSION: Mutex<Weak<SessionInner>> = Mutex::new(Weak::new());
 static LIVE_SESSIONS: Mutex<Vec<Weak<SessionInner>>> = Mutex::new(Vec::new());
 static IN_FLIGHT_REPORTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -1251,6 +1257,15 @@ impl PendingCrashReport {
     /// # Errors
     /// Returns an I/O error if creating `submitted/` or renaming the report fails.
     pub fn mark_submitted(self) -> std::io::Result<PathBuf> {
+        self.archive("submitted")
+    }
+
+    /// Keeps a report the server will never accept in `refused/`, for a manual look.
+    fn mark_refused(self) -> std::io::Result<PathBuf> {
+        self.archive("refused")
+    }
+
+    fn archive(self, folder: &str) -> std::io::Result<PathBuf> {
         let parent = self
             .path
             .parent()
@@ -1259,11 +1274,11 @@ impl PendingCrashReport {
             .path
             .file_name()
             .ok_or_else(|| std::io::Error::other("pending report has no file name"))?;
-        let submitted_dir = parent.join("submitted");
-        fs::create_dir_all(&submitted_dir)?;
-        let dst = submitted_dir.join(file_name);
+        let archive_dir = parent.join(folder);
+        fs::create_dir_all(&archive_dir)?;
+        let dst = archive_dir.join(file_name);
         fs::rename(&self.path, &dst)?;
-        prune_json_files(&submitted_dir, MAX_SUBMITTED_REPORTS, None);
+        prune_json_files(&archive_dir, MAX_SUBMITTED_REPORTS, None);
         Ok(dst)
     }
 
@@ -2559,6 +2574,8 @@ impl SessionInner {
             r.set_processing_count = set_processing_count;
             r.elapsed_since_milestone_ms = now_ms.saturating_sub(r.last_milestone_at_ms);
             r.audio_perf = audio_perf;
+            // An earlier hang's recovery says nothing about this panic.
+            r.recovered_after_ms = None;
             r.panic = Some(PanicDetail {
                 action: action_clean,
                 thread: truncate_str(&thread_name, 128),
@@ -2571,8 +2588,15 @@ impl SessionInner {
         let filename = format!("{}.json", report.report_id);
         let dst = self.dir.join(filename);
         let body = json::serialize_report(&report);
-        if write_unsynced(&dst, body.as_bytes()).is_ok() {
+        if crate::file::write(&dst, body.as_bytes()).is_ok() {
             prune_pending_reports(&self.dir);
+            dispatch_live_report(
+                &self.base_dir,
+                &dst,
+                &report,
+                self.allow_test_harness,
+                transport::ui_health_consent_epoch(),
+            );
         }
     }
 
@@ -2906,6 +2930,7 @@ impl SessionInner {
                 r.last_milestone = label;
                 r.last_milestone_at_ms = now_ms;
                 r.audio_perf = audio_perf;
+                r.recovered_after_ms = None;
                 if let Some((recent_ms, frames)) = hang_extra {
                     r.recent_frame_ms = recent_ms
                         .iter()
@@ -2914,7 +2939,7 @@ impl SessionInner {
                         .collect();
                     r.hang_frames = frames
                         .iter()
-                        .take(veh::MAX_CALLER_RVAS)
+                        .take(veh::MAX_STACK_FRAMES)
                         .map(|f| truncate_str(&transport::redact_text(f), 128))
                         .collect();
                 }
@@ -3265,6 +3290,8 @@ impl SessionGuard {
             // Ensure the plugin dir exists so POSIX/VEH crash handlers (which cannot call
             // mkdir) can still write `native-crash-*.json` on faults during plugin_create.
             let _ = fs::create_dir_all(&inner.dir);
+            veh::allow_reports(transport::is_auto_upload_enabled_in(&inner.base_dir));
+            lock_recover(&OWN_CRASH_FILES).push(inner.veh_crash_path.clone());
             veh::acquire_veh();
             inner.publish_veh(&report);
             watchdog::ensure_thread();
@@ -3325,6 +3352,15 @@ impl Drop for SessionGuard {
     fn drop(&mut self) {
         self.inner.clear_on_destroy();
         if self.inner.enabled {
+            #[cfg(not(miri))]
+            {
+                withdraw_handled_crash_candidates();
+                // A pending candidate may be this session's, and is withdrawn by its path later.
+                if !veh::candidate_pending() {
+                    lock_recover(&OWN_CRASH_FILES)
+                        .retain(|path| *path != self.inner.veh_crash_path);
+                }
+            }
             veh::release_veh();
         }
     }
@@ -3524,6 +3560,11 @@ pub(crate) fn record_hang(
             stage.to_owned(),
         ),
     };
+    // The same stage can stall for different reasons; the innermost frames tell them apart.
+    let dedup = hang_frames
+        .iter()
+        .take(2)
+        .fold(dedup, |key, frame| format!("{key}\n{frame}"));
     session.0.record_incident(
         ReportKind::Hang,
         "hang",
@@ -3594,16 +3635,11 @@ pub fn capture_panic_boundary_with<R>(
             }
             #[cfg(not(miri))]
             {
-                let bt = format!("{}", Backtrace::force_capture());
+                let bt = crate::wrapper::quiet_panic_hook::last_stack().render();
                 let location = crate::wrapper::quiet_panic_hook::with_location(|loc| {
                     let trimmed = loc.trim();
                     trimmed.strip_prefix("at ").unwrap_or(trimmed).to_owned()
                 });
-                let location = if location.is_empty() {
-                    extract_location_from_backtrace(&bt)
-                } else {
-                    location
-                };
                 record_caught_panic(action, &location, msg, &bt);
             }
             fallback
@@ -3679,6 +3715,7 @@ pub fn take_pending_crash_reports_in(base_dir: &Path, plugin_id: &str) -> Vec<Pe
     if !transport::is_ui_health_consent_allowed_in(base_dir) {
         purge_pending_ui_health_in_dir(&dir);
     }
+    promote_crash_candidates(&dir);
     promote_stale_sentinels(&dir);
     // Purge corrupt and dev-tool/validator reports BEFORE retention pruning so they can
     // never evict older real user reports under MAX_PENDING_REPORTS.
@@ -3803,7 +3840,7 @@ fn purge_invalid_or_dev_tool_reports(dir: &Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_pending_report_filename(name) {
+        if !is_pending_report_filename(name) || crash_is_still_being_written(&path, name) {
             continue;
         }
         let Ok(bytes) = fs::read(&path) else {
@@ -3907,6 +3944,87 @@ fn is_active_unrecovered_hang(report: &DiagnosticsReport) -> bool {
         }
     }
     false
+}
+
+/// A crash handler writes straight to the final file, and a host may survive the fault. So a crash
+/// file of a running process waits until that process ends, or for a day if its pid was reused.
+fn crash_is_still_being_written(path: &Path, name: &str) -> bool {
+    crash_file_pid(name).is_some_and(|pid| platform::process_is_alive(pid, 0))
+        && fs::metadata(path)
+            .and_then(|file| file.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_none_or(|age| age < std::time::Duration::from_hours(24))
+}
+
+/// The pid in `native-crash-<ms>-<pid>-<instance>.json`.
+fn crash_file_pid(name: &str) -> Option<u32> {
+    name.strip_prefix("native-crash-")?
+        .split('-')
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// A fault in foreign code under one of our calls is saved as a candidate, because the code that
+/// raised it may handle it. The process that wrote it is gone, and did not withdraw it: it died.
+fn promote_crash_candidates(dir: &Path) {
+    for path in crash_candidates(dir) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_none_or(|name| crash_is_still_being_written(&path, name)) {
+            continue;
+        }
+        let report = path.with_extension("");
+        // The same session also faulted in our own code, which says more.
+        let _ = if report.exists() {
+            fs::remove_file(&path)
+        } else {
+            fs::rename(&path, &report)
+        };
+    }
+}
+
+fn crash_candidates(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == veh::CANDIDATE_EXTENSION)
+                })
+                .collect()
+        },
+    )
+}
+
+/// Watchdog thread: the thread of a crash candidate finished a later call, so the fault was
+/// handled. Removes the candidates of this copy of moose; another plugin in the same process may
+/// have its own.
+#[cfg(not(miri))]
+pub(crate) fn withdraw_handled_crash_candidates() {
+    if !veh::take_handled_candidate() {
+        return;
+    }
+    for path in lock_recover(&OWN_CRASH_FILES).iter() {
+        let _ = fs::remove_file(path.with_added_extension(veh::CANDIDATE_EXTENSION));
+    }
+    veh::allow_next_candidate();
+}
+
+/// Watchdog thread: another plugin, or another process, may have changed the user's choice.
+pub(crate) fn refresh_crash_consent() {
+    let session = lock_recover(&LIVE_SESSIONS).iter().find_map(Weak::upgrade);
+    if let Some(session) = session {
+        veh::allow_reports(transport::is_auto_upload_enabled_in(&session.base_dir));
+    }
+}
+
+/// Waits for reports that are being sent, for at most `limit`. For a program about to exit.
+pub fn wait_for_report_delivery(limit: std::time::Duration) {
+    delivery::wait(limit);
 }
 
 fn promote_stale_sentinels(dir: &Path) {
@@ -4167,36 +4285,7 @@ fn auto_dispatch_pending_reports_impl(
         return;
     }
 
-    if !transport::auto_upload_allowed() {
-        return;
-    }
-    let Some(endpoint) = transport::resolved_endpoint() else {
-        return;
-    };
-    let batch_epoch = transport::ui_health_consent_epoch();
-    let pending = take_pending_crash_reports_in(base_dir, plugin_id);
-    if pending.is_empty() {
-        return;
-    }
-
-    let upload_base_dir = base_dir.to_path_buf();
-    // Pin the loaded plugin DLL/SO before spawning a detached background uploader so a DAW
-    // scanner calling FreeLibrary/dlclose cannot unmap code while the thread is in flight.
-    crate::tasks::pin_module_for_shared_workers();
-    let _ = std::thread::Builder::new()
-        .name("moose-diag-upload".into())
-        .spawn(move || {
-            for item in pending {
-                let _ = upload_pending_report_item(
-                    &upload_base_dir,
-                    item,
-                    allow_test_harness,
-                    batch_epoch,
-                    || {},
-                    |body| transport::post_json(&endpoint, body),
-                );
-            }
-        });
+    delivery::request();
 }
 
 fn upload_pending_report_item(
@@ -4205,14 +4294,15 @@ fn upload_pending_report_item(
     allow_test_harness: bool,
     consent_epoch: u64,
     after_envelope: impl FnOnce(),
-    send: impl FnOnce(&[u8]) -> bool,
-) -> bool {
+    send: impl FnOnce(&[u8], &str) -> Delivery,
+) -> Delivery {
     if transport::is_dev_tool_host(&item.report.host_process) {
         let _ = item.discard();
-        return false;
+        return Delivery::Refused;
     }
-    let Some((_id, envelope)) = transport::build_v2_envelope(&item.report) else {
-        return false;
+    let Some((id, envelope)) = transport::build_v2_envelope(&item.report) else {
+        let _ = item.mark_refused();
+        return Delivery::Refused;
     };
     after_envelope();
     // Final consent/epoch/watermark gate immediately before transport dispatch so any
@@ -4227,14 +4317,19 @@ fn upload_pending_report_item(
             || transport::is_ui_health_stale_for_watermark(base_dir, item.report.detected_at_ms))
     {
         let _ = item.discard();
-        return false;
+        return Delivery::Refused;
     }
-    if send(envelope.as_bytes()) {
-        let _ = item.mark_submitted();
-        true
-    } else {
-        false
+    let delivery = send(envelope.as_bytes(), &id);
+    match delivery {
+        Delivery::Confirmed => {
+            let _ = item.mark_submitted();
+        }
+        Delivery::Refused => {
+            let _ = item.mark_refused();
+        }
+        Delivery::Later | Delivery::Unreachable => {}
     }
+    delivery
 }
 
 fn dispatch_live_report(
@@ -4304,37 +4399,7 @@ fn dispatch_live_report_inner(
         return;
     }
 
-    if cfg!(test) || !transport::auto_upload_allowed() {
-        return;
-    }
-    let Some(endpoint) = transport::resolved_endpoint() else {
-        return;
-    };
-    let Some(lease) = InFlightLease::try_acquire(path) else {
-        return;
-    };
-    let item = PendingCrashReport {
-        report: report.clone(),
-        path: path.to_path_buf(),
-        _lease: lease,
-    };
-    let upload_base_dir = base_dir.to_path_buf();
-
-    // Pin the loaded plugin DLL/SO before spawning a detached background uploader so a DAW
-    // scanner calling FreeLibrary/dlclose cannot unmap code while the thread is in flight.
-    crate::tasks::pin_module_for_shared_workers();
-    let _ = std::thread::Builder::new()
-        .name("moose-diag-live".into())
-        .spawn(move || {
-            let _ = upload_pending_report_item(
-                &upload_base_dir,
-                item,
-                allow_test_harness,
-                consent_epoch,
-                || {},
-                |body| transport::post_json(&endpoint, body),
-            );
-        });
+    delivery::request();
 }
 
 fn is_pending_report_filename(name: &str) -> bool {
@@ -4361,7 +4426,7 @@ fn load_pending_reports(base_dir: &Path, dir: &Path) -> Vec<PendingCrashReport> 
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_pending_report_filename(name) {
+        if !is_pending_report_filename(name) || crash_is_still_being_written(&path, name) {
             continue;
         }
         let Some(lease) = InFlightLease::try_acquire(&path) else {
@@ -4449,8 +4514,7 @@ fn prune_json_files(dir: &Path, max_keep: usize, filter: Option<fn(&str) -> bool
     }
 }
 
-/// Not synced: a report must outlive this process, not the machine, and a
-/// closing session waits only briefly for its sentinel.
+/// For sentinels. Not synced: a closing session waits only briefly for its sentinel.
 pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let options = crate::file::Options {
         no_sync: true,
@@ -4496,19 +4560,4 @@ fn extract_panic_payload(payload: &Box<dyn std::any::Any + Send>) -> &str {
     } else {
         "<non-string panic payload>"
     }
-}
-
-#[cfg(not(miri))]
-fn extract_location_from_backtrace(bt: &str) -> String {
-    for line in bt.lines() {
-        let trimmed = line.trim();
-        if let Some(at) = trimmed.strip_prefix("at ")
-            && !at.contains("std::panicking")
-            && !at.contains("core::panicking")
-            && !at.contains("diagnostics/mod.rs")
-        {
-            return at.to_owned();
-        }
-    }
-    "unknown".to_owned()
 }

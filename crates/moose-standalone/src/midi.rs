@@ -235,7 +235,7 @@ impl MidiInputThread {
         let (cmd_tx, cmd_rx) = mpsc::channel::<MidiCmd>();
 
         if opts.midi_inputs.len() > slots {
-            eprintln!(
+            moose_core::log_line!(
                 "(--midi-input: {} devices given but the plugin has {slots} MIDI input port(s); \
                  ignoring the extra device(s))",
                 opts.midi_inputs.len(),

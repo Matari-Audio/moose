@@ -125,12 +125,12 @@ impl PlaybackSource {
             out
         } else {
             if src_channels > target_channels {
-                eprintln!(
+                moose_core::log_line!(
                     "file is {src_channels}ch, device is \
                      {target_channels}ch - discarding channels [{target_channels}..{src_channels}]"
                 );
             } else {
-                eprintln!(
+                moose_core::log_line!(
                     "file is {src_channels}ch, device is \
                      {target_channels}ch - zero-filling channels [{src_channels}..{target_channels}]"
                 );
@@ -317,7 +317,7 @@ impl CaptureSink {
                         Ok(chunk) => {
                             for sample in chunk {
                                 if let Err(e) = writer.write_sample(sample) {
-                                    eprintln!("capture write failed: {e}");
+                                    moose_core::log_line!("capture write failed: {e}");
                                     return;
                                 }
                             }
@@ -336,13 +336,13 @@ impl CaptureSink {
                 while let Ok(chunk) = chunk_rx.try_recv() {
                     for sample in chunk {
                         if let Err(e) = writer.write_sample(sample) {
-                            eprintln!("capture write failed: {e}");
+                            moose_core::log_line!("capture write failed: {e}");
                             return;
                         }
                     }
                 }
                 if let Err(e) = writer.finalize() {
-                    eprintln!("capture finalize failed: {e}");
+                    moose_core::log_line!("capture finalize failed: {e}");
                 }
                 // Header is rewritten; the file is byte-complete now.
                 finalized_w.store(true, Ordering::Relaxed);
@@ -392,7 +392,7 @@ impl CaptureSink {
         if let Some(handle) = self.writer.take() {
             let _ = handle.join();
         }
-        eprintln!(
+        moose_core::log_line!(
             "captured to {} ({} Hz, {} ch, f32)",
             self.path.display(),
             self.spec.sample_rate,
@@ -425,7 +425,7 @@ impl CapturePusher {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(samples)) => {
                 if !self.blocked_at_least_once.swap(true, Ordering::Relaxed) {
-                    eprintln!(
+                    moose_core::log_line!(
                         "capture: audio thread blocking on \
                          disk write - output may glitch (this warning fires once)"
                     );

@@ -333,6 +333,7 @@ fn worker_loop(shared: &Shared, index: usize) {
                 let num_tasks = shared.num_tasks.load(Ordering::Relaxed);
                 let _denormal = crate::denormal::DenormalGuard::new();
                 let _rt = crate::rt::RtSection::enter_worker(Some(&shared.violations));
+                let _call = crate::diagnostics::veh::PluginCall::enter();
                 while let Some(i) = claim(shared, num_tasks) {
                     if catch_unwind(AssertUnwindSafe(|| job(i))).is_err() {
                         shared.panicked.store(true, Ordering::Relaxed);

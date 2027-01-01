@@ -22,14 +22,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(not(target_os = "linux"))]
 use super::collect_caller_rvas_live;
 use super::{
-    MAX_CALLER_RVAS, MAX_THREAD_NAME_BYTES, NativeCrashContext, VehMetadataSnapshot,
-    address_in_module_range, format_native_crash_with_context_into,
+    CANDIDATE_EXTENSION, MAX_CALLER_RVAS, MAX_THREAD_NAME_BYTES, NativeCrashContext,
+    VehMetadataSnapshot, address_in_module_range, format_native_crash_with_context_into,
 };
 #[cfg(target_os = "linux")]
 use super::{MAX_STACK_SCAN_BYTES, append_caller_rvas_from_iter, push_caller_rva};
 
 const PATH_CAP: usize = 512;
 const OUT_BUF_CAP: usize = 4096;
+/// How Darwin marks a signal another process or `raise` sent; Linux uses 0 and below.
+const SI_USER_DARWIN: libc::c_int = 0x10001;
 /// Synchronous crash signals handled by the Unix crash reporter.
 /// Includes `SIGABRT` (abort / fatal assertion / C++ terminate); deliberately excludes `SIGTRAP`
 /// so attached debuggers remain undisturbed.
@@ -58,7 +60,29 @@ const MAX_GUARD_SKIP_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_STACK_PROBE_BYTES: usize = 16 * 1024 * 1024;
 
-fn signal_name(signal: libc::c_int) -> &'static str {
+fn signal_name(signal: libc::c_int, place: Place) -> &'static str {
+    match (signal, place) {
+        (libc::SIGSEGV, Place::ForeignCode) => "SIGSEGV (outside the plugin)",
+        (libc::SIGBUS, Place::ForeignCode) => "SIGBUS (outside the plugin)",
+        (libc::SIGILL, Place::ForeignCode) => "SIGILL (outside the plugin)",
+        (libc::SIGFPE, Place::ForeignCode) => "SIGFPE (outside the plugin)",
+        (libc::SIGABRT, Place::OtherThread) => "SIGABRT (outside a plugin call)",
+        (signal, _) => plain_signal_name(signal),
+    }
+}
+
+/// Where a signal arrived.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// In our own code.
+    OwnCode,
+    /// In other code, inside a call the host made into the plugin.
+    ForeignCode,
+    /// In other code, on a thread that is not in such a call.
+    OtherThread,
+}
+
+fn plain_signal_name(signal: libc::c_int) -> &'static str {
     match signal {
         libc::SIGSEGV => "SIGSEGV",
         libc::SIGBUS => "SIGBUS",
@@ -160,6 +184,9 @@ static SLOTS: [SyncCell<Slot>; 2] = [
 ];
 static ACTIVE_SLOT: AtomicUsize = AtomicUsize::new(0);
 static SLOT_WRITER_LOCK: Mutex<()> = Mutex::new(());
+static PATH_BUF: SyncCell<[u8; PATH_CAP + CANDIDATE_EXTENSION.len() + 1]> = SyncCell(
+    UnsafeCell::new([0; PATH_CAP + CANDIDATE_EXTENSION.len() + 1]),
+);
 static OUT_BUF: SyncCell<[u8; OUT_BUF_CAP]> = SyncCell(UnsafeCell::new([0; OUT_BUF_CAP]));
 static THREAD_NAME_BUF: SyncCell<[u8; MAX_THREAD_NAME_BYTES]> =
     SyncCell(UnsafeCell::new([0; MAX_THREAD_NAME_BYTES]));
@@ -362,11 +389,14 @@ pub(crate) fn acquire_veh() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .set(&base_name);
-    // The handler stays installed for the life of the process; keep its code mapped.
-    crate::tasks::pin_module_for_shared_workers();
+    // The handler stays installed for the life of the process, so its code must stay mapped.
+    if !crate::tasks::pin_module_for_shared_workers() {
+        return;
+    }
 
     // SAFETY: `sigaction` is the documented way to install a handler; `OLD_ACTIONS` is only
-    // written here, under `SLOT_WRITER_LOCK`, before `INSTALLED` publishes it.
+    // written here, under `SLOT_WRITER_LOCK`. Every old action is known before our handler can
+    // run; one that another library changed in between replaces it right after.
     unsafe {
         let old = &mut *OLD_ACTIONS.0.get();
         for (i, &sig) in SIGNALS.iter().enumerate() {
@@ -383,7 +413,12 @@ pub(crate) fn acquire_veh() {
             act.sa_sigaction = handler as *const () as usize;
             act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&raw mut act.sa_mask);
-            let _ = libc::sigaction(sig, &raw const act, std::ptr::null_mut());
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, &raw const act, &raw mut prev) == 0
+                && old[i].is_some_and(|known| known.sa_sigaction != prev.sa_sigaction)
+            {
+                old[i] = Some(prev);
+            }
         }
     }
     INSTALLED.store(true, Ordering::Release);
@@ -400,13 +435,17 @@ pub(crate) fn release_veh() {
         let _guard = SLOT_WRITER_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if WRITING.load(Ordering::SeqCst) {
+            // A crash handler may be reading either slot.
+            return;
+        }
         let cur = ACTIVE_SLOT.load(Ordering::Relaxed);
         let next = 1 - cur;
         // SAFETY: writers are serialized and `next` is not the published slot.
         unsafe {
             *SLOTS[next].0.get() = Slot::empty();
         }
-        ACTIVE_SLOT.store(next, Ordering::Release);
+        ACTIVE_SLOT.store(next, Ordering::SeqCst);
     }
 }
 
@@ -446,12 +485,17 @@ pub(crate) fn publish_veh_snapshot(crash_file_path: &Path, meta: &VehMetadataSna
         slot.module_name.set(meta.module_name);
     }
     slot.ready = true;
-    let next = 1 - ACTIVE_SLOT.load(Ordering::Relaxed);
+    if WRITING.load(Ordering::SeqCst) {
+        // A crash handler is reading the published slot, which the publish after this one would
+        // overwrite.
+        return;
+    }
+    let next = 1 - ACTIVE_SLOT.load(Ordering::SeqCst);
     // SAFETY: writers are serialized and `next` is not the published slot.
     unsafe {
         *SLOTS[next].0.get() = slot;
     }
-    ACTIVE_SLOT.store(next, Ordering::Release);
+    ACTIVE_SLOT.store(next, Ordering::SeqCst);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -722,6 +766,21 @@ unsafe fn capture_stack_bounds(sp: usize) -> (usize, usize, usize, bool) {
     }
 }
 
+/// The address a memory fault touched. Linux reports no address for a general protection fault
+/// (`SI_KERNEL`) or a signal another process sent, so those give `None` instead of a false null.
+///
+/// # Safety
+/// `info` must be null or the `siginfo_t` of the signal being handled.
+unsafe fn accessed_address(sig: libc::c_int, info: *const libc::siginfo_t) -> Option<u64> {
+    const SI_KERNEL: libc::c_int = 0x80;
+    if info.is_null() || !matches!(sig, libc::SIGSEGV | libc::SIGBUS) {
+        return None;
+    }
+    // SAFETY: per the function contract; memory-fault signals fill `si_addr`.
+    let (code, address) = unsafe { ((*info).si_code, (*info).si_addr()) };
+    (code > 0 && code != SI_KERNEL && code != SI_USER_DARWIN).then_some(address as usize as u64)
+}
+
 extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     // SAFETY: the kernel passes a valid `ucontext_t` to `SA_SIGINFO` handlers.
     let regs = unsafe { fault_regs(uc) };
@@ -731,21 +790,31 @@ extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     // `SIGABRT` (`abort()` / `std::process::abort()`) typically delivers with `pc` inside libc or
     // `libsystem_kernel`, so we allow `write_report` to verify whether any caller frame on the
     // aborting thread's stack belongs to our module before writing a report.
-    let mut ours = pc_in_ours;
-    if (pc_in_ours || (sig == libc::SIGABRT && base != 0 && end > base))
+    // Hosts raise and handle faults of their own (a Java null check), so any other foreign fault
+    // costs them only these reads unless it happened inside one of our calls.
+    let known = base != 0 && end > base;
+    let foreign_wanted =
+        sig == libc::SIGABRT || (!super::candidate_pending() && super::in_plugin_call());
+    if super::reports_allowed()
+        && (pc_in_ours || (known && foreign_wanted))
         && WRITING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     {
-        let wrote = write_report(sig, regs, base, end, pc_in_ours);
-        if wrote {
-            ours = true;
-        } else {
-            WRITING.store(false, Ordering::Release);
+        // SAFETY: the kernel passes a valid `siginfo_t` to `SA_SIGINFO` handlers.
+        let accessed = unsafe { accessed_address(sig, info) };
+        let wrote = write_report(sig, regs, base, end, pc_in_ours, accessed);
+        let candidate = wrote && !pc_in_ours && sig != libc::SIGABRT;
+        if candidate {
+            super::CANDIDATE_THREAD.store(super::current_thread(), Ordering::Release);
+        }
+        // Another handler may recover from a foreign fault, so a later one can still be saved.
+        if candidate || !wrote {
+            WRITING.store(false, Ordering::SeqCst);
         }
     }
     // SAFETY: `info`/`uc` are forwarded unchanged to the previous handler.
-    unsafe { chain(sig, info, uc, ours) };
+    unsafe { chain(sig, info, uc) };
 }
 
 /// Copies `SAFE_COPY_CHUNK_BYTES` from `addr` into `dst` via a kernel `pipe` (`write` +
@@ -1069,14 +1138,16 @@ unsafe fn scan_stack_linux_safe(
     (reported_limit, reported_base, count)
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_report(
     sig: libc::c_int,
     regs: FaultRegs,
     base: usize,
     end: usize,
     pc_in_ours: bool,
+    accessed_address: Option<u64>,
 ) -> bool {
-    let idx = ACTIVE_SLOT.load(Ordering::Acquire);
+    let idx = ACTIVE_SLOT.load(Ordering::SeqCst);
     // SAFETY: `idx` is 0 or 1 and the published slot is never written while active.
     let slot = unsafe { &*SLOTS[idx].0.get() };
     if !slot.ready || slot.path[0] == 0 {
@@ -1160,11 +1231,19 @@ fn write_report(
         };
         (vma_limit, vma_base, count)
     };
-    // For `SIGABRT` delivered inside libc/libsystem_kernel, only write a report if at least one
-    // caller frame on this thread's stack lies inside our own module's executable code.
+    // Outside our code, only write a report if at least one caller frame on this thread's stack
+    // lies inside our own module's executable code. A stack also holds old return addresses, so
+    // the name says whether an abort happened inside a plugin call.
     if !pc_in_ours && caller_count == 0 {
         return false;
     }
+    let place = if pc_in_ours {
+        Place::OwnCode
+    } else if super::in_plugin_call() {
+        Place::ForeignCode
+    } else {
+        Place::OtherThread
+    };
     let fault_pc = if pc_in_ours {
         regs.pc as u64
     } else {
@@ -1176,6 +1255,9 @@ fn write_report(
         stack_limit: stack_limit as u64,
         rsp: regs.sp as u64,
         caller_rvas: &caller_rvas_buf[..caller_count],
+        accessed_address,
+        crashed_at_ms: now_unix_ms(),
+        stack_frames: &[],
     };
 
     // SAFETY: the `WRITING` CAS gives this thread sole access to `OUT_BUF`.
@@ -1185,7 +1267,7 @@ fn write_report(
         out,
         &meta,
         sig as u32,
-        signal_name(sig),
+        signal_name(sig, place),
         fault_pc,
         base as u64,
         &crash_ctx,
@@ -1193,11 +1275,21 @@ fn write_report(
     if len == 0 {
         return false;
     }
-    // SAFETY: `slot.path` is NUL-terminated (it is shorter than `PATH_CAP`); `open`, `write`
+    // SAFETY: the `WRITING` CAS gives this thread sole access to `PATH_BUF`.
+    let path = unsafe { &mut *PATH_BUF.0.get() };
+    path[..PATH_CAP].copy_from_slice(&slot.path);
+    if !pc_in_ours && sig != libc::SIGABRT {
+        let end = path.iter().position(|&byte| byte == 0).unwrap_or(0);
+        path[end] = b'.';
+        path[end + 1..=end + CANDIDATE_EXTENSION.len()]
+            .copy_from_slice(CANDIDATE_EXTENSION.as_bytes());
+        path[end + 1 + CANDIDATE_EXTENSION.len()] = 0;
+    }
+    // SAFETY: `path` is NUL-terminated (`slot.path` is shorter than `PATH_CAP`); `open`, `write`
     // and `close` are async-signal-safe.
     unsafe {
         let fd = libc::open(
-            slot.path.as_ptr().cast(),
+            path.as_ptr().cast(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
             0o644 as libc::c_uint,
         );
@@ -1216,15 +1308,39 @@ fn write_report(
             }
         }
         let _ = libc::close(fd);
+        done == len
     }
-    true
+}
+
+/// `clock_gettime` is async-signal-safe.
+fn now_unix_ms() -> u64 {
+    // SAFETY: `timespec` is plain data.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: fills the given value.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut now) };
+    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
+    seconds * 1_000 + u64::try_from(now.tv_nsec).unwrap_or(0) / 1_000_000
+}
+
+/// Gives `sig` its default action.
+///
+/// # Safety
+/// Our handler no longer sees `sig` after this.
+unsafe fn restore_default(sig: libc::c_int) {
+    // SAFETY: plain data and POSIX async-signal-safe calls.
+    unsafe {
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut dfl.sa_mask);
+        let _ = libc::sigaction(sig, &raw const dfl, std::ptr::null_mut());
+    }
 }
 
 /// Hands the signal to whatever was installed before us.
 ///
 /// # Safety
 /// Must only be called from [`handler`] with its own arguments.
-unsafe fn chain(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void, ours: bool) {
+unsafe fn chain(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     let Some(i) = SIGNALS.iter().position(|&s| s == sig) else {
         return;
     };
@@ -1233,30 +1349,35 @@ unsafe fn chain(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_v
         return;
     };
     let target = old.sa_sigaction;
+    // SAFETY: the kernel passes a valid `siginfo_t` to `SA_SIGINFO` handlers.
+    let by_software =
+        info.is_null() || unsafe { (*info).si_code <= 0 || (*info).si_code == SI_USER_DARWIN };
     if target == libc::SIG_DFL || target == libc::SIG_IGN {
-        let _ = ours;
-        if target == libc::SIG_IGN && sig == libc::SIGABRT {
+        if target == libc::SIG_IGN && (sig == libc::SIGABRT || by_software) {
             return;
         }
         // Restore the default action and return: for hardware traps the faulting instruction
-        // re-executes; for `SIGABRT`, unblock and re-raise so direct `raise(SIGABRT)` terminates
-        // with the exact same default signal disposition.
+        // re-executes. A signal that `raise`, `abort` or another process sent does not come back
+        // by itself, so unblock it and raise it again; the process ends as it would without us.
         // SAFETY: `sigaction`, `sigemptyset`, `sigaddset`, `sigprocmask`, `raise` are POSIX
         // async-signal-safe.
         unsafe {
-            let mut dfl: libc::sigaction = std::mem::zeroed();
-            dfl.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut dfl.sa_mask);
-            let _ = libc::sigaction(sig, &raw const dfl, std::ptr::null_mut());
-            if sig == libc::SIGABRT {
+            restore_default(sig);
+            if sig == libc::SIGABRT || by_software {
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&raw mut set);
-                libc::sigaddset(&raw mut set, libc::SIGABRT);
+                libc::sigaddset(&raw mut set, sig);
                 let _ = libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
-                let _ = libc::raise(libc::SIGABRT);
+                let _ = libc::raise(sig);
             }
         }
         return;
+    }
+    if old.sa_flags & libc::SA_RESETHAND != 0 {
+        // A one-shot handler returns to let the default action end the process. Installed by
+        // itself, the kernel would have removed it before the call.
+        // SAFETY: `restore_default` is async-signal-safe.
+        unsafe { restore_default(sig) };
     }
     if old.sa_flags & libc::SA_SIGINFO != 0 {
         // SAFETY: `target` is the previous `SA_SIGINFO` handler's address.
@@ -1441,7 +1562,7 @@ mod tests {
             signal == libc::SIGSEGV || (cfg!(target_os = "macos") && signal == libc::SIGBUS),
             "unexpected stack overflow signal {signal}"
         );
-        assert_eq!(crash.exception_name, super::signal_name(signal));
+        assert_eq!(crash.exception_name, super::plain_signal_name(signal));
         assert!(crash.rva > 0);
         assert_eq!(crash.thread_name, "stack-probe");
         assert!(
@@ -1650,7 +1771,7 @@ mod tests {
     fn installed_signals_include_sigabrt_and_exclude_sigtrap() {
         assert!(super::SIGNALS.contains(&libc::SIGABRT));
         assert!(!super::SIGNALS.contains(&libc::SIGTRAP));
-        assert_eq!(super::signal_name(libc::SIGABRT), "SIGABRT");
+        assert_eq!(super::plain_signal_name(libc::SIGABRT), "SIGABRT");
     }
 
     const SIGABRT_CHILD_ENV: &str = "MOOSE_UNIX_CRASH_TEST_SIGABRT_CHILD_DIR";
@@ -1678,6 +1799,7 @@ mod tests {
                 host_name: "TestHost".to_owned(),
             };
             let _guard = crate::diagnostics::SessionGuard::begin_in(&root, info);
+            let _call = crate::diagnostics::enter_host_callback_probe();
             trigger_sigabrt_inside_module();
         }
 
@@ -1714,5 +1836,80 @@ mod tests {
             "SIGABRT report must capture in-module caller_rvas"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const FOREIGN_CHILD_ENV: &str = "MOOSE_UNIX_CRASH_TEST_FOREIGN_CHILD_DIR";
+    const FOREIGN_TEST_NAME: &str =
+        "diagnostics::veh::unix_impl::tests::a_fault_in_foreign_code_is_reported_if_it_kills";
+
+    #[test]
+    #[cfg_attr(miri, ignore = "spawns subprocesses that die from signals")]
+    fn a_fault_in_foreign_code_is_reported_if_it_kills() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        if let Ok(dir) = std::env::var(FOREIGN_CHILD_ENV) {
+            let (case, dir) = dir.split_once(':').expect("case:dir");
+            let info = crate::diagnostics::SessionInfo {
+                plugin_id: "foreign-probe".to_owned(),
+                plugin_name: "ForeignProbe".to_owned(),
+                plugin_version: "1.0.0".to_owned(),
+                git_sha: "deadbeef".to_owned(),
+                format: crate::HostFormat::Clap,
+                host_name: "TestHost".to_owned(),
+            };
+            let _guard =
+                crate::diagnostics::SessionGuard::begin_in(std::path::Path::new(dir), info);
+            let _call = crate::diagnostics::enter_host_callback_probe();
+            if case == "raise" {
+                // SAFETY: an intentional signal in a child process.
+                unsafe { libc::raise(libc::SIGFPE) };
+            } else {
+                let bad = std::hint::black_box(8_usize as *const libc::c_char);
+                // SAFETY: an intentional fault inside libc, in a child process.
+                std::hint::black_box(unsafe { libc::strlen(bad) });
+            }
+            std::process::exit(0);
+        }
+
+        for (case, signal) in [("raise", libc::SIGFPE), ("fault", libc::SIGSEGV)] {
+            let dir = std::env::temp_dir()
+                .join(format!("moose-foreign-test-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([FOREIGN_TEST_NAME, "--exact", "--test-threads=1"])
+                .env(FOREIGN_CHILD_ENV, format!("{case}:{}", dir.display()))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn child");
+            assert_eq!(
+                status.signal(),
+                Some(signal),
+                "{case}: same death as without us"
+            );
+
+            let saved: Vec<_> = std::fs::read_dir(dir.join("foreign-probe"))
+                .expect("plugin dir")
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext == super::CANDIDATE_EXTENSION)
+                })
+                .collect();
+            assert_eq!(saved.len(), 1, "{case}: saved as a candidate first");
+            let pending = crate::diagnostics::take_pending_crash_reports_in(&dir, "foreign-probe");
+            let crash = pending
+                .iter()
+                .find_map(|item| item.report.native_crash.as_ref())
+                .expect("a native crash report");
+            assert_eq!(
+                crash.exception_name,
+                format!("{} (outside the plugin)", super::plain_signal_name(signal)),
+            );
+            assert!(!crash.caller_rvas.is_empty(), "{case}: names our caller");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

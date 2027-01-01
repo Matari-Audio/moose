@@ -145,7 +145,7 @@ pub(crate) fn catch_panic<R>(
 ) -> R {
     moose_core::diagnostics::capture_panic_boundary_with(what, fallback, body, |msg| {
         on_panic();
-        eprintln!("[moose vst3] panic in {what}: {msg}");
+        moose_core::log_line!("[moose vst3] panic in {what}: {msg}");
     })
 }
 

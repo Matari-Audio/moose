@@ -39,7 +39,7 @@ use moose_core::thread::MainThreadCell;
 use moose_core::wrapper::{
     PanicLatch, PluginCell, apply_or_queue_state_with_context, apply_queued_state, copy_c_str,
     enter_plugin, run_audio_block_latched_for_mode, run_extern_callback_latched,
-    run_extern_callback_with,
+    run_extern_callback_with, run_extern_create,
 };
 use moose_params::{
     CatalogChange, CatalogSignal, ParamFlags, ParamRange, ParameterPresentation, Params,
@@ -305,16 +305,18 @@ unsafe fn latched_audio<P: PluginExport, R>(
 pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
     raw_sink: *const MooseAaxHostSink,
 ) -> *mut c_void {
-    run_extern_callback_with::<P, *mut c_void>(
+    // GAP-1: Aax has no host-name query; name the host process.
+    let host = HostIdentity::from_process(HostFormat::Aax);
+    run_extern_create::<P, *mut c_void>(
         "aax",
         "create_with_sink",
+        &host,
         std::ptr::null_mut(),
-        || {
+        |session| {
             // SAFETY: The shim passes null or a `MooseAaxHostSink` whose `size` prefix is readable,
             // which is `AaxHostSink::from_raw`'s contract.
             let host_sink = unsafe { AaxHostSink::from_raw(raw_sink) };
-            // GAP-1: Aax has no host-name query; name the host process.
-            let host_identity = HostIdentity::from_process(HostFormat::Aax);
+            let host_identity = host.clone();
             let mut plugin = P::create_for(InstanceContext::new(host_identity.clone()));
             plugin.init();
             let info = P::info();
@@ -371,10 +373,9 @@ pub(crate) unsafe extern "C" fn cb_create_with_sink<P: PluginExport>(
             host_queue.signal(HostSignal::LATENCY);
 
             let audio = AaxAudio::new(Arc::clone(&initial_catalog), info.emits_midi, layout);
-            let diagnostics = moose_core::diagnostics::SessionGuard::begin(
-                moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
-            );
-            moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
+            let Some(diagnostics) = session.take() else {
+                return std::ptr::null_mut();
+            };
 
             let inst = Box::new(AaxInstance::<P> {
                 host_identity,

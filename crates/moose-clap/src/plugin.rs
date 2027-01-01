@@ -119,7 +119,7 @@ fn pregrow_channel_scratch<T>(scratch: &mut Vec<Vec<T>>, max_block: usize) {
 unsafe fn log_host_error<P: PluginExport>(data: &ClapPluginData<P>, msg: &str) {
     // SAFETY: caller contract.
     if !unsafe { data.host.log(data.host_log, CLAP_LOG_ERROR, msg) } {
-        eprintln!("{msg}");
+        moose_core::log_line!("{msg}");
     }
 }
 

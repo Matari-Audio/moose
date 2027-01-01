@@ -88,7 +88,7 @@ where
     }
     let block_size = opts.buffer_size.map_or(DEFAULT_BLOCK_SIZE, |b| b as usize);
 
-    eprintln!(
+    moose_core::log_line!(
         "Offline render: {} → {} ({} Hz, {} ch main, block {} frames)",
         input_path.display(),
         output_path.display(),
@@ -103,7 +103,7 @@ where
 
     let sidechain_buf = match opts.sidechain_file.as_deref() {
         Some(path) if sidechain_width > 0 => {
-            eprintln!(
+            moose_core::log_line!(
                 "Offline sidechain: {} → sidechain bus ({} ch)",
                 path.display(),
                 sidechain_width,
@@ -115,7 +115,7 @@ where
             )?)
         }
         Some(path) => {
-            eprintln!(
+            moose_core::log_line!(
                 "--sidechain-file {} ignored: plugin has no sidechain input bus",
                 path.display(),
             );
@@ -156,7 +156,7 @@ where
             // A missing optional overlay keeps a successfully restored
             // session. A present but invalid preset still fails the render.
             if state_path.is_some() && store.find(sel).is_none() {
-                eprintln!("no preset matching {sel:?}, rendering the supplied state");
+                moose_core::log_line!("no preset matching {sel:?}, rendering the supplied state");
             } else if !crate::presets::apply_selected(&store, plugin, sel) {
                 return Err(format!("failed to restore preset '{sel}'"));
             }
@@ -170,7 +170,7 @@ where
     let elapsed = started.elapsed();
     let render_secs = frame_count_f64(total_frames) / sample_rate;
     let speedup = render_secs / elapsed.as_secs_f64().max(1e-9);
-    eprintln!(
+    moose_core::log_line!(
         "Offline render: wrote {} frames in {:.2}s ({:.1}× real-time)",
         total_frames,
         elapsed.as_secs_f32(),
