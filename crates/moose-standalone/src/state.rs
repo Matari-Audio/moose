@@ -82,19 +82,19 @@ pub fn load_into<P: PluginExport>(plugin: &mut P, path: &Path) {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("failed to read state {}: {e}", path.display());
+            moose_core::log_line!("failed to read state {}: {e}", path.display());
             return;
         }
     };
     match InputState::read::<P>(bytes).and_then(|state| state.restore(plugin)) {
         Ok(()) => vlog!("loaded state from {}", path.display()),
-        Err(moose_core::state::RestoreError::Invalid) => eprintln!(
+        Err(moose_core::state::RestoreError::Invalid) => moose_core::log_line!(
             "{} doesn't look like a state file for {} \
              (wrong magic / version / plugin ID)",
             path.display(),
             P::info().name,
         ),
-        Err(moose_core::state::RestoreError::LoadState(e)) => eprintln!(
+        Err(moose_core::state::RestoreError::LoadState(e)) => moose_core::log_line!(
             "{} parsed but {}'s load_state rejected the extra bytes: {e}",
             path.display(),
             P::info().name,

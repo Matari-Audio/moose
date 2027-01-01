@@ -3,15 +3,16 @@
 //!
 //! Safety guarantees:
 //! - On Windows, `acquire_veh` precomputes this DLL's `[module_base, module_end)` virtual
-//!   address range from its PE `SizeOfImage` header on a cold lifecycle thread. Inside the
-//!   VEH callback itself, we perform only a lock-free integer range check (never calling
-//!   `GetModuleHandleExW` or acquiring the Windows loader lock) and immediately return
-//!   `EXCEPTION_CONTINUE_SEARCH` for any exception outside our own module or any non-fatal
-//!   exception (C++ EH, CLR, debugger breakpoints, `SetThreadName`). We never hijack the
-//!   host DAW or peer plugins.
+//!   address range from its PE `SizeOfImage` header on a cold lifecycle thread. The callback
+//!   always returns `EXCEPTION_CONTINUE_SEARCH`, and ignores non-fatal exceptions (C++ EH, CLR,
+//!   debugger breakpoints, `SetThreadName`) and faults that are neither in our module nor in a
+//!   call we made. We never hijack the host DAW or peer plugins.
 //! - Inside the VEH callback, zero Rust heap allocations, zero mutex locks, and zero
 //!   large stack buffers are used: only raw Win32 `CreateFileW`/`WriteFile`/`FlushFileBuffers`
 //!   against pre-prepared static buffers.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{ReportKind, SCHEMA_VERSION};
 
@@ -19,6 +20,10 @@ use super::{ReportKind, SCHEMA_VERSION};
 pub const MAX_THREAD_NAME_BYTES: usize = 64;
 /// Maximum number of in-module caller return-address RVAs captured per crash.
 pub const MAX_CALLER_RVAS: usize = 16;
+/// Maximum number of named stack frames in one report.
+pub const MAX_STACK_FRAMES: usize = 32;
+/// Extension of a crash file whose fault may still be handled. See [`candidate_pending`].
+pub(crate) const CANDIDATE_EXTENSION: &str = "candidate";
 /// Maximum stack bytes scanned upward from the faulting stack pointer when searching for
 /// in-module return addresses (32 KiB = 4,096 pointer slots on 64-bit targets).
 pub(crate) const MAX_STACK_SCAN_BYTES: usize = 32 * 1024;
@@ -28,6 +33,77 @@ pub(crate) const MAX_STACK_SCAN_BYTES: usize = 32 * 1024;
     all(unix, not(target_os = "linux"), not(miri))
 ))]
 const MAX_FP_WALK_HOPS: usize = 64;
+
+// A fault outside our module, in a call we made (a graphics driver, the C runtime), is often ours
+// to explain, but the code that raised it may also handle it. Its report is saved as a candidate.
+// The candidate stands if the process dies. It is withdrawn when the same thread finishes a later
+// call, which shows that the fault was handled.
+
+thread_local! {
+    /// How many plugin calls (host callback, audio block, UI frame) this thread is inside.
+    static CALL_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+/// The thread that raised the saved candidate; 0 when there is none.
+static CANDIDATE_THREAD: AtomicUsize = AtomicUsize::new(0);
+static CANDIDATE_HANDLED: AtomicBool = AtomicBool::new(false);
+
+/// Wait-free: one thread-local counter.
+#[inline]
+pub(crate) fn enter_plugin_call() {
+    CALL_DEPTH.set(CALL_DEPTH.get().wrapping_add(1));
+}
+
+/// Wait-free: one thread-local counter and one relaxed load.
+#[inline]
+pub(crate) fn leave_plugin_call() {
+    CALL_DEPTH.set(CALL_DEPTH.get().wrapping_sub(1));
+    if CANDIDATE_THREAD.load(Ordering::Relaxed) != 0 {
+        note_candidate_thread_returned();
+    }
+}
+
+#[cold]
+fn note_candidate_thread_returned() {
+    if CANDIDATE_THREAD.load(Ordering::Acquire) == current_thread() {
+        CANDIDATE_HANDLED.store(true, Ordering::Release);
+    }
+}
+
+/// Whether a candidate is saved and neither confirmed nor withdrawn. Only one is kept.
+#[cfg(not(miri))]
+fn candidate_pending() -> bool {
+    CANDIDATE_THREAD.load(Ordering::Acquire) != 0
+}
+
+#[cfg(not(miri))]
+pub(crate) fn take_handled_candidate() -> bool {
+    CANDIDATE_HANDLED.swap(false, Ordering::AcqRel)
+}
+
+/// After the handled candidate's file is gone.
+#[cfg(not(miri))]
+pub(crate) fn allow_next_candidate() {
+    CANDIDATE_THREAD.store(0, Ordering::Release);
+}
+
+/// A non-zero id of the calling thread, readable in a crash handler.
+#[allow(clippy::cast_possible_truncation)]
+fn current_thread() -> usize {
+    #[cfg(all(unix, not(miri)))]
+    {
+        // SAFETY: no preconditions; it reads the thread pointer.
+        unsafe { libc::pthread_self() as usize }
+    }
+    #[cfg(all(windows, not(miri)))]
+    {
+        // SAFETY: no preconditions; it reads the thread block.
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() as usize }
+    }
+    #[cfg(any(miri, not(any(unix, windows))))]
+    {
+        0
+    }
+}
 
 /// Windows `STATUS_ACCESS_VIOLATION` (`0xC0000005`).
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -87,6 +163,18 @@ pub const fn exception_code_name(code: u32) -> &'static str {
         STATUS_HEAP_CORRUPTION => "STATUS_HEAP_CORRUPTION",
         STATUS_STACK_BUFFER_OVERRUN => "STATUS_STACK_BUFFER_OVERRUN",
         _ => "UNKNOWN_EXCEPTION",
+    }
+}
+
+/// The exception name, with what the faulting instruction tried to do (`ExceptionInformation[0]`).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) const fn access_fault_name(code: u32, access: Option<usize>) -> &'static str {
+    match (code, access) {
+        (STATUS_ACCESS_VIOLATION, Some(0)) => "STATUS_ACCESS_VIOLATION (read)",
+        (STATUS_ACCESS_VIOLATION, Some(1)) => "STATUS_ACCESS_VIOLATION (write)",
+        (STATUS_ACCESS_VIOLATION, Some(8)) => "STATUS_ACCESS_VIOLATION (execute)",
+        _ => exception_code_name(code),
     }
 }
 
@@ -488,6 +576,53 @@ pub struct NativeCrashContext<'a> {
     /// faulting thread's stack (filtered to executable code sections; not a full DWARF/SEH
     /// unwind backtrace; omitted from JSON when empty).
     pub caller_rvas: &'a [u64],
+    /// The address the faulting instruction touched, when the OS reported one. The RVA already
+    /// names the instruction, so this replaces the instruction address as `fault_address`.
+    pub accessed_address: Option<u64>,
+    /// When the fault happened (Unix ms); `0` falls back to the last milestone's time.
+    pub crashed_at_ms: u64,
+    /// The unwound stack, innermost first, as `module+0xOFFSET` (omitted from JSON when empty).
+    pub stack_frames: &'a [FrameText],
+}
+
+/// One `module+0xOFFSET` frame, written without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl FrameText {
+    #[cfg(any(all(target_os = "windows", target_arch = "x86_64"), test))]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    /// A name too long for the slot is cut; the offset always fits.
+    #[cfg(any(all(target_os = "windows", target_arch = "x86_64"), test))]
+    pub(crate) fn set(&mut self, module: &str, offset: u64) {
+        const OFFSET_ROOM: usize = 3 + 16;
+        let mut end = module.len().min(self.bytes.len() - OFFSET_ROOM);
+        while !module.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut writer = FixedWriter::new(&mut self.bytes);
+        writer.push_bytes(&module.as_bytes()[..end]);
+        writer.push_bytes(b"+0x");
+        let digits = (16 - offset.leading_zeros() as usize / 4).max(1);
+        for shift in (0..digits).rev() {
+            let digit = ((offset >> (shift * 4)) & 0xf) as usize;
+            writer.push_bytes(&[b"0123456789abcdef"[digit]]);
+        }
+        self.len = writer.len;
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
 }
 
 /// Borrowed metadata snapshot written by the zero-allocation VEH formatter.
@@ -691,21 +826,39 @@ pub fn format_native_crash_with_context_into(
     w.kv_str(&mut first, "gpu_adapter", meta.gpu_adapter);
     w.kv_str(&mut first, "gpu_driver_version", meta.gpu_driver_version);
     w.kv_u64(&mut first, "started_at_ms", meta.started_at_ms);
-    w.kv_u64(&mut first, "detected_at_ms", meta.last_milestone_at_ms);
+    let crashed_at_ms = ctx.crashed_at_ms.max(meta.last_milestone_at_ms);
+    w.kv_u64(&mut first, "detected_at_ms", crashed_at_ms);
     w.kv_str(&mut first, "last_milestone", meta.last_milestone);
     w.kv_u64(
         &mut first,
         "last_milestone_at_ms",
         meta.last_milestone_at_ms,
     );
-    w.kv_u64(&mut first, "elapsed_since_milestone_ms", 0);
+    w.kv_u64(
+        &mut first,
+        "elapsed_since_milestone_ms",
+        crashed_at_ms - meta.last_milestone_at_ms,
+    );
+    if !ctx.stack_frames.is_empty() {
+        w.push_bytes(b",\"hang_frames\":[");
+        for (idx, frame) in ctx.stack_frames.iter().take(MAX_STACK_FRAMES).enumerate() {
+            w.push_bytes(if idx > 0 { b",\"" } else { b"\"" });
+            w.push_json_escaped(frame.as_str());
+            w.push_bytes(b"\"");
+        }
+        w.push_bytes(b"]");
+    }
     w.push_bytes(b",\"breadcrumbs\":[],\"native_crash\":{");
     let mut nf = true;
     w.kv_u64(&mut nf, "exception_code", u64::from(code));
     w.kv_str(&mut nf, "exception_name", exception_name);
     w.kv_u64(&mut nf, "rva", rva);
     w.kv_u64(&mut nf, "module_base", module_base);
-    w.kv_u64(&mut nf, "fault_address", fault_address);
+    w.kv_u64(
+        &mut nf,
+        "fault_address",
+        ctx.accessed_address.unwrap_or(fault_address),
+    );
     w.kv_str(&mut nf, "module_name", meta.module_name);
     if !ctx.thread_name.is_empty() {
         w.kv_str(&mut nf, "thread_name", ctx.thread_name);
@@ -745,7 +898,7 @@ mod win_impl {
     use std::os::windows::ffi::OsStrExt as _;
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GENERIC_WRITE, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
@@ -754,9 +907,14 @@ mod win_impl {
         CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FlushFileBuffers,
         WriteFile,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, CONTEXT, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
         GetThreadContext, RemoveVectoredExceptionHandler,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
     };
     use windows_sys::Win32::System::Kernel::NT_TIB;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -768,6 +926,7 @@ mod win_impl {
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
         PAGE_WRITECOPY, VirtualQuery,
     };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, GetCurrentThreadStackLimits, OpenThread,
         ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
@@ -775,14 +934,18 @@ mod win_impl {
     };
 
     use super::{
-        MAX_CALLER_RVAS, MAX_THREAD_NAME_BYTES, NativeCrashContext, STATUS_STACK_OVERFLOW,
-        VehMetadataSnapshot, address_in_module_range, collect_caller_rvas_live,
-        encode_utf16_into_utf8, exception_code_name, format_native_crash_with_context_into,
-        is_fatal_exception_code, parse_pe_exec_range, parse_pe_size_of_image,
+        CANDIDATE_EXTENSION, CANDIDATE_THREAD, FrameText, MAX_CALLER_RVAS, MAX_STACK_FRAMES,
+        MAX_THREAD_NAME_BYTES, NativeCrashContext, STATUS_ACCESS_VIOLATION, STATUS_IN_PAGE_ERROR,
+        STATUS_STACK_OVERFLOW, VehMetadataSnapshot, access_fault_name, address_in_module_range,
+        candidate_pending, collect_caller_rvas_live, encode_utf16_into_utf8,
+        format_native_crash_with_context_into, is_fatal_exception_code, parse_pe_exec_range,
+        parse_pe_size_of_image,
     };
 
     const PATH_UTF16_CAP: usize = 320;
-    const OUT_BUF_CAP: usize = 4096;
+    const OUT_BUF_CAP: usize = 8192;
+    /// A fault this soon after a saved one belongs to the same crash, and must not replace it.
+    const SAME_CRASH_MS: u64 = 3_000;
     /// `THREADINFOCLASS::ThreadNameInformation` (`winternl.h`).
     const THREAD_NAME_INFORMATION: u32 = 38;
     const THREAD_NAME_RAW_WORDS: usize = 64; // 512 bytes, 8-byte aligned
@@ -901,6 +1064,20 @@ mod win_impl {
     static VEH_CALLER_RVAS: SyncCell<[u64; MAX_CALLER_RVAS]> =
         SyncCell(UnsafeCell::new([0; MAX_CALLER_RVAS]));
     static VEH_WRITING: AtomicBool = AtomicBool::new(false);
+    /// `GetTickCount64` of the last saved fault in our own module; 0 for none.
+    static LAST_OWN_FAULT: AtomicU64 = AtomicU64::new(0);
+    static VEH_PATH: SyncCell<[u16; PATH_UTF16_CAP + CANDIDATE_EXTENSION.len() + 1]> = SyncCell(
+        UnsafeCell::new([0; PATH_UTF16_CAP + CANDIDATE_EXTENSION.len() + 1]),
+    );
+    #[cfg(target_arch = "x86_64")]
+    static VEH_UNWIND: SyncCell<std::mem::MaybeUninit<AlignedContext>> =
+        SyncCell(UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+    #[cfg(target_arch = "x86_64")]
+    static VEH_ADDRESSES: SyncCell<[usize; MAX_STACK_FRAMES]> =
+        SyncCell(UnsafeCell::new([0; MAX_STACK_FRAMES]));
+    #[cfg(target_arch = "x86_64")]
+    static VEH_FRAMES: SyncCell<[FrameText; MAX_STACK_FRAMES]> =
+        SyncCell(UnsafeCell::new([FrameText::empty(); MAX_STACK_FRAMES]));
     #[derive(Clone, Copy)]
     struct OwnModuleBounds {
         base: usize,
@@ -1061,7 +1238,12 @@ mod win_impl {
         let _guard = SLOT_WRITER_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cur = ACTIVE_SLOT.load(Ordering::Relaxed);
+        if VEH_WRITING.load(Ordering::SeqCst) {
+            // A crash handler is reading the published slot, which the publish after this one
+            // would overwrite.
+            return;
+        }
+        let cur = ACTIVE_SLOT.load(Ordering::SeqCst);
         let next = 1 - cur;
         let own_name = init_own_module_cache().map_or_else(FixedStr::empty, |m| m.name);
 
@@ -1108,7 +1290,7 @@ mod win_impl {
         unsafe {
             *SLOTS[next].0.get() = slot;
         }
-        ACTIVE_SLOT.store(next, Ordering::Release);
+        ACTIVE_SLOT.store(next, Ordering::SeqCst);
     }
 
     /// Returns the current thread's `NT_TIB` pointer from the TEB register without syscalls.
@@ -1310,18 +1492,60 @@ mod win_impl {
 
         let own_mod = OWN_MODULE.load(Ordering::Acquire);
         let own_end = OWN_MODULE_END.load(Ordering::Acquire);
-        if !address_in_module_range(fault_addr as usize, own_mod, own_end) {
+        let in_own_code = address_in_module_range(fault_addr as usize, own_mod, own_end);
+        // SAFETY: reads a counter.
+        let now_ticks = unsafe { GetTickCount64() }.max(1);
+        let last = LAST_OWN_FAULT.load(Ordering::Acquire);
+        let same_crash = last != 0 && now_ticks.saturating_sub(last) < SAME_CRASH_MS;
+        if own_mod == 0 || same_crash || (!in_own_code && candidate_pending()) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
         if VEH_WRITING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // SAFETY: `VEH_WRITING` is held, and the pointers were checked above.
+        let saved = unsafe {
+            save_fault(
+                rec,
+                ctx_ptr.cast_const(),
+                code,
+                fault_addr as usize,
+                in_own_code,
+            )
+        };
+        if saved {
+            if in_own_code {
+                LAST_OWN_FAULT.store(now_ticks, Ordering::Release);
+            } else {
+                CANDIDATE_THREAD.store(super::current_thread(), Ordering::Release);
+            }
+        }
+        // Open again: whoever called us may handle this fault, and a later one may be fatal.
+        VEH_WRITING.store(false, Ordering::SeqCst);
+        EXCEPTION_CONTINUE_SEARCH
+    }
 
-        let idx = ACTIVE_SLOT.load(Ordering::Acquire);
+    /// Writes one fault's report. A fault in foreign code is saved only when our code is on the
+    /// unwound stack, and as a candidate.
+    ///
+    /// # Safety
+    /// The caller holds `VEH_WRITING`; `rec` is the live exception record; `ctx_ptr` is null or
+    /// the faulting thread's context, and this is that thread.
+    #[allow(clippy::too_many_lines)]
+    unsafe fn save_fault(
+        rec: *const EXCEPTION_RECORD,
+        ctx_ptr: *const CONTEXT,
+        code: u32,
+        fault_addr: usize,
+        in_own_code: bool,
+    ) -> bool {
+        let own_mod = OWN_MODULE.load(Ordering::Acquire);
+        let own_end = OWN_MODULE_END.load(Ordering::Acquire);
+        let idx = ACTIVE_SLOT.load(Ordering::SeqCst);
         // SAFETY: `idx` is always 0 or 1; reading the published snapshot without locking.
         let slot = unsafe { &*SLOTS[idx].0.get() };
         if slot.ready && slot.path_utf16[0] != 0 {
@@ -1349,7 +1573,7 @@ mod win_impl {
             };
 
             // SAFETY: `ctx_ptr` comes from the OS-provided `EXCEPTION_POINTERS`.
-            let (rsp, fp, lr) = unsafe { extract_context_regs(ctx_ptr.cast_const()) };
+            let (rsp, fp, lr) = unsafe { extract_context_regs(ctx_ptr) };
             let (stack_base, stack_limit, committed_low) = capture_stack_bounds();
             let readable_low = if committed_low != 0 {
                 committed_low
@@ -1385,9 +1609,41 @@ mod win_impl {
                     own_mod,
                     scan_exec_base,
                     scan_exec_end,
-                    fault_addr as usize,
+                    fault_addr,
                     caller_rvas_buf,
                 )
+            };
+            // Unwinding costs more than the scan, and most foreign faults have nothing to do with
+            // us, so it runs only when the scan saw us at all.
+            if !in_own_code && caller_count == 0 {
+                return false;
+            }
+            #[cfg(target_arch = "x86_64")]
+            let (own_frame, stack_frames) = if code == STATUS_STACK_OVERFLOW {
+                (None, &[][..])
+            } else {
+                // SAFETY: as this function's contract; the bounds are this thread's stack.
+                unsafe { unwind_stack(ctx_ptr, readable_low, stack_base, own_mod, own_end) }
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (own_frame, stack_frames): (Option<usize>, &[FrameText]) = (None, &[]);
+            let fault_pc = if in_own_code {
+                fault_addr
+            } else if let Some(own_frame) = own_frame {
+                own_frame
+            } else {
+                return false;
+            };
+            // SAFETY: `rec` is the OS-provided `EXCEPTION_RECORD` checked above.
+            let accessed = unsafe {
+                (matches!(code, STATUS_ACCESS_VIOLATION | STATUS_IN_PAGE_ERROR)
+                    && (*rec).NumberParameters >= 2)
+                    .then(|| {
+                        (
+                            (*rec).ExceptionInformation[0],
+                            (*rec).ExceptionInformation[1],
+                        )
+                    })
             };
             let crash_ctx = NativeCrashContext {
                 thread_name,
@@ -1395,6 +1651,9 @@ mod win_impl {
                 stack_limit: stack_limit as u64,
                 rsp: rsp as u64,
                 caller_rvas: &caller_rvas_buf[..caller_count],
+                accessed_address: accessed.map(|(_, address)| address as u64),
+                crashed_at_ms: now_unix_ms(),
+                stack_frames,
             };
 
             // SAFETY: `VEH_WRITING` CAS succeeded, granting exclusive access to `VEH_OUT_BUF`.
@@ -1403,17 +1662,28 @@ mod win_impl {
                 out_buf,
                 &meta,
                 code,
-                exception_code_name(code),
-                fault_addr as usize as u64,
+                access_fault_name(code, accessed.map(|(kind, _)| kind)),
+                fault_pc as u64,
                 own_mod as u64,
                 &crash_ctx,
             );
+            // SAFETY: `VEH_WRITING` grants exclusive access to `VEH_PATH`.
+            let path = unsafe { &mut *VEH_PATH.0.get() };
+            path[..PATH_UTF16_CAP].copy_from_slice(&slot.path_utf16);
+            if !in_own_code {
+                let end = path.iter().position(|&unit| unit == 0).unwrap_or(0);
+                path[end] = u16::from(b'.');
+                for (unit, byte) in path[end + 1..].iter_mut().zip(CANDIDATE_EXTENSION.bytes()) {
+                    *unit = u16::from(byte);
+                }
+                path[end + 1 + CANDIDATE_EXTENSION.len()] = 0;
+            }
             if written_len > 0 {
                 // SAFETY: `slot.path_utf16` is NUL-terminated; `CreateFileW`/`WriteFile`/
                 // `FlushFileBuffers`/`CloseHandle` are low-level kernel32 calls with no Rust allocs.
                 unsafe {
                     let handle = CreateFileW(
-                        slot.path_utf16.as_ptr(),
+                        path.as_ptr(),
                         GENERIC_WRITE,
                         FILE_SHARE_READ,
                         std::ptr::null(),
@@ -1425,9 +1695,9 @@ mod win_impl {
                         let mut bytes_written: u32 = 0;
                         #[expect(
                             clippy::cast_possible_truncation,
-                            reason = "written_len <= OUT_BUF_CAP (4096), fits in u32"
+                            reason = "written_len <= OUT_BUF_CAP, fits in u32"
                         )]
-                        let _ = WriteFile(
+                        let wrote = WriteFile(
                             handle,
                             out_buf.as_ptr(),
                             written_len as u32,
@@ -1436,12 +1706,127 @@ mod win_impl {
                         );
                         let _ = FlushFileBuffers(handle);
                         let _ = CloseHandle(handle);
+                        return wrote != 0 && bytes_written as usize == written_len;
                     }
                 }
             }
         }
+        false
+    }
 
-        EXCEPTION_CONTINUE_SEARCH
+    /// Unix milliseconds, from a clock read that takes no lock.
+    fn now_unix_ms() -> u64 {
+        const UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+        let mut time = windows_sys::Win32::Foundation::FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: fills the given value.
+        unsafe { GetSystemTimeAsFileTime(&raw mut time) };
+        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        ticks.saturating_sub(UNIX_EPOCH_100NS) / 10_000
+    }
+
+    /// Unwinds the faulting thread with the module unwind tables, exactly as Windows does right
+    /// after this handler to find an exception handler, so it takes no lock that Windows would
+    /// not take next. Returns the innermost address in our module, and every frame by name.
+    ///
+    /// # Safety
+    /// The caller holds `VEH_WRITING`; `start` is null or the calling thread's context at the
+    /// fault; `[stack_low, stack_base)` is that thread's committed stack.
+    #[cfg(target_arch = "x86_64")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "addresses are 64-bit on this target"
+    )]
+    unsafe fn unwind_stack(
+        start: *const CONTEXT,
+        stack_low: usize,
+        stack_base: usize,
+        own_mod: usize,
+        own_end: usize,
+    ) -> (Option<usize>, &'static [FrameText]) {
+        if start.is_null() || stack_low == 0 {
+            return (None, &[]);
+        }
+        // SAFETY: `VEH_WRITING` grants exclusive access to the scratch statics.
+        let (context, addresses, frames) = unsafe {
+            let slot = (*VEH_UNWIND.0.get()).as_mut_ptr().cast::<CONTEXT>();
+            std::ptr::copy_nonoverlapping(start, slot, 1);
+            (
+                &mut *slot,
+                &mut *VEH_ADDRESSES.0.get(),
+                &mut *VEH_FRAMES.0.get(),
+            )
+        };
+        let mut count = 0;
+        while count < addresses.len() {
+            let pc = context.Rip;
+            // A call through a null pointer faults at 0, and its caller is the next frame.
+            if pc == 0 && count > 0 {
+                break;
+            }
+            addresses[count] = pc as usize;
+            count += 1;
+            let sp = context.Rsp as usize;
+            if sp < stack_low || sp % 8 != 0 || sp.saturating_add(8) > stack_base {
+                break;
+            }
+            let mut base = 0_u64;
+            // SAFETY: looks an address up in the unwind tables.
+            let entry = unsafe { RtlLookupFunctionEntry(pc, &raw mut base, std::ptr::null_mut()) };
+            if entry.is_null() {
+                // A leaf function has no entry: its return address is on top of the stack.
+                // SAFETY: `sp` is aligned and inside the committed stack.
+                context.Rip = unsafe { *(sp as *const u64) };
+                context.Rsp += 8;
+            } else {
+                let mut handler_data = std::ptr::null_mut();
+                let mut frame = 0_u64;
+                // SAFETY: `entry` describes the function at `pc`, and `context` is the frame.
+                unsafe {
+                    let _ = RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        base,
+                        pc,
+                        entry,
+                        context,
+                        &raw mut handler_data,
+                        &raw mut frame,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            if context.Rsp as usize <= sp {
+                break;
+            }
+        }
+        for (frame, &address) in frames.iter_mut().zip(&addresses[..count]) {
+            name_frame(frame, address);
+        }
+        let own = addresses[..count]
+            .iter()
+            .copied()
+            .find(|&address| address_in_module_range(address, own_mod, own_end));
+        (own, &frames[..count])
+    }
+
+    /// Names a frame from the kernel's memory map, without allocating or asking the loader.
+    #[cfg(target_arch = "x86_64")]
+    fn name_frame(frame: &mut FrameText, address: usize) {
+        let mut path = [0_u16; 300];
+        let (len, base) = super::super::stack::mapped_file(address, &mut path).unwrap_or((0, 0));
+        let path = &path[..len];
+        let name_start = path
+            .iter()
+            .rposition(|&unit| unit == u16::from(b'\\'))
+            .map_or(0, |slash| slash + 1);
+        let mut name = [0_u8; 64];
+        let name_len = encode_utf16_into_utf8(&path[name_start..], &mut name);
+        match std::str::from_utf8(&name[..name_len]) {
+            Ok(name) if !name.is_empty() => frame.set(name, (address - base) as u64),
+            _ => frame.set("unmapped", address as u64),
+        }
     }
 
     /// RAII wrapper around a Win32 thread `HANDLE` obtained via `OpenThread`.
@@ -1650,8 +2035,9 @@ mod win_impl {
     }
 }
 
-/// Formats captured stalled-thread PC and caller RVAs strictly against cached own-module bounds
-/// without performing any OS loader-lock module lookup.
+/// Formats captured stalled-thread PC and caller RVAs. Own frames use the cached module bounds;
+/// a PC in another module is named through [`super::stack::describe_address`], which on Windows
+/// asks the kernel's memory map and never takes the loader lock.
 #[cfg(any(test, all(target_os = "windows", not(miri))))]
 pub(crate) fn format_stalled_thread_frames(
     captured_pc: usize,
@@ -1671,7 +2057,7 @@ pub(crate) fn format_stalled_thread_frames(
             let pc_rva = (captured_pc - own_mod) as u64;
             frames.push(format!("{own_label}+0x{pc_rva:x}"));
         } else {
-            frames.push(format!("external@0x{captured_pc:x}"));
+            frames.push(super::stack::describe_address(captured_pc));
         }
     }
     for &rva in raw_rvas {
@@ -1917,12 +2303,17 @@ mod tests {
         // Populated context round-trips through both raw parser and `DiagnosticsReport::to_json`,
         // and `transport::redact_report` scrubs PII from `thread_name` while preserving stack RVAs.
         let rvas = [0x4100u64, 0x8200, 0xC300];
+        let mut frame = FrameText::empty();
+        frame.set("driver.dll", 0x0012_ab00);
         let ctx = NativeCrashContext {
             thread_name: "audio-worker /Users/alice/session",
             stack_base: 0x0000_00F0_0020_0000,
             stack_limit: 0x0000_00F0_0010_0000,
             rsp: 0x0000_00F0_0010_0040,
             caller_rvas: &rvas,
+            accessed_address: Some(0x18),
+            crashed_at_ms: u64::MAX / 2,
+            stack_frames: &[frame],
         };
         let len = format_native_crash_with_context_into(
             &mut buf,
@@ -1940,6 +2331,9 @@ mod tests {
 
         let nc = reparsed.native_crash.as_ref().expect("native_crash");
         assert_eq!(nc.thread_name, "audio-worker /Users/alice/session");
+        assert_eq!((nc.rva, nc.fault_address), (0x2400, 0x18));
+        assert_eq!(reparsed.detected_at_ms, u64::MAX / 2);
+        assert_eq!(reparsed.hang_frames, ["driver.dll+0x12ab00"]);
         assert_eq!(nc.stack_base, 0x0000_00F0_0020_0000);
         assert_eq!(nc.stack_limit, 0x0000_00F0_0010_0000);
         assert_eq!(nc.rsp, 0x0000_00F0_0010_0040);

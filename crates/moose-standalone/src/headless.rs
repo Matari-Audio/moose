@@ -20,17 +20,18 @@ pub fn run<P: PluginExport>(opts: &Options) {
             &moose_core::info::HostIdentity::from_process(moose_core::info::HostFormat::Standalone),
         ),
     );
+    // Before the audio device opens: that is where a broken setup fails on every start.
+    moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
     let diag_handle = diagnostics.handle();
     #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
     let mut handles = match audio::start_audio_with_diagnostics::<P>(opts, &diag_handle) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("Error: {e}");
+            moose_core::log_line!("Error: {e}");
             drop(diagnostics);
             std::process::exit(1);
         }
     };
-    moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
 
     // MIDI device input (if requested and available). On success
     // this spawns a background thread that pushes events into
@@ -45,7 +46,7 @@ pub fn run<P: PluginExport>(opts: &Options) {
     vlog!("Plugin: {}", P::info().name);
     if is_instrument && opts.midi_inputs.is_empty() {
         // Soft warning - actionable, so always print.
-        eprintln!(
+        moose_core::log_line!(
             "(instrument; no --midi-input specified - plugin will \
              emit silence. Use --list-midi to see available devices.)"
         );
@@ -68,7 +69,7 @@ pub fn run<P: PluginExport>(opts: &Options) {
             shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             main_thread.unpark();
         }) {
-            eprintln!("warning: could not install Ctrl-C handler: {e}");
+            moose_core::log_line!("warning: could not install Ctrl-C handler: {e}");
         }
     }
 
@@ -85,7 +86,7 @@ pub fn run<P: PluginExport>(opts: &Options) {
         // The render-to-file flow blocks until the input drains,
         // so a "starting" / "abort with Ctrl-C" hint is useful
         // enough to print unconditionally.
-        eprintln!("Rendering input file to output file in real-time. Ctrl-C to abort.");
+        moose_core::log_line!("Rendering input file to output file in real-time. Ctrl-C to abort.");
     } else {
         vlog!("Ctrl-C to quit.");
     }

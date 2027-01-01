@@ -375,7 +375,7 @@ mod imp {
         // a log in that case.
         match mode() {
             Mode::Panic if !std::thread::panicking() => panic!("{msg}"),
-            _ => eprintln!("{msg}"),
+            _ => crate::log_line!("{msg}"),
         }
     }
 

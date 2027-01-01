@@ -484,7 +484,7 @@ mod tests {
         // nextest runs each test in its own process, so this only skips under `cargo test`.
         if before.0 != 0 || after.0 != 0 {
             // silent-skip-ok: another test in this process holds a polling lane
-            eprintln!("skipped: another test holds a polling lane");
+            crate::log_line!("skipped: another test holds a polling lane");
             return;
         }
         assert_eq!(after.1 - before.1, 0, "pool context switches while idle");

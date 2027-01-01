@@ -208,7 +208,7 @@ pub fn register_au<P: PluginExport>() {
         };
         let layouts = P::bus_layouts();
         if !bus_layouts_fit_routing(&layouts) {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose AU] {} declares an audio-bus topology beyond BusRouting's limit of 32 \
                  buses per direction and 65,535 channels per bus - plugin will not register.",
                 std::any::type_name::<P>(),
@@ -216,7 +216,7 @@ pub fn register_au<P: PluginExport>() {
             return;
         }
         if au_max_aux_input_buses(&layouts) > 1 {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose AU] {}: declares more than one auxiliary input bus; AU exposes only the \
                  first auxiliary and preserves later declared bus indices as unavailable",
                 std::any::type_name::<P>(),
@@ -224,14 +224,14 @@ pub fn register_au<P: PluginExport>() {
         }
         let aux_outputs = au_max_aux_output_buses(&layouts);
         if aux_outputs > 0 {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose AU] {}: declares {aux_outputs} auxiliary output bus(es); AU exposes only \
                  the main output bus and preserves later declared output bus indices as unavailable",
                 std::any::type_name::<P>(),
             );
         }
         if layouts.iter().any(|layout| !au_layout_supported(layout)) {
-            eprintln!(
+            moose_core::log_line!(
                 "[moose AU] {} declares a layout beyond AU's exact process topology: 32 \
                  structurally declared channels per direction, and 32 channels of v2 main/output \
                  plus first-sidechain staging - plugin will not register.",
@@ -483,7 +483,7 @@ fn register_au_inner<P: PluginExport>(num_inputs: u32, num_outputs: u32) {
     // negotiable on AU (element 1's width is fixed for the instance).
     let (ins, outs, sidechain_in, dropped) = au_negotiable_layouts(&layouts);
     if dropped > 0 {
-        eprintln!(
+        moose_core::log_line!(
             "[moose AU] {}: {dropped} layout(s) dropped - their sidechain width differs from the \
              default layout's ({sidechain_in}); AU wires a single fixed sidechain width",
             std::any::type_name::<P>(),

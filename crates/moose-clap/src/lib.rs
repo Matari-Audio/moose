@@ -118,7 +118,7 @@ use moose_core::main_thread::HostNotifier;
 use moose_core::state;
 use moose_core::tasks::InstanceContext;
 use moose_core::thread::MainThreadCell;
-use moose_core::wrapper::{PluginCell, copy_c_str, run_extern_callback_with};
+use moose_core::wrapper::{PluginCell, copy_c_str, run_extern_create};
 use moose_params::Params;
 
 #[cfg(test)]
@@ -1842,7 +1842,7 @@ unsafe fn clap_host_parts(
 fn layouts_fit_routing<P: PluginExport>() -> bool {
     let fits = bus_layouts_fit_routing(&P::bus_layouts());
     if !fits {
-        eprintln!(
+        moose_core::log_line!(
             "[moose CLAP] {} declares an audio-bus topology beyond BusRouting's limit of 32 \
              buses per direction and 65,535 channels per bus - instance creation refused.",
             std::any::type_name::<P>(),
@@ -1901,12 +1901,13 @@ unsafe fn create_gated<P: PluginExport>(
     // `clap_plugin_init`). Guard the constructor too - the factory's
     // extern "C" caller is bare, so a panic would abort the host. A null
     // return tells the host construction failed.
-    run_extern_callback_with::<P, *const clap_plugin>("CLAP", "create", ptr::null(), || {
+    // SAFETY: CLAP factory contract: `host` is live and outlives the instance.
+    let (identity, host, host_queue) = unsafe { clap_host_parts(host) };
+    run_extern_create::<P, _>("CLAP", "create", &identity, ptr::null(), |session| {
+        let host_identity = identity.clone();
         if !layouts_fit_routing::<P>() {
             return ptr::null();
         }
-        // SAFETY: CLAP factory contract: `host` is live and outlives the instance.
-        let (host_identity, host, host_queue) = unsafe { clap_host_parts(host) };
         let instance = P::create_for(
             InstanceContext::new(host_identity.clone())
                 .with_process_waker(process_wake::process_waker(&process_wake, host)),
@@ -1977,10 +1978,9 @@ unsafe fn create_gated<P: PluginExport>(
             .max()
             .unwrap_or(0);
 
-        let diagnostics = moose_core::diagnostics::SessionGuard::begin(
-            moose_core::diagnostics::SessionInfo::from_plugin_info(&info, &host_identity),
-        );
-        moose_core::diagnostics::auto_dispatch_pending_reports(&diagnostics.plugin_id());
+        let Some(diagnostics) = session.take() else {
+            return ptr::null();
+        };
         let data = Box::new(ClapPluginData::<P> {
             persist_signal: None,
             host_state: ptr::null(),

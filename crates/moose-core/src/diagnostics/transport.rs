@@ -330,20 +330,6 @@ pub(crate) fn clear_in_memory_opt_out_watermark_in(base_dir: &Path) {
     }
 }
 
-#[cfg(any(not(miri), test))]
-fn parse_auto_upload_flag(bytes: &[u8]) -> Option<bool> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let (_, rest) = text.split_once("\"auto_upload_enabled\"")?;
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 #[cfg(not(miri))]
 fn write_auto_upload_config_in(base_dir: &Path, enabled: bool) -> std::io::Result<()> {
     let watermark = ui_health_opt_out_watermark_in(base_dir);
@@ -360,16 +346,7 @@ fn write_auto_upload_config_in(base_dir: &Path, enabled: bool) -> std::io::Resul
     crate::file::write(&base_dir.join(CONFIG_FILENAME), payload.as_bytes())
 }
 
-#[cfg(any(not(miri), test))]
-pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(base_dir.join(CONFIG_FILENAME)) else {
-        // Opt-out: enabled by default until the user explicitly turns it off.
-        return true;
-    };
-    parse_auto_upload_flag(&bytes).unwrap_or(true)
-}
-
-/// Fail-closed consent check used exclusively for `ui_health_v1` reports.
+/// The user's saved choice. Anything but a readable, valid "on" counts as off.
 ///
 /// - Missing `config.json` -> `true` (matches existing opt-out default).
 /// - Existing `config.json` with valid RFC 8259 JSON object, unique keys, and
@@ -378,7 +355,7 @@ pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
 ///   key, non-bool value, malformed numbers (e.g. leading zeros `01`), trailing commas,
 ///   trailing garbage, corrupt JSON, or unreadable file -> `false` (fail-closed).
 #[cfg(any(not(miri), test))]
-pub(crate) fn load_auto_upload_strict_in(base_dir: &Path) -> bool {
+pub(crate) fn load_auto_upload_enabled_in(base_dir: &Path) -> bool {
     let bytes = match std::fs::read(base_dir.join(CONFIG_FILENAME)) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
@@ -409,9 +386,7 @@ pub(crate) fn load_auto_upload_strict_in(base_dir: &Path) -> bool {
 
 /// Returns whether `ui_health_v1` reporting is permitted by user consent under `base_dir`.
 ///
-/// Unlike [`is_auto_upload_enabled_in`] (which stays fail-open for legacy crash reports),
-/// this fails closed whenever `config.json` exists and is unreadable, corrupt, or disables
-/// auto-upload.
+/// Unlike [`is_auto_upload_enabled_in`] this always reads the file, never a cached answer.
 #[must_use]
 pub(crate) fn is_ui_health_consent_allowed_in(base_dir: &Path) -> bool {
     #[cfg(miri)]
@@ -423,7 +398,7 @@ pub(crate) fn is_ui_health_consent_allowed_in(base_dir: &Path) -> bool {
         if let Some(override_enabled) = AUTO_UPLOAD_CACHE.memory_override_in(base_dir) {
             return override_enabled;
         }
-        load_auto_upload_strict_in(base_dir)
+        load_auto_upload_enabled_in(base_dir)
     }
 }
 
@@ -1092,14 +1067,53 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
-/// Posts a JSON body to an `https://` endpoint, returning `true` only on HTTP 2xx.
+/// What became of one report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The server confirmed this report's id.
+    Confirmed,
+    /// The server will never accept these bytes, or the user's choice discarded the report.
+    Refused,
+    /// The server failed on this report. Others may still get through.
+    Later,
+    /// No answer, or one that is not the report server's (a proxy or login page), or "slow down".
+    Unreachable,
+}
+
+/// Posts a report envelope and checks that the answer confirms `report_id`.
 #[must_use]
-pub(crate) fn post_json(url: &str, body: &[u8]) -> bool {
-    if !is_valid_https_endpoint(url) || body.len() > 140 * 1024 {
-        return false;
+pub(crate) fn post_report(url: &str, body: &[u8], report_id: &str) -> Delivery {
+    if !is_valid_https_endpoint(url) {
+        return Delivery::Unreachable;
+    }
+    if body.len() > 140 * 1024 {
+        return Delivery::Refused;
     }
     request("POST", url, body, MAX_REPORT_JSON_BYTES)
-        .is_some_and(|(status, _)| (200..300).contains(&status))
+        .map_or(Delivery::Unreachable, |(status, answer)| {
+            read_receipt(status, &answer, report_id)
+        })
+}
+
+/// A 2xx alone proves nothing: a captive portal answers 200 too. The receipt must echo the id.
+pub(crate) fn read_receipt(status: u16, answer: &[u8], report_id: &str) -> Delivery {
+    let fields = super::json::parse_fields(answer);
+    let field = |name: &str| {
+        let fields = fields.as_ref()?;
+        fields.iter().find(|(key, _)| key == name).map(|(_, v)| v)
+    };
+    match status {
+        200..300
+            if field("ok").and_then(super::json::JsonValue::as_bool) == Some(true)
+                && field("report_id").and_then(|v| v.as_str()) == Some(report_id) =>
+        {
+            Delivery::Confirmed
+        }
+        // Only the report server refuses in JSON; an HTML 400 is something in between.
+        400 | 413 | 422 if field("error").is_some() => Delivery::Refused,
+        500 | 502 if field("error").is_some() => Delivery::Later,
+        _ => Delivery::Unreachable,
+    }
 }
 
 /// Fetches an `https://` URL without following redirects: the HTTP status and a body of at most
@@ -1283,8 +1297,7 @@ fn request_into(
                     break false;
                 }
             };
-            // A report was delivered once its status arrived, whatever became of the body.
-            (has_status && (complete || verb == "POST"))
+            (has_status && complete)
                 .then(|| u16::try_from(status).ok())
                 .flatten()
         } else {

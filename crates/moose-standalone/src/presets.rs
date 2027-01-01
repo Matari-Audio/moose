@@ -58,7 +58,7 @@ fn apply_selected_inner<P: PluginExport>(
     sel: &str,
 ) -> Option<Vec<u8>> {
     let Some(preset) = store.find(sel) else {
-        eprintln!("no preset matching {sel:?}");
+        moose_core::log_line!("no preset matching {sel:?}");
         return None;
     };
     // Migration-aware: runs the plugin's `StateMigrationChain` and resolves
@@ -66,7 +66,7 @@ fn apply_selected_inner<P: PluginExport>(
     match load_preset::<P>(store, plugin.params(), &preset.uri) {
         Ok(state) => {
             if let Err(err) = crate::state::apply_preset(plugin, &state) {
-                eprintln!("failed to apply preset {:?}: {err}", preset.name);
+                moose_core::log_line!("failed to apply preset {:?}: {err}", preset.name);
                 return None;
             }
             plugin.snapshot_slot().mark_state_loaded();
@@ -79,7 +79,7 @@ fn apply_selected_inner<P: PluginExport>(
             Some(state.extra.unwrap_or_default())
         }
         Err(e) => {
-            eprintln!("failed to load preset {:?}: {e}", preset.name);
+            moose_core::log_line!("failed to load preset {:?}: {e}", preset.name);
             None
         }
     }
@@ -114,7 +114,7 @@ pub fn load_into_with_state<P: PluginExport>(
     state: Option<&crate::audio::StateLoader>,
 ) -> bool {
     let Ok(mut guard) = plugin.lock() else {
-        eprintln!("could not lock plugin to load preset");
+        moose_core::log_line!("could not lock plugin to load preset");
         return false;
     };
     let Some(extra_bytes) = apply_selected_inner(store, &mut *guard, sel) else {
@@ -157,7 +157,7 @@ pub fn save_user<P: PluginExport>(
             Some(preset.uri)
         }
         Err(e) => {
-            eprintln!("failed to save preset: {e}");
+            moose_core::log_line!("failed to save preset: {e}");
             None
         }
     }
@@ -170,9 +170,9 @@ pub fn print_list<P: PluginExport>(presets_dir: Option<&std::path::Path>) {
     let store = store::<P>(presets_dir);
     let presets = store.enumerate();
     if presets.is_empty() {
-        eprintln!("no presets for {}", P::info().name);
+        moose_core::log_line!("no presets for {}", P::info().name);
         if let Some(root) = store.user_root() {
-            eprintln!("(user presets would live in {})", root.display());
+            moose_core::log_line!("(user presets would live in {})", root.display());
         }
         return;
     }
@@ -486,7 +486,7 @@ fn write_preset_at(path: &std::path::Path, blob: &[u8]) -> Option<String> {
             Some(name)
         }
         Err(e) => {
-            eprintln!("failed to write {}: {e}", path.display());
+            moose_core::log_line!("failed to write {}: {e}", path.display());
             None
         }
     }
@@ -538,11 +538,11 @@ fn save_as_dialog<P: PluginExport>(
 ) -> Option<String> {
     let blob = snapshot(plugin)?;
     let Some(dir) = user_root else {
-        eprintln!("save-as: no user preset directory available");
+        moose_core::log_line!("save-as: no user preset directory available");
         return None;
     };
     if let Err(e) = std::fs::create_dir_all(dir) {
-        eprintln!("save-as: mkdir {}: {e}", dir.display());
+        moose_core::log_line!("save-as: mkdir {}: {e}", dir.display());
         return None;
     }
     let ts = std::time::SystemTime::now()

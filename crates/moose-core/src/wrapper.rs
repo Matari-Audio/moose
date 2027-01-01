@@ -22,6 +22,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use moose_params::ParamInfo;
 
+use crate::diagnostics::{
+    SessionGuard, SessionInfo, auto_dispatch_pending_reports, with_active_session,
+};
 use crate::events::{EventBody, RawMidi1};
 use crate::export::PluginExport;
 
@@ -783,7 +786,7 @@ pub fn find_bus_layout<P: PluginExport>(inputs: u32, outputs: u32) -> Option<usi
 /// [`default_io_channels`] returns `None`. Centralised so every
 /// wrapper prints the same actionable message.
 pub fn log_missing_bus_layout<P: PluginExport>(format: &str) {
-    eprintln!(
+    crate::log_line!(
         "[moose {format}] {}::bus_layouts() returned an empty list - \
          plugin will not register. Plugins with no audio I/O (e.g. \
          MIDI effects) should return vec![BusLayout::new()] \
@@ -814,7 +817,7 @@ pub fn log_missing_bus_layout<P: PluginExport>(format: &str) {
 pub fn run_register<P>(format: &str, body: impl FnOnce()) {
     let result = catch_unwind(AssertUnwindSafe(body));
     if let Err(payload) = result {
-        eprintln!(
+        crate::log_line!(
             "[moose {format}] panic during register for {}: {}",
             type_name::<P>(),
             extract_panic_msg(&payload),
@@ -836,6 +839,8 @@ pub struct PanicLatch {
     failed: std::sync::atomic::AtomicBool,
     message: std::sync::Mutex<String>,
     location: std::sync::Mutex<String>,
+    #[cfg(not(miri))]
+    stack: std::sync::Mutex<crate::diagnostics::stack::RawStack>,
     /// Watchdog probe covering each realtime audio block (`diagnostics` `hang` report on a stall).
     hang: crate::diagnostics::HangProbe,
     /// Watchdog probe covering each offline audio block (higher threshold for freewheeling renders).
@@ -895,6 +900,8 @@ impl PanicLatch {
             failed: std::sync::atomic::AtomicBool::new(false),
             message: std::sync::Mutex::new(String::with_capacity(PANIC_MESSAGE_CAP)),
             location: std::sync::Mutex::new(String::with_capacity(quiet_panic_hook::LOCATION_CAP)),
+            #[cfg(not(miri))]
+            stack: std::sync::Mutex::new(crate::diagnostics::stack::RawStack::empty()),
             hang: crate::diagnostics::HangProbe::new(
                 "audio.process",
                 crate::diagnostics::AUDIO_HANG_MS,
@@ -987,7 +994,7 @@ impl PanicLatch {
         self.failed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Audio thread: latch and keep the message and location without allocating
+    /// Audio thread: latch and keep the message, location and panic stack without allocating
     /// (`try_lock`, then truncated to each slot's preallocated capacity).
     fn record(&self, location: &str, parts: &[&str]) {
         if let Ok(mut slot) = self.message.try_lock() {
@@ -1010,6 +1017,10 @@ impl PanicLatch {
                 end -= 1;
             }
             loc_slot.push_str(&clean[..end]);
+        }
+        #[cfg(not(miri))]
+        if let Ok(mut stack) = self.stack.try_lock() {
+            *stack = quiet_panic_hook::last_stack();
         }
         self.failed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1052,10 +1063,11 @@ impl PanicLatch {
         if !msg.is_empty() {
             #[cfg(not(miri))]
             {
-                let bt = format!(
-                    "[audio-thread panic deferred; report-site backtrace]\n{}",
-                    std::backtrace::Backtrace::force_capture()
-                );
+                let bt = self
+                    .stack
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .render();
                 if let Some(session) = self.hang.bound_session() {
                     session.record_panic("panic_latch", &location, &msg, &bt);
                 } else {
@@ -1070,7 +1082,7 @@ impl PanicLatch {
 
     /// Host thread: print a recorded message, once.
     pub fn report(&self) {
-        self.report_with(|msg| eprintln!("{msg}"));
+        self.report_with(|msg| crate::log_line!("{msg}"));
     }
 
     /// Host thread, after a successful prepare / activate: report any
@@ -1084,7 +1096,7 @@ impl PanicLatch {
     /// Host thread, after a successful prepare / activate: report any
     /// pending message and let `process` call the plugin again.
     pub fn clear(&self) {
-        self.clear_with(|msg| eprintln!("{msg}"));
+        self.clear_with(|msg| crate::log_line!("{msg}"));
     }
 }
 
@@ -1199,6 +1211,8 @@ pub(crate) mod quiet_panic_hook {
     use std::fmt::Write as _;
     use std::sync::Once;
 
+    use crate::diagnostics::stack::RawStack;
+
     /// Bytes kept of `" at <file>:<line>:<col>"`; longer paths are cut.
     pub(super) const LOCATION_CAP: usize = 160;
 
@@ -1231,6 +1245,8 @@ pub(crate) mod quiet_panic_hook {
         static SILENCED: Cell<bool> = const { Cell::new(false) };
         static LOCATION: RefCell<Location> =
             const { RefCell::new(Location { bytes: [0; LOCATION_CAP], len: 0 }) };
+        /// Where the last silenced panic was raised. A catch boundary has already unwound past it.
+        static STACK: RefCell<RawStack> = const { RefCell::new(RawStack::empty()) };
     }
 
     /// Install the hook once per process. Host thread only: it allocates.
@@ -1246,6 +1262,7 @@ pub(crate) mod quiet_panic_hook {
                             let _ = write!(buf, " at {}:{}:{}", at.file(), at.line(), at.column());
                         }
                     });
+                    STACK.with_borrow_mut(RawStack::capture);
                 } else {
                     #[cfg(not(miri))]
                     record_unbounded(info);
@@ -1281,8 +1298,14 @@ pub(crate) mod quiet_panic_hook {
             let message = info
                 .payload_as_str()
                 .unwrap_or("<non-string panic payload>");
-            let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-            crate::diagnostics::record_caught_panic("thread_panic", &location, message, &backtrace);
+            let mut stack = RawStack::empty();
+            stack.capture();
+            crate::diagnostics::record_caught_panic(
+                "thread_panic",
+                &location,
+                message,
+                &stack.render(),
+            );
         }
         IN_HOOK.set(false);
     }
@@ -1302,6 +1325,11 @@ pub(crate) mod quiet_panic_hook {
                 buf.len = 0;
             }
         });
+        STACK.with(|cell| {
+            if let Ok(mut stack) = cell.try_borrow_mut() {
+                stack.clear();
+            }
+        });
         let _restore = Restore(SILENCED.replace(true));
         f()
     }
@@ -1309,6 +1337,12 @@ pub(crate) mod quiet_panic_hook {
     /// The location of this thread's last silenced panic (empty if none).
     pub(crate) fn with_location<R>(f: impl FnOnce(&str) -> R) -> R {
         LOCATION.with_borrow(|buf| f(buf.as_str()))
+    }
+
+    /// The stack of this thread's last silenced panic (empty if none).
+    #[cfg(not(miri))]
+    pub(crate) fn last_stack() -> RawStack {
+        STACK.with_borrow(|stack| *stack)
     }
 }
 
@@ -1338,7 +1372,7 @@ pub fn run_extern_callback_with<P, R>(
             let msg = extract_panic_msg(&payload);
             #[cfg(not(miri))]
             {
-                let bt = format!("{}", std::backtrace::Backtrace::force_capture());
+                let bt = quiet_panic_hook::last_stack().render();
                 let location = quiet_panic_hook::with_location(|loc| {
                     let trimmed = loc.trim();
                     if trimmed.is_empty() {
@@ -1349,13 +1383,39 @@ pub fn run_extern_callback_with<P, R>(
                 });
                 crate::diagnostics::record_caught_panic(action, &location, msg, &bt);
             }
-            eprintln!(
+            crate::log_line!(
                 "[moose {format}] panic in {action} for {}: {msg}",
                 type_name::<P>(),
             );
             fallback
         }
     }
+}
+
+/// [`run_extern_callback_with`] for a format's instance constructor, inside a diagnostics session
+/// that opens before any plugin code runs. A panic, crash or hang in the plugin's constructor is
+/// then attributed to it, and reports left by earlier runs are sent even when it fails.
+///
+/// `body` takes the guard out of its argument to keep the session with the finished instance. A
+/// guard it leaves behind closes the session once its panic is recorded.
+pub fn run_extern_create<P: PluginExport, R>(
+    format: &str,
+    action: &str,
+    host: &crate::info::HostIdentity,
+    fallback: R,
+    body: impl FnOnce(&mut Option<SessionGuard>) -> R,
+) -> R {
+    let mut session = run_extern_callback_with::<P, _>(format, action, None, || {
+        let session = SessionGuard::begin(SessionInfo::from_plugin_info(&P::info(), host));
+        auto_dispatch_pending_reports(&session.plugin_id());
+        Some(session)
+    });
+    let Some(handle) = session.as_ref().map(SessionGuard::handle) else {
+        return fallback;
+    };
+    with_active_session(&handle, || {
+        run_extern_callback_with::<P, R>(format, action, fallback, || body(&mut session))
+    })
 }
 
 fn extract_panic_msg(payload: &Box<dyn std::any::Any + Send>) -> &str {
