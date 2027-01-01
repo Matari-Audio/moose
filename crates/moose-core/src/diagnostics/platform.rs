@@ -92,7 +92,16 @@ pub fn default_diagnostics_root() -> PathBuf {
 /// This user's own folder for `subdir`, shared by every plugin.
 #[cfg(not(miri))]
 pub(crate) fn app_data_dir(subdir: &str) -> PathBuf {
-    os_app_data_root().join(APP_DIR_NAME).join(subdir)
+    vendor_data_dir(APP_DIR_NAME, subdir)
+}
+
+#[cfg(not(miri))]
+pub(crate) fn vendor_data_dir(vendor: &str, subdir: &str) -> PathBuf {
+    os_app_data_root().join(vendor).join(subdir)
+}
+#[cfg(miri)]
+pub(crate) fn vendor_data_dir(_vendor: &str, _subdir: &str) -> PathBuf {
+    PathBuf::new()
 }
 #[cfg(miri)]
 pub(crate) fn app_data_dir(_subdir: &str) -> PathBuf {

@@ -14,6 +14,9 @@
 //!   file per product, so ten instances in three hosts make one request.
 //! - **Private:** a request names the product and channel, never the user or installed version.
 //!
+//! Single-product distributions may set `MOOSE_UPDATE_NAMESPACE=Publisher/Product`
+//! when building to keep update requests and receipts separate from the host identifier.
+//!
 //! **Real-time contract:** never call this from an audio thread.
 //!
 //! Feed: `GET <endpoint>?product=<id>&channel=<stable|preview>` answers
@@ -321,10 +324,29 @@ impl std::fmt::Debug for UpdateChecker {
     }
 }
 
+// A single-product distribution can separate its public update identity and
+// local receipts from a legacy DAW identifier. Never use unchecked path components.
+fn identity(configured: Option<&str>, product: &str) -> (PathBuf, String) {
+    if let Some((vendor, name)) = configured.and_then(|s| s.split_once('/'))
+        && [vendor, name]
+            .iter()
+            .all(|s| platform::sanitize_plugin_id(s) == *s)
+    {
+        return (
+            platform::vendor_data_dir(vendor, "updates"),
+            name.to_owned(),
+        );
+    }
+    (
+        platform::app_data_dir("updates"),
+        platform::sanitize_plugin_id(product),
+    )
+}
+
 /// The checker for `product` at its `installed` version, shared by every instance in the process.
 #[must_use]
 pub fn checker(product: &str, installed: &str) -> Arc<UpdateChecker> {
-    let product = platform::sanitize_plugin_id(product);
+    let (dir, product) = identity(option_env!("MOOSE_UPDATE_NAMESPACE"), product);
     let mut all = lock(&CHECKERS);
     if let Some(found) = all.iter().find(|c| c.product == product) {
         return Arc::clone(found);
@@ -332,12 +354,7 @@ pub fn checker(product: &str, installed: &str) -> Arc<UpdateChecker> {
     let fetch = network_feed().map(|endpoint| -> Box<Fetch> {
         Box::new(move |product, channel| fetch_release(&endpoint, product, channel))
     });
-    let made = Arc::new(UpdateChecker::new(
-        &platform::app_data_dir("updates"),
-        &product,
-        installed,
-        fetch,
-    ));
+    let made = Arc::new(UpdateChecker::new(&dir, &product, installed, fetch));
     all.push(Arc::clone(&made));
     made
 }
@@ -468,6 +485,12 @@ impl UpdateChecker {
         wakes
     }
 
+    /// Whether the running distribution registered a signed archive installer.
+    #[must_use]
+    pub fn has_installer(&self) -> bool {
+        self.installer().is_some()
+    }
+
     fn installer(&self) -> Option<Installer> {
         self.installer.or_else(|| INSTALLER.get().copied())
     }
@@ -497,7 +520,7 @@ impl UpdateChecker {
     }
 
     fn can_install(&self, release: &UpdateRelease) -> bool {
-        self.installer().is_some() && !release.signature.is_empty()
+        self.has_installer() && !release.signature.is_empty()
     }
 
     /// Claims the automatic install when one is due.

@@ -423,3 +423,17 @@ fn archives_must_come_from_the_feeds_own_host() {
         assert_eq!(feed(elsewhere), "", "{elsewhere:?}");
     }
 }
+
+#[test]
+fn a_distinct_update_namespace_keeps_the_host_id_out_of_requests_and_receipts() {
+    let (dir, name) = identity(Some("Studio/Sampler"), "legacy.host");
+    assert_eq!(name, "Sampler");
+    #[cfg(not(miri))]
+    assert!(dir.ends_with("Studio/updates"));
+    for invalid in ["", "../other", "A/../other", "A/", "/name", "A/x\\y"] {
+        assert_eq!(
+            identity(Some(invalid), "legacy.host"),
+            identity(None, "legacy.host")
+        );
+    }
+}

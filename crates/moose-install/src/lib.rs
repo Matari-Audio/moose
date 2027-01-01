@@ -37,7 +37,13 @@ const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Lets this plugin install its own signed updates. Does nothing in a build without a key.
 pub fn enable() {
-    if !trusted_keys().is_empty() {
+    // Standalone executables are not replaceable bundles. Offer Download
+    // immediately, even when a plug-in saved a manual-install preference.
+    if !trusted_keys().is_empty()
+        && moose_core::tasks::own_module_path()
+            .and_then(|p| Bundle::holding(&p))
+            .is_some()
+    {
         updates::set_installer(install);
     }
 }
