@@ -954,7 +954,7 @@ fn cancelled_elevation_returns_needs_permission_without_error_report_while_failu
     use crate::error::{InstallError, InstallStage};
 
     let folder = Folder::new("cancel-telemetry");
-    let clap = folder.file("plugins/SYNTH.clap", b"old");
+    let clap = folder.file("plugins/CancelProbe.clap", b"old");
     let own = Bundle::holding(&clap).unwrap();
     let diag_dir = folder.0.join("diag");
     let plugin_id = "com.example.install.cancel";
@@ -978,8 +978,19 @@ fn cancelled_elevation_returns_needs_permission_without_error_report_while_failu
         with_active_session(&handle, || crate::finish_install(&own, Err(cancelled)));
     assert_eq!(cancel_outcome, InstallOutcome::NeedsPermission);
     assert!(flush_diagnostics());
+    // Installs that other tests run at the same time report into this session too.
+    let own_errors = || {
+        take_pending_crash_reports_in(&diag_dir, plugin_id)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::Error)
+            .flat_map(|p| p.report.breadcrumbs)
+            .filter(|b| {
+                b.milestone == "error:updates.install" && b.detail.contains("CancelProbe.clap:")
+            })
+            .collect::<Vec<_>>()
+    };
     assert!(
-        take_pending_crash_reports_in(&diag_dir, plugin_id).is_empty(),
+        own_errors().is_empty(),
         "user-cancelled elevation must not emit an error report"
     );
     assert!(
@@ -1002,22 +1013,10 @@ fn cancelled_elevation_returns_needs_permission_without_error_report_while_failu
     let fail_outcome = with_active_session(&handle, || crate::finish_install(&own, Err(swap_err)));
     assert_eq!(fail_outcome, InstallOutcome::Failed);
     assert!(flush_diagnostics());
-    let reports = take_pending_crash_reports_in(&diag_dir, plugin_id);
-    let err_report = reports
-        .iter()
-        .find(|p| p.report.kind == ReportKind::Error)
+    let errors = own_errors();
+    let err_crumb = errors
+        .first()
         .expect("real installer failure must emit an error report");
-    let err_crumb = err_report
-        .report
-        .breadcrumbs
-        .iter()
-        .find(|b| b.milestone == "error:updates.install")
-        .expect("updates.install error breadcrumb");
-    assert!(
-        err_crumb.detail.contains("SYNTH.clap:"),
-        "{}",
-        err_crumb.detail
-    );
     assert!(
         err_crumb.detail.contains("stage=swap"),
         "{}",

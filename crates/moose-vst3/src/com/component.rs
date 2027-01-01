@@ -1767,7 +1767,7 @@ impl Host {
         }
     }
 
-    fn resize_view(&self, w: u32, h: u32) -> i32 {
+    pub(super) fn resize_view(&self, w: u32, h: u32) -> i32 {
         if w == 0 || h == 0 {
             return 0;
         }

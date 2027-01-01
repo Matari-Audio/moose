@@ -548,6 +548,12 @@ impl ProbeInner {
         self.capture_attempts.fetch_add(1, Ordering::Relaxed);
         #[cfg(all(target_os = "windows", not(miri)))]
         {
+            // A thread that suspends itself never runs again.
+            if self.owner_tid.load(Ordering::Acquire)
+                == u64::from(super::veh::OwnedThreadHandle::current_tid())
+            {
+                return Vec::new();
+            }
             let guard = lock_recover(&self.owner_thread);
             let Some(handle) = guard.as_ref() else {
                 return Vec::new();

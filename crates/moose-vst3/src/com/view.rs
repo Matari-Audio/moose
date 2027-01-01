@@ -1289,6 +1289,7 @@ mod resize_contract_tests {
     use super::*;
     use crate::backend::{PluginDescriptor, Vst3Backend, Vst3FactoryBackend};
     use crate::com::Registration;
+    #[cfg(not(target_os = "macos"))]
     use crate::gui::editor_context;
     use crate::host_value_fixture::TestPlugin;
     use crate::instance::Vst3Instance;
@@ -1474,7 +1475,8 @@ mod resize_contract_tests {
         set_size_log: Arc<Mutex<Vec<(u32, u32)>>>,
         view: ComPtr<IPlugView>,
         frame: ComWrapper<MockResizeFrame>,
-        _host: Arc<Host>,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        host: Arc<Host>,
     }
 
     impl ResizeHarness {
@@ -1515,7 +1517,7 @@ mod resize_contract_tests {
                 set_size_log,
                 view,
                 frame,
-                _host: host,
+                host,
             }
         }
     }
@@ -1531,10 +1533,17 @@ mod resize_contract_tests {
     #[test]
     fn resize_view_silent_ok_sync_echo_reentry_and_rejection_contracts() {
         let h = ResizeHarness::new();
+        #[cfg(not(target_os = "macos"))]
         let ctx = editor_context(&h.inst);
+        #[cfg(not(target_os = "macos"))]
+        let resize = |w, h| ctx.request_resize(w, h);
+        // libtest has no Cocoa main loop. Deliver directly to the test-owned
+        // COM frame so the synchronous resize contract still runs on macOS.
+        #[cfg(target_os = "macos")]
+        let resize = |w, height| h.host.resize_view(w, height) != 0;
 
         // (a) Silent `kResultOk` adopts (960, 720) and updates editor + last_phys_size.
-        assert!(ctx.request_resize(960, 720));
+        assert!(resize(960, 720));
         assert_eq!(
             h.inst.gui.enter().editor.as_ref().unwrap().size(),
             (960, 720)
@@ -1545,7 +1554,7 @@ mod resize_contract_tests {
         // (a2) Silent `kResultOk` while `gui` is contended stashes and drains via wake.
         {
             let _held = h.inst.gui.enter();
-            assert!(ctx.request_resize(1040, 780));
+            assert!(resize(1040, 780));
             assert_eq!(h.inst.scale.peek_pending_resize(), Some((1040, 780)));
         }
         h.inst.drain_host_queue_impl();
@@ -1559,7 +1568,7 @@ mod resize_contract_tests {
         //     or overwrite a host-clamped size.
         h.set_size_log.lock().unwrap().clear();
         *h.frame.mode.lock().unwrap() = FrameMode::SyncEcho(880, 660);
-        assert!(ctx.request_resize(1200, 900));
+        assert!(resize(1200, 900));
         assert_eq!(
             *h.set_size_log.lock().unwrap(),
             vec![(880, 660)],
@@ -1574,14 +1583,14 @@ mod resize_contract_tests {
         // (b2) Synchronous same-size `onSize` echo also applies exactly once.
         h.set_size_log.lock().unwrap().clear();
         *h.frame.mode.lock().unwrap() = FrameMode::SyncEcho(1000, 750);
-        assert!(ctx.request_resize(1000, 750));
+        assert!(resize(1000, 750));
         assert_eq!(*h.set_size_log.lock().unwrap(), vec![(1000, 750)]);
 
         // (c) The SDK requires the last committed rect before onSize,
         //     both with a free and a contended GUI cell.
         *h.frame.mode.lock().unwrap() = FrameMode::SilentOkWithGetSize;
         *h.frame.reentrant_get_size.lock().unwrap() = None;
-        assert!(ctx.request_resize(1120, 840));
+        assert!(resize(1120, 840));
         assert_eq!(
             *h.frame.reentrant_get_size.lock().unwrap(),
             Some((1000, 750)),
@@ -1590,7 +1599,7 @@ mod resize_contract_tests {
         *h.frame.reentrant_get_size.lock().unwrap() = None;
         {
             let _held = h.inst.gui.enter();
-            assert!(ctx.request_resize(1160, 870));
+            assert!(resize(1160, 870));
             assert_eq!(
                 *h.frame.reentrant_get_size.lock().unwrap(),
                 Some((1120, 840)),
@@ -1604,7 +1613,7 @@ mod resize_contract_tests {
         //      `getSize` reports the host-committed size rather than stale in-flight request.
         *h.frame.mode.lock().unwrap() = FrameMode::SyncEchoThenGetSize(700, 525);
         *h.frame.reentrant_get_size.lock().unwrap() = None;
-        assert!(ctx.request_resize(1300, 975));
+        assert!(resize(1300, 975));
         assert_eq!(
             *h.frame.reentrant_get_size.lock().unwrap(),
             Some((700, 525))
@@ -1615,7 +1624,7 @@ mod resize_contract_tests {
         h.set_size_log.lock().unwrap().clear();
         *h.frame.mode.lock().unwrap() = FrameMode::RejectWithGetSize;
         *h.frame.reentrant_get_size.lock().unwrap() = None;
-        assert!(!ctx.request_resize(1400, 1050));
+        assert!(!resize(1400, 1050));
         assert_eq!(
             *h.frame.reentrant_get_size.lock().unwrap(),
             Some((700, 525))
