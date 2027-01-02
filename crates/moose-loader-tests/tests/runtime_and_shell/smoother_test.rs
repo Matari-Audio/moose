@@ -4,10 +4,6 @@
 //! (and state loads), and it is the SHELL's job - user `reset` bodies
 //! carry no params plumbing (`SmootherPlugin` below has no `reset` at
 //! all; it relies on the trait's default no-op).
-#![expect(
-    deprecated,
-    reason = "tests the deprecated shared-atomic smoothing path until it is removed"
-)]
 
 use moose::{Lifecycle, Plugin};
 use moose_core::AudioConfig;
@@ -19,7 +15,7 @@ use moose_core::plugin::{
 use moose_core::process::{ProcessContext, ProcessStatus};
 use moose_core::tasks::InitContext;
 use moose_derive::Params;
-use moose_params::{FloatParamReadF32, Params};
+use moose_params::{ParamSmoother, Params};
 use std::sync::Arc;
 
 #[derive(Params)]
@@ -32,6 +28,7 @@ struct SmootherPlugin;
 
 #[derive(Default)]
 struct SmootherDspState {
+    gain: ParamSmoother,
     samples: Vec<f32>,
 }
 
@@ -43,11 +40,16 @@ impl Plugin for SmootherPlugin {
     fn main_thread(_shared: &Arc<SmootherParams>) {}
 
     fn activate(
-        _shared: &SmootherParams,
-        _config: &AudioConfig,
+        shared: &SmootherParams,
+        config: &AudioConfig,
         _cx: &InitContext,
     ) -> Result<SmootherDspState, PreparationError> {
-        Ok(SmootherDspState::default())
+        let mut gain = ParamSmoother::default();
+        gain.reset(&shared.gain, config.sample_rate);
+        Ok(SmootherDspState {
+            gain,
+            samples: Vec::new(),
+        })
     }
 
     fn process(
@@ -58,7 +60,7 @@ impl Plugin for SmootherPlugin {
         _ctx: &mut ProcessContext,
     ) -> ProcessStatus {
         for i in 0..buffer.num_samples() {
-            let g = params.gain.read();
+            let g = state.gain.next(&params.gain);
             state.samples.push(g);
             let (inp, out) = buffer.io_pair(0, 0);
             out[i] = inp[i] * g;
@@ -174,12 +176,15 @@ fn static_shell_reset_snaps_smoothers() {
         Lifecycle<SmootherPlugin>,
     >::from_parts(Arc::clone(&params), None, None);
 
+    let mut smoother = ParamSmoother::default();
+    smoother.reset(&params.gain, 44100.0);
+
     // Target away from both the default and the smoother's current
     // value, then reset.
     params.set_plain(0, 0.75);
     shell.reset(&AudioConfig::new(44100.0, 64));
 
-    let g = params.gain.read();
+    let g = smoother.next(&params.gain);
     assert!(
         (g - 0.75).abs() < 1e-3,
         "reset should snap the smoother to its target (0.75); got {g}"
@@ -202,7 +207,7 @@ mod hot_shell {
     use moose_core::plugin::PluginRuntime;
     use moose_core::process::ProcessContext;
     use moose_loader::shell::HotShell;
-    use moose_params::{FloatParamReadF32, Params};
+    use moose_params::{ParamSmoother, Params};
     use reload_fixture_common::FxParams;
 
     fn dylib_path() -> PathBuf {
@@ -247,6 +252,8 @@ mod hot_shell {
         // process-delivered event.
         params.set_plain(0, 0.0);
         params.snap_smoothers();
+        let mut smoother = ParamSmoother::default();
+        smoother.reset(&params.gain, 44100.0);
 
         let mut events = EventList::default();
         events.push(Event::new(0, EventBody::ParamChange { id: 0, value: 1.0 }));
@@ -270,7 +277,7 @@ mod hot_shell {
 
         // One post-block read: a ramp from 0.0 with exp(50ms) at 44.1kHz
         // has barely moved; a snap would return exactly 1.0.
-        let g = params.gain.read();
+        let g = smoother.next(&params.gain);
         assert!(
             g < 0.9,
             "process snapped the smoother instead of ramping; got {g}"
@@ -285,11 +292,13 @@ mod hot_shell {
             return;
         };
         let params = Arc::clone(&shell.params);
+        let mut smoother = ParamSmoother::default();
+        smoother.reset(&params.gain, 44100.0);
 
         params.set_plain(0, 0.75);
         shell.reset(&AudioConfig::new(44100.0, 64));
 
-        let g = params.gain.read();
+        let g = smoother.next(&params.gain);
         assert!(
             (g - 0.75).abs() < 1e-3,
             "reset should snap the smoother to its target (0.75); got {g}"

@@ -35,8 +35,6 @@ pub use types::{
     FloatParamReadF64, IntParam, MeterSlot, ParamEnum, ParamIndex, ParamSmoother, ValueListParam,
     current_edit_lane, enter_audio_edit_lane, with_audio_edit_lane,
 };
-#[expect(deprecated, reason = "re-exported until the 8.0 removal")]
-pub use types::{bump_edit_epoch, custom_edit_epoch, edit_epoch};
 
 /// Deterministically hash a stable parameter string ID (e.g. `"osc1.cutoff"`)
 /// into the host-safe 31-bit parameter ID domain (`0..=PARAM_ID_MAX`).

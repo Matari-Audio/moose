@@ -3,15 +3,14 @@
 //!
 //! Five benchmark groups (zero-dependency `std::time::Instant` harness):
 //!
-//! 1. **`smoother_traffic`** - measures the atomic-load/store cost of
-//!    reading a smoothed parameter the old way (per-sample
-//!    [`FloatParam::read`]) vs. the new way
-//!    ([`FloatParam::read_into`]) across N in {8, 16, 32, 64, 128}.
+//! 1. **`smoother_traffic`** - measures the cost of reading a smoothed
+//!    parameter per-sample ([`ParamSmoother::next`]) vs. per-block
+//!    ([`ParamSmoother::next_into`]) across N in {8, 16, 32, 64, 128}.
 //!
 //! 2. **`gain_inner_loop`** - end-to-end "single audio block of a gain
 //!    plugin". Pre-vec walks samples in the outer loop with
-//!    per-sample atomics and a per-channel scalar multiply. Post-vec uses
-//!    [`AudioBuffer::chunks_mut`] + [`FloatParam::read_into`] +
+//!    per-sample smoothing and a per-channel scalar multiply. Post-vec uses
+//!    [`AudioBuffer::chunks_mut`] + [`ParamSmoother::next_into`] +
 //!    [`moose_simd::ops::mul_block`].
 //!
 //! 3. **`trim_block`** - pure-trim single smoothed scalar across a block.
@@ -25,10 +24,6 @@
 //! Run with `cargo bench -p moose-simd` (or `cargo test -p moose-simd
 //! --benches` for smoke mode). `MOOSE_SIMD=baseline` (or
 //! `avx2`) caps the dispatched tier to compare instruction sets.
-#![expect(
-    deprecated,
-    reason = "benchmarks the shared-atomic reads it compares against"
-)]
 #![allow(clippy::cast_precision_loss)]
 
 use std::hint::black_box;
@@ -36,8 +31,8 @@ use std::time::{Duration, Instant};
 
 use moose_core::buffer::{AudioBuffer, ChunkItem};
 use moose_params::{
-    FloatParam, FloatParamReadF32, ParamFlags, ParamInfo, ParamRange, ParamUnit, ParamValueKind,
-    SmoothingStyle,
+    FloatParam, FloatParamReadF32, ParamFlags, ParamInfo, ParamRange, ParamSmoother, ParamUnit,
+    ParamValueKind, SmoothingStyle,
 };
 use moose_simd::{math, ops};
 
@@ -128,7 +123,7 @@ impl Runner {
 
 const SR: f64 = 48_000.0;
 
-fn make_param() -> FloatParam {
+fn make_param_and_smoother() -> (FloatParam, ParamSmoother) {
     let info = ParamInfo {
         id: 0,
         name: "test",
@@ -147,10 +142,12 @@ fn make_param() -> FloatParam {
     };
     let p = FloatParam::new(Box::leak(Box::new(info)), SmoothingStyle::Exponential(5.0));
     p.set_sample_rate(SR);
-    // Walk the smoother off the default so reads aren't all
+    let mut s = ParamSmoother::default();
+    s.reset(&p, SR);
+    // Walk the target off the default so reads aren't all
     // returning the snap value.
     p.set_value(3.0);
-    p
+    (p, s)
 }
 
 // ---------------------------------------------------------------------------
@@ -159,28 +156,28 @@ fn make_param() -> FloatParam {
 
 fn bench_smoother_traffic(r: &mut Runner) {
     for &block in &[8_usize, 16, 32, 64, 128] {
-        let p = make_param();
+        let (p, mut s) = make_param_and_smoother();
         r.bench(
             "smoother_traffic",
-            &format!("per_sample_read/{block}"),
+            &format!("per_sample_next/{block}"),
             block,
             || {
                 let mut acc = 0.0_f32;
                 for _ in 0..block {
-                    acc += p.read();
+                    acc += s.next(&p);
                 }
                 black_box(acc);
             },
         );
 
-        let p = make_param();
+        let (p, mut s) = make_param_and_smoother();
         let mut buf = vec![0.0_f32; block];
         r.bench(
             "smoother_traffic",
-            &format!("read_into/{block}"),
+            &format!("next_into/{block}"),
             block,
             || {
-                p.read_into(&mut buf);
+                s.next_into(&p, &mut buf);
                 black_box(&buf);
             },
         );
@@ -199,13 +196,20 @@ fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
-fn pre_vec_gain(inp: &[Vec<f32>], out: &mut [Vec<f32>], gain_p: &FloatParam, pan_p: &FloatParam) {
+fn pre_vec_gain(
+    inp: &[Vec<f32>],
+    out: &mut [Vec<f32>],
+    gain_p: &FloatParam,
+    gain_s: &mut ParamSmoother,
+    pan_p: &FloatParam,
+    pan_s: &mut ParamSmoother,
+) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut buf = AudioBuffer::from_slices_checked(&input_refs[..], &mut output_refs[..], FRAMES);
     for i in 0..buf.num_samples() {
-        let gain_db = gain_p.read();
-        let pan = pan_p.read();
+        let gain_db = gain_s.next(gain_p);
+        let pan = pan_s.next(pan_p);
         let lin = db_to_linear(gain_db);
         let gl = lin * (1.0 - pan.max(0.0));
         let gr = lin * (1.0 + pan.min(0.0));
@@ -219,15 +223,22 @@ fn pre_vec_gain(inp: &[Vec<f32>], out: &mut [Vec<f32>], gain_p: &FloatParam, pan
 
 const POST_VEC_N: usize = 32;
 
-fn post_vec_gain(inp: &[Vec<f32>], out: &mut [Vec<f32>], gain_p: &FloatParam, pan_p: &FloatParam) {
+fn post_vec_gain(
+    inp: &[Vec<f32>],
+    out: &mut [Vec<f32>],
+    gain_p: &FloatParam,
+    gain_s: &mut ParamSmoother,
+    pan_p: &FloatParam,
+    pan_s: &mut ParamSmoother,
+) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut buf = AudioBuffer::from_slices_checked(&input_refs[..], &mut output_refs[..], FRAMES);
 
     let mut gain_db = [0.0_f32; FRAMES];
     let mut pan = [0.0_f32; FRAMES];
-    gain_p.read_into(&mut gain_db);
-    pan_p.read_into(&mut pan);
+    gain_s.next_into(gain_p, &mut gain_db);
+    pan_s.next_into(pan_p, &mut pan);
 
     let mut g_l = [0.0_f32; FRAMES];
     let mut g_r = [0.0_f32; FRAMES];
@@ -277,19 +288,19 @@ fn bench_gain_inner_loop(r: &mut Runner) {
         .map(|_| (0..FRAMES).map(|i| (i as f32) * 1e-4).collect())
         .collect();
 
-    let gain_p = make_param();
-    let pan_p = make_param();
+    let (gain_p, mut gain_s) = make_param_and_smoother();
+    let (pan_p, mut pan_s) = make_param_and_smoother();
     let mut out: Vec<Vec<f32>> = (0..CHANS).map(|_| vec![0.0; FRAMES]).collect();
     r.bench("gain_inner_loop", "pre_vec", elems, || {
-        pre_vec_gain(&inp, &mut out, &gain_p, &pan_p);
+        pre_vec_gain(&inp, &mut out, &gain_p, &mut gain_s, &pan_p, &mut pan_s);
         black_box(&out);
     });
 
-    let gain_p = make_param();
-    let pan_p = make_param();
+    let (gain_p, mut gain_s) = make_param_and_smoother();
+    let (pan_p, mut pan_s) = make_param_and_smoother();
     let mut out: Vec<Vec<f32>> = (0..CHANS).map(|_| vec![0.0; FRAMES]).collect();
     r.bench("gain_inner_loop", "post_vec", elems, || {
-        post_vec_gain(&inp, &mut out, &gain_p, &pan_p);
+        post_vec_gain(&inp, &mut out, &gain_p, &mut gain_s, &pan_p, &mut pan_s);
         black_box(&out);
     });
 }
@@ -371,12 +382,17 @@ fn bench_simd_ops_scalar_vs_dispatched(r: &mut Runner) {
 // Group 4: pure-trim gain (single smoothed scalar across a block).
 // ---------------------------------------------------------------------------
 
-fn pre_vec_trim(inp: &[Vec<f32>], out: &mut [Vec<f32>], trim_p: &FloatParam) {
+fn pre_vec_trim(
+    inp: &[Vec<f32>],
+    out: &mut [Vec<f32>],
+    trim_p: &FloatParam,
+    trim_s: &mut ParamSmoother,
+) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut buf = AudioBuffer::from_slices_checked(&input_refs[..], &mut output_refs[..], FRAMES);
     for i in 0..buf.num_samples() {
-        let g = trim_p.read();
+        let g = trim_s.next(trim_p);
         for ch in 0..buf.channels() {
             let (inp, out) = buf.io(ch);
             out[i] = inp[i] * g;
@@ -384,12 +400,17 @@ fn pre_vec_trim(inp: &[Vec<f32>], out: &mut [Vec<f32>], trim_p: &FloatParam) {
     }
 }
 
-fn post_vec_trim(inp: &[Vec<f32>], out: &mut [Vec<f32>], trim_p: &FloatParam) {
+fn post_vec_trim(
+    inp: &[Vec<f32>],
+    out: &mut [Vec<f32>],
+    trim_p: &FloatParam,
+    trim_s: &mut ParamSmoother,
+) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut buf = AudioBuffer::from_slices_checked(&input_refs[..], &mut output_refs[..], FRAMES);
     let mut g_env = [0.0_f32; FRAMES];
-    trim_p.read_into(&mut g_env);
+    trim_s.next_into(trim_p, &mut g_env);
     let mut chunks = buf.chunks_mut::<POST_VEC_N>();
     while let Some(chunk) = chunks.next() {
         match chunk {
@@ -414,17 +435,17 @@ fn bench_trim_block(r: &mut Runner) {
         .map(|_| (0..FRAMES).map(|i| (i as f32) * 1e-4).collect())
         .collect();
 
-    let trim = make_param();
+    let (trim, mut trim_s) = make_param_and_smoother();
     let mut out: Vec<Vec<f32>> = (0..CHANS).map(|_| vec![0.0; FRAMES]).collect();
     r.bench("trim_block", "pre_vec", elems, || {
-        pre_vec_trim(&inp, &mut out, &trim);
+        pre_vec_trim(&inp, &mut out, &trim, &mut trim_s);
         black_box(&out);
     });
 
-    let trim = make_param();
+    let (trim, mut trim_s) = make_param_and_smoother();
     let mut out: Vec<Vec<f32>> = (0..CHANS).map(|_| vec![0.0; FRAMES]).collect();
     r.bench("trim_block", "post_vec", elems, || {
-        post_vec_trim(&inp, &mut out, &trim);
+        post_vec_trim(&inp, &mut out, &trim, &mut trim_s);
         black_box(&out);
     });
 }
@@ -437,14 +458,16 @@ fn naive_gain_process(
     inp: &[Vec<f32>],
     out: &mut [Vec<f32>],
     gain_p: &FloatParam,
+    gain_s: &mut ParamSmoother,
     pan_p: &FloatParam,
+    pan_s: &mut ParamSmoother,
 ) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut buf = AudioBuffer::from_slices_checked(&input_refs[..], &mut output_refs[..], FRAMES);
     for i in 0..buf.num_samples() {
-        let gain_db = gain_p.read();
-        let pan = pan_p.read();
+        let gain_db = gain_s.next(gain_p);
+        let pan = pan_s.next(pan_p);
         let gain_linear = db_to_linear(gain_db);
         let gain_l = gain_linear * (1.0 - pan.max(0.0));
         let gain_r = gain_linear * (1.0 + pan.min(0.0));
@@ -481,7 +504,9 @@ fn simd_slow_gain_process(
     inp: &[Vec<f32>],
     out: &mut [Vec<f32>],
     gain_p: &FloatParam,
+    gain_s: &mut ParamSmoother,
     pan_p: &FloatParam,
+    pan_s: &mut ParamSmoother,
 ) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
@@ -489,8 +514,8 @@ fn simd_slow_gain_process(
     let n = buf.num_samples();
     let mut gain_db = [0.0_f32; FRAMES];
     let mut pan = [0.0_f32; FRAMES];
-    gain_p.read_into(&mut gain_db);
-    pan_p.read_into(&mut pan);
+    gain_s.next_into(gain_p, &mut gain_db);
+    pan_s.next_into(pan_p, &mut pan);
 
     let mut lin = [0.0_f32; FRAMES];
     math::db_to_linear_block(&mut lin[..n], &gain_db[..n]);
@@ -537,7 +562,7 @@ fn simd_slow_gain_process(
 }
 
 fn make_converged_param() -> FloatParam {
-    let p = make_param();
+    let (p, _) = make_param_and_smoother();
     p.snap_smoother();
     p
 }
@@ -548,11 +573,11 @@ fn bench_gain_vs_gain_simd(r: &mut Runner) {
         .map(|_| (0..FRAMES).map(|i| (i as f32) * 1e-4).collect())
         .collect();
 
-    let gain_p = make_param();
-    let pan_p = make_param();
+    let (gain_p, mut gain_s) = make_param_and_smoother();
+    let (pan_p, mut pan_s) = make_param_and_smoother();
     let mut out: Vec<Vec<f32>> = (0..CHANS).map(|_| vec![0.0; FRAMES]).collect();
     r.bench("gain_vs_gain_simd", "gain", elems, || {
-        naive_gain_process(&inp, &mut out, &gain_p, &pan_p);
+        naive_gain_process(&inp, &mut out, &gain_p, &mut gain_s, &pan_p, &mut pan_s);
         black_box(&out);
     });
 
@@ -564,11 +589,11 @@ fn bench_gain_vs_gain_simd(r: &mut Runner) {
         black_box(&out);
     });
 
-    let gain_p = make_param();
-    let pan_p = make_param();
+    let (gain_p, mut gain_s) = make_param_and_smoother();
+    let (pan_p, mut pan_s) = make_param_and_smoother();
     let mut out: Vec<Vec<f32>> = (0..CHANS).map(|_| vec![0.0; FRAMES]).collect();
     r.bench("gain_vs_gain_simd", "gain_simd_slow", elems, || {
-        simd_slow_gain_process(&inp, &mut out, &gain_p, &pan_p);
+        simd_slow_gain_process(&inp, &mut out, &gain_p, &mut gain_s, &pan_p, &mut pan_s);
         black_box(&out);
     });
 }

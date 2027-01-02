@@ -4,16 +4,12 @@
 //! derive arms expand and, for `reversed`, that the `&'static ParamRange`
 //! promotion compiles in both the runtime `FloatParam` constructor and
 //! the `param_infos_static` `LazyLock` path.
-#![expect(
-    deprecated,
-    reason = "steps the shared smoother to reach the settled value"
-)]
 // The point of the assertions below is exact mapped values (0.5, 25.0,
 // endpoints), so float equality is the contract being checked.
 #![allow(clippy::float_cmp)]
 
 use moose_derive::Params;
-use moose_params::{FloatParamReadF32, Params};
+use moose_params::{ParamSmoother, Params};
 
 #[derive(Params)]
 #[params(id_scheme = "ordinal")]
@@ -121,10 +117,11 @@ fn log_smoothing_stays_positive_and_converges() {
     let p = ShapesParams::new();
     p.freq.set_value(440.0);
     // Snap to the starting point, then retarget upward.
+    let mut smoother = ParamSmoother::new(&p.freq);
     let mut last = 440.0_f32;
     p.freq.set_value(4000.0);
     for _ in 0..8192 {
-        last = p.freq.read();
+        last = smoother.next(&p.freq);
         assert!(last > 0.0, "log smoothing dipped to {last}");
     }
     assert!(

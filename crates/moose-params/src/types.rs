@@ -391,49 +391,11 @@ macro_rules! shared_param_meta {
     };
 }
 
-/// Process-wide custom-state edit counter, kept only for the deprecated
-/// [`bump_edit_epoch`] / [`custom_edit_epoch`] pair. Parameter setters never
-/// touch it.
-static CUSTOM_EDIT_EPOCH: AtomicU64 = AtomicU64::new(0);
-
 /// Zero-allocation unattached edit-epoch slot; a derived tree attaches its
 /// shared counter via `set_edit_epoch` / `set_split_edit_epoch` without
 /// paying per-field heap allocations at construction.
 const fn own_edit_epoch() -> EpochSlot {
     EpochSlot::new()
-}
-
-/// Process-wide custom-state edits.
-#[deprecated(
-    since = "7.1.0",
-    note = "process-wide and shared by every instance; parameter edits count on \
-            `Params::parameter_edit_epoch`, custom state should keep its own generation"
-)]
-#[inline]
-pub fn edit_epoch() -> u64 {
-    CUSTOM_EDIT_EPOCH.load(Ordering::Acquire)
-}
-
-/// Mark a custom-state edit on the process-wide counter.
-#[deprecated(
-    since = "7.1.0",
-    note = "process-wide and shared by every instance; keep a generation on the \
-            custom state itself and call `PluginContext::mark_dirty` for the host"
-)]
-#[inline]
-pub fn bump_edit_epoch() {
-    CUSTOM_EDIT_EPOCH.fetch_add(1, Ordering::Release);
-}
-
-/// Process-wide custom-state edits only; parameter setters never move it.
-#[deprecated(
-    since = "7.1.0",
-    note = "process-wide and shared by every instance; keep a generation on the \
-            custom state itself"
-)]
-#[inline]
-pub fn custom_edit_epoch() -> u64 {
-    CUSTOM_EDIT_EPOCH.load(Ordering::Acquire)
 }
 
 /// Atomic f64 - wraps `AtomicU64` with f64 load/store.
@@ -473,7 +435,7 @@ impl AtomicF64 {
 /// (`CLAP_EVENT_PARAM_MOD`): the effective value is
 /// `(base + offset).clamp(min, max)` and the stored base never moves.
 /// The offset lives beside the base in its own slot, so [`Self::set_value`],
-/// the prelude's `value()` / `read()`, saved state and the host-visible
+/// the prelude's `value()`, saved state and the host-visible
 /// value all stay on the base. Read the effective value with
 /// [`Self::modulated_value`], or smooth it with
 /// [`ParamSmoother::next_modulated`]. Plugins that read
@@ -661,8 +623,8 @@ impl FloatParam {
     /// Internal: raw target value at `f64` precision (host-side
     /// surface, before any narrowing for DSP use). Plugin authors
     /// don't call this directly - they go through the prelude's
-    /// `read` / `value` / `current` instead, which have no
-    /// precision-suffix decisions at the call site.
+    /// `value()` (or [`ParamSmoother`] for smoothed parameters) instead,
+    /// which have no precision-suffix decisions at the call site.
     #[doc(hidden)]
     #[inline]
     pub fn raw_target(&self) -> f64 {
@@ -703,153 +665,42 @@ impl FloatParam {
     }
 }
 
-/// Precision-routed read accessors for [`FloatParam`] at `f32`.
+/// Precision-routed read accessor for [`FloatParam`] at `f32`.
 ///
 /// The plugin prelude (`moose::prelude` / `moose::prelude32`) imports
 /// this trait via `pub use … as _;`, so plugin code reads:
 ///
 /// ```ignore
 /// use moose::prelude::*;
-/// let gain = self.params.gain.read();   // f32 - no annotation needed
+/// let gain = self.params.gain.value();   // f32 - no annotation needed
 /// ```
 ///
-/// The trait's methods shadow nothing - `FloatParam` has no inherent
-/// `read` / `value` / `current`, so name resolution picks the one
-/// (and only one) trait that's in scope. Importing `prelude64`
-/// instead brings [`FloatParamReadF64`] into scope and the same
-/// source resolves to `f64`. Importing **both** preludes is a
-/// compile error (`multiple applicable items in scope`) - which is
-/// the right error for a file that hasn't committed to a precision.
+/// The trait's method shadows nothing - `FloatParam` has no inherent
+/// `value`, so name resolution picks the one (and only one) trait
+/// that's in scope. Importing `prelude64` instead brings
+/// [`FloatParamReadF64`] into scope and the same source resolves to
+/// `f64`. Importing **both** preludes is a compile error (`multiple
+/// applicable items in scope`) - which is the right error for a file
+/// that hasn't committed to a precision.
 pub trait FloatParamReadF32 {
-    /// Next smoothed value. Call once per sample in `process()`.
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn read(&self) -> f32;
-
-    /// Fill `out` with the next `out.len()` smoothed samples; advance
-    /// the smoother by `out.len()` (not by the slice's capacity).
-    /// One atomic load + one atomic store amortized over the whole
-    /// slice. The right primitive when chunking `process()`'s block
-    /// dynamically:
-    ///
-    /// ```ignore
-    /// let mut delay = [0.0_f32; MAX_BLOCK];
-    /// while offset < total {
-    ///     let n = (total - offset).min(MAX_BLOCK);
-    ///     self.params.delay.read_into(&mut delay[..n]);
-    ///     // ... consume delay[..n] for n samples ...
-    ///     offset += n;
-    /// }
-    /// ```
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn read_into(&self, out: &mut [f32]);
-
-    /// Advance the smoother by `n_samples` in one call, returning
-    /// only the final value. Use for **block-rate** DSP - hard
-    /// gates, mode switches, anything that needs one smoothed value
-    /// per audio block. Pass `buffer.num_samples()` to keep the
-    /// smoother's wall-clock convergence time matching the smoother
-    /// declaration (`smooth = "exp(20)"` then actually settles in
-    /// ~20 ms instead of ~20 blocks). One atomic load + one atomic
-    /// store; the per-sample envelope is skipped.
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn read_after(&self, n_samples: usize) -> f32;
-
-    /// Current smoothed value without advancing.
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn current(&self) -> f32;
-
     /// Raw target value (post-`set_normalized` / host automation),
-    /// not the smoothed output. Use [`Self::read`] / [`Self::current`]
-    /// in the DSP loop.
+    /// not the smoothed output. Use [`ParamSmoother`] in the DSP loop
+    /// when a parameter declares smoothing.
     #[must_use]
     fn value(&self) -> f32;
 }
 
-/// Precision-routed read accessors for [`FloatParam`] at `f64`. See
+/// Precision-routed read accessor for [`FloatParam`] at `f64`. See
 /// [`FloatParamReadF32`] for the contract.
 pub trait FloatParamReadF64 {
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn read(&self) -> f64;
-    /// f64 view of [`FloatParamReadF32::read_into`]; one widen per
-    /// slot on top of the same one-atomic-pair fast path.
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn read_into(&self, out: &mut [f64]);
-    /// f64 view of [`FloatParamReadF32::read_after`]; one widen
-    /// on top of the same one-atomic-pair fast path.
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn read_after(&self, n_samples: usize) -> f64;
-    #[must_use]
-    #[deprecated(
-        since = "7.1.0",
-        note = "keeps the ramp in shared atomics; keep a `ParamSmoother` in the DSP state and step it in `process`"
-    )]
-    fn current(&self) -> f64;
+    /// Raw target value (post-`set_normalized` / host automation),
+    /// not the smoothed output. Use [`ParamSmoother`] in the DSP loop
+    /// when a parameter declares smoothing.
     #[must_use]
     fn value(&self) -> f64;
 }
 
 impl FloatParamReadF32 for FloatParam {
-    #[inline]
-    fn read(&self) -> f32 {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next(target),
-            None => f32::from_f64(target),
-        }
-    }
-
-    #[inline]
-    fn read_into(&self, out: &mut [f32]) {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next_into(target, out),
-            None => out.fill(f32::from_f64(target)),
-        }
-    }
-
-    #[inline]
-    fn read_after(&self, n_samples: usize) -> f32 {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next_after(target, n_samples),
-            None => f32::from_f64(target),
-        }
-    }
-
-    #[inline]
-    fn current(&self) -> f32 {
-        match &self.smoother {
-            Some(smoother) => smoother.current(),
-            None => f32::from_f64(self.value.load()),
-        }
-    }
-
     #[inline]
     fn value(&self) -> f32 {
         f32::from_f64(self.raw_target())
@@ -857,38 +708,6 @@ impl FloatParamReadF32 for FloatParam {
 }
 
 impl FloatParamReadF64 for FloatParam {
-    #[inline]
-    fn read(&self) -> f64 {
-        let target = self.value.load();
-        self.smoother
-            .as_ref()
-            .map_or(target, |s| s.next_f64(target))
-    }
-
-    #[inline]
-    fn read_into(&self, out: &mut [f64]) {
-        let target = self.value.load();
-        match &self.smoother {
-            Some(smoother) => smoother.next_into_f64(target, out),
-            None => out.fill(target),
-        }
-    }
-
-    #[inline]
-    fn read_after(&self, n_samples: usize) -> f64 {
-        let target = self.value.load();
-        self.smoother
-            .as_ref()
-            .map_or(target, |s| s.next_after_f64(target, n_samples))
-    }
-
-    #[inline]
-    fn current(&self) -> f64 {
-        self.smoother
-            .as_ref()
-            .map_or_else(|| self.value.load(), |s| s.current_f64())
-    }
-
     #[inline]
     fn value(&self) -> f64 {
         self.raw_target()
@@ -901,8 +720,7 @@ impl FloatParamReadF64 for FloatParam {
 /// `process`. The ramp is plain `f64` state in the processor; the only
 /// shared memory a step reads is the parameter's atomic target and its
 /// snap generation (so a host preset load still jumps the ramp instead of
-/// gliding to it). The prelude's `params.x.read()` gives the same values,
-/// bit for bit, but keeps the ramp in atomics inside the shared params.
+/// gliding to it).
 ///
 /// ```ignore
 /// #[derive(Default)]
@@ -1848,10 +1666,6 @@ impl From<&MeterSlot> for u32 {
 }
 
 #[cfg(test)]
-#[expect(
-    deprecated,
-    reason = "the bit-identity tests compare the owned smoother against the deprecated shared path"
-)]
 mod tests {
     use super::*;
     use crate::info::{ParamFlags, ParamUnit, ParamValueKind};
@@ -1888,10 +1702,12 @@ mod tests {
         let p = float(0.0, 1.0);
         assert!(p.smoother().is_none(), "no smoother without a style");
         p.set_value(0.5);
-        assert!(!ParamSmoother::new(&p).is_smoothing(&p));
-        assert!((FloatParamReadF32::read(&p) - 0.5).abs() < 1e-6);
+        assert!((FloatParamReadF32::value(&p) - 0.5).abs() < 1e-6);
+        let mut smoother = ParamSmoother::new(&p);
+        assert!(!smoother.is_smoothing(&p));
+        assert!((smoother.next(&p) - 0.5).abs() < 1e-6);
         let mut out = [0.0_f32; 4];
-        FloatParamReadF32::read_into(&p, &mut out);
+        smoother.next_into(&p, &mut out);
         assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-6));
     }
 
@@ -1905,10 +1721,10 @@ mod tests {
         assert_eq!(tree.load(Ordering::Acquire), 1);
     }
 
-    /// A processor-owned smoother gives the shared read path's values,
-    /// and follows a host snap (state load) through the snap generation.
+    /// A processor-owned smoother matches `Smoother` bit for bit and
+    /// follows a host snap (state load) through the snap generation.
     #[test]
-    fn param_smoother_matches_shared_reads_and_follows_snaps() {
+    fn param_smoother_matches_smoother_and_follows_snaps() {
         let info = info(
             "Gain",
             ParamRange::Linear {
@@ -1922,6 +1738,7 @@ mod tests {
         let owned_param = FloatParam::new(info, SmoothingStyle::Exponential(5.0));
         let mut owned = ParamSmoother::new(&owned_param);
         owned.reset(&owned_param, 48_000.0);
+        let shared_smoother = shared.smoother().expect("smoothed param carries smoother");
         for (k, target) in [8.0, 2.0, 9.5].into_iter().enumerate() {
             shared.set_value(target);
             owned_param.set_value(target);
@@ -1931,7 +1748,7 @@ mod tests {
             }
             for _ in 0..300 {
                 assert_eq!(
-                    FloatParamReadF32::read(&shared).to_bits(),
+                    shared_smoother.next(shared.raw_target()).to_bits(),
                     owned.next(&owned_param).to_bits(),
                     "target {target}"
                 );
@@ -1959,27 +1776,26 @@ mod tests {
         );
     }
 
-    /// The f64 prelude reads without an f32 round trip (finding 6).
+    /// The f64 prelude and owned smoother read without an f32 round trip (finding 6).
     #[test]
     fn f64_reads_keep_f64_precision() {
         let p = FloatParam::new(
             info("precise", ParamRange::Linear { min: 0.0, max: 1.0 }, 0.0),
             SmoothingStyle::Linear(1.0),
         );
-        p.set_sample_rate(48_000.0);
+        let mut s = ParamSmoother::new(&p);
+        s.reset(&p, 48_000.0);
         p.set_value(0.1);
+        assert_eq!(FloatParamReadF64::value(&p).to_bits(), 0.1_f64.to_bits());
         let mut out = vec![0.0_f64; 4096];
-        FloatParamReadF64::read_into(&p, &mut out);
+        s.next_into_f64(&p, &mut out);
         assert_eq!(out[4095].to_bits(), 0.1_f64.to_bits());
-        assert_eq!(FloatParamReadF64::read(&p).to_bits(), 0.1_f64.to_bits());
-        assert_eq!(
-            FloatParamReadF64::read_after(&p, 8).to_bits(),
-            0.1_f64.to_bits()
-        );
-        assert_eq!(FloatParamReadF64::current(&p).to_bits(), 0.1_f64.to_bits());
+        assert_eq!(s.next_f64(&p).to_bits(), 0.1_f64.to_bits());
+        assert_eq!(s.next_after_f64(&p, 8).to_bits(), 0.1_f64.to_bits());
+        assert_eq!(s.current_f64().to_bits(), 0.1_f64.to_bits());
         // Mid-ramp values aren't f32-quantised either.
         p.set_value(0.3);
-        let v = FloatParamReadF64::read(&p);
+        let v = s.next_f64(&p);
         #[allow(clippy::cast_possible_truncation)]
         let narrowed = f64::from(v as f32);
         assert_ne!(v.to_bits(), narrowed.to_bits());
@@ -1997,9 +1813,9 @@ mod tests {
         p.set_value(0.8);
         assert_ne!(s.current_f64().to_bits(), 0.8_f64.to_bits());
         let mut out = [0.0; 4096];
-        FloatParamReadF32::read_into(&p, &mut out);
+        s.next_into(p.raw_target(), &mut out);
         assert_eq!(s.current_f64().to_bits(), 0.8_f64.to_bits());
-        FloatParamReadF32::read_into(&p, &mut out);
+        s.next_into(p.raw_target(), &mut out);
         assert!(
             out.iter()
                 .all(|&sample| sample.to_bits() == 0.8_f32.to_bits())

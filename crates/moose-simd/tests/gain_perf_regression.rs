@@ -20,7 +20,6 @@
 //! Marked `#[ignore]` so `cargo test` locally doesn't pay the
 //! ~30 seconds. CI runs it explicitly via
 //! `cargo test --release -p moose-simd --test gain_perf_regression -- --ignored --nocapture`.
-#![expect(deprecated, reason = "pins the cost of the shared-atomic reads")]
 #![allow(clippy::cast_precision_loss)]
 
 use std::hint::black_box;
@@ -28,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use moose_core::buffer::AudioBuffer;
 use moose_params::{
-    FloatParam, FloatParamReadF32, ParamFlags, ParamInfo, ParamRange, ParamUnit, ParamValueKind,
-    SmoothingStyle,
+    FloatParam, FloatParamReadF32, ParamFlags, ParamInfo, ParamRange, ParamSmoother, ParamUnit,
+    ParamValueKind, SmoothingStyle,
 };
 use moose_simd::ops;
 
@@ -46,7 +45,7 @@ fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
-fn make_param() -> FloatParam {
+fn make_param_and_smoother() -> (FloatParam, ParamSmoother) {
     let info = ParamInfo {
         id: 0,
         name: "test",
@@ -65,24 +64,33 @@ fn make_param() -> FloatParam {
     };
     let p = FloatParam::new(Box::leak(Box::new(info)), SmoothingStyle::Exponential(5.0));
     p.set_sample_rate(SR);
+    let mut s = ParamSmoother::default();
+    s.reset(&p, SR);
     p.set_value(3.0);
-    p
+    (p, s)
 }
 
 fn make_converged_param() -> FloatParam {
-    let p = make_param();
+    let (p, _) = make_param_and_smoother();
     p.snap_smoother();
     p
 }
 
 /// Mirrors `examples/moose-example-gain/src/lib.rs`'s process body.
-fn naive_gain(inp: &[Vec<f32>], out: &mut [Vec<f32>], gain_p: &FloatParam, pan_p: &FloatParam) {
+fn naive_gain(
+    inp: &[Vec<f32>],
+    out: &mut [Vec<f32>],
+    gain_p: &FloatParam,
+    gain_s: &mut ParamSmoother,
+    pan_p: &FloatParam,
+    pan_s: &mut ParamSmoother,
+) {
     let input_refs: Vec<&[f32]> = inp.iter().map(Vec::as_slice).collect();
     let mut output_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
     let mut buf = AudioBuffer::from_slices_checked(&input_refs[..], &mut output_refs[..], FRAMES);
     for i in 0..buf.num_samples() {
-        let gain_db = gain_p.read();
-        let pan = pan_p.read();
+        let gain_db = gain_s.next(gain_p);
+        let pan = pan_s.next(pan_p);
         let gain_linear = db_to_linear(gain_db);
         let gain_l = gain_linear * (1.0 - pan.max(0.0));
         let gain_r = gain_linear * (1.0 + pan.min(0.0));
@@ -131,19 +139,26 @@ fn gain_simd_fast_beats_naive() {
     // Warmup so the first few iterations don't dominate timing
     // (icache cold, branch predictor untrained, CPU at low
     // frequency state).
-    let warm_gain = make_param();
-    let warm_pan = make_param();
+    let (warm_gain, mut warm_gain_s) = make_param_and_smoother();
+    let (warm_pan, mut warm_pan_s) = make_param_and_smoother();
     for _ in 0..200 {
-        naive_gain(&inp, &mut out, &warm_gain, &warm_pan);
+        naive_gain(
+            &inp,
+            &mut out,
+            &warm_gain,
+            &mut warm_gain_s,
+            &warm_pan,
+            &mut warm_pan_s,
+        );
     }
 
     // Time the naive shape. Re-create smoothers between
     // measurements so neither run advantages the other via
     // smoother state coincidence.
-    let gain_p = make_param();
-    let pan_p = make_param();
+    let (gain_p, mut gain_s) = make_param_and_smoother();
+    let (pan_p, mut pan_s) = make_param_and_smoother();
     let naive = time_iters(ITERS, || {
-        naive_gain(&inp, &mut out, &gain_p, &pan_p);
+        naive_gain(&inp, &mut out, &gain_p, &mut gain_s, &pan_p, &mut pan_s);
         black_box(&out);
     });
 
