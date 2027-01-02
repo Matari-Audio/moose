@@ -28,7 +28,6 @@ vst3 = ["dep:moose-vst3"]
 au = ["dep:moose-au"]
 aax = ["dep:moose-aax"]
 shell = ["moose-loader/shell"]
-hot-debug = ["moose-loader/hot-debug"]
 # Paranoid real-time allocation checking (dev/test). Enables the check in
 # `process`; install the allocator at your crate root with
 # `moose::enable_rt_paranoid!()`.

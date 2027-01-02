@@ -32,6 +32,8 @@
 //! - [`poisson`]: `O(M)` weighted tridiagonal screened-Poisson M-matrix
 //!   smoother (`ScreenedPoisson`) and (under `fft`) `2x`-padded doubly-positive
 //!   Fejér spectral gain projector (`FejerProjector`).
+//! - [`resample`]: realtime-safe Kaiser-windowed polyphase sinc resampler
+//!   (`PolyphaseResampler`, `resample_mono`, `resample_planar`).
 //! - [`window`]: Hann, Blackman-Harris and Kaiser windows.
 //! - `fft` (feature `fft`): real and complex FFTs whose plans are made once per size.
 //! - `overlap` (feature `fft`): real-time overlap-add.
@@ -64,6 +66,7 @@ pub mod output;
 #[cfg(feature = "fft")]
 pub mod overlap;
 pub mod poisson;
+pub mod resample;
 pub mod rng;
 pub mod smooth;
 pub mod svf;

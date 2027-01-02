@@ -40,7 +40,6 @@ Main entry point for the moose audio plugin framework.
 | `morf` | Re-export `moose-morf` as `moose::morf` |
 | `shell` | Build a dynamic shell that dlopens a hot-reloadable logic dylib |
 | `rt-paranoid` | Enable real-time allocation checking via `moose::enable_rt_paranoid!()` |
-| `hot-debug` | Verbose hot-reload diagnostics |
 
 ## Usage
 
