@@ -166,6 +166,12 @@ fn send_one(
     if !report_allowed_for_host_in(root, &item.report.host_process, allow_test_harness) {
         return Delivery::Refused;
     }
+    // The folder can hold panics that plugin tests caused on purpose, from builds that did not yet
+    // keep them out of it.
+    if platform::is_test_harness_process_name(&item.report.host_process) {
+        let _ = item.discard();
+        return Delivery::Refused;
+    }
     let epoch = transport::ui_health_consent_epoch();
     upload_pending_report_item(root, item, allow_test_harness, epoch, || {}, send)
 }

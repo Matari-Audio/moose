@@ -145,6 +145,15 @@ fn is_test_harness_exe_path(exe: &std::path::Path) -> bool {
     }
 }
 
+/// Whether a saved report's host process was a Rust test binary, which Cargo names
+/// `<crate>-<16 hex digits>`. The report keeps only the process name, not its path.
+pub(crate) fn is_test_harness_process_name(host_process: &str) -> bool {
+    let stem = host_process.strip_suffix(".exe").unwrap_or(host_process);
+    stem.rsplit_once('-').is_some_and(|(name, hash)| {
+        !name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
 #[cfg(miri)]
 pub(crate) const fn running_under_test_harness() -> bool {
     false
@@ -788,7 +797,29 @@ fn process_is_alive_os(_pid: u32) -> bool {
 mod tests {
     use std::path::Path;
 
-    use super::is_test_harness_exe_path;
+    use super::{is_test_harness_exe_path, is_test_harness_process_name};
+
+    #[test]
+    fn saved_reports_tell_test_binaries_from_hosts() {
+        for name in [
+            "moose_aax-5e7500f5c11444c8",
+            "cross_format_contract-326beca6f8fd2d29",
+            "moose_core-8595e831f7588db7.exe",
+        ] {
+            assert!(is_test_harness_process_name(name), "{name}");
+        }
+        for name in [
+            "BitwigPluginHost-X64-AVX2",
+            "Bitwig Studio",
+            "Studio Pro.exe",
+            "python3.14",
+            "host-20270102",
+            "-5e7500f5c11444c8",
+            "",
+        ] {
+            assert!(!is_test_harness_process_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn recognizes_cargo_deps_test_binaries() {

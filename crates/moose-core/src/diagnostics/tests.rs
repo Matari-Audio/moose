@@ -5430,7 +5430,7 @@ fn saved_reports_of_every_plugin_stay_until_confirmed() {
     let tmp = TempDir::new("drain");
     let ids = ["com.example.one", "com.example.two"];
     for id in ids {
-        let guard = SessionGuard::begin_in(&tmp.0, sample_info(id));
+        let guard = SessionGuard::begin_in_for_host(&tmp.0, sample_info(id), "reaper");
         guard.record_panic("create", "src/lib.rs:1:1", "boom", "bt");
     }
     let drain =
@@ -5475,6 +5475,27 @@ fn saved_reports_of_every_plugin_stay_until_confirmed() {
         (2, 0),
         "a refusal settles a report too"
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires host filesystem/PID (miri isolation)")]
+fn saved_reports_from_test_binaries_are_dropped_not_sent() {
+    let _global = write_global_state();
+    let tmp = TempDir::new("drain-fixture");
+    for (id, host) in [
+        ("aax-fault", "moose_aax-5e7500f5c11444c8"),
+        ("com.example.real", "reaper"),
+    ] {
+        let guard = SessionGuard::begin_in_for_host(&tmp.0, sample_info(id), host);
+        guard.record_panic("create", "src/lib.rs:1:1", "boom", "bt");
+    }
+    let mut sent = 0;
+    assert!(super::delivery::drain(&tmp.0, true, |_, _| {
+        sent += 1;
+        Delivery::Confirmed
+    }));
+    assert_eq!(sent, 1, "only the real host's report is sent");
+    assert_eq!(take_pending_crash_reports_in(&tmp.0, "aax-fault").len(), 0);
 }
 
 #[test]
