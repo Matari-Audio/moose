@@ -340,18 +340,18 @@ mod tests {
 
         let fast_entries = vec![
             BundleEntry {
-                plugin_crate: "korrelate".into(),
-                plugin_name: "KORRELATE".into(),
-                plugin_bundle_id: "com.matariaudio.korrelate".into(),
+                plugin_crate: "demo".into(),
+                plugin_name: "DEMO".into(),
+                plugin_bundle_id: "com.example.demo".into(),
                 format: "clap".into(),
-                filename: "KORRELATE.clap".into(),
+                filename: "DEMO.clap".into(),
             },
             BundleEntry {
-                plugin_crate: "korrelate".into(),
-                plugin_name: "KORRELATE".into(),
-                plugin_bundle_id: "com.matariaudio.korrelate".into(),
+                plugin_crate: "demo".into(),
+                plugin_name: "DEMO".into(),
+                plugin_bundle_id: "com.example.demo".into(),
                 format: "vst3".into(),
-                filename: "KORRELATE.vst3".into(),
+                filename: "DEMO.vst3".into(),
             },
         ];
         write_bundle_manifest(
@@ -372,11 +372,11 @@ mod tests {
         // Subsequent partial release build must wipe stale fast entries rather
         // than merging release CLAP with fast VST3.
         let release_clap = vec![BundleEntry {
-            plugin_crate: "korrelate".into(),
-            plugin_name: "KORRELATE".into(),
-            plugin_bundle_id: "com.matariaudio.korrelate".into(),
+            plugin_crate: "demo".into(),
+            plugin_name: "DEMO".into(),
+            plugin_bundle_id: "com.example.demo".into(),
             format: "clap".into(),
-            filename: "KORRELATE.clap".into(),
+            filename: "DEMO.clap".into(),
         }];
         write_bundle_manifest(
             &dir,
