@@ -54,7 +54,6 @@ static or hot-reload wrapper based on the `shell` Cargo feature.
 | Feature | Description |
 |---------|-------------|
 | `shell` | Enable dylib loading via `libloading` (turns on `HotShell`) |
-| `hot-debug` | Verbose hot-reload diagnostics (load timings, ABI checks) |
 
 ## Usage
 

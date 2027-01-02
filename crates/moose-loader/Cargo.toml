@@ -44,7 +44,6 @@ optional = true
 [features]
 default = []
 shell = ["dep:crc32fast", "dep:libloading", "dep:log", "dep:parking_lot"]
-hot-debug = []
 
 [lints]
 workspace = true
